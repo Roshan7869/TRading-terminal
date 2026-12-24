@@ -1307,6 +1307,14 @@ impl RecurringKlineProfileIndex {
         }
     }
 
+    /// Retained sessions that have a distribution to draw.
+    pub fn distribution_count(&self) -> usize {
+        self.profiles
+            .values()
+            .filter(|profile| profile.distribution.is_some())
+            .count()
+    }
+
     /// Replaces a complete retained candle snapshot outside the live update path.
     pub fn update(&mut self, bars: &[Kline]) -> bool {
         let bars = bars

@@ -963,6 +963,39 @@ mod tests {
     }
 
     #[test]
+    fn demo_context_fills_session_and_tpo_profiles() {
+        install_bundled_catalog_for_tests();
+        let mut dash = WorkspaceTemplate::Context.dashboard(true);
+        for _ in 0..3 {
+            dash.step_demo(window::Id::unique(), std::time::Instant::now());
+        }
+        let mut session = None;
+        let mut tpo = None;
+        for (_, state) in dash.panes.iter() {
+            let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &state.content
+            else {
+                continue;
+            };
+            let (tpo_profiles, session_profiles) = chart.study_profile_counts();
+            match chart.basis() {
+                Basis::Time(Timeframe::H1) => session = Some(session_profiles),
+                Basis::Time(Timeframe::M30) => tpo = Some(tpo_profiles),
+                _ => {}
+            }
+        }
+        assert!(
+            session.is_some_and(|count| count > 0),
+            "1h session profile must draw in the demo, got {session:?}"
+        );
+        assert!(
+            tpo.is_some_and(|count| count > 0),
+            "30m TPO profile must draw in the demo, got {tpo:?}"
+        );
+    }
+
+    #[test]
     fn each_template_has_a_unique_demo_name_and_description_is_one_line() {
         let names: std::collections::BTreeSet<_> =
             WorkspaceTemplate::ALL.iter().map(|t| t.name()).collect();

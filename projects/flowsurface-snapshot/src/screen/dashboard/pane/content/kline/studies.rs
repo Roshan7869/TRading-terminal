@@ -94,6 +94,18 @@ impl StudyState {
         }
     }
 
+    /// TPO profiles and recurring session profiles with a distribution.
+    #[cfg(test)]
+    pub(super) fn profile_counts(&self) -> (usize, usize) {
+        let sessions = self
+            .profiles
+            .recurring_profiles()
+            .values()
+            .map(|index| index.distribution_count())
+            .sum();
+        (self.profiles.profiles().len(), sessions)
+    }
+
     fn profile_plan(&self, basis: Basis, data: &KlineData) -> ProfilePlan {
         ProfilePlan::new(basis, self.active(), data)
     }
@@ -519,6 +531,21 @@ impl StudyState {
         self.active = snapshot.active;
         self.configs = snapshot.configs;
         self.profiles.restore_edits(snapshot.edits);
+    }
+
+    /// Drops the runtime profile state and TPO edits for new data while keeping
+    /// the configured studies, so an instrument switch or rehydrate does not
+    /// lose them.
+    pub(super) fn reset_runtime(&mut self, basis: Basis) {
+        let configured = StudySnapshot {
+            edits: TpoBoundaryEdits::default(),
+            ..self.snapshot()
+        };
+        let legend_expanded = self.legend_expanded;
+        *self = Self::default();
+        self.legend_expanded = legend_expanded;
+        self.restore_snapshot(configured);
+        self.set_basis(basis);
     }
 
     pub(super) fn set_basis(&mut self, basis: Basis) {
