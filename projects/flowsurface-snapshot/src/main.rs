@@ -1111,6 +1111,7 @@ impl Flowsurface {
             log::error!("Failed to set active layout: {}", err);
             return Task::none();
         }
+        self.layout_manager.move_paper_session(layout_uid);
 
         self.layout_manager
             .park_inactive_layouts(layout_uid, main_window);
@@ -1402,8 +1403,7 @@ impl Flowsurface {
         }
 
         if self.layout_manager.active_layout_id().is_some()
-            && self.active_dashboard().paper_session().is_initialized()
-            && let Err(err) = self.active_dashboard().save_paper_journal()
+            && let Err(err) = self.active_dashboard_mut().save_paper_journal()
         {
             log::warn!("Paper journal save skipped: {err}");
         }
