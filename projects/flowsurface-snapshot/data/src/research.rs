@@ -1943,7 +1943,9 @@ where
         steps += 1;
         if let Some(direction) = signals[signal_idx] {
             let entry_idx = signal_idx + 1;
-            let exit_idx = (entry_idx + hold_bars - 1).min(eval_end_idx - 1);
+            let exit_idx = entry_idx
+                .saturating_add(hold_bars - 1)
+                .min(eval_end_idx - 1);
             let trade = execute_trade(
                 &bars[entry_idx],
                 &bars[exit_idx],

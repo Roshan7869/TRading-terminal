@@ -1998,7 +1998,7 @@ mod tests {
         md.push_str("\n## Walk-forward\nWindows: 3\n");
         md.push_str("\n## Combination (holdout, equal weight)\nKEEP-COMBINATION\n");
         md.push_str("\n## Factor analysis (holdout, daily)\nKEEP-FACTORS\n");
-        md.push_str("\n## Parameter stability (built-in grid, in-sample)\nKEEP-STABILITY\n");
+        md.push_str("\n## Parameter stability (settings tested, in-sample)\nKEEP-STABILITY\n");
         md.push_str("\n## Notes and warnings\nKEEP-WARNINGS\n");
         md.push_str("\nPast results do not predict future ones.\n");
         assert!(md.chars().count() > RESEARCH_CHARS);
@@ -2035,7 +2035,7 @@ mod tests {
         }
         md.push_str("\n## Combination (holdout, equal weight)\nKEEP-COMBINATION\n");
         md.push_str("\n## Factor analysis (holdout, daily)\nKEEP-FACTORS\n");
-        md.push_str("\n## Parameter stability (built-in grid, in-sample)\nKEEP-STABILITY\n");
+        md.push_str("\n## Parameter stability (settings tested, in-sample)\nKEEP-STABILITY\n");
         md.push_str("\n## Notes and warnings\nKEEP-WARNINGS\n");
         assert!(md.chars().count() > RESEARCH_CHARS);
 

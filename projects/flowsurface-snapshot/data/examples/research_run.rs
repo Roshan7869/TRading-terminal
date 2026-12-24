@@ -250,6 +250,21 @@ fn print_run(run: &LabRun) {
     println!("Past results do not predict future ones.");
 }
 
+/// A grid file names the families it wants tested; the others stay off.
+fn grid_from_file(text: &str) -> Result<GridSpec, serde_json::Error> {
+    let file: serde_json::Value = serde_json::from_str(text)?;
+    let mut grid: GridSpec = serde_json::from_value(file.clone())?;
+    let listed = |family: &str| file.get(family).is_some();
+    if !listed("use_default_settings") {
+        grid.use_default_settings = false;
+    }
+    grid.average_crossover.enabled &= listed("average_crossover");
+    grid.momentum_breakout.enabled &= listed("momentum_breakout");
+    grid.mean_reversion.enabled &= listed("mean_reversion");
+    grid.order_block.enabled &= listed("order_block");
+    Ok(grid)
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let candles = resolve(&args)?;
@@ -258,7 +273,7 @@ fn run() -> Result<(), String> {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            serde_json::from_str(&text)
+            grid_from_file(&text)
                 .map_err(|e| format!("{} is not a valid grid: {e}", path.display()))?
         }
     };

@@ -12,7 +12,7 @@ use data::research::trade_marks::{TradeMark, TradeMarks};
 use exchange::UnixMs;
 use iced::theme::palette::Extended;
 use iced::widget::canvas;
-use iced::{Point, Size};
+use iced::{Point, Rectangle, Size};
 
 /// Closer marks than this (in logical pixels) keep only their entry triangle.
 const MIN_SPACING_PX: f32 = 6.0;
@@ -46,9 +46,16 @@ pub(super) fn fill_trade_marks(
     };
     let visible = marks.candidates_between(from, to);
     let position = |mark: &TradeMark| mark_point(scene, mark.entry_time, mark.entry_price);
-    let plot = scene.plot_rect();
 
-    frame.with_clip(plot, |frame| {
+    // Prices scrolled off the price panel must not spill onto indicator panels.
+    let plot = scene.plot_rect();
+    let price_panel = scene.primary_plot();
+    let bounds = Rectangle {
+        x: plot.x + price_panel.x,
+        y: plot.y + price_panel.y,
+        ..*price_panel
+    };
+    frame.with_clip(bounds, |frame| {
         for (index, mark) in visible.iter().enumerate() {
             if mark.exit_time < from {
                 continue;

@@ -49,8 +49,7 @@ const FOLDERS_FILE: &str = "research/folders.json";
 /// Same funding assumption as the standard research run.
 const FUNDING_BPS_PER_DAY: f64 = 1.0;
 const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
-const GRID_CORRECTION_TEXT: &str =
-    "More settings make a lucky result more likely, so the correction gets stricter.";
+const GRID_CORRECTION_TEXT: &str = "More settings make a lucky result more likely, so the correction gets stricter. It covers this run only: trying many lists until one passes is luck too.";
 pub(super) const REPORT_DIR: &str = "research";
 
 /// A candle file as shown in the dataset pick list, for example
@@ -1339,7 +1338,7 @@ fn trade_marks_line(marks: &TradeMarks) -> String {
     let count = marks.marks.len();
     let noun = if count == 1 { "trade" } else { "trades" };
     format!(
-        "Showing {}: {count} {noun}, {period}. Simulated on past data, not real trades.{future}",
+        "Showing {}: {count} {noun}, {period}. Simulated on past data, not real trades. Colours show the result after fees and slippage, before funding.{future}",
         marks.strategy,
     )
 }
@@ -1355,7 +1354,7 @@ fn trade_marks_status(marks: &TradeMarks, targets: Option<MarkTargets>) -> Vec<S
             "perp"
         };
         lines.push(format!(
-            "No open chart matches. Open a {} {market} {} candlestick chart to see these trades.",
+            "No live chart matches. Open a {} {market} {} candlestick chart to see these trades.",
             marks.symbol, marks.timeframe,
         ));
         return lines;
@@ -2123,7 +2122,7 @@ mod tests {
         assert_eq!(
             none,
             [
-                "No open chart matches. Open a BTCUSDT perp 1h candlestick chart to see these trades."
+                "No live chart matches. Open a BTCUSDT perp 1h candlestick chart to see these trades."
             ]
         );
 

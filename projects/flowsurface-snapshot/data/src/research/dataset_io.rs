@@ -801,12 +801,12 @@ pub fn strategy_label(params: &StrategyParams) -> String {
             lookback,
             threshold_bps,
             hold_bars,
-        } => format!("Momentum {lookback} bars over {threshold_bps:.0} bps, hold {hold_bars}"),
+        } => format!("Momentum {lookback} bars over {threshold_bps} bps, hold {hold_bars}"),
         StrategyParams::MeanReversionZScore {
             lookback,
             entry_z,
             hold_bars,
-        } => format!("Mean reversion {lookback} bars at {entry_z:.1} z, hold {hold_bars}"),
+        } => format!("Mean reversion {lookback} bars at {entry_z:?} z, hold {hold_bars}"),
         StrategyParams::OrderBlockSignal { hold_bars, .. } => {
             format!("Order block, hold {hold_bars}")
         }

@@ -10,7 +10,9 @@ pub const MAX_SETTINGS: usize = 200;
 /// Most values one parameter list may expand to.
 const MAX_FIELD_VALUES: usize = 200;
 /// Most combinations checked before a grid is rejected as too large to read.
-const MAX_COMBINATIONS: usize = 20_000;
+const MAX_COMBINATIONS: usize = 2_000;
+/// Highest value of a whole-number parameter, more than a year of hourly bars.
+const MAX_WHOLE_VALUE: f64 = 10_000.0;
 
 /// One parameter's rules: whole numbers or not, and the lowest allowed value.
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +96,9 @@ impl Field {
     fn check(self, value: f64) -> Result<(), GridError> {
         if self.whole && value.fract() != 0.0 {
             return Err(self.error(format!("{value} is not a whole number.")));
+        }
+        if self.whole && value > MAX_WHOLE_VALUE {
+            return Err(self.error(format!("{value} must be at most {MAX_WHOLE_VALUE}.")));
         }
         let too_low = if self.above_min {
             value <= self.min
@@ -190,7 +195,7 @@ fn expand(field: Field, item: &str) -> Result<Vec<f64>, GridError> {
 
 /// Average crossover lists. Pairs where slow is not above fast are dropped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CrossoverGrid {
     pub enabled: bool,
     pub fast: Vec<f64>,
@@ -199,7 +204,7 @@ pub struct CrossoverGrid {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MomentumGrid {
     pub enabled: bool,
     pub lookback: Vec<f64>,
@@ -208,7 +213,7 @@ pub struct MomentumGrid {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReversionGrid {
     pub enabled: bool,
     pub lookback: Vec<f64>,
@@ -219,7 +224,7 @@ pub struct ReversionGrid {
 /// The order block family varies only the hold; prior range stays at the
 /// scanner default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrderBlockGrid {
     pub enabled: bool,
     pub hold: Vec<f64>,
@@ -228,7 +233,7 @@ pub struct OrderBlockGrid {
 /// Which settings a run tests. `use_default_settings` gives the built-in
 /// twelve, in their fixed order; otherwise the enabled families expand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GridSpec {
     pub use_default_settings: bool,
     pub average_crossover: CrossoverGrid,

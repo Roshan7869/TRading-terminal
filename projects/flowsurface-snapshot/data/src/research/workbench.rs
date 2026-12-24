@@ -1414,7 +1414,7 @@ pub fn render_markdown(run: &LabRun) -> String {
     }
     line!();
 
-    line!("## Parameter stability (built-in grid, in-sample)");
+    line!("## Parameter stability (settings tested, in-sample)");
     line!(
         "A plateau means the family's median setting is positive and at least 60% of its settings are positive. An isolated peak means one setting is positive without that. No positive settings means none is. Judged in sample only."
     );
