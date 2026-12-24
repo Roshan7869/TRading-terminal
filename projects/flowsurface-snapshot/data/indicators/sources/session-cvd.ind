@@ -1,0 +1,33 @@
+language(1)
+// Days start at 00:00 UTC, like the Key Levels indicator.
+indicator("Session CVD", id = "core.session-cvd", sourceable = true, max_bars_back = 1, bases = ["time"],
+    description = "Cumulative volume delta that restarts every UTC day. A day with missing data is drawn separately as partial.")
+display(attachment = "panel")
+format(precision = "base_ticker_min_qty", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero")
+
+day_ms = 86400000
+// Time values have no arithmetic of their own; a record field exposes the milliseconds.
+clock = { ms: chart.time }
+day_offset = clock.ms % day_ms
+day = clock.ms - day_offset
+
+available = chart.directional_volume_available
+delta = select(available, chart.buy_qty - chart.sell_qty, 0.0)
+
+// A total counts as complete only if every bar since the day began was seen with its sides.
+state current_day = day
+state complete = day_offset == 0
+state total = 0.0
+if day != current_day {
+    current_day := day
+    complete := day_offset == 0
+    total := 0.0
+}
+total := total + delta
+complete := complete && available
+
+plot(select(complete, total, na), id = "value", title = "Session CVD", precision = "instrument", color_slot = "main", width = 1.4)
+plot(select(complete, na, total), id = "partial", title = "Partial session", precision = "instrument", color_slot = "partial", layer_title = "Partial")
+
+style("main", title = "Session CVD", role = "primary")
+style("partial", title = "Partial session", role = "secondary")

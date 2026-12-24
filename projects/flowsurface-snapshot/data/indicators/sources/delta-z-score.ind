@@ -1,0 +1,22 @@
+language(1)
+indicator("Delta Z-Score", id = "core.delta-z-score", sourceable = true, max_bars_back = 2,
+    description = "How unusual a bar's volume delta is, in standard deviations from its recent average.")
+display(attachment = "panel")
+format(precision = "fixed_step:0.01", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero", max_decimals = 1)
+length = input.int(20, "Period", min = 2, max = 500)
+threshold = input.float(2.0, "Unusual above", min = 0.5, max = 10.0, step = 0.5)
+
+delta = select(chart.directional_volume_available, chart.buy_qty - chart.sell_qty, na)
+average = ta.sma(delta, length)
+deviation = ta.stdev(delta, length)
+score = select(deviation > 0, (delta - average) / deviation, na)
+rising = coalesce(score >= 0, false)
+
+plot(score, id = "value", title = "Z", precision = "decimals:2", style = "histogram", color_slot = "positive", style_by = "rising", true_color_slot = "positive", false_color_slot = "negative")
+plot(threshold, id = "upper", title = "Upper", color_slot = "threshold", layer_title = "U", width = 0.8)
+plot(-threshold, id = "lower", title = "Lower", color_slot = "threshold", layer_title = "L", width = 0.8)
+plot(rising, id = "rising", title = "Score above zero", display = "none", overlay = false, layer = false)
+
+style("positive", title = "Above average", role = "success")
+style("negative", title = "Below average", role = "danger")
+style("threshold", title = "Threshold", role = "secondary")

@@ -45,7 +45,7 @@ pub const SAVED_STATE_PATH: &str = "saved-state.json";
 #[derive(Debug, Clone)]
 pub enum PaneSettingsSnapshot {
     Heatmap(chart::heatmap::SettingsSnapshot),
-    Kline(chart::kline::SettingsSnapshot),
+    Kline(Box<chart::kline::SettingsSnapshot>),
     TimeAndSales(Option<panel::timesales::Config>),
     Ladder(Option<panel::ladder::Config>),
 }

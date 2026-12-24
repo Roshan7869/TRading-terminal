@@ -16,7 +16,8 @@ use std::{
 };
 
 const MIN_PANEL_RATIO: f32 = 0.08;
-const DEFAULT_PANEL_WEIGHTS: [f32; 3] = [70.0, 15.0, 15.0];
+const PANEL_SLOTS: usize = 4;
+const DEFAULT_PANEL_WEIGHTS: [f32; PANEL_SLOTS] = [70.0, 15.0, 15.0, 15.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeatmapIndicator {
@@ -24,10 +25,17 @@ pub enum HeatmapIndicator {
     Spread,
     Depth,
     VolumeProfile,
+    OrderFlowImbalance,
 }
 
 impl HeatmapIndicator {
-    pub const ALL: [Self; 4] = [Self::Volume, Self::VolumeProfile, Self::Spread, Self::Depth];
+    pub const ALL: [Self; 5] = [
+        Self::Volume,
+        Self::VolumeProfile,
+        Self::Spread,
+        Self::Depth,
+        Self::OrderFlowImbalance,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -35,12 +43,21 @@ impl HeatmapIndicator {
             Self::Spread => "Spread",
             Self::Depth => "Depth",
             Self::VolumeProfile => "Volume Profile",
+            Self::OrderFlowImbalance => "Order Flow Imbalance (OFI)",
         }
     }
 
     pub fn unsupported_reason(self, venue: Venue) -> Option<&'static str> {
-        (self == Self::Spread && venue == Venue::Hyperliquid)
-            .then_some("Spread unavailable.\nDepth prices may be server-aggregated.")
+        if venue != Venue::Hyperliquid {
+            return None;
+        }
+        match self {
+            Self::Spread => Some("Spread unavailable.\nDepth prices may be server-aggregated."),
+            Self::OrderFlowImbalance => {
+                Some("OFI unavailable.\nDepth prices may be server-aggregated.")
+            }
+            Self::Volume | Self::Depth | Self::VolumeProfile => None,
+        }
     }
 }
 
@@ -48,15 +65,23 @@ impl HeatmapIndicator {
 pub enum HeatmapPanel {
     Spread,
     Depth,
+    OrderFlowImbalance,
 }
 
 impl HeatmapPanel {
-    pub const ALL: [Self; 2] = [Self::Spread, Self::Depth];
+    pub const ALL: [Self; 3] = [Self::Spread, Self::Depth, Self::OrderFlowImbalance];
+
+    /// Whether a sample measures change within its own bucket. Such a value
+    /// must not be carried into later buckets the way a book state is.
+    pub fn is_flow(self) -> bool {
+        self == Self::OrderFlowImbalance
+    }
 
     fn weight_index(self) -> usize {
         match self {
             Self::Spread => 1,
             Self::Depth => 2,
+            Self::OrderFlowImbalance => 3,
         }
     }
 
@@ -70,7 +95,9 @@ impl HeatmapPanel {
                 SpreadUnit::Bps => PanelValuePrecision::FixedStep(0.001),
                 SpreadUnit::Ticks => PanelValuePrecision::FixedStep(1.0),
             },
-            Self::Depth => PanelValuePrecision::FixedPower10(Power10::new(-Qty::QTY_SCALE as i8)),
+            Self::Depth | Self::OrderFlowImbalance => {
+                PanelValuePrecision::FixedPower10(Power10::new(-Qty::QTY_SCALE as i8))
+            }
         };
         PanelValueScale::new(Some(precision), Some(ticker))
     }
@@ -78,7 +105,7 @@ impl HeatmapPanel {
     pub fn value_label_policy(self) -> PanelValueLabelPolicy {
         let mode = match self {
             Self::Spread => PanelValueLabelMode::Compact,
-            Self::Depth => PanelValueLabelMode::Abbreviated,
+            Self::Depth | Self::OrderFlowImbalance => PanelValueLabelMode::Abbreviated,
         };
         PanelValueLabelPolicy {
             axis_mode: mode,
@@ -93,6 +120,7 @@ impl From<HeatmapPanel> for HeatmapIndicator {
         match panel {
             HeatmapPanel::Spread => Self::Spread,
             HeatmapPanel::Depth => Self::Depth,
+            HeatmapPanel::OrderFlowImbalance => Self::OrderFlowImbalance,
         }
     }
 }
@@ -177,8 +205,9 @@ pub struct HeatmapIndicatorConfig {
     pub spread_unit: SpreadUnit,
     pub depth: bool,
     pub distance: DepthDistance,
+    pub order_flow_imbalance: bool,
     #[serde(deserialize_with = "deserialize_panel_weights")]
-    panel_weights: [f32; 3],
+    panel_weights: [f32; PANEL_SLOTS],
 }
 
 impl Default for HeatmapIndicatorConfig {
@@ -190,6 +219,7 @@ impl Default for HeatmapIndicatorConfig {
             spread_unit: SpreadUnit::default(),
             depth: false,
             distance: DepthDistance::default(),
+            order_flow_imbalance: false,
             panel_weights: DEFAULT_PANEL_WEIGHTS,
         }
     }
@@ -205,6 +235,7 @@ impl HeatmapIndicatorConfig {
             HeatmapIndicator::Volume => self.volume,
             HeatmapIndicator::Spread => self.spread,
             HeatmapIndicator::Depth => self.depth,
+            HeatmapIndicator::OrderFlowImbalance => self.order_flow_imbalance,
             HeatmapIndicator::VolumeProfile => self.volume_profile.is_some(),
         }
     }
@@ -214,6 +245,7 @@ impl HeatmapIndicatorConfig {
             HeatmapIndicator::Volume => self.volume = enabled,
             HeatmapIndicator::Spread => self.spread = enabled,
             HeatmapIndicator::Depth => self.depth = enabled,
+            HeatmapIndicator::OrderFlowImbalance => self.order_flow_imbalance = enabled,
             HeatmapIndicator::VolumeProfile => {
                 self.volume_profile = enabled.then(|| self.volume_profile.unwrap_or_default());
             }
@@ -317,6 +349,52 @@ enum IndicatorValue {
         ask: Qty,
         coverage: DepthCoverage,
     },
+    /// Signed OFI in quantity units, summed over the bucket.
+    OrderFlowImbalance(i64),
+}
+
+/// Best prices and the sizes resting there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BestQuotes {
+    bid: Price,
+    bid_qty: Qty,
+    ask: Price,
+    ask_qty: Qty,
+}
+
+impl BestQuotes {
+    fn from_depth(depth: &Depth) -> Option<Self> {
+        let (bid, bid_qty) = depth.bids.iter().rev().find(|(_, qty)| **qty > Qty::ZERO)?;
+        let (ask, ask_qty) = depth.asks.iter().find(|(_, qty)| **qty > Qty::ZERO)?;
+        (bid < ask).then_some(Self {
+            bid: *bid,
+            bid_qty: *bid_qty,
+            ask: *ask,
+            ask_qty: *ask_qty,
+        })
+    }
+
+    /// Order flow imbalance between two consecutive books, after Cont, Kukanov
+    /// and Stoikov, "The Price Impact of Order Book Events" (arXiv:1011.6402).
+    ///
+    /// Positive when demand at the best prices grew or supply shrank. It also
+    /// counts limit orders and cancellations, so it is not trade delta.
+    fn imbalance_since(self, previous: Self) -> i64 {
+        let mut flow = 0i128;
+        if self.bid >= previous.bid {
+            flow += i128::from(self.bid_qty.units);
+        }
+        if self.bid <= previous.bid {
+            flow -= i128::from(previous.bid_qty.units);
+        }
+        if self.ask <= previous.ask {
+            flow -= i128::from(self.ask_qty.units);
+        }
+        if self.ask >= previous.ask {
+            flow += i128::from(previous.ask_qty.units);
+        }
+        flow.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
 }
 
 impl IndicatorValue {
@@ -406,6 +484,8 @@ impl Sample {
             HeatmapPanel::Depth => {
                 IndicatorValue::percentage_depth(depth, (bid, ask), step, distance, source)
             }
+            // One book has no flow; see `HeatmapIndicators::ingest_order_flow`.
+            HeatmapPanel::OrderFlowImbalance => None,
         });
 
         Self { timestamp, value }
@@ -416,6 +496,7 @@ impl Sample {
 pub enum IndicatorValues {
     Spread(f64),
     Depth { bid: f64, ask: f64 },
+    OrderFlowImbalance(f64),
 }
 
 #[derive(Clone)]
@@ -478,6 +559,7 @@ pub struct HeatmapIndicators {
     config: HeatmapIndicatorConfig,
     venue: Venue,
     samples: EnumMap<HeatmapPanel, BTreeMap<UnixMs, Sample>>,
+    last_quotes: Option<BestQuotes>,
     revision: u64,
 }
 
@@ -488,6 +570,7 @@ impl HeatmapIndicators {
             venue,
             revision: 0,
             samples: EnumMap::default(),
+            last_quotes: None,
         }
     }
 
@@ -583,11 +666,50 @@ impl HeatmapIndicators {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Adds the flow between the previous book and this one to its bucket.
+    ///
+    /// Books arrive as periodic snapshots, so changes that cancel out between
+    /// two of them are not seen.
+    pub fn ingest_order_flow(&mut self, depth: &Depth, timestamp: UnixMs, interval: Timeframe) {
+        if HeatmapIndicator::OrderFlowImbalance
+            .unsupported_reason(self.venue)
+            .is_some()
+        {
+            return;
+        }
+        let quotes = BestQuotes::from_depth(depth);
+        let previous = std::mem::replace(&mut self.last_quotes, quotes);
+        let (Some(quotes), Some(previous)) = (quotes, previous) else {
+            return;
+        };
+
+        let flow = quotes.imbalance_since(previous);
+        let sample = self.samples[HeatmapPanel::OrderFlowImbalance]
+            .entry(timestamp.floor_to(interval))
+            .or_insert(Sample {
+                timestamp,
+                value: None,
+            });
+        let sum = match sample.value {
+            Some(IndicatorValue::OrderFlowImbalance(sum)) => sum,
+            _ => 0,
+        };
+        sample.timestamp = timestamp;
+        sample.value = Some(IndicatorValue::OrderFlowImbalance(sum.saturating_add(flow)));
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Forgets the last book, so no flow is measured across missing data.
+    pub fn interrupt_order_flow(&mut self) {
+        self.last_quotes = None;
+    }
+
     pub fn prune_before(&mut self, cutoff: UnixMs) {
         self.revision = self.revision.wrapping_add(1);
-        for samples in self.samples.values_mut() {
+        for (kind, samples) in &mut self.samples {
             let mut retained = samples.split_off(&cutoff);
-            if !retained.contains_key(&cutoff)
+            if !kind.is_flow()
+                && !retained.contains_key(&cutoff)
                 && let Some((_, sample)) = samples.pop_last()
             {
                 retained.insert(cutoff, sample);
@@ -623,9 +745,12 @@ impl HeatmapIndicators {
             while updates.peek().is_some_and(|(update, _)| **update <= time) {
                 current = updates.next();
             }
+            let sample = current
+                .filter(|(update, _)| !kind.is_flow() || **update == time)
+                .map(|(_, sample)| sample);
             (
                 time,
-                current.and_then(|(_, sample)| self.project(sample, min_ticksize)),
+                sample.and_then(|sample| self.project(sample, min_ticksize)),
             )
         })
     }
@@ -635,10 +760,14 @@ impl HeatmapIndicators {
         kind: HeatmapPanel,
         min_ticksize: MinTicksize,
         time: UnixMs,
+        interval_ms: u64,
     ) -> Option<IndicatorValues> {
         self.samples[kind]
             .range(..=time)
             .next_back()
+            .filter(|(bucket, _)| {
+                !kind.is_flow() || time.as_u64() - bucket.as_u64() < interval_ms.max(1)
+            })
             .and_then(|(_, sample)| self.project(sample, min_ticksize))
     }
 
@@ -648,7 +777,7 @@ impl HeatmapIndicators {
             .next_back()?;
         match sample.value? {
             IndicatorValue::Depth { coverage, .. } => Some(coverage),
-            IndicatorValue::Spread { .. } => None,
+            IndicatorValue::Spread { .. } | IndicatorValue::OrderFlowImbalance(_) => None,
         }
     }
 
@@ -665,11 +794,14 @@ impl HeatmapIndicators {
                 bid: bid.to_f64(),
                 ask: ask.to_f64(),
             }),
+            IndicatorValue::OrderFlowImbalance(flow) => Some(IndicatorValues::OrderFlowImbalance(
+                Qty::from_units(flow).to_f64(),
+            )),
         }
     }
 }
 
-fn sanitize_panel_weights(weights: [f32; 3]) -> [f32; 3] {
+fn sanitize_panel_weights(weights: [f32; PANEL_SLOTS]) -> [f32; PANEL_SLOTS] {
     std::array::from_fn(|index| {
         let weight = weights[index];
         if weight.is_finite() && weight > 0.0 {
@@ -680,9 +812,103 @@ fn sanitize_panel_weights(weights: [f32; 3]) -> [f32; 3] {
     })
 }
 
-fn deserialize_panel_weights<'de, D>(deserializer: D) -> Result<[f32; 3], D::Error>
+fn deserialize_panel_weights<'de, D>(deserializer: D) -> Result<[f32; PANEL_SLOTS], D::Error>
 where
     D: Deserializer<'de>,
 {
-    <[f32; 3]>::deserialize(deserializer).map(sanitize_panel_weights)
+    // Layouts saved before a panel was added hold fewer weights.
+    let saved = Vec::<f32>::deserialize(deserializer)?;
+    let mut weights = DEFAULT_PANEL_WEIGHTS;
+    for (weight, saved) in weights.iter_mut().zip(saved) {
+        *weight = saved;
+    }
+    Ok(sanitize_panel_weights(weights))
+}
+
+#[cfg(test)]
+mod order_flow_tests {
+    use super::*;
+
+    const INTERVAL: Timeframe = Timeframe::MS100;
+
+    fn book(bid: (f64, f64), ask: (f64, f64)) -> Depth {
+        let level = |(price, qty)| BTreeMap::from([(Price::from_f64(price), Qty::from_f64(qty))]);
+        Depth {
+            bids: level(bid),
+            asks: level(ask),
+        }
+    }
+
+    fn flow(previous: Depth, next: Depth) -> f64 {
+        let quotes = |depth: &Depth| BestQuotes::from_depth(depth).expect("two-sided book");
+        Qty::from_units(quotes(&next).imbalance_since(quotes(&previous))).to_f64()
+    }
+
+    #[test]
+    fn each_book_event_has_the_sign_of_its_price_pressure() {
+        let base = || book((100.0, 5.0), (101.0, 4.0));
+        assert_eq!(flow(base(), base()), 0.0);
+        // Size added at the bid, then the same size removed.
+        assert_eq!(flow(base(), book((100.0, 7.0), (101.0, 4.0))), 2.0);
+        assert_eq!(flow(base(), book((100.0, 3.0), (101.0, 4.0))), -2.0);
+        // Size added at the ask is supply.
+        assert_eq!(flow(base(), book((100.0, 5.0), (101.0, 9.0))), -5.0);
+        // A better bid counts in full; a lost bid removes its whole queue.
+        assert_eq!(flow(base(), book((100.5, 3.0), (101.0, 4.0))), 3.0);
+        assert_eq!(flow(base(), book((99.0, 8.0), (101.0, 4.0))), -5.0);
+        // A cleared ask is demand; a lower ask is new supply.
+        assert_eq!(flow(base(), book((100.0, 5.0), (102.0, 6.0))), 4.0);
+        assert_eq!(flow(base(), book((100.0, 5.0), (100.5, 6.0))), -6.0);
+    }
+
+    #[test]
+    fn flow_sums_per_bucket_and_is_not_carried_forward_or_across_gaps() {
+        let mut indicators =
+            HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
+        let tick = MinTicksize::new(0);
+        let push = |indicators: &mut HeatmapIndicators, time, bid_qty| {
+            indicators.ingest_order_flow(
+                &book((100.0, bid_qty), (101.0, 4.0)),
+                UnixMs::new(time),
+                INTERVAL,
+            );
+        };
+        push(&mut indicators, 1_000, 5.0);
+        push(&mut indicators, 1_010, 6.0);
+        push(&mut indicators, 1_020, 9.0);
+        indicators.interrupt_order_flow();
+        push(&mut indicators, 1_300, 50.0);
+
+        let values: Vec<_> = indicators
+            .samples(
+                HeatmapPanel::OrderFlowImbalance,
+                tick,
+                UnixMs::new(1_000),
+                UnixMs::new(1_300),
+                100,
+            )
+            .map(|(_, value)| match value {
+                Some(IndicatorValues::OrderFlowImbalance(value)) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, [Some(4.0), None, None, None]);
+        let at = |time| {
+            indicators.value_at(
+                HeatmapPanel::OrderFlowImbalance,
+                tick,
+                UnixMs::new(time),
+                100,
+            )
+        };
+        assert!(at(1_050).is_some());
+        assert!(at(1_150).is_none());
+    }
+
+    #[test]
+    fn layouts_saved_with_three_panel_weights_still_load() {
+        let config: HeatmapIndicatorConfig =
+            serde_json::from_str(r#"{"panel_weights":[60.0,20.0,20.0]}"#).expect("old layout");
+        assert_eq!(config.panel_weights, [60.0, 20.0, 20.0, 15.0]);
+    }
 }

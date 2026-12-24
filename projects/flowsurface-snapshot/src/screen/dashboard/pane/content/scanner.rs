@@ -9,9 +9,7 @@ use data::scanner::{
 };
 use exchange::{
     InstrumentId, Kline, SessionTag, TickerInfo, Timeframe, Trade, UnixMs, UpdateCoverage,
-    UpdateMeta,
-    adapter::StreamKind,
-    unit::Price,
+    UpdateMeta, adapter::StreamKind, unit::Price,
 };
 
 use iced::{

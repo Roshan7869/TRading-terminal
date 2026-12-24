@@ -163,7 +163,9 @@ impl Content {
                 Content::Kline {
                     chart: Some(chart), ..
                 },
-            ) => Some(PaneSettingsSnapshot::Kline(chart.settings_snapshot())),
+            ) => Some(PaneSettingsSnapshot::Kline(Box::new(
+                chart.settings_snapshot(),
+            ))),
             _ => None,
         }
     }

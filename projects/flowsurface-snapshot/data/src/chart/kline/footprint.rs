@@ -923,6 +923,15 @@ impl KlineTrades {
         levels
     }
 
+    /// Average volume of the traded rows when trades are grouped by `step`.
+    pub fn mean_row_volume(&self, step: PriceStep) -> f64 {
+        let rows = self.uncoalesced_level_breakdowns(step).len();
+        if rows == 0 {
+            return 0.0;
+        }
+        self.delta_summary.total_qty.to_f64() / rows as f64
+    }
+
     /// Compute stacked footprint imbalance zones from the pre-coalescing bar profile.
     ///
     /// When exact-price trades are retained, levels are grouped by `step` directly

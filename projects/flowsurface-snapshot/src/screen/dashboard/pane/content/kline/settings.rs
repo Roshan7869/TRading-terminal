@@ -23,7 +23,7 @@ use data::chart::kline::{
     IndicatorSettingControl, IndicatorSettingValue, IndicatorSettingsContext,
     IndicatorStyleOverrides, KlineStudy, KlineStudyId, LegendVisibility, LineStrokeStyle,
     MAX_CANDLESTICK_OPACITY_PERCENT, MAX_LINE_WIDTH, MIN_CANDLESTICK_OPACITY_PERCENT,
-    MIN_LINE_WIDTH, MarkKind, ThemeAccent,
+    MIN_LINE_WIDTH, MarkKind, OrderFlowSignalConfig, OrderFlowSignalKind, ThemeAccent,
 };
 use data::config::theme::{ThemeColor, ThemeColorShade};
 use exchange::TickerInfo;
@@ -342,6 +342,7 @@ pub enum Message {
     ClusterKindSelected(ClusterKind),
     ClusterScalingSelected(ClusterScaling),
     FootprintImbalanceConfigChanged(FootprintImbalanceConfig),
+    OrderFlowSignalConfigChanged(OrderFlowSignalConfig),
     FootprintPocConfigChanged(FootprintPocConfig),
     TradeDataEnabledChanged(bool),
     LegendVisibilityChanged(LegendVisibility),
@@ -1409,6 +1410,30 @@ fn footprint_imbalance_section(
         .on_toggle(move |ignore_zeros| {
             Message::FootprintImbalanceConfigChanged(config.with_ignore_zeros(ignore_zeros))
         });
+    let min_volume = classic_slider_row(
+        Some(text("Min row volume")),
+        0.0..=300.0,
+        config.min_volume_percent as f32,
+        move |percent| {
+            Message::FootprintImbalanceConfigChanged(
+                config.with_min_volume_percent(percent.round() as u16),
+            )
+        },
+        |value| format!("{value:.0}% of avg"),
+        Some(25.0),
+    );
+    let min_stacked_levels = classic_slider_row(
+        Some(text("Stacked rows")),
+        2.0..=8.0,
+        config.min_stacked_levels as f32,
+        move |levels| {
+            Message::FootprintImbalanceConfigChanged(
+                config.with_min_stacked_levels(levels.round() as u16),
+            )
+        },
+        |value| format!("{value:.0}+"),
+        Some(1.0),
+    );
     let color_choices = theme_color_control(config.color, theme_accents, move |accent| {
         Message::FootprintImbalanceConfigChanged(config.with_color(ThemeColor::with_accent(
             config.color.role,
@@ -1438,7 +1463,94 @@ fn footprint_imbalance_section(
         split_column![
             imbalance,
             ignore_zeros,
+            min_volume,
+            min_stacked_levels,
             marker_color;
+            spacing = inspector::MODAL_SECTION_SPACING
+        ]
+        .width(Length::Fill),
+    )
+}
+
+fn order_flow_signal_section(
+    config: OrderFlowSignalConfig,
+    trade_data_enabled: bool,
+) -> Element<'static, Message> {
+    let toggle = checkbox(config.show)
+        .label("Order-flow signals")
+        .spacing(8)
+        .text_size(crate::style::text_size::SECTION)
+        .on_toggle_maybe(trade_data_enabled.then_some(move |show| {
+            Message::OrderFlowSignalConfigChanged(OrderFlowSignalConfig { show, ..config })
+        }))
+        .width(Length::Fill);
+    let toggle = tooltip(
+        toggle,
+        (!trade_data_enabled).then_some("Enable trade data in pane settings to use."),
+        TooltipPosition::Right,
+    );
+    if !config.show {
+        return inspector::modal_container(toggle);
+    }
+
+    let kinds = OrderFlowSignalKind::ALL
+        .into_iter()
+        .fold(column![].spacing(8), |kinds, kind| {
+            kinds.push(
+                checkbox(config.is_enabled(kind))
+                    .label(format!("{} ({})", kind.label(), kind.tag()))
+                    .on_toggle(move |enabled| {
+                        Message::OrderFlowSignalConfigChanged(config.with_enabled(kind, enabled))
+                    }),
+            )
+        });
+    let lookback = classic_slider_row(
+        Some(text("Lookback bars")),
+        5.0..=100.0,
+        config.lookback as f32,
+        move |bars| {
+            Message::OrderFlowSignalConfigChanged(OrderFlowSignalConfig {
+                lookback: bars.round() as u16,
+                ..config
+            })
+        },
+        |value| format!("{value:.0}"),
+        Some(5.0),
+    );
+    let min_volume = classic_slider_row(
+        Some(text("Absorption volume, at least")),
+        100.0..=400.0,
+        config.min_volume_percent as f32,
+        move |percent| {
+            Message::OrderFlowSignalConfigChanged(OrderFlowSignalConfig {
+                min_volume_percent: percent.round() as u16,
+                ..config
+            })
+        },
+        |value| format!("{value:.0}% of avg"),
+        Some(10.0),
+    );
+    let max_range = classic_slider_row(
+        Some(text("Absorption range, at most")),
+        10.0..=150.0,
+        config.max_range_percent as f32,
+        move |percent| {
+            Message::OrderFlowSignalConfigChanged(OrderFlowSignalConfig {
+                max_range_percent: percent.round() as u16,
+                ..config
+            })
+        },
+        |value| format!("{value:.0}% of avg"),
+        Some(10.0),
+    );
+    let note = text("Candidates inferred from closed bars, not predictions.")
+        .size(crate::style::text_size::SMALL);
+
+    inspector::modal_container(
+        split_column![
+            column![toggle, note].spacing(4),
+            kinds,
+            column![lookback, min_volume, max_range].spacing(8);
             spacing = inspector::MODAL_SECTION_SPACING
         ]
         .width(Length::Fill),
@@ -1453,6 +1565,7 @@ fn footprint_cfg_view(
     column![
         footprint_section(footprint),
         footprint_imbalance_section(footprint.imbalance, trade_data_enabled, theme_accents),
+        order_flow_signal_section(footprint.signals, trade_data_enabled),
         footprint_poc_section(footprint.poc, trade_data_enabled, theme_accents),
     ]
     .spacing(inspector::MODAL_SECTION_SPACING)
@@ -2120,6 +2233,9 @@ impl InspectorState {
                 return InspectorEffect::Command(ChartCommand::SetFootprintImbalanceConfig {
                     config,
                 });
+            }
+            Message::OrderFlowSignalConfigChanged(config) => {
+                return InspectorEffect::Command(ChartCommand::SetOrderFlowSignalConfig { config });
             }
             Message::FootprintPocConfigChanged(config) => {
                 return InspectorEffect::Command(ChartCommand::SetFootprintPocConfig { config });

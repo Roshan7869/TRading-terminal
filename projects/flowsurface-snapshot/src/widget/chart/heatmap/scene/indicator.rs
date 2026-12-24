@@ -175,6 +175,7 @@ impl Panel {
                 let values = match values {
                     Some(IndicatorValues::Spread(value)) => [value, 0.0],
                     Some(IndicatorValues::Depth { bid, ask }) => [bid, ask],
+                    Some(IndicatorValues::OrderFlowImbalance(value)) => [value, 0.0],
                     None => continue,
                 };
 
@@ -197,6 +198,15 @@ impl Panel {
                 }
             }
 
+            if kind.is_flow() {
+                // Buying and selling pressure net out within a group first;
+                // the sign then picks the bar's side and colour.
+                for group in &mut prepared.groups {
+                    let net = group.means[0];
+                    group.means = [net.max(0.0), (-net).max(0.0)];
+                }
+            }
+
             let max = prepared
                 .groups
                 .iter()
@@ -211,7 +221,9 @@ impl Panel {
                     if heights.iter().any(|height| *height > 0.0) {
                         let layout = match kind {
                             HeatmapPanel::Spread => RectXLayout::PixelBar,
-                            HeatmapPanel::Depth => RectXLayout::IndicatorPair,
+                            HeatmapPanel::Depth | HeatmapPanel::OrderFlowImbalance => {
+                                RectXLayout::IndicatorPair
+                            }
                         };
 
                         instances.push(RectInstance {

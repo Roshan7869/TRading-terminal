@@ -55,6 +55,16 @@ fn flat(prices: &[f64]) -> Vec<Bar> {
 }
 
 fn run(name: &str, bars: &[Bar], config: IndicatorConfig) -> Vec<FrameOutput> {
+    run_with_flow(name, bars, &[], config)
+}
+
+/// `flow` holds each bar's aggressive buy and sell quantity, if it was received.
+fn run_with_flow(
+    name: &str,
+    bars: &[Bar],
+    flow: &[Option<(f64, f64)>],
+    config: IndicatorConfig,
+) -> Vec<FrameOutput> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("indicators/sources")
         .join(name);
@@ -81,6 +91,17 @@ fn run(name: &str, bars: &[Bar], config: IndicatorConfig) -> Vec<FrameOutput> {
                         low: Some(bar.low),
                         close: Some(bar.close),
                         volume: Some(1.0),
+                        directional_volume_available: flow.get(index).is_some_and(Option::is_some),
+                        buy_qty: flow
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .map_or(0.0, |flow| flow.0),
+                        sell_qty: flow
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .map_or(0.0, |flow| flow.1),
                         ..Default::default()
                     },
                     open_interest: None,
@@ -506,4 +527,90 @@ fn market_structure_labels_continuation_and_reversal_once() {
     // The swing high at bar 2 is unknown until bar 3 confirms it.
     assert_eq!(number(&outputs[2], "swing_high"), None);
     assert_eq!(number(&outputs[3], "swing_high"), Some(12.0));
+}
+
+/// Uneven buying and selling, with one bar whose sides were not received.
+fn flow(count: usize, missing: usize) -> Vec<Option<(f64, f64)>> {
+    (0..count)
+        .map(|index| {
+            let buy = 50.0 + (index * 7 % 13) as f64 * 3.0;
+            let sell = 50.0 + (index * 5 % 11) as f64 * 4.0;
+            (index != missing).then_some((buy, sell))
+        })
+        .collect()
+}
+
+#[test]
+fn volume_delta_leaves_bars_without_sides_empty() {
+    let flow = flow(40, 11);
+    let outputs = run_with_flow(
+        "volume-delta.ind",
+        &wave(40),
+        &flow,
+        IndicatorConfig::default(),
+    );
+    let expected: Vec<_> = flow
+        .iter()
+        .map(|flow| flow.map(|(buy, sell)| buy - sell))
+        .collect();
+    assert_series(&series(&outputs, "value"), &expected, "delta");
+}
+
+#[test]
+fn session_cvd_restarts_daily_and_separates_partial_days() {
+    // The data starts at 05:00, and one bar of the third day has no sides.
+    let bars = wave(100).split_off(5);
+    let missing = 24 * 2 + 10 - 5;
+    let flow = flow(bars.len(), missing);
+    let outputs = run_with_flow("session-cvd.ind", &bars, &flow, IndicatorConfig::default());
+
+    let mut complete = Vec::new();
+    let mut partial = Vec::new();
+    for (index, bar) in bars.iter().enumerate() {
+        let day = (bar.time - MONDAY_MS) / DAY_MS;
+        let session: Vec<_> = (0..=index)
+            .filter(|&other| (bars[other].time - MONDAY_MS) / DAY_MS == day)
+            .collect();
+        let total: f64 = session
+            .iter()
+            .filter_map(|&other| flow[other])
+            .map(|(buy, sell)| buy - sell)
+            .sum();
+        let whole = day > 0 && !session.contains(&missing);
+        complete.push(whole.then_some(total));
+        partial.push((!whole).then_some(total));
+    }
+    assert!(complete.iter().any(Option::is_some));
+    assert_series(&series(&outputs, "value"), &complete, "complete session");
+    assert_series(&series(&outputs, "partial"), &partial, "partial session");
+}
+
+#[test]
+fn delta_z_score_uses_a_full_window() {
+    const LENGTH: usize = 20;
+    let flow = flow(80, usize::MAX);
+    let outputs = run_with_flow(
+        "delta-z-score.ind",
+        &wave(80),
+        &flow,
+        IndicatorConfig::default(),
+    );
+    let deltas: Vec<f64> = flow
+        .iter()
+        .flatten()
+        .map(|(buy, sell)| buy - sell)
+        .collect();
+    let expected: Vec<_> = (0..deltas.len())
+        .map(|index| {
+            let window = &deltas[(index + 1).checked_sub(LENGTH)?..=index];
+            let mean = window.iter().sum::<f64>() / LENGTH as f64;
+            let variance = window
+                .iter()
+                .map(|delta| (delta - mean).powi(2))
+                .sum::<f64>()
+                / LENGTH as f64;
+            Some((deltas[index] - mean) / variance.sqrt())
+        })
+        .collect();
+    assert_series(&series(&outputs, "value"), &expected, "z-score");
 }

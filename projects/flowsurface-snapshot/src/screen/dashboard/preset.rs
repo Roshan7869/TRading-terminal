@@ -15,8 +15,8 @@ use data::{
         AxisBinding, BarMode, ChartOptions, ChartSettings, Config as KlineConfig, FootprintConfig,
         FootprintImbalanceConfig, FootprintPocConfig, HistogramMode, IndicatorId,
         IndicatorInstance, IndicatorInstanceId, IndicatorOutputRef, KlineStudy, KlineStudyId,
-        LayerConfig, LayerDataKind, LayerSource, LegendVisibility, MarkKind, PanelConfig,
-        PanelScaleMode, SettingsSnapshot, StudyDataSource, ValuePrecision,
+        LayerConfig, LayerDataKind, LayerSource, LegendVisibility, MarkKind, OrderFlowSignalConfig,
+        PanelConfig, PanelScaleMode, SettingsSnapshot, StudyDataSource, ValuePrecision,
         composition::{ChartComposition, PanelId},
         panel_config_from_spec,
     },
@@ -320,7 +320,11 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
                             .with_show_poc(true)
                             .with_show_npoc(true),
                     )
-                    .with_imbalance(FootprintImbalanceConfig::default().with_show(true)),
+                    .with_imbalance(FootprintImbalanceConfig::default().with_show(true))
+                    .with_signals(OrderFlowSignalConfig {
+                        show: true,
+                        ..Default::default()
+                    }),
             },
             panels,
             splits,

@@ -5,6 +5,7 @@ pub mod drawing;
 pub mod fetch_plan;
 pub mod footprint;
 pub mod indicators;
+pub mod orderflow;
 pub mod poc;
 pub mod series;
 pub mod studies;
@@ -41,6 +42,7 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
+pub use orderflow::{BarEdge, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind};
 pub use series::{KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints, KlineUpdate, SeriesColor};
 pub use studies::tpo::{
     TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits, TpoCalculationError, TpoProfile,
@@ -184,6 +186,11 @@ pub struct FootprintImbalanceConfig {
     pub show: bool,
     pub threshold_percent: usize,
     pub ignore_zeros: bool,
+    /// Least volume of an imbalanced row, as a percentage of the bar's average
+    /// row. Zero accepts every row, however small.
+    pub min_volume_percent: u16,
+    /// Adjacent imbalanced rows that form a stacked zone.
+    pub min_stacked_levels: u16,
     pub color: ThemeColor,
 }
 
@@ -193,6 +200,8 @@ impl Default for FootprintImbalanceConfig {
             show: false,
             threshold_percent: DEFAULT_FOOTPRINT_IMBALANCE_THRESHOLD_PERCENT,
             ignore_zeros: DEFAULT_FOOTPRINT_IMBALANCE_IGNORE_ZEROS,
+            min_volume_percent: 0,
+            min_stacked_levels: 3,
             color: DEFAULT_FOOTPRINT_IMBALANCE_COLOR,
         }
     }
@@ -221,8 +230,28 @@ impl FootprintImbalanceConfig {
         Self { color, ..self }
     }
 
+    pub const fn with_min_volume_percent(self, min_volume_percent: u16) -> Self {
+        Self {
+            min_volume_percent,
+            ..self
+        }
+    }
+
+    pub const fn with_min_stacked_levels(self, min_stacked_levels: u16) -> Self {
+        Self {
+            min_stacked_levels,
+            ..self
+        }
+    }
+
+    /// Least volume of an imbalanced row in a bar with this average row.
+    pub fn min_volume(self, mean_row_volume: f64) -> f64 {
+        mean_row_volume * f64::from(self.min_volume_percent) / 100.0
+    }
+
     pub fn stacked_imbalance_config(self) -> StackedImbalanceConfig {
         StackedImbalanceConfig {
+            min_consecutive_levels: usize::from(self.min_stacked_levels.max(2)),
             min_ratio: (100 + self.threshold_percent) as f64 / 100.0,
             zero_denominator_policy: if self.ignore_zeros {
                 ZeroDenominatorPolicy::Disqualify
@@ -242,6 +271,7 @@ pub struct FootprintConfig {
     pub cluster_scaling: ClusterScaling,
     pub imbalance: FootprintImbalanceConfig,
     pub poc: FootprintPocConfig,
+    pub signals: OrderFlowSignalConfig,
 }
 
 impl Default for FootprintConfig {
@@ -257,6 +287,7 @@ impl Default for FootprintConfig {
             cluster_scaling: ClusterScaling::default(),
             imbalance: FootprintImbalanceConfig::default(),
             poc: FootprintPocConfig::default(),
+            signals: OrderFlowSignalConfig::default(),
         }
     }
 }
@@ -286,6 +317,10 @@ impl FootprintConfig {
 
     pub const fn with_poc(self, poc: FootprintPocConfig) -> Self {
         Self { poc, ..self }
+    }
+
+    pub const fn with_signals(self, signals: OrderFlowSignalConfig) -> Self {
+        Self { signals, ..self }
     }
 
     pub fn with_default_options(self) -> Self {
