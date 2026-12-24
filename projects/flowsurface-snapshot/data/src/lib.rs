@@ -1,11 +1,14 @@
 pub mod aggr;
+pub mod alerts;
 pub mod audio;
 pub mod chart;
 pub mod config;
 pub mod journal;
 pub mod layout;
 pub mod log;
+pub mod market_scan;
 pub mod metadata;
+pub mod options;
 pub mod panel;
 pub mod paper;
 pub mod replay;

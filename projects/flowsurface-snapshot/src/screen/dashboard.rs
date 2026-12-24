@@ -17,6 +17,7 @@ use crate::{
         fetcher::{self, FetchSpec, FetchedData},
         stream::ResolvedStream,
     },
+    market_intel::{self, MarketIntel},
     screen::tickers_table::TickersTable,
     style,
     theme::ThemeState,
@@ -113,8 +114,13 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
+<<<<<< claude/project-thread-izidag
+    /// Input from a market intelligence drawer, handled by the app.
+    Intel(market_intel::Message),
+===
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
+>>>>>> main
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -126,6 +132,8 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerKind {
     Alerts,
+    MarketScan,
+    Options,
     Replay,
     PaperOrders,
     Positions,
@@ -134,8 +142,10 @@ pub enum DrawerKind {
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Alerts,
+        Self::MarketScan,
+        Self::Options,
         Self::Replay,
         Self::PaperOrders,
         Self::Positions,
@@ -666,9 +676,20 @@ impl Dashboard {
                 DrawerKind::Alerts => DrawerSurface {
                     kind,
                     title: "Alerts",
-                    availability: "Unavailable — no alert engine is wired in this build",
-                    detail: "Nothing is being monitored for alerts. Alerts will appear \
-                             here once an alert engine is connected.",
+                    availability: "Status is shown in the drawer",
+                    detail: "Metric alert rules and their history.",
+                },
+                DrawerKind::MarketScan => DrawerSurface {
+                    kind,
+                    title: "Market scan",
+                    availability: "Status is shown in the drawer",
+                    detail: "Perpetual contracts ranked across venues.",
+                },
+                DrawerKind::Options => DrawerSurface {
+                    kind,
+                    title: "Options gamma",
+                    availability: "Status is shown in the drawer",
+                    detail: "BTC and ETH options exposure from Deribit.",
                 },
                 DrawerKind::Replay if self.replay_is_active() => DrawerSurface {
                     kind,
@@ -883,6 +904,7 @@ pub enum Event {
     },
     IndicatorCatalog(manifest::Message),
     OpenDemoWorkspace,
+    Intel(market_intel::Message),
 }
 
 impl Dashboard {
@@ -1383,6 +1405,14 @@ impl Dashboard {
             Message::OpenDemo => {
                 return (Task::none(), Some(Event::OpenDemoWorkspace));
             }
+            Message::Intel(message) => {
+                if matches!(message, market_intel::Message::AlertFromRow(_))
+                    && self.drawer_open != Some(DrawerKind::Alerts)
+                {
+                    self.toggle_drawer(DrawerKind::Alerts);
+                }
+                return (Task::none(), Some(Event::Intel(message)));
+            }
             Message::ToggleDrawer(kind) => {
                 self.toggle_drawer(kind);
                 if kind == DrawerKind::Replay {
@@ -1854,6 +1884,7 @@ impl Dashboard {
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
         workspace_name: &'a str,
+        intel: &'a MarketIntel,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
             let is_focused = self.focus == Some((main_window.id, id));
@@ -1884,13 +1915,37 @@ impl Dashboard {
         column![
             self.workspace_top_row(main_window, workspace_name),
             pane_grid,
-            self.workspace_drawer()
+            self.workspace_drawer(main_window.id, intel)
         ]
         .spacing(6)
         .into()
     }
 
-    fn workspace_drawer<'a>(&'a self) -> Element<'a, Message> {
+    /// Series of an open live time chart of `ticker` on `timeframe`.
+    pub fn live_kline_series(
+        &self,
+        ticker: exchange::Ticker,
+        timeframe: exchange::Timeframe,
+    ) -> Option<&data::chart::kline::series::KlineSeries> {
+        self.iter_all_pane_states()
+            .filter(|state| state.feed_source().is_live_mode())
+            .find_map(|state| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } if chart.base_ticker_info().ticker == ticker
+                    && chart.basis() == data::chart::Basis::Time(timeframe) =>
+                {
+                    chart.series().first()
+                }
+                _ => None,
+            })
+    }
+
+    fn workspace_drawer<'a>(
+        &'a self,
+        main_window: window::Id,
+        intel: &'a MarketIntel,
+    ) -> Element<'a, Message> {
         let open = self.drawer_open;
         let mut tabs = row![].align_y(Alignment::Center).spacing(6);
         for surface in self.drawer_surfaces() {
@@ -1915,15 +1970,13 @@ impl Dashboard {
             ) {
                 drawer = drawer.push(self.orders_drawer_content(kind));
             } else {
-                let surface = self
-                    .drawer_surfaces()
-                    .into_iter()
-                    .find(|surface| surface.kind == kind)
-                    .expect("open drawer kind always has a surface");
-                drawer = drawer.push(
-                    text(format!("{}: {}", surface.availability, surface.detail))
-                        .size(crate::style::text_size::SMALL),
-                );
+                let focused = self
+                    .focus
+                    .and_then(|(window, pane)| self.get_pane(main_window, window, pane))
+                    .and_then(pane::State::stream_pair)
+                    .map(|info| info.ticker);
+                drawer =
+                    drawer.push(market_intel::drawer(intel, kind, focused).map(Message::Intel));
             }
         }
 

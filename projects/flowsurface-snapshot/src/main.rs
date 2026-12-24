@@ -5,6 +5,7 @@ mod connector;
 mod deferred;
 mod layout;
 mod logger;
+mod market_intel;
 mod modal;
 mod notify;
 mod screen;
@@ -94,6 +95,8 @@ struct Flowsurface {
     network_editor: NetworkEditor,
     data_sources: Arc<DataSources>,
     audio_stream: AudioStream,
+    /// App-wide, shared by every layout.
+    intel: market_intel::MarketIntel,
     settings: modal::settings::Settings,
     theme: ThemeState,
     notifications: Notifications,
@@ -115,6 +118,9 @@ enum Message {
         event: dashboard::Message,
     },
     Tick(std::time::Instant),
+    /// Once a second, so alerts keep running while no window frames arrive
+    /// (for example while minimized).
+    IntelTick,
     WindowEvent(window::Event),
     ExitRequested(HashMap<window::Id, WindowSpec>),
     SaveStateRequested(HashMap<window::Id, WindowSpec>),
@@ -130,6 +136,7 @@ enum Message {
     Layouts(modal::layout_manager::Message),
     SharedChartResources(manifest::Message),
     AudioStream(modal::audio::Message),
+    Intel(market_intel::Message),
 }
 
 impl Flowsurface {
@@ -158,6 +165,11 @@ impl Flowsurface {
 
         let (audio_stream, audio_init_err) = AudioStream::new(saved_state.audio_cfg);
 
+        let intel = market_intel::MarketIntel::new(
+            connector::client::exchange_http_client(saved_state.network.proxy.as_ref()),
+            market_intel::store::ALERTS_FILE.into(),
+        );
+
         let settings = modal::settings::Settings::new(
             saved_state.timezone,
             saved_state.scale_factor,
@@ -177,6 +189,7 @@ impl Flowsurface {
             inhibit_saves,
             window_scale_factors: window::WindowScaleFactors::new(main_window_id),
             audio_stream,
+            intel,
             sidebar,
             data_sources,
             settings,
@@ -196,6 +209,10 @@ impl Flowsurface {
             state
                 .notifications
                 .push(Toast::error(format!("Audio disabled: {err}")));
+        }
+
+        if let Some(err) = state.intel.load_error() {
+            state.notifications.push(Toast::error(err.to_string()));
         }
 
         if let Some(err) = state.boot_recovery_error.clone() {
@@ -295,6 +312,7 @@ impl Flowsurface {
                     exchange::Event::KlineReceived(stream, kline, meta) => {
                         let task =
                             dashboard.ingest_live_kline(&stream, &kline, meta, main_window_id);
+                        self.observe_live_kline(&stream, &kline);
                         return self.map_dashboard_task(task, None);
                     }
                 }
@@ -309,7 +327,13 @@ impl Flowsurface {
                 let task = self
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
-                return self.map_dashboard_task(task, None);
+                let task = self.map_dashboard_task(task, None);
+                return Task::batch([task, self.tick_intel()]);
+            }
+            Message::IntelTick => {
+                if self.layout_manager.active_layout_id().is_some() {
+                    return self.tick_intel();
+                }
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -465,12 +489,20 @@ impl Flowsurface {
                             modal::layout_manager::Message::OpenDemoWorkspace,
                         ));
                     }
+                    Some(dashboard::Event::Intel(message)) => self.update(Message::Intel(message)),
                     None => Task::none(),
                 };
 
                 return self
                     .map_dashboard_task(main_task, Some(layout_id))
                     .chain(additional_task);
+            }
+            Message::Intel(message) => {
+                if let Some(market_intel::Action::OpenTicker(ticker)) =
+                    self.intel.update(message, exchange::UnixMs::now())
+                {
+                    return self.open_ticker(ticker);
+                }
             }
             Message::RemoveNotification(index) => {
                 self.notifications.remove(index);
@@ -706,6 +738,92 @@ impl Flowsurface {
         Task::none()
     }
 
+    fn tick_intel(&mut self) -> Task<Message> {
+        let dashboard = self.active_dashboard();
+        let drawer = dashboard.drawer_open_kind();
+        let demo = dashboard.is_demo_active();
+        let tickers = self.sidebar.tickers_info();
+
+        let output = self.intel.tick(
+            exchange::UnixMs::now(),
+            &market_intel::Context {
+                drawer,
+                demo,
+                ticker_info: &|ticker| tickers.get(ticker).copied().flatten(),
+            },
+        );
+
+        if !output.fired.is_empty() {
+            // A no-op without an output device.
+            if let Err(err) = self.audio_stream.play(audio::SoundType::HardBuy) {
+                log::warn!("Alert sound failed: {err}");
+            }
+        }
+        for entry in output.fired {
+            self.notifications
+                .push(Toast::info(format!("Alert: {}", entry.summary)));
+        }
+
+        Task::batch(
+            output
+                .requests
+                .into_iter()
+                .map(|request| self.intel.run(request, &self.data_sources.exchange)),
+        )
+        .map(Message::Intel)
+    }
+
+    fn observe_live_kline(
+        &mut self,
+        stream: &exchange::adapter::StreamKind,
+        kline: &exchange::Kline,
+    ) {
+        let exchange::adapter::StreamKind::Kline {
+            ticker_info,
+            timeframe,
+        } = stream
+        else {
+            return;
+        };
+        let ticker = ticker_info.ticker;
+        let now = exchange::UnixMs::now();
+        self.intel.on_live_kline(ticker, *timeframe, kline, now);
+
+        if self.intel.wants_absorption(ticker, *timeframe) {
+            let series = self
+                .layout_manager
+                .active_layout_id()
+                .and_then(|layout| self.layout_manager.get(layout.unique))
+                .and_then(|layout| layout.dashboard.live_kline_series(ticker, *timeframe));
+            if let Some(series) = series {
+                self.intel.on_chart_series(ticker, *timeframe, series, now);
+            }
+        }
+    }
+
+    /// Opens a ticker the way a pick in the tickers table does.
+    fn open_ticker(&mut self, ticker: exchange::Ticker) -> Task<Message> {
+        let Some(info) = self.sidebar.tickers_info().get(&ticker).copied().flatten() else {
+            self.notifications.push(Toast::warn(format!(
+                "Ticker metadata not available for {}",
+                ticker.display_as_str()
+            )));
+            return Task::none();
+        };
+        if self.layout_manager.active_layout_id().is_none() {
+            return Task::none();
+        }
+
+        let main_window_id = self.main_window.id;
+        let data_sources = Arc::clone(&self.data_sources);
+        let task = self.active_dashboard_mut().switch_tickers_in_group(
+            &data_sources,
+            main_window_id,
+            info,
+        );
+        self.map_dashboard_task(task, None)
+    }
+
     fn save_now(&self) -> Task<Message> {
         if self.inhibit_saves {
             log::error!("Saving inhibited: corrupt saved state has no verified backup copy.");
@@ -748,6 +866,7 @@ impl Flowsurface {
                     &self.theme,
                     self.layout_manager.chart_resources(),
                     workspace_name,
+                    &self.intel,
                 )
                 .map(move |msg| Message::Dashboard {
                     layout_id: None,
@@ -855,6 +974,9 @@ impl Flowsurface {
             .map(Message::MarketWsEvent);
 
         let tick = iced::window::frames().map(Message::Tick);
+        // Frames stop while the window is minimized, so alerts get their own clock.
+        let intel_tick =
+            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::IntelTick);
 
         let hotkeys = keyboard::listen().filter_map(|event| {
             let keyboard::Event::KeyPressed { key, .. } = event else {
@@ -866,11 +988,18 @@ impl Flowsurface {
             }
         });
 
+        let liquidations = self
+            .intel
+            .liquidation_subscription(&self.data_sources.exchange)
+            .map(Message::Intel);
+
         Subscription::batch(vec![
+            liquidations,
             exchange_streams,
             sidebar,
             window_events,
             tick,
+            intel_tick,
             hotkeys,
         ])
     }
@@ -1209,6 +1338,9 @@ impl Flowsurface {
     }
 
     fn save_state_to_disk(&mut self, windows: &HashMap<window::Id, WindowSpec>) {
+        // Alerts have their own file and their own write protection.
+        self.intel.flush();
+
         if self.inhibit_saves {
             // Recovery without a verified backup: never overwrite the
             // original corrupt file (or a prior backup) with the blank
