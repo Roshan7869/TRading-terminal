@@ -462,9 +462,12 @@ impl DrawingView<'_> {
         point: Point,
         tolerance: f32,
     ) -> bool {
-        let near_handle = self.analysis_handle_points(object).iter().any(|(_, handle)| {
-            (handle.x - point.x).abs() <= tolerance && (handle.y - point.y).abs() <= tolerance
-        });
+        let near_handle = self
+            .analysis_handle_points(object)
+            .iter()
+            .any(|(_, handle)| {
+                (handle.x - point.x).abs() <= tolerance && (handle.y - point.y).abs() <= tolerance
+            });
         match object {
             DrawingObject::Text { anchor, text, size } => self
                 .note_layout(*anchor, text, *size)

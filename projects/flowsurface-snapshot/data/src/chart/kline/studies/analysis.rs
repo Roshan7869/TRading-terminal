@@ -233,8 +233,7 @@ impl ProfileSums {
         let mut classified = 0i128;
         bars.visit_trades(index, &mut |price, buy, sell| {
             classified += i128::from(buy.units) + i128::from(sell.units);
-            self.trades
-                .add_volume(price.floor_to_step(step), buy, sell);
+            self.trades.add_volume(price.floor_to_step(step), buy, sell);
         });
         let volume = i128::from(bar.volume.total().units);
         self.covered = classified * 100 >= volume * TRADE_COVERAGE_PERCENT;
@@ -552,6 +551,27 @@ impl DevelopingProfile {
         }
         self.points.clone()
     }
+}
+
+/// Index of the first bar of the period that holds the latest bar. Periods start
+/// at multiples of `period_ms`. `None` when there are no bars.
+pub fn current_period_first_index(bars: &impl BarSource, period_ms: u64) -> Option<usize> {
+    let latest = bars.bar_count().checked_sub(1)?;
+    let period_ms = period_ms.max(1);
+    let latest_time = bars.bar(latest)?.time.as_u64();
+    let period_start = UnixMs::from_millis((latest_time / period_ms) * period_ms);
+
+    // Bars are in time order, so the first one at or after the period start is found by bisection.
+    let (mut low, mut high) = (0, latest);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if bars.bar(middle)?.time < period_start {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Some(low)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

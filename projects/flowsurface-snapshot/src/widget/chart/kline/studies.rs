@@ -1,5 +1,6 @@
 use super::painting::PaintInputs;
 mod big_trades;
+mod developing;
 mod tpo;
 mod volume_profile;
 

@@ -1431,11 +1431,7 @@ impl KlineChart {
                         self.indicators.pending_input_ids(&self.data, &self.fetch),
                     );
                 let trade_data_enabled = self.trade_data_enabled();
-                let drawing_snapshot = self
-                    .drawings
-                    .tools
-                    .snapshot()
-                    .with_analysis(&self.analysis);
+                let drawing_snapshot = self.drawings.tools.snapshot().with_analysis(&self.analysis);
                 let chart = KlineWidget::new(
                     self.data.series(),
                     self.data.indicator_host(),

@@ -8,12 +8,12 @@ use crate::widget::chart::kline::drawing::{
     DrawingTool, DrawingX, KlineWidgetDrawingEvent, LineExtend, MAX_DRAWING_STROKE_WIDTH,
     MIN_DRAWING_STROKE_WIDTH, MeasureState,
 };
-use data::chart::kline::drawing::clamp_note;
-use data::chart::kline::studies::analysis::NodeSettings;
-use data::chart::kline::{NoteSize, VwapBands};
 use crate::widget::{color_swatch_button, tooltip};
 use data::chart::kline::DrawingSettings;
 use data::chart::kline::composition::{ChartComposition, PanelId};
+use data::chart::kline::drawing::clamp_note;
+use data::chart::kline::studies::analysis::NodeSettings;
+use data::chart::kline::{NoteSize, VwapBands};
 use data::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 
 use iced::widget::{checkbox, pick_list, row, text, tooltip::Position as TooltipPosition};
@@ -1445,14 +1445,9 @@ impl DrawingTools {
                 .push(drawing_toolbar_divider())
                 .push(iced::widget::text("hlc3 x volume (bar approximation)").size(12));
             for (index, label) in ["1 sd", "2 sd", "3 sd"].into_iter().enumerate() {
-                controls = controls.push(
-                    checkbox(bands[index])
-                        .label(label)
-                        .spacing(6)
-                        .on_toggle(move |shown| {
-                            on_sidebar_message(DrawingMessage::SetVwapBand(index, shown))
-                        }),
-                );
+                controls = controls.push(checkbox(bands[index]).label(label).spacing(6).on_toggle(
+                    move |shown| on_sidebar_message(DrawingMessage::SetVwapBand(index, shown)),
+                ));
             }
         }
 
@@ -1685,10 +1680,9 @@ impl DrawingTools {
                     .into(),
             };
 
-            let btn =
-                iced::widget::button(content)
-                    .style(move |theme, status| style::button::transparent(theme, status, selected))
-                    .width(iced::Length::Fill);
+            let btn = iced::widget::button(content)
+                .style(move |theme, status| style::button::transparent(theme, status, selected))
+                .width(iced::Length::Fill);
 
             let button = if selected {
                 btn
@@ -2092,9 +2086,7 @@ impl DrawingTools {
         // Profiles and VWAP are priced against the main chart.
         if matches!(
             self.active_tool,
-            DrawingTool::RangeProfile
-                | DrawingTool::AnchoredProfile
-                | DrawingTool::AnchoredVwap
+            DrawingTool::RangeProfile | DrawingTool::AnchoredProfile | DrawingTool::AnchoredVwap
         ) && !anchor.panel_id.is_main()
         {
             return false;

@@ -37,6 +37,10 @@ const fn default_show_volume_profile_npoc() -> bool {
     true
 }
 
+const fn default_show_volume_profile_developing() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeProfileColorSlot {
     Buy,
@@ -99,6 +103,9 @@ pub struct VolumeProfileColorConfig {
     pub show_poc: bool,
     #[serde(default = "default_show_volume_profile_npoc")]
     pub show_npoc: bool,
+    /// Developing POC and value area lines through the current recurring period.
+    #[serde(default = "default_show_volume_profile_developing")]
+    pub show_developing: bool,
 }
 
 impl Default for VolumeProfileColorConfig {
@@ -116,6 +123,7 @@ impl VolumeProfileColorConfig {
             filled_poc: ThemeColor::new(ThemeColorRole::Neutral, ThemeColorShade::Strong),
             show_poc: false,
             show_npoc: true,
+            show_developing: false,
         }
     }
 
@@ -170,6 +178,13 @@ impl VolumeProfileColorConfig {
 
     pub const fn with_show_npoc(self, show_npoc: bool) -> Self {
         Self { show_npoc, ..self }
+    }
+
+    pub const fn with_show_developing(self, show_developing: bool) -> Self {
+        Self {
+            show_developing,
+            ..self
+        }
     }
 }
 

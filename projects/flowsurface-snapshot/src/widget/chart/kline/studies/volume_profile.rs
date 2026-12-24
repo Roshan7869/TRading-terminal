@@ -1,14 +1,15 @@
 use super::super::interaction::LayerContext;
 use super::super::painting::PaintInputs;
 use super::LayerPaintPhase;
+use super::developing::{current_period_developing, paint_developing_lines};
 use crate::widget::chart::kline::footprint::{self, PixelRows};
 use crate::widget::chart::kline::painting::PixelGeometry;
 use crate::widget::chart::kline::scene::Scene;
 use crate::widget::resolve_theme_color;
 use data::chart::Basis;
-use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::footprint::ClusterKind;
 use data::chart::kline::poc::{NPoc, PocFillAt};
+use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::{
     KlineStudy, ProfileDistribution, RecurringKlineProfileIndex, StudyDataSource,
     VolumeProfileColorConfig, VolumeProfileColorSlot, VolumeProfileSchedule,
@@ -460,7 +461,33 @@ impl<'a> VolumeProfileObject<'a> {
                 },
             )
             .collect::<Vec<_>>();
-        if visible_profile.is_none() && profiles.is_empty() {
+        let developing = self
+            .studies
+            .iter()
+            .filter(|study| study.visible())
+            .find_map(|study| {
+                let VolumeProfileSchedule::Recurring { interval } =
+                    study.volume_profile_schedule()?
+                else {
+                    return None;
+                };
+                let colors = study.volume_profile_colors()?;
+                if !colors.show_developing
+                    || !study.is_interval_available(context.coordinates.basis)
+                {
+                    return None;
+                }
+                let use_trades = study.source() == StudyDataSource::Trades;
+                current_period_developing(
+                    self.analysis,
+                    base_series,
+                    interval,
+                    tick_size,
+                    use_trades,
+                )
+                .map(|points| (points, colors))
+            });
+        if visible_profile.is_none() && profiles.is_empty() && developing.is_none() {
             return;
         }
 
@@ -523,6 +550,18 @@ impl<'a> VolumeProfileObject<'a> {
                     primary_plot.x + primary_plot.width,
                     true,
                     pixels,
+                );
+            }
+
+            if let Some((points, colors)) = developing.as_ref() {
+                paint_developing_lines(
+                    frame,
+                    scene,
+                    pixels,
+                    points,
+                    *colors,
+                    palette,
+                    generated_accents,
                 );
             }
         });

@@ -104,6 +104,14 @@ fn volume_profile_color_section<'a>(
                 on_change(colors.with_show_poc(all).with_show_npoc(show))
             }),
         ));
+        sections = sections.push(crate::widget::inspector::modal_container(
+            checkbox(colors.show_developing)
+                .label("Developing POC and value area")
+                .spacing(8)
+                .text_size(crate::style::text_size::SECTION)
+                .on_toggle(move |show| on_change(colors.with_show_developing(show)))
+                .width(Length::Fill),
+        ));
     }
     sections.extend(controls).into()
 }

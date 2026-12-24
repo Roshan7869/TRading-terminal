@@ -1205,9 +1205,7 @@ impl DrawingObject {
                 start.x.compatible(x) && end.x.compatible(x)
             }
             Self::Position { entry, end, .. } => entry.x.compatible(x) && end.compatible(x),
-            Self::RangeProfile { start, end, .. } => {
-                start.x.compatible(x) && end.x.compatible(x)
-            }
+            Self::RangeProfile { start, end, .. } => start.x.compatible(x) && end.x.compatible(x),
             Self::Text { anchor: start, .. }
             | Self::AnchoredProfile { start, .. }
             | Self::AnchoredVwap { start, .. } => start.x.compatible(x),

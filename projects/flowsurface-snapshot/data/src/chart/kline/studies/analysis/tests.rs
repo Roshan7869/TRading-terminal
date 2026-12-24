@@ -196,3 +196,34 @@ fn equal_volume_rows_pick_the_higher_poc_and_the_value_area_is_contiguous() {
     assert_eq!((area.val, area.vah), (price(100), price(103)));
     assert_eq!(area.volume, qty(12));
 }
+
+#[test]
+fn current_period_starts_at_the_bar_that_opens_the_latest_period() {
+    let bars = Bars(vec![
+        bar(0, 100, 1, 1),
+        bar(500, 100, 1, 1),
+        bar(1_000, 100, 1, 1),
+        bar(1_500, 100, 1, 1),
+        bar(2_000, 100, 1, 1),
+    ]);
+    assert_eq!(current_period_first_index(&bars, 1_000), Some(4));
+    assert_eq!(current_period_first_index(&bars, 2_000), Some(4));
+    assert_eq!(current_period_first_index(&bars, 10_000), Some(0));
+}
+
+#[test]
+fn current_period_is_empty_without_bars_and_skips_bars_of_earlier_periods() {
+    assert_eq!(current_period_first_index(&Bars(Vec::new()), 1_000), None);
+    let bars = Bars(vec![
+        bar(0, 100, 1, 1),
+        bar(999, 100, 1, 1),
+        bar(1_000, 100, 1, 1),
+    ]);
+    assert_eq!(current_period_first_index(&bars, 1_000), Some(2));
+    let bars = Bars(vec![
+        bar(0, 100, 1, 1),
+        bar(1_000, 100, 1, 1),
+        bar(1_001, 100, 1, 1),
+    ]);
+    assert_eq!(current_period_first_index(&bars, 1_000), Some(1));
+}
