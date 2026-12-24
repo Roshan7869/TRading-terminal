@@ -582,24 +582,18 @@ impl DepthSyncMachine {
         let mut pending: Vec<DepthDiff> = self.pending.drain(..).collect();
         pending.sort_unstable_by_key(|d| d.version);
 
-        for diff in pending {
-            if diff.version <= self.local_last_version {
-                continue;
-            }
-
-            let depth = DepthPayload {
-                last_update_id: diff.version,
-                time: diff.time.into(),
-                bids: diff.bids,
-                asks: diff.asks,
-            };
-
-            self.current.update_with_qty_norm(
-                DepthUpdate::Diff(depth),
-                ticker_info.min_ticksize,
-                Some(qty_norm),
-            );
-            self.local_last_version = diff.version;
+        let unchained = replay_buffered(
+            &mut self.current,
+            &mut self.local_last_version,
+            pending,
+            ticker_info,
+            qty_norm,
+        );
+        if !unchained.is_empty() {
+            log::warn!("MEXC depth snapshot does not reach the buffered updates; fetching again");
+            self.pending.extend(unchained);
+            self.begin_resync();
+            return Ok(());
         }
 
         self.state = DepthSyncState::Live;
@@ -695,6 +689,38 @@ impl DepthSyncMachine {
             self.on_live_diff(diff, ticker_info, qty_norm)
         }
     }
+}
+
+/// Applies buffered diffs that continue from `last_version`, as the venue's
+/// maintenance guide requires, and returns those left after the first hole.
+fn replay_buffered(
+    book: &mut LocalDepthCache,
+    last_version: &mut u64,
+    sorted: Vec<DepthDiff>,
+    ticker_info: TickerInfo,
+    qty_norm: QtyNormalization,
+) -> Vec<DepthDiff> {
+    let mut diffs = sorted.into_iter();
+    while let Some(diff) = diffs.next() {
+        if diff.version <= *last_version {
+            continue;
+        }
+        if diff.version > last_version.saturating_add(1) {
+            return std::iter::once(diff).chain(diffs).collect();
+        }
+        *last_version = diff.version;
+        book.update_with_qty_norm(
+            DepthUpdate::Diff(DepthPayload {
+                last_update_id: diff.version,
+                time: diff.time.into(),
+                bids: diff.bids,
+                asks: diff.asks,
+            }),
+            ticker_info.min_ticksize,
+            Some(qty_norm),
+        );
+    }
+    Vec::new()
 }
 
 pub fn connect_depth_stream(
@@ -909,4 +935,47 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod depth_replay_tests {
+    use super::*;
+    use crate::adapter::Exchange;
+
+    #[test]
+    fn buffered_diffs_never_bridge_a_version_hole() {
+        let info = TickerInfo::new(
+            Ticker::new("BTC_USDT", Exchange::MexcLinear),
+            0.1,
+            1.0,
+            Some(0.0001),
+        );
+        let norm = QtyNormalization::with_raw_qty_unit(
+            false,
+            info,
+            raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+        );
+        let diff = |version| DepthDiff {
+            version,
+            time: 1,
+            bids: vec![DeOrder {
+                price: 100.0,
+                qty: 1.0,
+            }],
+            asks: Vec::new(),
+        };
+        let mut book = LocalDepthCache::default();
+        let mut version = 10;
+
+        let left = replay_buffered(
+            &mut book,
+            &mut version,
+            vec![diff(9), diff(11), diff(12), diff(14), diff(15)],
+            info,
+            norm,
+        );
+
+        assert_eq!(version, 12);
+        assert_eq!(left.iter().map(|d| d.version).collect::<Vec<_>>(), [14, 15]);
+    }
 }
