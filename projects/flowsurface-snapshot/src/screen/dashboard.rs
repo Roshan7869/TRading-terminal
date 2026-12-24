@@ -1,3 +1,5 @@
+mod trade_snapshots;
+
 pub mod demo;
 pub mod orders;
 pub mod pane;
@@ -5,7 +7,6 @@ mod paper_desk;
 pub mod preset;
 pub mod replay;
 mod tape_links;
-mod trade_snapshots;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
