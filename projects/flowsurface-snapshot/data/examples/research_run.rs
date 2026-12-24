@@ -109,11 +109,11 @@ fn resolve(args: &Args) -> Result<CandleFile, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let name = args.path.file_name();
+    let wanted = folder.join(args.path.file_name().unwrap_or_default());
     scan_candle_dir(folder)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|f| f.path.file_name() == name)
+        .find(|f| f.path == wanted)
         .ok_or_else(|| {
             format!(
                 "{} is not a candle file the lab can read",

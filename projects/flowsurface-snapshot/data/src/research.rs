@@ -2169,6 +2169,13 @@ where
         .iter()
         .map(|t| t.hold_bars.max(1))
         .collect();
+    // Random entries keep the strategy's own long/short mix. A coin flip would
+    // credit a mostly-long strategy for a rising market.
+    let mut sides: Vec<TradeDirection> = strategy_holdout
+        .trades
+        .iter()
+        .map(|t| t.direction)
+        .collect();
     let holdout_window = strategy_holdout.window;
 
     let mut expectancies = Vec::with_capacity(iterations);
@@ -2180,6 +2187,9 @@ where
     for trial_index in 0..iterations {
         if should_cancel() {
             return Err(ResearchError::Cancelled);
+        }
+        for i in (1..sides.len()).rev() {
+            sides.swap(i, rng.gen_range_usize(i + 1));
         }
         let mut trades = Vec::with_capacity(target_trades);
         let mut cursor = 0usize;
@@ -2196,11 +2206,7 @@ where
             let entry_idx = (cursor + offset).min(max_start - 1);
             let hold = hold_lengths[rng.gen_range_usize(hold_lengths.len())];
             let exit_idx = (entry_idx + hold - 1).min(max_start);
-            let direction = if rng.next_u64() & 1 == 0 {
-                TradeDirection::Long
-            } else {
-                TradeDirection::Short
-            };
+            let direction = sides[trade_slot];
 
             trades.push(execute_trade(
                 &holdout_bars[entry_idx],

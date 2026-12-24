@@ -87,6 +87,13 @@ pub struct Lookahead {
     pub columns: Vec<String>,
 }
 
+/// Open times of the first and last exported candle, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalRange {
+    pub start: u64,
+    pub end: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalHeader {
     pub schema: String,
@@ -111,10 +118,19 @@ pub struct SignalHeader {
     pub use_exit_signal: bool,
     #[serde(default)]
     pub exit_profit_only: bool,
+    /// Profit ratio a signal exit must exceed when `exit_profit_only` is set.
+    #[serde(default)]
+    pub exit_profit_offset: f64,
     #[serde(default)]
     pub ignore_roi_if_entry_signal: bool,
     #[serde(default)]
     pub can_short: bool,
+    /// First and last candle the export looked at. Absent in hand-made files.
+    #[serde(default)]
+    pub range: Option<SignalRange>,
+    /// Pairs or files the strategy asked for that did not exist at export time.
+    #[serde(default)]
+    pub missing_data: Vec<String>,
     pub lookahead: Lookahead,
     #[serde(default)]
     pub not_modelled: Vec<String>,
@@ -274,6 +290,37 @@ impl SignalSet {
         }
         Ok(())
     }
+
+    /// The export must span `bars`, and every signal inside them must sit on a
+    /// candle. Otherwise missing signals would look like a quiet strategy.
+    fn check_coverage(&self, bars: &[ResearchBar]) -> Result<(), SignalError> {
+        let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+            return Ok(());
+        };
+        let (first, last) = (first.time.as_u64(), last.time.as_u64());
+        if let Some(range) = self.header.range
+            && (range.start > first || range.end < last)
+        {
+            return Err(SignalError::DatasetMismatch(
+                "the export does not cover the whole test period; export it again".to_owned(),
+            ));
+        }
+        let unmatched = self
+            .signals
+            .iter()
+            .filter(|s| s.t >= first && s.t <= last)
+            .filter(|s| {
+                bars.binary_search_by_key(&s.t, |b| b.time.as_u64())
+                    .is_err()
+            })
+            .count();
+        if unmatched > 0 {
+            return Err(SignalError::DatasetMismatch(format!(
+                "{unmatched} signals fall on no candle; the candles changed since the export"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn open_bounded(path: &Path, limit: u64) -> Result<std::fs::File, SignalError> {
@@ -420,43 +467,54 @@ impl Position {
         self.entry_price * (1.0 + sign * fee) * (1.0 + sign * ratio) / (1.0 - sign * fee)
     }
 
-    /// Ratchet the trailing stop using the best price of a bar.
-    fn trail(&mut self, header: &SignalHeader, best: f64, fee: f64) {
+    /// Ratchet the trailing stop using the best price of a bar. When it moved,
+    /// returns the fill Freqtrade assumes if the stop is hit on the entry bar:
+    /// price moves just far enough to arm the stop, then falls to it.
+    fn trail(&mut self, header: &SignalHeader, best: f64, fee: f64) -> Option<f64> {
         if !header.trailing_stop {
-            return;
+            return None;
         }
         let reached = self.profit_ratio(best, fee) >= header.trailing_stop_positive_offset;
         if header.trailing_only_offset_is_reached && !reached {
-            return;
+            return None;
         }
         let distance = match header.trailing_stop_positive {
             Some(positive) if reached => positive,
             _ => -header.stoploss,
         };
         let candidate = best * (1.0 - self.sign() * distance);
-        if self.sign() * (candidate - self.stop) > 0.0 {
-            self.stop = candidate;
+        if self.sign() * (candidate - self.stop) <= 0.0 {
+            return None;
         }
+        self.stop = candidate;
+        let armed_at = if header.trailing_only_offset_is_reached {
+            header.trailing_stop_positive_offset
+        } else {
+            0.0
+        };
+        Some(self.entry_price * (1.0 + self.sign() * (armed_at - distance)))
     }
 }
 
-/// Price at which the stop or ROI rules close the position within `bar`.
+/// Price at which the stop or ROI rules close the position within `bar`, and
+/// whether that is already at the open. `previous` holds the last closed bar's
+/// signals, the only ones known while `bar` trades.
 fn rule_exit(
     set: &SignalSet,
     position: &mut Position,
     bar: &ResearchBar,
     index: usize,
-    flags: BarFlags,
+    previous: BarFlags,
     fee: f64,
     entry_time: u64,
-) -> Option<f64> {
+) -> Option<(f64, bool)> {
     let (open, high, low) = (bar.open.to_f64(), bar.high.to_f64(), bar.low.to_f64());
     let (best, worst) = match position.direction {
         TradeDirection::Long => (high, low),
         TradeDirection::Short => (low, high),
     };
     let minutes = bar.time.as_u64().saturating_sub(entry_time) / MS_PER_MINUTE;
-    let skip_roi = set.header.ignore_roi_if_entry_signal && flags.enters(position.direction);
+    let skip_roi = set.header.ignore_roi_if_entry_signal && previous.enters(position.direction);
     let target = set
         .roi
         .iter()
@@ -469,22 +527,38 @@ fn rule_exit(
 
     if index > position.entry_index {
         if position.at_or_worse(open, position.stop) {
-            return Some(open);
+            return Some((open, true));
         }
         if target.is_some_and(|t| reached(open, t)) {
-            return Some(open);
+            return Some((open, true));
         }
     }
-    position.trail(&set.header, best, fee);
+    // A bar that breaks the stop it opened with is out there; its other extreme
+    // may have come later and must not raise the stop first.
     if position.at_or_worse(worst, position.stop) {
+        return Some((position.stop, false));
+    }
+    let entry_bar_fill = position.trail(&set.header, best, fee);
+    if position.at_or_worse(worst, position.stop) {
+        let stop = match entry_bar_fill {
+            Some(fill) if index == position.entry_index => {
+                // Never a price the bar did not trade.
+                if position.at_or_worse(fill, worst) {
+                    worst
+                } else {
+                    fill
+                }
+            }
+            _ => position.stop,
+        };
         // With a trailing stop raised above the target, keep the worse price.
-        let stop = position.stop;
-        return Some(match target {
+        let price = match target {
             Some(t) if position.at_or_worse(t, stop) && reached(best, t) => t,
             _ => stop,
-        });
+        };
+        return Some((price, false));
     }
-    target.filter(|t| reached(best, *t))
+    target.filter(|t| reached(best, *t)).map(|t| (t, false))
 }
 
 fn make_trade(
@@ -549,7 +623,8 @@ fn simulate<F: FnMut() -> bool>(
             && index > held.entry_index
             && previous.exits(held.direction)
             && !previous.enters(held.direction)
-            && (!set.header.exit_profit_only || held.profit_ratio(open, fee) > 0.0)
+            && (!set.header.exit_profit_only
+                || held.profit_ratio(open, fee) > set.header.exit_profit_offset)
         {
             trades.push(make_trade(
                 bars,
@@ -579,9 +654,11 @@ fn simulate<F: FnMut() -> bool>(
         if rules
             && let Some(held) = &mut position
             && let entry_time = bars[held.entry_index].time.as_u64()
-            && let Some(price) = rule_exit(set, held, bar, index, flags[index], fee, entry_time)
+            && let Some((price, at_open)) =
+                rule_exit(set, held, bar, index, previous, fee, entry_time)
         {
-            let hold = index - held.entry_index + 1;
+            // A bar that was left at its open was not held.
+            let hold = index - held.entry_index + usize::from(!at_open);
             trades.push(make_trade(bars, held, index, price, hold, costs, notional));
             position = None;
         }
@@ -626,8 +703,10 @@ pub fn evaluate_signals<F: FnMut() -> bool>(
     set.check_dataset(dataset)?;
     let start = dataset.bars.partition_point(|b| b.time < window.start);
     let end = dataset.bars.partition_point(|b| b.time <= window.end);
+    let bars = &dataset.bars[start..end.max(start)];
+    set.check_coverage(bars)?;
     simulate(
-        &dataset.bars[start..end.max(start)],
+        bars,
         0,
         set,
         costs,
@@ -692,6 +771,7 @@ pub fn evaluate_signals_holdout<F: FnMut() -> bool>(
     set.check_dataset(dataset)?;
     let split = split_dataset_chronological(dataset, holdout, calendar)?;
     let bars = &split.active_bars[split.holdout_start_idx..];
+    set.check_coverage(bars)?;
     let trades = simulate(
         bars,
         0,
@@ -729,7 +809,18 @@ pub fn evaluate_signals_holdout<F: FnMut() -> bool>(
         strategy_sha256: set.header.strategy_sha256.clone(),
         dataset_hash: dataset.dataset_hash(),
         exit_model,
-        not_modelled: set.header.not_modelled.clone(),
+        not_modelled: set
+            .header
+            .not_modelled
+            .iter()
+            .cloned()
+            .chain(
+                set.header
+                    .missing_data
+                    .iter()
+                    .map(|name| format!("missing data: {name}")),
+            )
+            .collect(),
         long_trades,
         short_trades,
         holdout: metrics,
@@ -1116,8 +1207,92 @@ mod tests {
             &[signal(0, "long", "entry")],
         );
         let trades = run(&data, &s, ExitModel::StrategyRules);
-        // Pessimistic order: the high moves the stop to 107.8, the same bar's low hits it.
-        assert!((trades[0].exit_price - 107.8).abs() < 1e-9);
+        // Entry bar: price reaches the 105 offset, then falls 2% of the entry.
+        assert!((trades[0].exit_price - 103.0).abs() < 1e-9);
+
+        // Without the offset rule the worst path starts falling at once.
+        let s = set(
+            r#","stoploss":-0.1,"trailing_stop":true,"trailing_stop_positive":0.02"#,
+            "clean",
+            &[signal(0, "long", "entry")],
+        );
+        let trades = run(&data, &s, ExitModel::StrategyRules);
+        assert!(
+            (trades[0].exit_price - 100.0).abs() < 1e-9,
+            "bar low caps it"
+        );
+    }
+
+    #[test]
+    fn a_later_bar_trails_but_cannot_rescue_a_broken_stop() {
+        let rules = r#","stoploss":-0.1,"trailing_stop":true,"trailing_stop_positive":0.02,"trailing_stop_positive_offset":0.05,"trailing_only_offset_is_reached":true"#;
+        let exit = |side: &str, bar: [f64; 4]| {
+            let data = dataset(&[FLAT, FLAT, bar, FLAT]);
+            let s = set(rules, "clean", &[signal(0, side, "entry")]);
+            run(&data, &s, ExitModel::StrategyRules)[0].exit_price
+        };
+        // The low stays above the old stop, so the high moves it to 107.8.
+        assert!((exit("long", [100.0, 110.0, 95.0, 100.0]) - 107.8).abs() < 1e-9);
+        // The low breaks the old stop at 90: the high cannot help any more.
+        assert!((exit("long", [100.0, 110.0, 85.0, 100.0]) - 90.0).abs() < 1e-9);
+        assert!((exit("short", [100.0, 115.0, 90.0, 100.0]) - 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn roi_is_held_back_only_by_a_signal_already_known() {
+        let data = dataset(&[FLAT, FLAT, [100.0, 106.0, 99.5, 100.0], FLAT, FLAT]);
+        let exits = |signal_bar: u64| {
+            let s = set(
+                r#","stoploss":-0.5,"minimal_roi":{"0":0.05},"ignore_roi_if_entry_signal":true"#,
+                "clean",
+                &[
+                    signal(0, "long", "entry"),
+                    signal(signal_bar, "long", "entry"),
+                ],
+            );
+            run(&data, &s, ExitModel::StrategyRules)[0].exit_price
+        };
+        assert!(
+            (exits(1) - 100.0).abs() < 1e-9,
+            "known before the bar: hold"
+        );
+        assert!((exits(2) - 105.0).abs() < 1e-9, "only known at its close");
+    }
+
+    #[test]
+    fn exports_that_miss_part_of_the_window_are_refused() {
+        let data = dataset(&[FLAT, FLAT, FLAT, FLAT]);
+        let window = TimeWindow {
+            start: data.bars[0].time,
+            end: data.bars[3].time,
+            bar_count: 4,
+        };
+        let check = |extra: &str, line: String| {
+            let s = set(&format!(r#","stoploss":-0.5{extra}"#), "clean", &[line]);
+            evaluate_signals(
+                &data,
+                &s,
+                free(),
+                10_000.0,
+                1_000.0,
+                window,
+                ExitModel::SignalOnly,
+                || false,
+            )
+            .map(|_| ())
+        };
+        let range = |end: u64| format!(r#","range":{{"start":{T0},"end":{}}}"#, T0 + end * HOUR);
+        assert!(check(&range(3), signal(0, "long", "entry")).is_ok());
+        assert!(matches!(
+            check(&range(2), signal(0, "long", "entry")),
+            Err(SignalError::DatasetMismatch(_))
+        ));
+        let off_grid =
+            signal(0, "long", "entry").replace(&T0.to_string(), &(T0 + 60_000).to_string());
+        assert!(matches!(
+            check(&range(3), off_grid),
+            Err(SignalError::DatasetMismatch(_))
+        ));
     }
 
     #[test]

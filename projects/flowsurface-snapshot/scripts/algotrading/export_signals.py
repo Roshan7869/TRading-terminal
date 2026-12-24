@@ -148,6 +148,27 @@ def fingerprint(root, strategy_file, name, pair, timeframe, timerange, lookahead
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def inputs_unchanged(root, header):
+    """Whether the other candles an export read (or missed) are still the same.
+
+    `fingerprint` only knows the traded pair; which other pairs a strategy asks
+    for is known after it ran.
+    """
+    store = CandleStore(root, header["timeframe"])
+    for key, entry in header.get("informative", {}).items():
+        path = store._file(*key.rsplit(" ", 1))
+        if "sha256" in entry:
+            if path is None or cached_digest(path) != entry["sha256"]:
+                return False
+        elif path is not None and "reason" not in entry:
+            return False
+    for key in header.get("missing_data", []):
+        parts = key.split(" ")
+        if len(parts) == 2 and not store.get(*parts).empty:
+            return False
+    return True
+
+
 def git_revision(root):
     try:
         rev = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
@@ -176,6 +197,7 @@ class CandleStore:
         self.base_timeframe = base_timeframe
         self.cache = {}
         self.used = {}
+        self.missing = set()
 
     def _file(self, pair, timeframe):
         stem = pair.replace("/", "_").replace(":", "_")
@@ -204,6 +226,8 @@ class CandleStore:
             else:
                 frame = self._read(path, pair, timeframe)
                 self.cache[key] = self._prefer_full_coverage(frame, pair, timeframe)
+            if self.cache[key].empty:
+                self.missing.add(f"{pair} {timeframe}")
         return self.cache[key]
 
     def _prefer_full_coverage(self, frame, pair, timeframe):
@@ -276,6 +300,7 @@ class LocalDataProvider:
     def get_pair_dataframe(self, pair, timeframe=None, candle_type=""):
         timeframe = timeframe or self.timeframe
         if str(candle_type) not in ("", "spot", "futures"):
+            self.store.missing.add(f"{pair} {timeframe} {candle_type}")
             return pd.DataFrame(columns=OHLCV)
         frame = self.store.get(pair, timeframe)
         if frame.empty:
@@ -700,6 +725,7 @@ def export(args):
             "candle_sha256": store.used[f"{args.pair} {timeframe}"].get("sha256"),
             "informative": {k: v for k, v in sorted(store.used.items())
                             if k != f"{args.pair} {timeframe}"},
+            "missing_data": sorted(store.missing),
             "bars": len(candles) - first,
             "stoploss": float(strategy.stoploss),
             "minimal_roi": {str(k): float(v) for k, v in strategy.minimal_roi.items()},
@@ -709,6 +735,7 @@ def export(args):
             "trailing_only_offset_is_reached": bool(strategy.trailing_only_offset_is_reached),
             "use_exit_signal": bool(strategy.use_exit_signal),
             "exit_profit_only": bool(strategy.exit_profit_only),
+            "exit_profit_offset": float(strategy.exit_profit_offset or 0),
             "ignore_roi_if_entry_signal": bool(strategy.ignore_roi_if_entry_signal),
             "can_short": bool(strategy.can_short),
             "dropped_short_entries": dropped_short,

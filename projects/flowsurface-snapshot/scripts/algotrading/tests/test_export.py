@@ -158,6 +158,25 @@ def test_partial_higher_timeframe_file_is_replaced(repo):
     assert "file covers only" in store.used["BTC/USDT:USDT 4h"]["reason"]
 
 
+def test_missing_and_changed_other_pairs_are_noticed(repo):
+    store = export_signals.CandleStore(repo, "1h")
+    assert store.get("ETH/USDT:USDT", "1h").empty
+    assert store.missing == {"ETH/USDT:USDT 1h"}
+    header = {"timeframe": "1h", "missing_data": sorted(store.missing), "informative": {}}
+    assert export_signals.inputs_unchanged(repo, header)
+
+    path = repo / "user_data" / "data" / "binance" / "futures" / "ETH_USDT_USDT-1h-futures.feather"
+    candles().to_feather(path)
+    assert not export_signals.inputs_unchanged(repo, header)
+
+    store = export_signals.CandleStore(repo, "1h")
+    store.get("ETH/USDT:USDT", "1h")
+    header = {"timeframe": "1h", "missing_data": [], "informative": store.used}
+    assert export_signals.inputs_unchanged(repo, header)
+    candles(50).to_feather(path)
+    assert not export_signals.inputs_unchanged(repo, header)
+
+
 def test_network_is_refused():
     code = ("import sys; sys.path.insert(0, sys.argv[1]); import export_signals, socket\n"
             "export_signals.block_network()\n"

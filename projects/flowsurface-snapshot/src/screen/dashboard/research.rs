@@ -923,6 +923,7 @@ mod tests {
             random_p: 0.04,
             corrected_p: 0.12,
             verdict,
+            same_trades: Vec::new(),
         }
     }
 

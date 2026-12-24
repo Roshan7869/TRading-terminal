@@ -135,7 +135,7 @@ def plan(item, pair, args, root, out_dir, names):
     fp = es.fingerprint(root, strategy_file, item["name"], pair, run_tf,
                         args.timerange, args.lookahead_points)
     header = read_header(out) if out.is_file() else None
-    if header and header.get("fingerprint") == fp:
+    if header and header.get("fingerprint") == fp and es.inputs_unchanged(root, header):
         result.update(status="skipped", reason="up to date (fingerprint unchanged)",
                       signals=header["_signals"],
                       lookahead=header["lookahead"]["status"],

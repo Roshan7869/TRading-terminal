@@ -3,12 +3,12 @@
 //! holdout, and collect the evidence in one report.
 
 use super::dataset_io::{
-    CandleFile, DataQuality, DatasetIoError, FundingPoint, default_run_config, expectancy_bps,
-    load_candles, load_funding, strategy_label,
+    CandleFile, DataMarket, DataQuality, DatasetIoError, FundingPoint, default_run_config,
+    expectancy_bps, load_candles, load_funding, strategy_label,
 };
 use super::lab::{
     LabConfig, LabInput, LabReport, TableRow, Verdict, WalkForwardReport, WalkForwardSpec,
-    build_lab_report, walk_forward,
+    build_lab_report, walk_forward, with_actual_funding,
 };
 use super::signals::{
     ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet,
@@ -18,9 +18,9 @@ use super::stats::{
     BootstrapKind, ConfidenceInterval, StatsError, bootstrap_mean_ci, default_mean_block,
 };
 use super::{
-    CostModel, MultipleTestCorrectionMethod, ResearchDataset, ResearchError, ResearchReport,
-    ResearchRunConfig, SimulatedTrade, StrategyParams, apply_multiple_test_correction,
-    run_research_interruptible,
+    CostModel, MultipleTestCorrectionMethod, PerformanceMetrics, ResearchDataset, ResearchError,
+    ResearchReport, ResearchRunConfig, SimulatedTrade, StrategyParams,
+    apply_multiple_test_correction, run_research_interruptible, summarize_trades,
 };
 use exchange::{Timeframe, UnixMs};
 use serde::Serialize;
@@ -290,7 +290,14 @@ pub fn run_lab(
         .map(|c| c.holdout_metrics.trades.clone())
         .collect();
     let mut trials = builtin_trades.clone();
-    trials.extend(python.iter().map(|run| run.holdout.holdout.trades.clone()));
+    // A strategy that sees the future is no trial: it would win every split and
+    // distort DSR, PBO and SPA for the honest ones.
+    trials.extend(
+        python
+            .iter()
+            .filter(|run| run.holdout.lookahead == LookaheadStatus::Clean)
+            .map(|run| run.holdout.holdout.trades.clone()),
+    );
 
     // Holm over the raw random-entry p-values of every row.
     let raw: Vec<f64> = report
@@ -348,9 +355,10 @@ pub fn run_lab(
     let mut rows = Vec::with_capacity(raw.len());
     for (index, candidate) in report.candidates.iter().enumerate() {
         checkpoint(&mut should_cancel)?;
-        let metrics = &candidate.holdout_metrics;
+        let metrics = &judge.funded(&candidate.holdout_metrics);
         let p = corrected[index];
         let label = strategy_label(&candidate.params);
+        let trades = &candidate.holdout_metrics.trades;
         let mut lab = (index == picked_index).then(|| picked.clone());
         let mut ci = match &lab {
             Some(l) => ci_from_lab(l),
@@ -367,7 +375,7 @@ pub fn run_lab(
             && metrics.trade_count >= min_trades;
         if lab.is_none() && quick {
             progress(&format!("Judging {label}"));
-            let built = judge.run(&metrics.trades, &mut should_cancel)?;
+            let built = judge.run(trades, &mut should_cancel)?;
             ci = ci_from_lab(&built);
             lab = Some(built);
         }
@@ -414,7 +422,7 @@ pub fn run_lab(
         let lab = judge.run(&holdout.holdout.trades, &mut should_cancel)?;
         let p = corrected[report.candidates.len() + offset];
         let ci = ci_from_lab(&lab);
-        let metrics = &holdout.holdout;
+        let metrics = &judge.funded(&holdout.holdout);
         let passed = p < ALPHA
             && metrics.net_expectancy > 0.0
             && ci.is_some_and(|v| v > 0.0)
@@ -500,6 +508,20 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
+    /// The same trades with actual funding, so that a row's totals, interval
+    /// and verdict share one cost model. The random-entry p-value stays on the
+    /// flat rate: both sides hold the same long/short mix for the same time.
+    fn funded(&self, metrics: &PerformanceMetrics) -> PerformanceMetrics {
+        let trades = with_actual_funding(
+            self.dataset,
+            &metrics.trades,
+            self.costs,
+            self.notional,
+            self.funding,
+        );
+        summarize_trades(metrics.scope, metrics.window, self.capital, trades)
+    }
+
     fn run(
         &self,
         trades: &[SimulatedTrade],
@@ -576,7 +598,8 @@ fn list_signal_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<SkippedFile>), Wor
     Ok((paths, skipped))
 }
 
-/// Pair and timeframe must match the candles. `BTC/USDT:USDT` matches `BTCUSDT`.
+/// Pair, market and timeframe must match the candles. `BTC/USDT:USDT` matches
+/// the `BTCUSDT` perpetual, `BTC/USDT` the spot pair.
 fn same_market(set: &SignalSet, candles: &CandleFile, timeframe: Timeframe) -> bool {
     let header = set.header();
     let key = |text: &str| {
@@ -585,7 +608,8 @@ fn same_market(set: &SignalSet, candles: &CandleFile, timeframe: Timeframe) -> b
             .collect::<String>()
             .to_ascii_uppercase()
     };
-    key(header.pair.split(':').next().unwrap_or_default()) == key(&candles.symbol)
+    header.pair.contains(':') == (candles.market == DataMarket::LinearPerp)
+        && key(header.pair.split(':').next().unwrap_or_default()) == key(&candles.symbol)
         && header
             .timeframe
             .eq_ignore_ascii_case(&timeframe.to_string())
@@ -1328,6 +1352,16 @@ mod tests {
             biased.net_bps_per_trade.unwrap_or(0.0) > 0.0,
             "the fixture should give the biased file excellent numbers"
         );
+    }
+
+    #[test]
+    fn a_biased_file_does_not_change_the_evidence_for_the_others() {
+        let (with, _) = shared();
+        let job = fixture("no-biased");
+        std::fs::remove_file(job.signals_dir.as_ref().unwrap().join("biased.jsonl")).unwrap();
+        let without = run_once(&job);
+        assert_eq!(with.picked, without.picked);
+        assert_eq!(with.python.len(), without.python.len() + 1);
     }
 
     #[test]

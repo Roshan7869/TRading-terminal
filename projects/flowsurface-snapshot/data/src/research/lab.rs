@@ -1,7 +1,8 @@
 //! The research lab report: is a strategy's holdout result trustworthy?
 //!
 //! Timing convention: [`SimulatedTrade::entry_time`] and `exit_time` are bar
-//! *open* times. The exit fills at the exit bar's close, so the exit instant used
+//! *open* times. Unless the trade left at its exit bar's open (its `hold_bars`
+//! then leave that bar out), the exit fills at the exit bar's close, so the exit instant used
 //! here (funding, daily booking) is `exit_time + timeframe`. The constant funding
 //! model in [`CostModel::round_trip_cost`] instead measures open to open.
 //!
@@ -262,7 +263,9 @@ fn optional<T>(result: Result<T, StatsError>) -> Result<Option<T>, ResearchError
 #[derive(Debug, Clone, Copy)]
 struct Placed {
     entry: usize,
-    exit: usize,
+    /// Last bar the position was held in. The bar before the exit bar when the
+    /// exit filled at that bar's open.
+    last_held: usize,
     trade: SimulatedTrade,
     funding: f64,
     funding_events: usize,
@@ -295,13 +298,15 @@ fn funding_between(funding: &[(UnixMs, f64)], after: u64, until: u64) -> (f64, u
 /// Whether no stretch of `[from, to]` longer than the usual funding interval
 /// lacks an event.
 fn funding_covers(funding: &[(UnixMs, f64)], from: u64, to: u64) -> bool {
-    let mut covered = from;
-    for &(time, _) in funding {
+    let next = funding.partition_point(|&(t, _)| t.as_u64() < from);
+    // Start from the event before `from`: a short stretch after the series
+    // ended contains no event but is not covered either.
+    let mut covered = match next.checked_sub(1) {
+        Some(previous) => funding[previous].0.as_u64(),
+        None => from,
+    };
+    for &(time, _) in &funding[next..] {
         let time = time.as_u64();
-        if time < from {
-            covered = from;
-            continue;
-        }
         if time.saturating_sub(covered) > MAX_FUNDING_GAP_MS {
             break;
         }
@@ -311,6 +316,81 @@ fn funding_covers(funding: &[(UnixMs, f64)], from: u64, to: u64) -> bool {
         }
     }
     to.saturating_sub(covered) <= MAX_FUNDING_GAP_MS
+}
+
+/// Funding paid by a long over `(from, to]`, as a fraction of notional. Falls
+/// back to the constant assumption where the series has a hole.
+fn long_funding(input: &LabInput<'_>, from: u64, to: u64) -> Option<(f64, usize)> {
+    (!input.funding.is_empty() && funding_covers(input.funding, from, to))
+        .then(|| funding_between(input.funding, from, to))
+}
+
+/// `trades` with the flat funding charge replaced by the actual series wherever
+/// the series covers the trade, so that every figure uses the same costs.
+pub fn with_actual_funding(
+    dataset: &ResearchDataset,
+    trades: &[SimulatedTrade],
+    costs: CostModel,
+    notional: f64,
+    funding: &[(UnixMs, f64)],
+) -> Vec<SimulatedTrade> {
+    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
+    trades
+        .iter()
+        .map(|trade| {
+            let input = LabInput {
+                dataset,
+                trades: &[],
+                candidate_trades: &[],
+                costs,
+                position_notional: notional,
+                initial_capital: notional,
+                funding,
+                seed: 0,
+            };
+            let at_open = dataset
+                .bars
+                .binary_search_by_key(&trade.exit_time, |b| b.time)
+                .ok()
+                .zip(
+                    dataset
+                        .bars
+                        .binary_search_by_key(&trade.entry_time, |b| b.time)
+                        .ok(),
+                )
+                .is_some_and(|(exit, entry)| left_at_open(trade, entry, exit));
+            fund(&input, trade, at_open, bar_ms).0
+        })
+        .collect()
+}
+
+/// Whether the trade was closed at its exit bar's open, so that bar was not held.
+fn left_at_open(trade: &SimulatedTrade, entry: usize, exit: usize) -> bool {
+    exit > entry && exit - entry == trade.hold_bars
+}
+
+/// The trade with its funding charge settled, that charge and its event count.
+fn fund(
+    input: &LabInput<'_>,
+    trade: &SimulatedTrade,
+    at_open: bool,
+    bar_ms: u64,
+) -> (SimulatedTrade, f64, usize) {
+    let (from, exit) = (trade.entry_time.as_u64(), trade.exit_time.as_u64());
+    let flat = constant_funding(input.costs, input.position_notional, from, exit);
+    let until = if at_open {
+        exit
+    } else {
+        exit_instant(trade.exit_time, bar_ms)
+    };
+    let Some((rates, events)) = long_funding(input, from, until) else {
+        return (*trade, flat, 0);
+    };
+    let actual = input.position_notional * rates * direction_sign(trade.direction);
+    let mut funded = *trade;
+    funded.cost += actual - flat;
+    funded.net_pnl = trade.gross_pnl - funded.cost;
+    (funded, actual, events)
 }
 
 struct Context<'a> {
@@ -346,31 +426,15 @@ impl Context<'_> {
         if values.iter().any(|v| !v.is_finite()) || trade.entry_price <= 0.0 {
             return Err(invalid("trade has a non-finite or non-positive value"));
         }
-        let mut placed = Placed {
+        let at_open = left_at_open(trade, entry, exit);
+        let (trade, funding, funding_events) = fund(self.input, trade, at_open, self.bar_ms);
+        Ok(Placed {
             entry,
-            exit,
-            trade: *trade,
-            funding: constant_funding(
-                self.input.costs,
-                self.input.position_notional,
-                trade.entry_time.as_u64(),
-                trade.exit_time.as_u64(),
-            ),
-            funding_events: 0,
-        };
-        if !self.input.funding.is_empty() {
-            let (rates, events) = funding_between(
-                self.input.funding,
-                trade.entry_time.as_u64(),
-                exit_instant(trade.exit_time, self.bar_ms),
-            );
-            let actual = self.input.position_notional * rates * direction_sign(trade.direction);
-            placed.trade.cost += actual - placed.funding;
-            placed.trade.net_pnl = trade.gross_pnl - placed.trade.cost;
-            placed.funding = actual;
-            placed.funding_events = events;
-        }
-        Ok(placed)
+            last_held: if at_open { exit - 1 } else { exit },
+            trade,
+            funding,
+            funding_events,
+        })
     }
 
     fn place_all(&self, trades: &[SimulatedTrade]) -> Result<Vec<Placed>, ResearchError> {
@@ -421,7 +485,7 @@ impl Periods {
     fn returns(&self, bars: &[ResearchBar], trades: &[Placed], capital: f64) -> Vec<f64> {
         let mut out = vec![0.0; self.count];
         for placed in trades {
-            out[self.of_bar(bars, placed.exit)] += placed.trade.net_pnl / capital;
+            out[self.of_bar(bars, placed.last_held)] += placed.trade.net_pnl / capital;
         }
         out
     }
@@ -657,11 +721,10 @@ fn buy_and_hold(context: &Context<'_>, periods: &Periods) -> (f64, Vec<f64>) {
             exit_instant(bars[i - 1].time, context.bar_ms)
         };
         let until = exit_instant(bars[i].time, context.bar_ms);
-        let funding = if input.funding.is_empty() {
-            constant_funding(input.costs, notional, after, until)
-        } else {
-            notional * funding_between(input.funding, after, until).0
-        };
+        let funding = long_funding(input, after, until).map_or_else(
+            || constant_funding(input.costs, notional, after, until),
+            |(rates, _)| notional * rates,
+        );
         let mut pnl = (close - previous) * units - funding;
         if i == first {
             pnl -= notional * side + input.costs.fixed_fee_per_trade;
@@ -695,12 +758,16 @@ fn signal_quality(
             return Err(ResearchError::Cancelled);
         }
         let entry = placed.trade.entry_price;
-        let span = &bars[placed.entry..=placed.exit];
-        let low = span.iter().map(|b| b.low.to_f64()).fold(f64::MAX, f64::min);
+        let span = &bars[placed.entry..=placed.last_held];
+        let exit_price = placed.trade.exit_price;
+        let low = span
+            .iter()
+            .map(|b| b.low.to_f64())
+            .fold(exit_price, f64::min);
         let high = span
             .iter()
             .map(|b| b.high.to_f64())
-            .fold(f64::MIN, f64::max);
+            .fold(exit_price, f64::max);
         let (adverse, favourable) = match placed.trade.direction {
             TradeDirection::Long => (entry - low, high - entry),
             TradeDirection::Short => (high - entry, entry - low),
@@ -709,7 +776,7 @@ fn signal_quality(
         mfe += bps(favourable.max(0.0), entry);
 
         let is_long = placed.trade.direction == TradeDirection::Long;
-        let hold = placed.exit - placed.entry + 1;
+        let hold = placed.last_held - placed.entry + 1;
         let base = *cache.entry((is_long, hold)).or_insert_with(|| {
             let sign = direction_sign(placed.trade.direction);
             let last_entry = bars.len().checked_sub(hold)?;
@@ -727,9 +794,9 @@ fn signal_quality(
                         input
                             .costs
                             .round_trip_cost(notional, close * notional / open, to - from);
-                    if !input.funding.is_empty() {
-                        let until = exit_instant(exit.time, context.bar_ms);
-                        cost += notional * funding_between(input.funding, from, until).0 * sign
+                    let until = exit_instant(exit.time, context.bar_ms);
+                    if let Some((rates, _)) = long_funding(input, from, until) {
+                        cost += notional * rates * sign
                             - constant_funding(input.costs, notional, from, to);
                     }
                     gross > cost
@@ -890,7 +957,7 @@ pub fn build_lab_report(
     let capital = input.initial_capital;
 
     let trades = context.place_all(input.trades)?;
-    if trades.windows(2).any(|w| w[1].exit < w[0].exit) {
+    if trades.windows(2).any(|w| w[1].last_held < w[0].last_held) {
         return Err(invalid("trades must be in chronological order"));
     }
     let candidates = input
@@ -1060,7 +1127,7 @@ pub fn build_lab_report(
     );
 
     let mut notes = vec![
-        "Exit instant is the exit bar open time plus one timeframe.".to_owned(),
+        "Exit instant is the exit bar's close, or its open for exits that filled there.".to_owned(),
         match periods.kind {
             ReturnPeriod::Daily => "Sharpe statistics use UTC daily returns on initial capital.",
             ReturnPeriod::PerBar => "Sharpe statistics use per-bar returns on initial capital.",
@@ -1661,6 +1728,31 @@ mod tests {
         let mut gappy = series.clone();
         gappy.remove(5);
         assert!(!funding_covers(&gappy, START, end));
+        // A short trade long after the last event is not covered.
+        assert!(!funding_covers(&series, end + 20 * HOUR, end + 21 * HOUR));
+    }
+
+    #[test]
+    fn uncovered_trades_keep_the_constant_charge_and_open_exits_skip_that_bar() {
+        let data = walk(2, 48, 0.0);
+        let costs = CostModel::new(0.0, 0.0, 10.0, 0.0).unwrap();
+        let early = trade(&data, 2, 8, TradeDirection::Long, costs);
+        let late = trade(&data, 40, 45, TradeDirection::Long, costs);
+        // Events at 0h, 8h and 16h only.
+        let series: Vec<(UnixMs, f64)> = (0..3)
+            .map(|i| (UnixMs::from_millis(START + i * 8 * HOUR), 0.001))
+            .collect();
+        let funded = with_actual_funding(&data, &[early, late], costs, NOTIONAL, &series);
+        assert!((funded[0].cost - 0.001 * NOTIONAL).abs() < 1e-9);
+        assert_eq!(funded[1], late, "no data there: not free");
+
+        // Exit bar 7 closes at 8h, when funding is due. Its open is at 7h.
+        let at_close = trade(&data, 2, 7, TradeDirection::Long, costs);
+        let mut at_open = at_close;
+        at_open.hold_bars = 5;
+        let funded = with_actual_funding(&data, &[at_close, at_open], costs, NOTIONAL, &series);
+        assert!((funded[0].cost - 0.001 * NOTIONAL).abs() < 1e-9);
+        assert!(funded[1].cost.abs() < 1e-9);
     }
 
     #[test]
