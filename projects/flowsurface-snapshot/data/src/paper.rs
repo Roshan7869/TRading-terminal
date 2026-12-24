@@ -2297,9 +2297,11 @@ impl PaperEngine {
         let cache = fold_ledger(&journal.ledger, &state.market_marks)?;
         let mut companion = journal.companion;
         if companion.risk == RiskState::default() {
-            companion
-                .risk
-                .observe(&journal.config.risk, state.clock, cache.summary.equity_cents);
+            companion.risk.observe(
+                &journal.config.risk,
+                state.clock,
+                cache.summary.equity_cents,
+            );
         }
         let engine = Self {
             cache,
@@ -3844,11 +3846,7 @@ impl PaperEngine {
         let mut running_cash_balance_cents = folded.summary.cash_balance_cents;
         // Locks reflect equity at this quote before anything fills on it.
         let mut risk = self.companion.risk.clone();
-        risk.observe(
-            &self.config.risk,
-            quote.as_of,
-            remark.equity_cents,
-        );
+        risk.observe(&self.config.risk, quote.as_of, remark.equity_cents);
 
         let mut touch_no_fill_delta = 0u64;
         let mut eligible_orders: Vec<PaperWorkingOrder> = Vec::new();
@@ -4171,8 +4169,11 @@ impl PaperEngine {
                 if bracket_child && let Some(ref group) = order.oco_group {
                     *bracket_filled.entry(group.clone()).or_insert(0) += fill_qty.units;
                 }
-                let mark_value =
-                    self::notional_cents(quote.mark, Qty::from_units(current_pos.0.abs()), contract_size)?;
+                let mark_value = self::notional_cents(
+                    quote.mark,
+                    Qty::from_units(current_pos.0.abs()),
+                    contract_size,
+                )?;
                 let unrealized = if current_pos.0 >= 0 {
                     mark_value - current_pos.1
                 } else {
@@ -4333,7 +4334,12 @@ impl PaperEngine {
         )?;
         self.mark_excursion(&quote, bar_start, prior_mark_as_of);
         self.touch_no_fill_count = self.touch_no_fill_count.saturating_add(touch_no_fill_delta);
-        Ok(self.ledger.entries.get(start..).unwrap_or_default().to_vec())
+        Ok(self
+            .ledger
+            .entries
+            .get(start..)
+            .unwrap_or_default()
+            .to_vec())
     }
 
     /// Extends the open episode's price range with a quote. A bar that may have
@@ -5708,9 +5714,8 @@ fn risk_per_trade_rejection(
         .saturating_sub(notional_cents(stop, qty, contract_size)?)
         .saturating_abs();
     let budget = i128::from(equity_cents.max(0)) * i128::from(bps) / 10_000;
-    Ok((i128::from(loss) > budget).then(|| {
-        format!("loss at stop {loss} cents exceeds the per-trade budget {budget} cents")
-    }))
+    Ok((i128::from(loss) > budget)
+        .then(|| format!("loss at stop {loss} cents exceeds the per-trade budget {budget} cents")))
 }
 
 fn is_limit_touch_without_fill(
@@ -7050,10 +7055,8 @@ fn build_client_order_sync_maps(
         .collect();
     let mut orders = BTreeMap::new();
     for ticket in &folded.tickets {
-        let (time_in_force, reduce_only) = submitted
-            .get(&ticket.order_id)
-            .copied()
-            .unwrap_or_default();
+        let (time_in_force, reduce_only) =
+            submitted.get(&ticket.order_id).copied().unwrap_or_default();
         orders.insert(
             ticket.order_id,
             PaperClientOrderRecord {

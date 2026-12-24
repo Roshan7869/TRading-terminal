@@ -61,10 +61,7 @@ impl RiskLimits {
                 "max_daily_loss_cents",
                 self.max_daily_loss_cents.map(|v| v > 0),
             ),
-            (
-                "max_open_positions",
-                self.max_open_positions.map(|v| v > 0),
-            ),
+            ("max_open_positions", self.max_open_positions.map(|v| v > 0)),
             (
                 "max_gross_exposure_cents",
                 self.max_gross_exposure_cents.map(|v| v > 0),

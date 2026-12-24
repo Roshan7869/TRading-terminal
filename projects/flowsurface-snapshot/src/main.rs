@@ -982,6 +982,7 @@ impl Flowsurface {
             log::error!("Failed to set active layout: {}", err);
             return Task::none();
         }
+        self.layout_manager.move_paper_session(layout_uid);
 
         self.layout_manager
             .park_inactive_layouts(layout_uid, main_window);
