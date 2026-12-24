@@ -1,11 +1,11 @@
 //! Connects the application loop to [`data::perf`].
 //!
-//! Input-to-paint runs from the moment an input event reaches the application
-//! to the start of the frame after the one that shows it, which is when that
-//! frame is known to be presented.
-//! It covers message handling, layout, drawing and the present call. It does
-//! not cover the time before the window system delivers the event, the widgets'
-//! first pass over the event, or the time the display takes to show the frame.
+//! Input-to-paint ends at the start of the frame after the one that shows the
+//! input, which is when that frame is known to be presented. The window system
+//! does not say when an input happened, and one that arrives while a frame is
+//! being drawn is only seen afterwards. So the time counts from the start of
+//! that earlier frame: the result can be up to one frame too long, and leaves
+//! out only the input device, the window system and the display itself.
 
 use data::perf::{Outcome, PerfMonitor, Report, resident_memory_bytes};
 use iced::{Event, Subscription, event, keyboard, mouse, window};
@@ -27,6 +27,7 @@ pub const SOAK_REPORT_FILE: &str = "perf-report.json";
 static TRACKER: Mutex<LatencyTracker> = Mutex::new(LatencyTracker {
     waiting: None,
     painting: None,
+    last_frame: None,
     finished: Vec::new(),
 });
 
@@ -35,12 +36,15 @@ struct LatencyTracker {
     waiting: Option<(window::Id, Instant)>,
     /// Input shown by the frame that is being drawn and presented now.
     painting: Option<(window::Id, Instant)>,
+    last_frame: Option<Instant>,
     finished: Vec<Duration>,
 }
 
 impl LatencyTracker {
     fn input(&mut self, window: window::Id, at: Instant) {
-        self.waiting.get_or_insert((window, at));
+        // Any window's frame blocks the loop, so any of them may have hidden it.
+        let earliest = self.last_frame.map_or(at, |frame| frame.min(at));
+        self.waiting.get_or_insert((window, earliest));
     }
 
     /// Frames are drawn one after another on one thread, so the start of a
@@ -49,6 +53,7 @@ impl LatencyTracker {
         if let Some((_, input)) = self.painting.take_if(|(id, _)| *id == window) {
             self.finished.push(at.saturating_duration_since(input));
         }
+        self.last_frame = Some(at);
         if self.painting.is_none() {
             self.painting = self
                 .waiting
@@ -211,24 +216,25 @@ mod tests {
         let mut tracker = LatencyTracker {
             waiting: None,
             painting: None,
+            last_frame: None,
             finished: Vec::new(),
         };
         let (window, other) = (window::Id::unique(), window::Id::unique());
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
 
+        tracker.frame_started(window, at(4));
+        // Seen at 10, but it may have waited since the frame at 4 began.
         tracker.input(window, at(10));
         // The oldest waiting input counts, so a burst is not under-reported.
         tracker.input(window, at(12));
-        // This frame started before the input and cannot show it.
-        tracker.frame_started(window, at(5));
         // Another window's frames say nothing about this one.
         tracker.frame_started(other, at(15));
         tracker.frame_started(window, at(20));
         assert!(tracker.finished.is_empty());
 
         tracker.frame_started(window, at(36));
-        assert_eq!(tracker.finished, [Duration::from_millis(26)]);
+        assert_eq!(tracker.finished, [Duration::from_millis(32)]);
 
         tracker.frame_started(window, at(52));
         assert_eq!(tracker.finished.len(), 1);
