@@ -19,6 +19,7 @@ use iced::{
     Alignment, Element, Event, Point, Rectangle, Renderer, Size, Theme, mouse, padding,
     widget::{center, container, text},
 };
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,8 +41,12 @@ pub enum Message {
     Scrolled(f32),
     ResetScroll,
     Invalidate(Option<Instant>),
-    /// A print was clicked; rows are counted from the newest.
-    RowClicked(usize),
+    /// A print was clicked, as it was drawn.
+    RowClicked {
+        source_id: u16,
+        time: UnixMs,
+        price: Price,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +93,9 @@ pub struct TimeAndSales {
     /// Exchange time of the newest print, and when it arrived.
     latest_print: Option<(UnixMs, Instant)>,
     new_while_paused: usize,
+    /// Rows as last drawn, and the position of the first. Clicks resolve
+    /// against these because newer prints shift rows before the next redraw.
+    drawn: RefCell<(usize, Vec<Row>)>,
     /// Row brought into view from a linked chart: source and row time.
     marked: Option<(u16, UnixMs, Instant)>,
 }
@@ -112,6 +120,7 @@ impl TimeAndSales {
             speed: SpeedMeter::default(),
             latest_print: None,
             new_while_paused: 0,
+            drawn: RefCell::default(),
             marked: None,
             snapshot: Arc::new(TapeSnapshot {
                 sources: Vec::new(),
@@ -180,6 +189,9 @@ impl TimeAndSales {
     pub fn set_analytics_paused(&mut self, paused: bool) {
         if self.analytics_paused != paused {
             self.analytics_paused = paused;
+            // Prints missed meanwhile must not read as a quiet tape.
+            self.speed = SpeedMeter::default();
+            self.latest_print = None;
             if !paused {
                 self.rebuild_metrics();
             } else {
@@ -212,20 +224,36 @@ impl TimeAndSales {
             Message::Scrolled(delta) => self.scroll(delta),
             Message::ResetScroll => self.reset_scroll(),
             Message::Invalidate(now) => self.invalidate(now),
-            Message::RowClicked(index) => {
-                let row = self.rows_from(index).next()?;
-                let instrument = self
-                    .sources
-                    .get(usize::from(row.source_id))?
-                    .instrument_id();
+            Message::RowClicked {
+                source_id,
+                time,
+                price,
+            } => {
+                let instrument = self.sources.get(usize::from(source_id))?.instrument_id();
                 return Some(Action::Jump {
                     instrument,
-                    time: row.time,
-                    price: row.price,
+                    time,
+                    price,
                 });
             }
         }
         None
+    }
+
+    pub fn carries_instrument(&self, instrument: InstrumentId) -> bool {
+        self.sources
+            .iter()
+            .any(|info| info.instrument_id() == instrument)
+    }
+
+    fn click_message(&self, index: usize) -> Option<Message> {
+        let drawn = self.drawn.borrow();
+        let row = drawn.1.get(index.checked_sub(drawn.0)?)?;
+        Some(Message::RowClicked {
+            source_id: row.source_id,
+            time: row.time,
+            price: row.price,
+        })
     }
 
     /// Scrolls to the newest row of `instrument` at or before `time` and marks
@@ -265,10 +293,14 @@ impl TimeAndSales {
             return false;
         };
 
-        self.scroll_offset = if index == 0 {
-            0.0
+        // A row below the pause overlay; near the top the live view shows it.
+        let offset = self.header_height() + index as f32 * TRADE_ROW_HEIGHT
+            - self.pause_overlay_height()
+            - TRADE_ROW_HEIGHT;
+        self.scroll_offset = if offset > self.header_height() + TRADE_ROW_HEIGHT {
+            offset
         } else {
-            self.header_height() + index as f32 * TRADE_ROW_HEIGHT
+            0.0
         };
         self.clamp_scroll();
         self.sync_pause_with_scroll();
@@ -639,6 +671,7 @@ impl TimeAndSales {
         self.speed = SpeedMeter::default();
         self.latest_print = None;
         self.marked = None;
+        self.new_while_paused = self.paused_trades_buffer.len();
         self.rebuild_metrics();
         self.sync_pause_with_scroll();
     }
@@ -781,10 +814,10 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                             let offset = cursor_position.y + self.panel.scroll_offset
                                 - self.panel.header_height();
                             let index = (offset / TRADE_ROW_HEIGHT).floor();
-                            (index >= 0.0 && (index as usize) < self.panel.row_count()).then(|| {
-                                canvas::Action::publish(Message::RowClicked(index as usize))
-                                    .and_capture()
-                            })
+                            (index >= 0.0)
+                                .then(|| self.panel.click_message(index as usize))
+                                .flatten()
+                                .map(|message| canvas::Action::publish(message).and_capture())
                         }
                     }
                     _ => None,
@@ -980,7 +1013,12 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
 
             let max_filtered_qty_f32 = self.panel.max_filtered_qty.to_f32_lossy();
 
-            let rows_to_draw = self.panel.rows_from(start_index).take(visible_rows + 2);
+            let rows_to_draw: Vec<Row> = self
+                .panel
+                .rows_from(start_index)
+                .take(visible_rows + 2)
+                .collect();
+            *self.panel.drawn.borrow_mut() = (start_index, rows_to_draw.clone());
 
             let create_text =
                 |content: String, position: Point, align_x: Alignment, color: iced::Color| Text {
@@ -993,7 +1031,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     ..Default::default()
                 };
 
-            for (i, entry) in rows_to_draw.enumerate() {
+            for (i, entry) in rows_to_draw.into_iter().enumerate() {
                 let y_position = content_top_y + header_h + ((start_index + i) as f32 * row_height);
 
                 if y_position + row_height < 0.0 || y_position > bounds.height {
@@ -1360,6 +1398,33 @@ mod tests {
         assert!(panel.scroll_to_time(instrument, UnixMs::new(250_500)));
         assert!(panel.is_paused);
         assert_eq!(panel.marked.unwrap().1, UnixMs::new(250_000));
+        // Row 49 from the newest sits below the pause overlay.
+        let y = panel.header_height() + 49.0 * TRADE_ROW_HEIGHT - panel.scroll_offset;
+        assert!(y >= panel.pause_overlay_height());
+    }
+
+    #[test]
+    fn a_click_picks_the_drawn_row_although_newer_prints_arrived() {
+        let mut panel = panel(GroupWindow::Off);
+        panel.insert_buffer(info(), &[trade(100_000, AggressorSide::NativeBuy)]);
+        *panel.drawn.borrow_mut() = (0, panel.rows_from(0).collect());
+        panel.insert_buffer(info(), &[trade(101_000, AggressorSide::NativeSell)]);
+
+        let message = panel.click_message(0).unwrap();
+        assert!(matches!(
+            panel.update(message),
+            Some(Action::Jump { time, .. }) if time == UnixMs::new(100_000)
+        ));
+        assert!(panel.click_message(1).is_none());
+    }
+
+    #[test]
+    fn speed_starts_over_after_an_analytics_pause() {
+        let mut panel = panel(GroupWindow::Off);
+        panel.insert_buffer(info(), &[trade(100_000, AggressorSide::NativeBuy)]);
+        panel.set_analytics_paused(true);
+        panel.set_analytics_paused(false);
+        assert!(panel.latest_print.is_none());
     }
 
     #[test]
@@ -1395,14 +1460,16 @@ mod tests {
         assert_eq!(panel.row_count(), 1);
         assert_eq!(panel.max_filtered_qty, Qty::from_f64(2.0));
 
+        *panel.drawn.borrow_mut() = (0, panel.rows_from(0).collect());
+        let message = panel.click_message(0).unwrap();
         assert_eq!(
-            panel.update(Message::RowClicked(0)),
+            panel.update(message),
             Some(Action::Jump {
                 instrument: info().instrument_id(),
                 time: UnixMs::new(100_000),
                 price: Price::from_f64(100.0),
             })
         );
-        assert_eq!(panel.update(Message::RowClicked(1)), None);
+        assert!(panel.click_message(1).is_none());
     }
 }

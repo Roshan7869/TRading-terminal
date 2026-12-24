@@ -169,7 +169,8 @@ pub struct BigTradeEntry {
 struct OpenCluster {
     entry: BigTradeEntry,
     anchor: Price,
-    price_qty: i128,
+    /// Base-asset size, the weight of the average price.
+    base: f64,
     /// Average trades per second before the cluster began, when known.
     baseline: Option<f64>,
     emitted: bool,
@@ -186,6 +187,15 @@ struct TradeRate {
 impl TradeRate {
     fn push(&mut self, time: UnixMs) {
         let second = time.as_u64() / 1_000;
+        // A silence longer than the whole window may be a lost feed, so the
+        // average starts over instead of counting it as quiet.
+        if self
+            .seconds
+            .back()
+            .is_some_and(|&(last, _)| last + BASELINE_SECONDS < second)
+        {
+            *self = Self::default();
+        }
         self.first_second.get_or_insert(second);
         match self.seconds.back_mut() {
             Some((last, count)) if *last >= second => *count += 1,
@@ -216,7 +226,7 @@ impl TradeRate {
             .filter(|(at, _)| *at < second && *at + covered >= second)
             .map(|(_, count)| u64::from(*count))
             .sum();
-        Some(trades as f64 / covered as f64)
+        (trades > 0).then(|| trades as f64 / covered as f64)
     }
 }
 
@@ -371,7 +381,8 @@ impl BigTradesCache {
         let tick = PriceStep::from(ticker_info.min_ticksize).units;
         let reach = tick.saturating_mul(i64::from(self.cluster.ticks));
         let window_ms = u64::from(self.cluster.window_ms);
-        let price_qty = i128::from(trade.price.units) * i128::from(trade.qty.units);
+        let price = trade.price.to_f64();
+        let base = if price > 0.0 { notional / price } else { 0.0 };
 
         let joins = self.open[slot].is_some_and(|open| {
             trade.time >= open.entry.time
@@ -389,11 +400,9 @@ impl BigTradesCache {
                 if entry.side != trade.side {
                     entry.side = AggressorSide::inferred(entry.side.is_sell());
                 }
-                open.price_qty = open.price_qty.saturating_add(price_qty);
-                if entry.qty.units > 0 {
-                    entry.price = Price {
-                        units: (open.price_qty / i128::from(entry.qty.units)) as i64,
-                    };
+                open.base += base;
+                if open.base > 0.0 {
+                    entry.price = Price::from_f64(entry.notional / open.base);
                 }
                 open
             }
@@ -411,7 +420,7 @@ impl BigTradesCache {
                     burst: false,
                 },
                 anchor: trade.price,
-                price_qty,
+                base,
                 baseline: self.rate.average_before(trade.time),
                 emitted: false,
             },
@@ -510,20 +519,21 @@ mod tests {
         // Notional is the quantity under the default quote size unit.
         let trades = [
             trade(1_000, BUY, 100.0, 100.0),
-            trade(1_200, BUY, 100.4, 300.0),
+            trade(1_200, BUY, 100.4, 301.2),
         ];
         assert!(build(350, &trades[..1]).entries.is_empty());
 
         let cache = build(350, &trades);
         let entry = cache.entries[0];
-        assert_eq!((entry.count, entry.qty), (2, Qty::from_f64(400.0)));
+        assert_eq!((entry.count, entry.qty), (2, Qty::from_f64(401.2)));
+        // Weighted by base quantity: one unit at 100.0 and three at 100.4.
         assert_eq!(entry.price, Price::from_f64(100.3));
         assert_eq!(entry.last_time, UnixMs::new(1_200));
 
         // Off keeps per-trade filtering.
         let off = BigTradesCache::new(250, settings(false), &trades, &info(), BASIS);
         assert_eq!(off.entries.len(), 1);
-        assert_eq!(off.entries[0].qty, Qty::from_f64(300.0));
+        assert_eq!(off.entries[0].qty, Qty::from_f64(301.2));
     }
 
     #[test]
@@ -629,6 +639,16 @@ mod tests {
         let mut busy: Vec<_> = (0..600).map(|i| trade(i * 50, SELL, 100.0, 1.0)).collect();
         busy.extend((0..5).map(|i| trade(31_000 + i, BUY, 100.0, 1.0)));
         assert!(!burst(&busy));
+    }
+
+    #[test]
+    fn a_silent_gap_is_not_a_quiet_baseline() {
+        // A trade a second, ten minutes of nothing, then five prints.
+        let mut trades: Vec<_> = (0..30)
+            .map(|s| trade(s * 1_000, SELL, 100.0, 1.0))
+            .collect();
+        trades.extend((0..5).map(|i| trade(630_000 + i, BUY, 100.0, 1.0)));
+        assert!(!build(0, &trades).entries.last().unwrap().burst);
     }
 
     #[test]

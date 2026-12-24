@@ -41,7 +41,8 @@ struct Cell {
     count: u32,
     trades: u32,
     qty: i64,
-    price_qty: i128,
+    /// Base-asset size, the weight of the average price.
+    base: f64,
     span: Option<(UnixMs, UnixMs)>,
     burst: bool,
     anchor: Option<(BigTradeEntry, i64)>,
@@ -61,9 +62,10 @@ impl Cell {
         self.count = self.count.saturating_add(1);
         self.trades = self.trades.saturating_add(entry.count);
         self.qty = self.qty.saturating_add(entry.qty.units);
-        self.price_qty = self
-            .price_qty
-            .saturating_add(i128::from(entry.price.units) * i128::from(entry.qty.units));
+        let price = entry.price.to_f64();
+        if price > 0.0 {
+            self.base += entry.notional / price;
+        }
         self.span = Some(
             self.span
                 .map_or((entry.time, entry.last_time), |(first, last)| {
@@ -80,12 +82,10 @@ impl Cell {
     }
 
     fn average_price(&self, fallback: Price) -> Price {
-        if self.qty <= 0 {
+        if self.count == 1 || self.base <= 0.0 {
             return fallback;
         }
-        Price {
-            units: (self.price_qty / i128::from(self.qty)) as i64,
-        }
+        Price::from_f64(self.notional / self.base)
     }
 }
 

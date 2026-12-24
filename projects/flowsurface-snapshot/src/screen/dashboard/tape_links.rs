@@ -69,6 +69,7 @@ impl Dashboard {
         for (window, pane) in self.linked_panes(main_window, window, pane) {
             if let Some(state) = self.get_mut_pane(main_window, window, pane)
                 && let pane::Content::TimeAndSales(Some(panel)) = &mut state.content
+                && panel.carries_instrument(instrument)
             {
                 missing |= !panel.scroll_to_time(instrument, time);
             }
