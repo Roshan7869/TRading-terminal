@@ -393,6 +393,12 @@ impl Exchange {
             .find(|exchange| exchange.venue() == venue && exchange.market_type() == market)
     }
 
+    /// Whether [`AdapterHandles::fetch_trades`] can backfill past trades
+    /// from the venue's own API.
+    pub fn has_trade_history(&self) -> bool {
+        matches!(self.venue(), Venue::Binance | Venue::Okex)
+    }
+
     pub fn market_type(&self) -> MarketKind {
         match self {
             Exchange::BinanceLinear

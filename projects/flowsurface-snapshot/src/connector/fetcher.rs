@@ -594,10 +594,6 @@ pub fn request_fetch(
                 });
 
             if let Some(trade_stream @ StreamKind::Trades { ticker_info }) = trade_stream {
-                let is_binance = matches!(
-                    ticker_info.exchange(),
-                    Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-                );
                 let mode = trade_fetch_mode();
                 let server = sources.server.clone();
                 let data_path = data::data_path(Some("market_data/binance/"));
@@ -617,20 +613,20 @@ pub fn request_fetch(
                         error: "Server mode selected but the server URL is invalid.".to_string(),
                         req_id: Some(req_id),
                     });
-                } else if is_binance {
+                } else if ticker_info.exchange().has_trade_history() {
                     log::debug!(
                         "Trade fetch: using direct exchange API for {}",
                         ticker_info.exchange()
                     );
                 } else {
                     log::warn!(
-                        "Trade fetch via exchange API is only supported for Binance, got {}",
+                        "Trade fetch via exchange API is only supported for Binance and OKX, got {}",
                         ticker_info.exchange()
                     );
                     return Task::done(FetchUpdate::Error {
                         pane_id,
                         error: format!(
-                            "Trade fetch via exchange API is only supported for Binance, got {}",
+                            "Trade fetch via exchange API is only supported for Binance and OKX, got {}",
                             ticker_info.exchange()
                         ),
                         req_id: Some(req_id),
