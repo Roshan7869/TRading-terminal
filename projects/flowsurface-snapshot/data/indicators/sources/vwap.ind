@@ -1,0 +1,14 @@
+language(1)
+// Per-bar trade-weighted VWAP with population 1-sigma bands (AUDIT.md P2 #10:
+// replaces the prior 20-bar VWMA(close); session anchoring is deferred).
+indicator("Volume Weighted Average Price", id = "core.vwap", sourceable = true, max_bars_back = 1)
+display(view = "primary_overlay", layer_name = "VWAP")
+value = chart.vwap
+upper = chart.vwap_upper
+lower = chart.vwap_lower
+plot(value, id = "value", title = "VWAP", precision = "instrument", color_slot = "main", width = 1.2)
+plot(upper, id = "vwap.upper", title = "Upper", precision = "instrument", color_slot = "main", layer_title = "U", width = 0.9)
+plot(lower, id = "vwap.lower", title = "Lower", precision = "instrument", color_slot = "main", layer_title = "L", width = 0.9)
+
+style("main", title = "VWAP", role = "primary")
+mark(title = "Line", source = "value", kind = "line", color_slot = "main")

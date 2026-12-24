@@ -1,0 +1,103 @@
+# Reference catalogue
+
+Extracted from local research notes; inclusion is not independent verification. Original source paths identify which research artifact recorded each reference. Papers listed in the accompanying indexes may contain duplicates, placeholders or incorrect attributions; consult literature corrections before relying on them.
+
+## References
+
+- https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=BTCUSDT — recorded in `level1-egm/FEED.md`
+- https://arxiv.org/abs/0904.0900 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/1011.6402 — recorded in `level1-egm/SCIENCE.md`, `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2212.06888 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2310.11771 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2403.09267 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2508.02739 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2602.11708 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/abs/2603.09164 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/pdf/1808.03668 — recorded in `level1-egm/literature/STUDY.md`
+- https://arxiv.org/pdf/2403.09267 — recorded in `level1-egm/literature/STUDY.md`
+- https://bookmap.com/knowledgebase/docs/KB-SettingUpAndOperating-HeatmapTradedVolumeVisualization — recorded in `level1-egm/DEPTH.md`, `level1-egm/UI.md`
+- https://bookmap.com/learning-center/getting-started/volume/volume-dots-clustering — recorded in `level1-egm/DEPTH.md`
+- https://bybit-exchange.github.io/docs/v5/market/instrument — recorded in `level1-egm/FEED.md`
+- https://bybit-exchange.github.io/docs/v5/websocket/public/all-liquidation — recorded in `level1-egm/REPLAY.md`
+- https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook — recorded in `level1-egm/FEED.md`
+- https://bybit-exchange.github.io/docs/v5/websocket/public/ticker — recorded in `level1-egm/REPLAY.md`
+- https://bybit-exchange.github.io/docs/v5/websocket/public/trade — recorded in `level1-egm/FEED.md`
+- https://bybit-exchange.github.io/docs/v5/ws/connect — recorded in `level1-egm/FEED.md`
+- https://davidhbailey.com/dhbpapers/deflated-sharpe.pdf — recorded in `level1-egm/literature/STUDY.md`
+- https://deepcharts.com/changelog/deepdom-beta — recorded in `level1-egm/DEPTH.md`, `level1-egm/UI.md`
+- https://doi.org/10.1016/j.jfineco.2019.07.001 — recorded in `level1-egm/SCIENCE.md`
+- https://doi.org/10.1287/opre.1090.0780 — recorded in `level1-egm/SIM.md`
+- https://doi.org/10.3390/jrfm12010025 — recorded in `level1-egm/SCIENCE.md`
+- https://dspace.mit.edu/entities/publication/7f91bfb5-ba77-4d0e-9c79-ec75e104e6cc — recorded in `level1-egm/literature/STUDY.md`
+- https://github.com/Karlheinzniebuhr/LiquidityMapperFast/blob/32aa7c1f6c3026f1f0b868dc57dd4ff6d6f96b01/src/app/footprint/runs.ts#L22-L70 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Karlheinzniebuhr/LiquidityMapperFast/blob/32aa7c1f6c3026f1f0b868dc57dd4ff6d6f96b01/src/core/footprint-grouping.mts#L70-L85 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Karlheinzniebuhr/LiquidityMapperFast/tree/32aa7c1f6c3026f1f0b868dc57dd4ff6d6f96b01 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/blob/0290fc658712bb0b703850921a1074e8e7b47d23/data/src/orderflow/iceberg.rs#L108-L129 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/blob/0290fc658712bb0b703850921a1074e8e7b47d23/data/src/orderflow/iceberg.rs#L321-L350 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/blob/0290fc658712bb0b703850921a1074e8e7b47d23/src/screen/dashboard/panel/ladder.rs#L486-L501 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/blob/0290fc658712bb0b703850921a1074e8e7b47d23/src/screen/dashboard/panel/ladder.rs#L791-L814 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/blob/0290fc658712bb0b703850921a1074e8e7b47d23/src/widget/chart/heatmap/scene/depth_grid.rs#L410-L484 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/Niketion/flowdepth/tree/0290fc658712bb0b703850921a1074e8e7b47d23 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/bonguynvan/tradecanvas/blob/56d5657677b4db34da0810d84312fd69b42a18a1/packages/core/src/charts/FootprintRenderer.ts#L165-L238 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/bonguynvan/tradecanvas/blob/56d5657677b4db34da0810d84312fd69b42a18a1/packages/library/src/model/FootprintFeed.ts#L18-L80 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/bonguynvan/tradecanvas/tree/56d5657677b4db34da0810d84312fd69b42a18a1 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/ianfigueroa/TapeFlow/blob/1ec3951aea1f096b82a6255fd1347baa3b4edfeb/frontend/src/engine/layers/FootprintLayer.ts#L23-L107 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/ianfigueroa/TapeFlow/blob/1ec3951aea1f096b82a6255fd1347baa3b4edfeb/frontend/src/engine/layers/FootprintLayer.ts#L438-L503 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/ianfigueroa/TapeFlow/tree/1ec3951aea1f096b82a6255fd1347baa3b4edfeb — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/nkaz001/hftbacktest/blob/master/hftbacktest/src/backtest/models/queue.rs — recorded in `level1-egm/SIM.md`
+- https://github.com/ordercraft-hq/terminal/blob/f88164299fb78f038b63d35f394875fca109e533/frontend/src/components/ChartPane/HeatmapDataModel.ts#L219-L255 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/ordercraft-hq/terminal/blob/f88164299fb78f038b63d35f394875fca109e533/frontend/src/components/ChartPane/HeatmapDataModel.ts#L285-L366 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/ordercraft-hq/terminal/tree/f88164299fb78f038b63d35f394875fca109e533 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/bins/server/src/footprint.rs#L64-L120 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/bins/server/src/heatmap.rs#L145-L179 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/bins/server/src/heatmap.rs#L46-L78 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/bins/server/src/heatmap.rs#L474-L500 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/crates/footprint-wasm/src/lib.rs#L1-L34 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/crates/footprint-wasm/src/lib.rs#L353-L391 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/crates/render/src/footprint.rs#L167-L220 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/crates/render/src/footprint.rs#L249-L282 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/components/Heatmap.tsx#L29-L42 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/engine/heat-worker.ts#L192-L205 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/engine/heat-worker.ts#L264-L284 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/engine/orderflow-streams.ts#L73-L101 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/engine/worker.ts#L1758-L1798 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/engine/worker.ts#L70-L86 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/lib/footprint.ts#L50-L84 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/venues/bybit/flow.ts#L14-L27 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/desktops.ts#L25-L34 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/desktops.ts#L69-L82 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/model.ts#L741-L764 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/store.ts#L110-L121 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/store.ts#L131-L158 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/store.ts#L203-L218 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/store.ts#L255-L291 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/blob/9096ec124ea2b06a618bac6353c04bde0fa56cb2/web/src/workspace/store.ts#L372-L405 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://github.com/tradoor-terminal/tradoor/tree/9096ec124ea2b06a618bac6353c04bde0fa56cb2 — recorded in `level1-egm/TERMINAL-SOURCE-STUDY.md`
+- https://hftbacktest.readthedocs.io/en/latest/order_fill.html — recorded in `level1-egm/literature/STUDY.md`
+- https://ideas.repec.org/a/eee/ecofin/v62y2022ics1062940822000833.html — recorded in `level1-egm/literature/STUDY.md`
+- https://kagels-trading.com/blog/deepcharts-review` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://learn.atas.net/volume-basics/volume-analysis/imbalances — recorded in `level1-egm/PROFILE.md`
+- https://onlinelibrary.wiley.com/doi/abs/10.1111/fire.12290 — recorded in `level1-egm/literature/STUDY.md`
+- https://orderflowfutures.com/en/deepcharts-review` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://orderflowfutures.com/en/glossary/deepcharts` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://pubsonline.informs.org/doi/10.1287/opre.1090.0780 — recorded in `level1-egm/literature/STUDY.md`
+- https://quanticfund.net/wp-content/uploads/2024/05/SSRN-id4675565.pdf — recorded in `level1-egm/literature/STUDY.md`
+- https://squeezemetrics.com/monitor/download/pdf/white_paper.pdf` — recorded in `reports/A6-gamma.md`
+- https://tonyflow.trade/en/platforms/deepcharts` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://www.bis.org/publ/work1087.htm — recorded in `level1-egm/literature/STUDY.md`
+- https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf — recorded in `level1-egm/literature/STUDY.md`
+- https://www.deepcharts.com/` — recorded in `reports/A4-iceberg.md`
+- https://www.deepcharts.com/datafeeds` — recorded in `reports/A4-iceberg.md`
+- https://www.deepcharts.com/features/deepchart` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://www.deepcharts.com/features/deepdom` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://www.deepcharts.com/helpcenter/article/trading-from-the-chart` — recorded in `reports/A2-volprofile.md`
+- https://www.deepcharts.com/pricing/deepchart` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://www.deepcharts.com/pricing/deepdom` — recorded in `reports/A2-volprofile.md`, `reports/A4-iceberg.md`
+- https://www.jigsawtrading.com/trading-software — recorded in `level1-egm/DEPTH.md`, `level1-egm/UI.md`
+- https://www.mdpi.com/1911-8074/12/1/25 — recorded in `level1-egm/literature/STUDY.md`
+- https://www.nber.org/papers/w24877 — recorded in `level1-egm/literature/STUDY.md`
+- https://www.nber.org/system/files/working_papers/w20439/w20439.pdf — recorded in `level1-egm/literature/STUDY.md`
+- https://www.sierrachart.com/index.php?page=doc/NumbersBars.php — recorded in `level1-egm/PROFILE.md`
+- https://www.sierrachart.com/index.php?page=doc/ReplayChart.html — recorded in `level1-egm/REPLAY.md`
+- https://www.tradingview.com/support/solutions/43000726164/ — recorded in `level1-egm/PROFILE.md`
+- https://www.xflowcharts.com/blog/best-order-flow-platforms-futures-2026` — recorded in `reports/A4-iceberg.md`

@@ -1,0 +1,4108 @@
+//! Paper-ticket, working-orders, positions and journal drawer (M5.3–M5.5).
+//!
+//! Every row shown here is derived from the single append-only
+//! `data::paper::PaperLedger` of the session's [`PaperEngine`]: tickets,
+//! working orders, positions, fee entries and chart markers all come from
+//! one [`PaperSnapshot`] fold, and the journal export is generated from
+//! the same fold, so exported rows cannot diverge from the on-screen
+//! positions/journal. Each fill additionally records the scanner snapshot
+//! and replay position that were current when the fill was created
+//! ([`FillLink`]), keyed by the fill's exact ledger identity
+//! (ledger event index + fill id + order id) — never by row position —
+//! together with ambiguous-bar flags and the assumed tie-break when
+//! applicable. Paper state is persistently labelled (`PAPER` /
+//! `PAPER_SIMULATED_LEDGER_ONLY`) distinct from `REPLAY` and any live state.
+
+use super::{
+    Dashboard, DrawerKind, Message, pane,
+    pane::{ZoneHighlight, ZoneSelection},
+};
+use crate::{style, window};
+use data::layout::pane::LinkGroup;
+use data::paper::{
+    PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker, PaperConfig,
+    PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLabel,
+    PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
+    PaperOrderRequest, PaperOrderSide, PaperPersistedJournal, PaperPosition, PaperTicket,
+    PaperTransportMode, PaperWorkingOrder,
+};
+use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
+use data::scanner::OrderBlockState;
+use exchange::{
+    InstrumentId, Kline, TickerInfo, Timeframe, UnixMs,
+    unit::{Price, Qty},
+};
+use iced::{
+    Alignment, Element, Length,
+    widget::{button, column, container, row, rule, scrollable, text, text_input},
+};
+use serde::{Deserialize, Serialize};
+
+/// Order type chosen on the paper ticket form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TicketOrderKind {
+    #[default]
+    Market,
+    Limit,
+    StopMarket,
+}
+
+impl TicketOrderKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Market => "Market",
+            Self::Limit => "Limit",
+            Self::StopMarket => "Stop",
+        }
+    }
+}
+
+/// Exact ledger identity of one fill. Selection is keyed by this triple,
+/// never by journal row index, so a re-sort or a wrong fill id can never
+/// resolve to a different fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillSelection {
+    pub ledger_event_index: u64,
+    pub fill_id: u64,
+    pub order_id: u64,
+}
+
+/// Scanner snapshot captured when a fill was created: the selected zone's
+/// identity and exact bounds at that moment, plus the pane and link group
+/// it came from. Bounds are a snapshot — a later rescan moving the zone
+/// does not rewrite where this fill originated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannerSnapshot {
+    pub highlight: ZoneHighlight,
+    pub pane_uuid: Option<uuid::Uuid>,
+    pub link_group: Option<LinkGroup>,
+}
+
+impl ScannerSnapshot {
+    pub fn from_highlight(highlight: ZoneHighlight) -> Self {
+        Self {
+            highlight,
+            pane_uuid: None,
+            link_group: None,
+        }
+    }
+
+    pub fn selection(&self) -> ZoneSelection {
+        self.highlight.selection()
+    }
+
+    pub fn reference_label(&self) -> String {
+        let mut label = format!(
+            "zone={} tf={} [{:.8}..{:.8}]",
+            self.highlight.zone_id,
+            self.highlight.timeframe,
+            self.highlight.lower.to_f64(),
+            self.highlight.upper.to_f64(),
+        );
+        if let Some(group) = self.link_group {
+            label.push_str(&format!(" link={group:?}"));
+        }
+        if let Some(pane_uuid) = self.pane_uuid {
+            label.push_str(&format!(" pane={pane_uuid}"));
+        }
+        label
+    }
+}
+
+/// Replay stream position captured when a paper fill occurred under replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayPosition {
+    pub as_of: UnixMs,
+    pub applied_event_count: Option<u64>,
+    pub last_sequence: Option<u64>,
+    pub snapshot_checksum: Option<u64>,
+}
+
+impl ReplayPosition {
+    pub fn from_snapshot(snapshot: &ReplayPlayerSnapshot) -> Self {
+        Self {
+            as_of: snapshot.as_of,
+            applied_event_count: Some(snapshot.applied_event_count),
+            last_sequence: snapshot.last_sequence,
+            snapshot_checksum: Some(snapshot.snapshot_checksum),
+        }
+    }
+
+    pub fn from_clock(as_of: UnixMs) -> Self {
+        Self {
+            as_of,
+            applied_event_count: None,
+            last_sequence: None,
+            snapshot_checksum: None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut out = format!("@{}ms", self.as_of.as_u64());
+        if let Some(events) = self.applied_event_count {
+            out.push_str(&format!(" events={events}"));
+        }
+        if let Some(seq) = self.last_sequence {
+            out.push_str(&format!(" seq={seq}"));
+        }
+        if let Some(chk) = self.snapshot_checksum {
+            out.push_str(&format!(" chk={chk:#018x}"));
+        }
+        out
+    }
+}
+
+/// Ambiguous-bar metadata joined from the ledger's `AmbiguousBarEvaluated`
+/// event on the same bar timestamp as a competing exit fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousBarDetail {
+    pub ledger_event_index: u64,
+    pub bar_low: Price,
+    pub bar_high: Price,
+    pub tie_break: PaperBarTieBreak,
+    pub competing_order_ids: Vec<u64>,
+    pub resolved_order_id: Option<u64>,
+}
+
+/// Provenance of one journal fill, captured when the fill first appeared
+/// in the ledger. `scanner` is `Some` only when the captured scanner
+/// snapshot was for the fill's own instrument; a snapshot for another
+/// instrument is discarded rather than linked to the wrong zone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FillLink {
+    pub selection: FillSelection,
+    pub instrument: InstrumentId,
+    pub fill_price: Price,
+    pub fill_qty: Qty,
+    pub ledger_time: UnixMs,
+    /// Replay clock when the fill was created, if replay was driving the
+    /// paper clock then. `None` for fills created outside replay.
+    pub replay_time: Option<UnixMs>,
+    /// Full replay stream position when the fill was created under replay.
+    pub replay_position: Option<ReplayPosition>,
+    pub scanner: Option<ScannerSnapshot>,
+}
+
+impl FillLink {
+    /// Timestamp the linked chart/replay should jump to for this fill:
+    /// the captured replay position when there is one, otherwise the
+    /// fill's own ledger timestamp.
+    pub fn replay_target(&self) -> UnixMs {
+        self.replay_position
+            .map(|pos| pos.as_of)
+            .or(self.replay_time)
+            .unwrap_or(self.ledger_time)
+    }
+}
+
+/// One journal row: a single `OrderFilled` ledger event joined with its
+/// chart marker, fee entry, scanner snapshot reference, replay position,
+/// ambiguous-bar metadata, and persistent paper label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalRow {
+    pub selection: FillSelection,
+    pub paper_label: PaperLabel,
+    pub transport: PaperTransportMode,
+    pub timestamp: UnixMs,
+    pub instrument: InstrumentId,
+    pub side: PaperOrderSide,
+    pub liquidity: PaperLiquidityRole,
+    pub fill_qty: Qty,
+    pub fill_price: Price,
+    pub notional_cents: i64,
+    pub fee_bps: u32,
+    pub fee_cents: i64,
+    pub gross_realized_pnl_cents: i64,
+    pub net_realized_pnl_cents: i64,
+    pub marker_id: Option<u64>,
+    pub scanner_snapshot: Option<ScannerSnapshot>,
+    pub replay_position: Option<ReplayPosition>,
+    pub ambiguous_bar: bool,
+    pub assumed_tie_break: Option<PaperBarTieBreak>,
+    pub ambiguous_bar_detail: Option<AmbiguousBarDetail>,
+}
+
+impl JournalRow {
+    pub fn fee_line(&self) -> String {
+        format!(
+            "fee {}c ({}bps {:?} on {}c)",
+            self.fee_cents, self.fee_bps, self.liquidity, self.notional_cents
+        )
+    }
+
+    pub fn snapshot_ref(&self) -> Option<String> {
+        self.scanner_snapshot
+            .as_ref()
+            .map(ScannerSnapshot::reference_label)
+    }
+
+    pub fn replay_position_label(&self) -> Option<String> {
+        self.replay_position.map(|pos| pos.label())
+    }
+
+    /// Structural (persistence) validation: persistent PAPER label
+    /// distinct from replay/live, non-live transport, chart-marker
+    /// presence, fee calculation, `net == gross - fee`, ambiguous-bar
+    /// tie-break consistency, and paper row text. This is the bar a
+    /// journal must meet to be persisted/reloaded — including fills
+    /// created outside replay (live kline / ticket paths) or before a
+    /// scanner zone was linked, which legitimately have no replay
+    /// position or scanner snapshot yet may still be structurally sound.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        validate_paper_label_distinct(&self.paper_label)?;
+        if self.transport.is_live() || self.transport.can_instantiate_live_transport() {
+            return Err(format!(
+                "fill #{} has non-paper transport {}",
+                self.selection.fill_id, self.transport
+            ));
+        }
+        if self.ambiguous_bar && self.assumed_tie_break.is_none() {
+            return Err(format!(
+                "ambiguous fill #{} (order #{}) is missing the assumed tie-break flag",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        }
+        if !self.ambiguous_bar && self.assumed_tie_break.is_some() {
+            return Err(format!(
+                "non-ambiguous fill #{} (order #{}) unexpectedly carries a tie-break flag",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        }
+        if self.marker_id.is_none() {
+            return Err(format!(
+                "fill #{} (order #{}) is missing a chart marker link",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        }
+        let expected_fee = expected_fee_cents(self.notional_cents, self.fee_bps)?;
+        if self.fee_cents != expected_fee {
+            return Err(format!(
+                "fill #{} fee mismatch: actual {}c != expected {}c ({}bps on {}c)",
+                self.selection.fill_id,
+                self.fee_cents,
+                expected_fee,
+                self.fee_bps,
+                self.notional_cents
+            ));
+        }
+        let expected_net = self
+            .gross_realized_pnl_cents
+            .checked_sub(self.fee_cents)
+            .ok_or_else(|| {
+                format!(
+                    "fill #{} fee/pnl overflow: gross {} - fee {}",
+                    self.selection.fill_id, self.gross_realized_pnl_cents, self.fee_cents
+                )
+            })?;
+        if self.net_realized_pnl_cents != expected_net {
+            return Err(format!(
+                "fill #{} fee/pnl mismatch: net {} != gross {} - fee {}",
+                self.selection.fill_id,
+                self.net_realized_pnl_cents,
+                self.gross_realized_pnl_cents,
+                self.fee_cents
+            ));
+        }
+        validate_paper_row_text(&self.line())?;
+        Ok(())
+    }
+
+    /// M5.5 review-completeness provenance: the fill must trace to a
+    /// valid scanner snapshot for its own instrument and to a replay
+    /// position. Kept separate from [`JournalRow::validate_structure`]
+    /// so structurally sound live/outside-replay fills can persist
+    /// while still failing strict review/export.
+    pub fn validate_review_provenance(&self) -> Result<(), String> {
+        let Some(scanner) = &self.scanner_snapshot else {
+            return Err(format!(
+                "fill #{} (order #{}) is missing a scanner snapshot link",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        };
+        if scanner.highlight.instrument != self.instrument || !scanner.highlight.is_valid() {
+            return Err(format!(
+                "fill #{} (order #{}) has invalid or mismatched scanner snapshot",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        }
+        if self.replay_position.is_none() {
+            return Err(format!(
+                "fill #{} (order #{}) is missing a replay position link",
+                self.selection.fill_id, self.selection.order_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Strict M5.5 review validation: structural validity plus scanner
+    /// snapshot and replay position provenance.
+    pub fn validate_review(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        self.validate_review_provenance()
+    }
+
+    pub fn line(&self) -> String {
+        let snapshot_text = self
+            .snapshot_ref()
+            .map_or_else(|| "MISSING".to_string(), |s| format!("[{s}]"));
+        let replay_text = self
+            .replay_position_label()
+            .map_or_else(|| "MISSING".to_string(), |r| format!("[{r}]"));
+        let ambiguity_text = if self.ambiguous_bar {
+            let tie_break = self
+                .assumed_tie_break
+                .map_or_else(|| "MISSING".to_string(), |tb| format!("{tb:?}"));
+            let detail = self
+                .ambiguous_bar_detail
+                .as_ref()
+                .map_or_else(String::new, |d| {
+                    format!(
+                        " bar=[{:.8}..{:.8}] competing={:?}",
+                        d.bar_low.to_f64(),
+                        d.bar_high.to_f64(),
+                        d.competing_order_ids
+                    )
+                });
+            format!("ambiguous_bar=true tie_break={tie_break}{detail}")
+        } else {
+            "ambiguous_bar=false".to_string()
+        };
+        format!(
+            "[{} · {}] fill #{} order #{} ledger #{} @{}ms {} {} {:.8} @ {:.8} {} pnl {}c (net {}c){} · snapshot={} · replay_pos={} · {}",
+            self.paper_label,
+            self.transport.label(),
+            self.selection.fill_id,
+            self.selection.order_id,
+            self.selection.ledger_event_index,
+            self.timestamp.as_u64(),
+            self.instrument,
+            self.side,
+            self.fill_qty.to_f64(),
+            self.fill_price.to_f64(),
+            self.fee_line(),
+            self.gross_realized_pnl_cents,
+            self.net_realized_pnl_cents,
+            self.marker_id
+                .map_or(String::new(), |id| format!(" marker #{id}")),
+            snapshot_text,
+            replay_text,
+            ambiguity_text,
+        )
+    }
+}
+
+fn validate_paper_label_distinct(label: &PaperLabel) -> Result<(), String> {
+    label.validate().map_err(|e| e.to_string())?;
+    let upper = label.as_str().to_ascii_uppercase();
+    if upper.contains("REPLAY") {
+        return Err(format!(
+            "paper label {:?} must be distinct from REPLAY",
+            label.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a rendered paper row label carries `PAPER` and is never
+/// labelled as `LIVE` or conflated with `REPLAY` as its execution mode.
+/// Live/replay markers are checked only in the label segment (the text
+/// before ` fill #` in a rendered row, or the whole string when there
+/// is no fill segment): provenance text later in the row — scanner
+/// zone ids such as `live-bar-zone`, instrument names, pane ids —
+/// must not false-positive as a live-mode label.
+pub fn validate_paper_row_text(row_text: &str) -> Result<(), String> {
+    let trimmed = row_text.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.contains(PAPER_MODE_BADGE) {
+        return Err(format!(
+            "paper row {trimmed:?} must persistently include {PAPER_MODE_BADGE:?}"
+        ));
+    }
+    let label_upper = upper.split(" FILL #").next().unwrap_or(upper.as_str());
+    for forbidden in ["LIVE", "PRODUCTION", "REAL_MONEY", "BROKER"] {
+        if label_upper.contains(forbidden) {
+            return Err(format!(
+                "paper row {trimmed:?} cannot be labelled with live marker {forbidden:?}"
+            ));
+        }
+    }
+    if label_upper.starts_with("REPLAY ")
+        || label_upper.contains("[REPLAY]")
+        || label_upper.contains("MODE=REPLAY")
+        || upper.starts_with("REPLAY ")
+    {
+        return Err(format!(
+            "paper row {trimmed:?} must remain distinct from REPLAY mode"
+        ));
+    }
+    Ok(())
+}
+
+fn expected_fee_cents(notional_cents: i64, fee_bps: u32) -> Result<i64, String> {
+    let raw = i128::from(notional_cents).unsigned_abs() * u128::from(fee_bps);
+    let rounded = (raw + 5_000) / 10_000;
+    i64::try_from(rounded).map_err(|_| "fee calculation overflowed i64".to_string())
+}
+
+/// Paper trading session behind the bottom drawer: the simulated engine,
+/// the ticket form state, the selected journal fill, per-fill provenance
+/// links, and the last generated journal export.
+pub struct PaperSession {
+    engine: Option<PaperEngine>,
+    ticket_ticker: Option<TickerInfo>,
+    qty_input: String,
+    price_input: String,
+    side: PaperOrderSide,
+    kind: TicketOrderKind,
+    error: Option<String>,
+    selected_fill: Option<FillSelection>,
+    fill_links: Vec<FillLink>,
+    last_export: Option<String>,
+}
+
+impl Default for PaperSession {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            ticket_ticker: None,
+            qty_input: String::new(),
+            price_input: String::new(),
+            side: PaperOrderSide::Buy,
+            kind: TicketOrderKind::Market,
+            error: None,
+            selected_fill: None,
+            fill_links: Vec::new(),
+            last_export: None,
+        }
+    }
+}
+
+impl PaperSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    pub fn engine(&self) -> Option<&PaperEngine> {
+        self.engine.as_ref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub fn ticket_ticker(&self) -> Option<TickerInfo> {
+        self.ticket_ticker
+    }
+
+    pub fn set_ticket_ticker(&mut self, ticker: Option<TickerInfo>) {
+        self.ticket_ticker = ticker;
+    }
+
+    pub fn qty_input(&self) -> &str {
+        &self.qty_input
+    }
+
+    pub fn price_input(&self) -> &str {
+        &self.price_input
+    }
+
+    pub fn side(&self) -> PaperOrderSide {
+        self.side
+    }
+
+    pub fn kind(&self) -> TicketOrderKind {
+        self.kind
+    }
+
+    pub fn set_qty_input(&mut self, value: String) {
+        self.qty_input = value;
+    }
+
+    pub fn set_price_input(&mut self, value: String) {
+        self.price_input = value;
+    }
+
+    pub fn set_side(&mut self, side: PaperOrderSide) {
+        self.side = side;
+    }
+
+    pub fn set_kind(&mut self, kind: TicketOrderKind) {
+        self.kind = kind;
+    }
+
+    pub fn selected_fill(&self) -> Option<FillSelection> {
+        self.selected_fill
+    }
+
+    pub fn last_export(&self) -> Option<&str> {
+        self.last_export.as_deref()
+    }
+
+    fn engine_mut(&mut self) -> Result<&mut PaperEngine, String> {
+        self.engine
+            .as_mut()
+            .ok_or_else(|| "paper session not started".to_string())
+    }
+
+    fn engine_ref(&self) -> Result<&PaperEngine, String> {
+        self.engine
+            .as_ref()
+            .ok_or_else(|| "paper session not started".to_string())
+    }
+
+    /// Start the simulated engine. Refuses to replace a running session
+    /// (the ledger is append-only; starting over is a new session object).
+    pub fn init(&mut self, config: PaperConfig, started_at: UnixMs) -> Result<(), String> {
+        if self.engine.is_some() {
+            return Err("paper session already started (simulated ledger only)".to_string());
+        }
+        let engine = PaperEngine::new(config, started_at).map_err(|e| e.to_string())?;
+        self.engine = Some(engine);
+        self.error = None;
+        self.selected_fill = None;
+        self.fill_links.clear();
+        self.last_export = None;
+        Ok(())
+    }
+
+    /// Start with the drawer's default simulated account ($1,000,000
+    /// paper cash, 5 bps taker/maker) at `started_at`.
+    pub fn start_default(&mut self, started_at: UnixMs) -> Result<(), String> {
+        let config = PaperConfig::new(100_000_000, 5).map_err(|e| e.to_string())?;
+        self.init(config, started_at)
+    }
+
+    /// Feed one simulated quote; returns how many new fills it created.
+    pub fn on_market_quote(
+        &mut self,
+        quote: PaperMarketQuote,
+        scanner: Option<&ScannerSnapshot>,
+        replay_time: Option<UnixMs>,
+    ) -> Result<usize, String> {
+        self.on_market_quote_with_position(
+            quote,
+            scanner,
+            replay_time.map(ReplayPosition::from_clock),
+        )
+    }
+
+    pub fn on_market_quote_with_position(
+        &mut self,
+        quote: PaperMarketQuote,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<usize, String> {
+        let result = self
+            .engine_mut()?
+            .on_market_quote(quote)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(_) => {
+                self.error = None;
+                Ok(self.observe_new_fills_with_position(scanner, replay_position))
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Feed one completed bar at `availability_time`; returns how many
+    /// new fills it created.
+    pub fn on_bar(
+        &mut self,
+        instrument: InstrumentId,
+        bar: Kline,
+        availability_time: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<usize, String> {
+        let result = self
+            .engine_mut()?
+            .on_bar(instrument, bar, availability_time)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(_) => {
+                self.error = None;
+                Ok(self.observe_new_fills_with_position(scanner, replay_position))
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Sync the paper clock/quotes from a replay snapshot (the replay
+    /// session's own clock). Returns how many new fills were created.
+    /// A snapshot behind the paper clock (replay rewound to inspect an
+    /// older fill) is skipped, never rewinding the append-only ledger.
+    pub fn sync_from_replay(
+        &mut self,
+        snapshot: &ReplayPlayerSnapshot,
+        scanner: Option<&ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(0);
+        };
+        if snapshot.as_of < engine.clock() {
+            return Ok(0);
+        }
+        let result = self
+            .engine_mut()?
+            .sync_from_replay_snapshot(snapshot)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(_) => {
+                self.error = None;
+                Ok(self.observe_new_fills_with_position(
+                    scanner,
+                    Some(ReplayPosition::from_snapshot(snapshot)),
+                ))
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Step a [`ReplayPlayer`] once and sync any resulting fills with
+    /// full replay position and scanner snapshot provenance.
+    pub fn step_replay(
+        &mut self,
+        player: &mut ReplayPlayer,
+        scanner: Option<&ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        player.step().map_err(|e| e.to_string())?;
+        let snapshot = player.snapshot();
+        self.sync_from_replay(&snapshot, scanner)
+    }
+
+    /// Deliver an external fill idempotently, linking any newly applied
+    /// fill to `scanner` and `replay_position`.
+    pub fn deliver_fill(
+        &mut self,
+        delivery: PaperFillDelivery,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<PaperFillDeliveryOutcome, String> {
+        let result = self
+            .engine_mut()?
+            .deliver_fill(delivery)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(outcome) => {
+                self.error = None;
+                if matches!(outcome, PaperFillDeliveryOutcome::Applied { .. }) {
+                    self.observe_new_fills_with_position(scanner, replay_position);
+                }
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Replay a ledger `OrderFilled` entry idempotently, linking any
+    /// newly applied fill to `scanner` and `replay_position`.
+    pub fn replay_fill_entry(
+        &mut self,
+        entry: &PaperLedgerEntry,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<PaperFillDeliveryOutcome, String> {
+        let result = self
+            .engine_mut()?
+            .replay_fill_entry(entry)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(outcome) => {
+                self.error = None;
+                if matches!(outcome, PaperFillDeliveryOutcome::Applied { .. }) {
+                    self.observe_new_fills_with_position(scanner, replay_position);
+                }
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Submit the ticket form as a simulated order at `as_of`, capturing
+    /// `scanner`/`replay_time` as the provenance of any fill it creates
+    /// immediately. Returns the new order id. Bad form input is rejected
+    /// before the engine is touched, so the ledger is unchanged.
+    pub fn submit_ticket(
+        &mut self,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_time: Option<UnixMs>,
+    ) -> Result<u64, String> {
+        self.submit_ticket_with_replay_position(
+            as_of,
+            scanner,
+            replay_time.map(ReplayPosition::from_clock),
+        )
+    }
+
+    pub fn submit_ticket_with_replay_position(
+        &mut self,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<u64, String> {
+        let ticker = self
+            .ticket_ticker
+            .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
+        let qty = parse_positive_qty(&self.qty_input)?;
+        let request = match self.kind {
+            TicketOrderKind::Market => {
+                PaperOrderRequest::market(ticker.instrument_id(), self.side, qty)
+            }
+            TicketOrderKind::Limit => PaperOrderRequest::limit(
+                ticker.instrument_id(),
+                self.side,
+                qty,
+                parse_positive_price(&self.price_input)?,
+            ),
+            TicketOrderKind::StopMarket => PaperOrderRequest::stop_market(
+                ticker.instrument_id(),
+                self.side,
+                qty,
+                parse_positive_price(&self.price_input)?,
+            ),
+        };
+        self.submit_order_with_replay_position(request, as_of, scanner, replay_position)
+    }
+
+    /// Submit an explicit order request (used by tests and the position
+    /// close path), with the same provenance capture as `submit_ticket`.
+    pub fn submit_order(
+        &mut self,
+        request: PaperOrderRequest,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_time: Option<UnixMs>,
+    ) -> Result<u64, String> {
+        self.submit_order_with_replay_position(
+            request,
+            as_of,
+            scanner,
+            replay_time.map(ReplayPosition::from_clock),
+        )
+    }
+
+    pub fn submit_order_with_replay_position(
+        &mut self,
+        request: PaperOrderRequest,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<u64, String> {
+        let result = self
+            .engine_mut()?
+            .submit_order(request, as_of)
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(order_id) => {
+                self.error = None;
+                self.observe_new_fills_with_position(scanner, replay_position);
+                Ok(order_id)
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn cancel_order(&mut self, order_id: u64, as_of: UnixMs) -> Result<(), String> {
+        let result = self
+            .engine_mut()?
+            .cancel_order(order_id, as_of, "cancelled from paper drawer")
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(()) => {
+                self.error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Capture provenance for every ledger fill not linked yet. A fill
+    /// only links to `scanner` when the snapshot's instrument is the
+    /// fill's instrument and its bounds are valid.
+    pub fn observe_new_fills(
+        &mut self,
+        scanner: Option<&ScannerSnapshot>,
+        replay_time: Option<UnixMs>,
+    ) -> usize {
+        self.observe_new_fills_with_position(scanner, replay_time.map(ReplayPosition::from_clock))
+    }
+
+    pub fn observe_new_fills_with_position(
+        &mut self,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> usize {
+        let Some(engine) = self.engine.as_ref() else {
+            return 0;
+        };
+        let mut created = 0usize;
+        for entry in &engine.ledger().entries {
+            let PaperLedgerEventKind::OrderFilled {
+                order_id,
+                fill_id,
+                instrument,
+                fill_qty,
+                fill_price,
+                ..
+            } = entry.kind
+            else {
+                continue;
+            };
+            let selection = FillSelection {
+                ledger_event_index: entry.index,
+                fill_id,
+                order_id,
+            };
+            if self
+                .fill_links
+                .iter()
+                .any(|link| link.selection == selection)
+            {
+                continue;
+            }
+            let snapshot = scanner.filter(|snapshot| {
+                snapshot.highlight.instrument == instrument && snapshot.highlight.is_valid()
+            });
+            self.fill_links.push(FillLink {
+                selection,
+                instrument,
+                fill_price,
+                fill_qty,
+                ledger_time: entry.timestamp,
+                replay_time: replay_position.map(|pos| pos.as_of),
+                replay_position,
+                scanner: snapshot.cloned(),
+            });
+            created += 1;
+        }
+        created
+    }
+
+    /// Serialize the persisted paper engine journal together with all
+    /// captured fill provenance links for crash/restart recovery.
+    /// Persistence requires structural validity only (paper labels,
+    /// fees, marker/ledger reconciliation, ambiguous tie-breaks,
+    /// checksums via the engine journal): a fill created outside
+    /// replay or without a linked scanner zone still persists, while
+    /// `validate_journal_review` / validated export continue to flag
+    /// it as review-incomplete. This keeps the shutdown save in
+    /// `main.rs` from silently dropping live-path journals.
+    pub fn to_journal_json(&self) -> Result<String, String> {
+        let engine = self.engine_ref()?;
+        let rows = self.validate_journal_structure()?;
+        if self.fill_links.len() != rows.len() {
+            return Err(format!(
+                "cannot persist journal: fill_links count {} != fill rows {}",
+                self.fill_links.len(),
+                rows.len()
+            ));
+        }
+        for row in &rows {
+            if self.fill_link(row.selection).is_none() {
+                return Err(format!(
+                    "cannot persist unlinked fill #{} (order #{})",
+                    row.selection.fill_id, row.selection.order_id
+                ));
+            }
+        }
+        for link in &self.fill_links {
+            if !rows.iter().any(|row| row.selection == link.selection) {
+                return Err(format!(
+                    "cannot persist orphan fill link {:?}",
+                    link.selection
+                ));
+            }
+        }
+        let journal = engine.persisted_journal().map_err(|e| e.to_string())?;
+        let bundle = PersistedPaperSessionJournal {
+            journal,
+            fill_links: self
+                .fill_links
+                .iter()
+                .map(PersistedFillLink::from)
+                .collect(),
+        };
+        serde_json::to_string(&bundle).map_err(|e| e.to_string())
+    }
+
+    /// Restore a `PaperSession` from persisted JSON, verifying both the
+    /// ledger/client-order-state integrity (including its checksum,
+    /// in the engine journal) and every persisted fill link against
+    /// the ledger. Loads structurally sound journals even when a fill
+    /// lacks scanner/replay provenance; call `validate_journal_review`
+    /// for strict M5.5 completeness.
+    pub fn from_journal_json(json: &str) -> Result<Self, String> {
+        let bundle: PersistedPaperSessionJournal =
+            serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let engine =
+            PaperEngine::from_persisted_journal(bundle.journal).map_err(|e| e.to_string())?;
+        validate_paper_label_distinct(engine.paper_label())?;
+        let mut fill_links: Vec<FillLink> = Vec::with_capacity(bundle.fill_links.len());
+        for persisted in bundle.fill_links {
+            let link = FillLink::try_from(persisted)?;
+            if let (Some(rt), Some(rp)) = (link.replay_time, link.replay_position)
+                && rt != rp.as_of
+            {
+                return Err(format!(
+                    "persisted fill link {:?} replay_time {} != replay_position {}",
+                    link.selection,
+                    rt.as_u64(),
+                    rp.as_of.as_u64()
+                ));
+            }
+            if fill_links
+                .iter()
+                .any(|existing| existing.selection == link.selection)
+            {
+                return Err(format!(
+                    "duplicate persisted fill link {:?}",
+                    link.selection
+                ));
+            }
+            let matches_ledger = engine.ledger().entries.iter().any(|entry| {
+                entry.index == link.selection.ledger_event_index
+                    && entry.timestamp == link.ledger_time
+                    && matches!(
+                        entry.kind,
+                        PaperLedgerEventKind::OrderFilled {
+                            order_id,
+                            fill_id,
+                            instrument,
+                            fill_qty,
+                            fill_price,
+                            ..
+                        } if order_id == link.selection.order_id
+                            && fill_id == link.selection.fill_id
+                            && instrument == link.instrument
+                            && fill_qty == link.fill_qty
+                            && fill_price == link.fill_price
+                    )
+            });
+            if !matches_ledger {
+                return Err(format!(
+                    "persisted fill link {:?} does not match ledger",
+                    link.selection
+                ));
+            }
+            fill_links.push(link);
+        }
+        let session = Self {
+            engine: Some(engine),
+            fill_links,
+            ..Self::default()
+        };
+        let _ = session.validate_journal_structure()?;
+        Ok(session)
+    }
+
+    pub fn save_journal_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        let json = self.to_journal_json()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create session journal dir: {e}"))?;
+        }
+        let tmp_path = path.with_extension("json.tmp");
+        let write_result = std::fs::File::create(&tmp_path).and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, path)
+        });
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("write session journal: {e}"));
+        }
+        Ok(())
+    }
+
+    pub fn load_journal_from_path(path: &std::path::Path) -> Result<Self, String> {
+        let json =
+            std::fs::read_to_string(path).map_err(|e| format!("read session journal: {e}"))?;
+        Self::from_journal_json(&json)
+    }
+
+    pub fn tickets(&self) -> Result<Vec<PaperTicket>, String> {
+        self.engine_ref()?.tickets().map_err(|e| e.to_string())
+    }
+
+    pub fn working_orders(&self) -> Result<Vec<PaperWorkingOrder>, String> {
+        self.engine_ref()?
+            .working_orders()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn positions(&self) -> Result<Vec<PaperPosition>, String> {
+        self.engine_ref()?.positions().map_err(|e| e.to_string())
+    }
+
+    pub fn chart_markers(&self) -> Result<Vec<PaperChartMarker>, String> {
+        self.engine_ref()?
+            .chart_markers()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn fee_entries(&self) -> Result<Vec<PaperFeeEntry>, String> {
+        self.engine_ref()?.fee_entries().map_err(|e| e.to_string())
+    }
+
+    pub fn summary(&self) -> Result<PaperAccountSummary, String> {
+        self.engine_ref()?.summary().map_err(|e| e.to_string())
+    }
+
+    pub fn ledger_entries(&self) -> Vec<PaperLedgerEntry> {
+        self.engine
+            .as_ref()
+            .map(|engine| engine.ledger().entries.clone())
+            .unwrap_or_default()
+    }
+
+    /// Journal rows derived from the ledger's `OrderFilled` events,
+    /// joined with chart markers, fee entries, ambiguous-bar events,
+    /// scanner snapshots, and replay positions.
+    pub fn journal_rows(&self) -> Result<Vec<JournalRow>, String> {
+        let engine = self.engine_ref()?;
+        validate_paper_label_distinct(engine.paper_label())?;
+        if engine.transport().is_live() || engine.transport().can_instantiate_live_transport() {
+            return Err("paper engine cannot run on a live transport".to_string());
+        }
+        let markers = engine.chart_markers().map_err(|e| e.to_string())?;
+        let fee_entries = engine.fee_entries().map_err(|e| e.to_string())?;
+        let mut ambiguous_events: Vec<(UnixMs, InstrumentId, AmbiguousBarDetail)> = Vec::new();
+        let mut rows = Vec::new();
+
+        for entry in &engine.ledger().entries {
+            match &entry.kind {
+                PaperLedgerEventKind::AmbiguousBarEvaluated {
+                    instrument,
+                    bar_high,
+                    bar_low,
+                    tie_break,
+                    competing_order_ids,
+                    resolved_order_id,
+                } => {
+                    ambiguous_events.push((
+                        entry.timestamp,
+                        *instrument,
+                        AmbiguousBarDetail {
+                            ledger_event_index: entry.index,
+                            bar_low: *bar_low,
+                            bar_high: *bar_high,
+                            tie_break: *tie_break,
+                            competing_order_ids: competing_order_ids.clone(),
+                            resolved_order_id: *resolved_order_id,
+                        },
+                    ));
+                }
+                PaperLedgerEventKind::OrderFilled {
+                    order_id,
+                    fill_id,
+                    instrument,
+                    side,
+                    liquidity,
+                    fill_qty,
+                    fill_price,
+                    notional_cents,
+                    fee_bps,
+                    fee_cents,
+                    gross_realized_pnl_cents,
+                    ..
+                } => {
+                    validate_paper_label_distinct(&entry.paper_label)?;
+                    if entry.transport.is_live() {
+                        return Err(format!(
+                            "ledger entry #{} has non-paper transport {}",
+                            entry.index, entry.transport
+                        ));
+                    }
+                    let selection = FillSelection {
+                        ledger_event_index: entry.index,
+                        fill_id: *fill_id,
+                        order_id: *order_id,
+                    };
+                    let marker = markers
+                        .iter()
+                        .find(|marker| {
+                            marker.ledger_event_index == entry.index
+                                && marker.fill_id == Some(*fill_id)
+                                && marker.order_id == *order_id
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "missing chart marker for fill #{fill_id} (order #{order_id}, ledger #{})",
+                                entry.index
+                            )
+                        })?;
+                    validate_paper_label_distinct(&marker.paper_label)?;
+                    let fee = fee_entries
+                        .iter()
+                        .find(|fee| {
+                            fee.ledger_event_index == entry.index
+                                && fee.fill_id == *fill_id
+                                && fee.order_id == *order_id
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "missing fee entry for fill #{fill_id} (order #{order_id}, ledger #{})",
+                                entry.index
+                            )
+                        })?;
+                    validate_paper_label_distinct(&fee.paper_label)?;
+                    if fee.instrument != *instrument
+                        || fee.side != *side
+                        || fee.liquidity != *liquidity
+                        || fee.notional_cents != *notional_cents
+                        || fee.fee_bps != *fee_bps
+                        || fee.fee_cents != *fee_cents
+                    {
+                        return Err(format!(
+                            "fee entry mismatch on fill #{fill_id} ledger #{}",
+                            entry.index
+                        ));
+                    }
+                    let computed_fee = expected_fee_cents(*notional_cents, *fee_bps)?;
+                    if fee.fee_cents != computed_fee {
+                        return Err(format!(
+                            "fee calculation mismatch on fill #{fill_id} ledger #{}: recorded {}c != expected {}c",
+                            entry.index, fee.fee_cents, computed_fee
+                        ));
+                    }
+                    // Verify the marker against the ledger/fee entries
+                    // instead of trusting it: net must be exactly
+                    // ledger gross minus the fee entry's fee.
+                    let expected_net_cents = gross_realized_pnl_cents
+                        .checked_sub(fee.fee_cents)
+                        .ok_or_else(|| {
+                            format!(
+                                "fee/pnl overflow on fill #{fill_id} ledger #{}",
+                                entry.index
+                            )
+                        })?;
+                    if marker.fee_cents != fee.fee_cents
+                        || marker.gross_realized_pnl_cents != *gross_realized_pnl_cents
+                        || marker.net_realized_pnl_cents != expected_net_cents
+                        || marker.instrument != *instrument
+                        || marker.time != entry.timestamp
+                        || marker.price != *fill_price
+                        || marker.side != *side
+                        || marker.qty != *fill_qty
+                    {
+                        return Err(format!(
+                            "chart marker mismatch on fill #{fill_id} ledger #{}: marker (fee={}, gross={}, net={}, instrument={}, time={}, price={}, side={}, qty={}) != ledger/fee (fee={}, gross={}, net={expected_net_cents}, instrument={instrument}, time={}, price={}, side={side}, qty={})",
+                            entry.index,
+                            marker.fee_cents,
+                            marker.gross_realized_pnl_cents,
+                            marker.net_realized_pnl_cents,
+                            marker.instrument,
+                            marker.time.as_u64(),
+                            marker.price.to_f64(),
+                            marker.side,
+                            marker.qty.to_f64(),
+                            fee.fee_cents,
+                            gross_realized_pnl_cents,
+                            entry.timestamp.as_u64(),
+                            fill_price.to_f64(),
+                            fill_qty.to_f64(),
+                        ));
+                    }
+                    let link = self.fill_link(selection);
+                    let scanner_snapshot = link.and_then(|l| l.scanner.clone());
+                    let replay_position = link.and_then(|l| {
+                        l.replay_position
+                            .or_else(|| l.replay_time.map(ReplayPosition::from_clock))
+                    });
+                    let ambiguous_bar_detail = ambiguous_events
+                        .iter()
+                        .rev()
+                        .find(|(ts, inst, detail)| {
+                            *ts == entry.timestamp
+                                && *inst == *instrument
+                                && detail.ledger_event_index < entry.index
+                                && (detail.resolved_order_id == Some(*order_id)
+                                    || detail.competing_order_ids.contains(order_id))
+                        })
+                        .map(|(_, _, detail)| detail.clone());
+                    let ambiguous_bar = ambiguous_bar_detail.is_some();
+                    let assumed_tie_break = ambiguous_bar_detail.as_ref().map(|d| d.tie_break);
+
+                    rows.push(JournalRow {
+                        selection,
+                        paper_label: entry.paper_label.clone(),
+                        transport: entry.transport,
+                        timestamp: entry.timestamp,
+                        instrument: *instrument,
+                        side: *side,
+                        liquidity: *liquidity,
+                        fill_qty: *fill_qty,
+                        fill_price: *fill_price,
+                        notional_cents: *notional_cents,
+                        fee_bps: fee.fee_bps,
+                        fee_cents: fee.fee_cents,
+                        gross_realized_pnl_cents: *gross_realized_pnl_cents,
+                        net_realized_pnl_cents: expected_net_cents,
+                        marker_id: Some(marker.marker_id),
+                        scanner_snapshot,
+                        replay_position,
+                        ambiguous_bar,
+                        assumed_tie_break,
+                        ambiguous_bar_detail,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Structural journal validation (the persistence bar): persistent
+    /// PAPER labels distinct from replay/live, non-live transports,
+    /// marker/fee/ledger reconciliation (including
+    /// `net == gross - fee` and fee calculation), configured fee bps,
+    /// summary fee/P&L totals, and resolved ambiguous bars carrying
+    /// their assumed tie-break. Scanner/replay provenance is *not*
+    /// required here, so fills from the live kline/ticket paths
+    /// persist and reload; see `validate_journal_review`.
+    pub fn validate_journal_structure(&self) -> Result<Vec<JournalRow>, String> {
+        let engine = self.engine_ref()?;
+        let summary = self.summary()?;
+        validate_paper_label_distinct(&summary.paper_label)?;
+        if summary.transport.is_live() {
+            return Err("summary transport cannot be live".to_string());
+        }
+        for order in self.working_orders()? {
+            validate_paper_label_distinct(&order.paper_label)?;
+            if order.transport.is_live() {
+                return Err(format!(
+                    "working order #{} has live transport",
+                    order.order_id
+                ));
+            }
+        }
+        for pos in self.positions()? {
+            validate_paper_label_distinct(&pos.paper_label)?;
+            if pos.transport.is_live() {
+                return Err(format!("position {} has live transport", pos.instrument));
+            }
+        }
+
+        let rows = self.journal_rows()?;
+        let fee_entries = self.fee_entries()?;
+        if fee_entries.len() != rows.len() {
+            return Err(format!(
+                "fee entry count {} != journal fill count {}",
+                fee_entries.len(),
+                rows.len()
+            ));
+        }
+        let config = engine.config();
+        let mut total_fees_cents = 0i64;
+        let mut total_gross_pnl_cents = 0i64;
+        let mut total_net_pnl_cents = 0i64;
+        for row in &rows {
+            row.validate_structure()?;
+            let expected_bps = match row.liquidity {
+                PaperLiquidityRole::Maker => config.maker_fee_bps,
+                PaperLiquidityRole::Taker => config.taker_fee_bps,
+            };
+            if row.fee_bps != expected_bps {
+                return Err(format!(
+                    "fill #{} fee_bps {} != configured {:?} fee_bps {}",
+                    row.selection.fill_id, row.fee_bps, row.liquidity, expected_bps
+                ));
+            }
+            total_fees_cents = total_fees_cents
+                .checked_add(row.fee_cents)
+                .ok_or_else(|| "journal total fee overflow".to_string())?;
+            total_gross_pnl_cents = total_gross_pnl_cents
+                .checked_add(row.gross_realized_pnl_cents)
+                .ok_or_else(|| "journal gross pnl overflow".to_string())?;
+            total_net_pnl_cents = total_net_pnl_cents
+                .checked_add(row.net_realized_pnl_cents)
+                .ok_or_else(|| "journal net pnl overflow".to_string())?;
+        }
+        if total_fees_cents != summary.total_fees_cents
+            || total_gross_pnl_cents != summary.gross_realized_pnl_cents
+            || total_net_pnl_cents != summary.net_realized_pnl_cents
+        {
+            return Err(format!(
+                "journal/summary P&L or fee reconciliation mismatch: journal (fees={total_fees_cents}, gross={total_gross_pnl_cents}, net={total_net_pnl_cents}) != summary (fees={}, gross={}, net={})",
+                summary.total_fees_cents,
+                summary.gross_realized_pnl_cents,
+                summary.net_realized_pnl_cents
+            ));
+        }
+
+        // Every resolved ambiguous bar in the ledger must appear in the
+        // journal with `ambiguous_bar == true` and `assumed_tie_break == Some(...)`.
+        for entry in &engine.ledger().entries {
+            if let PaperLedgerEventKind::AmbiguousBarEvaluated {
+                instrument,
+                tie_break,
+                resolved_order_id: Some(resolved_id),
+                ..
+            } = entry.kind
+            {
+                let matched = rows.iter().find(|row| {
+                    row.timestamp == entry.timestamp
+                        && row.instrument == instrument
+                        && row.selection.order_id == resolved_id
+                });
+                let Some(row) = matched else {
+                    return Err(format!(
+                        "resolved ambiguous bar at {}ms order #{resolved_id} missing from journal",
+                        entry.timestamp.as_u64()
+                    ));
+                };
+                if !row.ambiguous_bar || row.assumed_tie_break != Some(tie_break) {
+                    return Err(format!(
+                        "ambiguous fill #{} lacks tie-break flag {tie_break:?}",
+                        row.selection.fill_id
+                    ));
+                }
+            }
+        }
+
+        Ok(rows)
+    }
+
+    /// Strict M5.5 review/export completeness: structural validity
+    /// plus, for every fill, a valid scanner snapshot link and a
+    /// replay position link (ambiguous tie-breaks are already
+    /// enforced structurally and re-checked per row). Enforced by
+    /// the production `PaperExportJournal` handler via
+    /// `export_validated_journal_csv`.
+    pub fn validate_journal_review(&self) -> Result<Vec<JournalRow>, String> {
+        let rows = self.validate_journal_structure()?;
+        for row in &rows {
+            row.validate_review()?;
+        }
+        Ok(rows)
+    }
+
+    pub fn journal_lines(&self) -> Vec<String> {
+        match self.journal_rows() {
+            Ok(rows) => rows.iter().map(JournalRow::line).collect(),
+            Err(err) => vec![format!("Journal unavailable: {err}")],
+        }
+    }
+
+    pub fn fill_link(&self, selection: FillSelection) -> Option<&FillLink> {
+        self.fill_links
+            .iter()
+            .find(|link| link.selection == selection)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fill_link_scanner_for_test(
+        &mut self,
+        selection: FillSelection,
+        scanner: Option<ScannerSnapshot>,
+    ) {
+        if let Some(link) = self
+            .fill_links
+            .iter_mut()
+            .find(|link| link.selection == selection)
+        {
+            link.scanner = scanner;
+        }
+    }
+
+    /// Select a journal fill by exact ledger identity. A selection that
+    /// does not match any journal row (wrong fill/order/ledger index)
+    /// is an error and leaves the current selection untouched.
+    pub fn select_fill(&mut self, selection: FillSelection) -> Result<FillLink, String> {
+        let rows = self.journal_rows()?;
+        let row = rows
+            .iter()
+            .find(|row| row.selection == selection)
+            .ok_or_else(|| {
+                format!(
+                    "journal fill ledger #{} fill #{} order #{} not found",
+                    selection.ledger_event_index, selection.fill_id, selection.order_id
+                )
+            })?;
+        self.selected_fill = Some(selection);
+        Ok(self.fill_link(selection).cloned().unwrap_or(FillLink {
+            selection,
+            instrument: row.instrument,
+            fill_price: row.fill_price,
+            fill_qty: row.fill_qty,
+            ledger_time: row.timestamp,
+            replay_time: row.replay_position.map(|pos| pos.as_of),
+            replay_position: row.replay_position,
+            scanner: row.scanner_snapshot.clone(),
+        }))
+    }
+
+    /// CSV journal + positions export generated from the same ledger
+    /// fold as the on-screen rows: every FILL row carries the exact
+    /// ledger_event_index/fill_id/order_id shown on screen, fee line,
+    /// scanner snapshot reference, replay position, ambiguous-bar flag,
+    /// assumed tie-break, and persistent PAPER label; every POSITION row
+    /// carries the on-screen position's signed quantity and P&L cents.
+    pub fn export_journal_csv(&mut self) -> Result<String, String> {
+        let rows = self.journal_rows()?;
+        let positions = self.positions()?;
+        let summary = self.summary()?;
+        let engine = self.engine_ref()?;
+        validate_paper_label_distinct(&summary.paper_label)?;
+        let review_status = match self.validate_journal_review() {
+            Ok(_) => "PASS".to_string(),
+            Err(err) => format!("FAIL:{}", csv_escape(&err)),
+        };
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# MODE=PAPER,LABEL={},TRANSPORT={},ACCOUNT={},LEDGER_CHECKSUM={:#018x},AS_OF={},DEFAULT_TIE_BREAK={:?},AMBIGUOUS_BAR_COUNT={},REVIEW_STATUS={}\n",
+            csv_escape(summary.paper_label.as_str()),
+            summary.transport.label(),
+            csv_escape(&engine.ledger().account_id),
+            engine.ledger().ledger_checksum,
+            summary.as_of.as_u64(),
+            summary.ambiguous_bar_tie_break,
+            summary.ambiguous_bar_count,
+            review_status,
+        ));
+        out.push_str(
+            "RECORD_TYPE,LEDGER_EVENT_INDEX,FILL_ID,ORDER_ID,MODE,TIME_MS,INSTRUMENT,SIDE,QTY,PRICE,NOTIONAL_CENTS,FEE_CENTS,GROSS_REALIZED_PNL_CENTS,SIGNED_QTY_UNITS,UNREALIZED_PNL_CENTS,TOTAL_PNL_CENTS,TRANSPORT,LIQUIDITY,FEE_BPS,NET_REALIZED_PNL_CENTS,SCANNER_ZONE_ID,SCANNER_TIMEFRAME,SCANNER_LOWER,SCANNER_UPPER,SCANNER_LINK_GROUP,SCANNER_PANE_UUID,REPLAY_TIME_MS,REPLAY_EVENT_COUNT,REPLAY_SEQUENCE,REPLAY_SNAPSHOT_CHECKSUM,AMBIGUOUS_BAR,ASSUMED_TIE_BREAK,AMBIGUOUS_COMPETING_ORDERS,REVIEW_STATUS\n",
+        );
+        for row in &rows {
+            let (zone_id, tf, lower, upper, link_group, pane_uuid) = match &row.scanner_snapshot {
+                Some(snap) => (
+                    csv_escape(&snap.highlight.zone_id),
+                    snap.highlight.timeframe.to_string(),
+                    format!("{:.8}", snap.highlight.lower.to_f64()),
+                    format!("{:.8}", snap.highlight.upper.to_f64()),
+                    snap.link_group
+                        .map_or_else(String::new, |g| format!("{g:?}")),
+                    snap.pane_uuid.map_or_else(String::new, |u| u.to_string()),
+                ),
+                None => (
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                ),
+            };
+            let (rp_time, rp_events, rp_seq, rp_chk) = match row.replay_position {
+                Some(pos) => (
+                    pos.as_of.as_u64().to_string(),
+                    pos.applied_event_count
+                        .map_or_else(String::new, |c| c.to_string()),
+                    pos.last_sequence
+                        .map_or_else(String::new, |s| s.to_string()),
+                    pos.snapshot_checksum
+                        .map_or_else(String::new, |c| format!("{c:#018x}")),
+                ),
+                None => (
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                    "MISSING".to_string(),
+                ),
+            };
+            let tie_break = match row.assumed_tie_break {
+                Some(tb) => format!("{tb:?}"),
+                None if row.ambiguous_bar => "MISSING".to_string(),
+                None => String::new(),
+            };
+            let competing = row
+                .ambiguous_bar_detail
+                .as_ref()
+                .map_or_else(String::new, |d| {
+                    d.competing_order_ids
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(";")
+                });
+            let row_review = match row.validate_review() {
+                Ok(()) => "OK".to_string(),
+                Err(err) => csv_escape(&format!("FAIL:{err}")),
+            };
+            out.push_str(&format!(
+                "FILL,{},{},{},{},{},{},{},{:.8},{:.8},{},{},{},,,,{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                row.selection.ledger_event_index,
+                row.selection.fill_id,
+                row.selection.order_id,
+                csv_escape(row.paper_label.as_str()),
+                row.timestamp.as_u64(),
+                csv_escape(&row.instrument.to_string()),
+                row.side,
+                row.fill_qty.to_f64(),
+                row.fill_price.to_f64(),
+                row.notional_cents,
+                row.fee_cents,
+                row.gross_realized_pnl_cents,
+                row.transport.label(),
+                row.liquidity,
+                row.fee_bps,
+                row.net_realized_pnl_cents,
+                zone_id,
+                tf,
+                lower,
+                upper,
+                link_group,
+                pane_uuid,
+                rp_time,
+                rp_events,
+                rp_seq,
+                rp_chk,
+                row.ambiguous_bar,
+                tie_break,
+                csv_escape(&competing),
+                row_review,
+            ));
+        }
+        for position in &positions {
+            out.push_str(&format!(
+                "POSITION,,,,{},{},{},{:?},{:.8},{:.8},{},{},{},{},{},{},{},,,,,,,,,,,,,,,,OK\n",
+                csv_escape(position.paper_label.as_str()),
+                summary.as_of.as_u64(),
+                csv_escape(&position.instrument.to_string()),
+                position.side,
+                position.abs_qty.to_f64(),
+                position.avg_entry_price.map_or(0.0, |price| price.to_f64()),
+                position.open_cost_cents,
+                position.fees_paid_cents,
+                position.gross_realized_pnl_cents,
+                position.signed_qty_units,
+                position.unrealized_pnl_cents,
+                position.total_pnl_cents,
+                position.transport.label(),
+            ));
+        }
+        self.last_export = Some(out.clone());
+        self.error = None;
+        Ok(out)
+    }
+
+    /// Strict M5.5 CSV export: enforces `validate_journal_review()` before
+    /// generating CSV, rejecting any fill with missing scanner snapshot,
+    /// missing replay position, missing tie-break, or label/fee errors.
+    pub fn export_validated_journal_csv(&mut self) -> Result<String, String> {
+        let _ = self.validate_journal_review()?;
+        self.export_journal_csv()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedScannerSnapshot {
+    zone_id: String,
+    instrument: InstrumentId,
+    timeframe: Timeframe,
+    lower: Price,
+    upper: Price,
+    pane_uuid: Option<uuid::Uuid>,
+    link_group: Option<LinkGroup>,
+}
+
+impl From<&ScannerSnapshot> for PersistedScannerSnapshot {
+    fn from(snap: &ScannerSnapshot) -> Self {
+        Self {
+            zone_id: snap.highlight.zone_id.clone(),
+            instrument: snap.highlight.instrument,
+            timeframe: snap.highlight.timeframe,
+            lower: snap.highlight.lower,
+            upper: snap.highlight.upper,
+            pane_uuid: snap.pane_uuid,
+            link_group: snap.link_group,
+        }
+    }
+}
+
+impl TryFrom<PersistedScannerSnapshot> for ScannerSnapshot {
+    type Error = String;
+
+    fn try_from(persisted: PersistedScannerSnapshot) -> Result<Self, Self::Error> {
+        let highlight = ZoneHighlight {
+            zone_id: persisted.zone_id,
+            instrument: persisted.instrument,
+            timeframe: persisted.timeframe,
+            lower: persisted.lower,
+            upper: persisted.upper,
+        };
+        if !highlight.is_valid() {
+            return Err("persisted scanner snapshot has invalid price bounds".to_string());
+        }
+        Ok(Self {
+            highlight,
+            pane_uuid: persisted.pane_uuid,
+            link_group: persisted.link_group,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedFillLink {
+    ledger_event_index: u64,
+    fill_id: u64,
+    order_id: u64,
+    instrument: InstrumentId,
+    fill_price: Price,
+    fill_qty: Qty,
+    ledger_time: UnixMs,
+    replay_time: Option<UnixMs>,
+    replay_position: Option<ReplayPosition>,
+    scanner: Option<PersistedScannerSnapshot>,
+}
+
+impl From<&FillLink> for PersistedFillLink {
+    fn from(link: &FillLink) -> Self {
+        Self {
+            ledger_event_index: link.selection.ledger_event_index,
+            fill_id: link.selection.fill_id,
+            order_id: link.selection.order_id,
+            instrument: link.instrument,
+            fill_price: link.fill_price,
+            fill_qty: link.fill_qty,
+            ledger_time: link.ledger_time,
+            replay_time: link.replay_time,
+            replay_position: link.replay_position,
+            scanner: link.scanner.as_ref().map(PersistedScannerSnapshot::from),
+        }
+    }
+}
+
+impl TryFrom<PersistedFillLink> for FillLink {
+    type Error = String;
+
+    fn try_from(persisted: PersistedFillLink) -> Result<Self, Self::Error> {
+        // Scanner/replay provenance may legitimately be absent for
+        // fills created outside replay or without a linked scanner;
+        // structural persistence keeps them, strict M5.5 review
+        // (`validate_journal_review`) rejects them. When present,
+        // both must be internally consistent and match the fill.
+        let scanner = match persisted.scanner {
+            Some(persisted_scanner) => {
+                let snapshot = ScannerSnapshot::try_from(persisted_scanner)?;
+                if snapshot.highlight.instrument != persisted.instrument {
+                    return Err("persisted fill link scanner instrument mismatch".to_string());
+                }
+                Some(snapshot)
+            }
+            None => None,
+        };
+        let replay_position = persisted.replay_position;
+        if let (Some(rt), Some(rp)) = (persisted.replay_time, replay_position)
+            && rt != rp.as_of
+        {
+            return Err("persisted fill link replay_time != replay_position".to_string());
+        }
+        Ok(Self {
+            selection: FillSelection {
+                ledger_event_index: persisted.ledger_event_index,
+                fill_id: persisted.fill_id,
+                order_id: persisted.order_id,
+            },
+            instrument: persisted.instrument,
+            fill_price: persisted.fill_price,
+            fill_qty: persisted.fill_qty,
+            ledger_time: persisted.ledger_time,
+            replay_time: persisted
+                .replay_time
+                .or_else(|| replay_position.map(|pos| pos.as_of)),
+            replay_position,
+            scanner,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedPaperSessionJournal {
+    journal: PaperPersistedJournal,
+    fill_links: Vec<PersistedFillLink>,
+}
+
+impl Dashboard {
+    pub const PAPER_JOURNAL_FILE_NAME: &str = "paper-journal.json";
+
+    pub fn default_paper_journal_path() -> std::path::PathBuf {
+        data::data_path(Some(Self::PAPER_JOURNAL_FILE_NAME))
+    }
+
+    pub fn paper_session(&self) -> &PaperSession {
+        &self.paper
+    }
+
+    pub fn save_paper_journal_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        self.paper.save_journal_to_path(path)
+    }
+
+    pub fn save_paper_journal(&self) -> Result<(), String> {
+        self.save_paper_journal_to_path(&Self::default_paper_journal_path())
+    }
+
+    pub fn load_paper_journal_from_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let session = PaperSession::load_journal_from_path(path)?;
+        self.paper = session;
+        self.push_paper_markers_to_charts();
+        Ok(())
+    }
+
+    pub fn load_paper_journal_if_present(&mut self) -> Result<bool, String> {
+        let path = Self::default_paper_journal_path();
+        if !path.exists() {
+            return Ok(false);
+        }
+        self.load_paper_journal_from_path(&path)?;
+        Ok(true)
+    }
+
+    /// Start (or refuse to restart) the simulated paper session at a
+    /// deterministic clock in tests.
+    #[cfg(test)]
+    pub(crate) fn init_paper_session(
+        &mut self,
+        config: PaperConfig,
+        started_at: UnixMs,
+    ) -> Result<(), String> {
+        self.paper.init(config, started_at)
+    }
+
+    /// Start the default simulated session at the replay clock when
+    /// replay is driving the workspace, otherwise at wall-clock now.
+    pub fn start_paper_session(&mut self) -> Result<(), String> {
+        let started_at = self.replay_session().clock().unwrap_or_else(UnixMs::now);
+        self.paper.start_default(started_at)?;
+        if let Some(snapshot) = self
+            .replay_session()
+            .player()
+            .map(ReplayPlayer::snapshot)
+            .or_else(|| self.replay_session().snapshot().cloned())
+        {
+            self.sync_paper_from_replay_snapshot(&snapshot);
+        }
+        Ok(())
+    }
+
+    /// Instrument for the paper ticket: the session's remembered ticker,
+    /// else the first candlestick pane's ticker, else any pane's ticker.
+    pub(super) fn paper_ticket_instrument(&self) -> Option<TickerInfo> {
+        if let Some(ticker) = self.paper.ticket_ticker() {
+            return Some(ticker);
+        }
+        let mut fallback = None;
+        for state in self.iter_all_pane_states() {
+            let Some(ticker) = state.stream_pair() else {
+                continue;
+            };
+            if matches!(state.content, pane::Content::Kline { .. }) {
+                return Some(ticker);
+            }
+            fallback.get_or_insert(ticker);
+        }
+        fallback
+    }
+
+    /// Current scanner snapshot for `instrument`: the selected zone of
+    /// a linked scanner pane carrying that instrument (last such pane
+    /// wins, mirroring `sync_scanner_zone_highlights`), falling back to
+    /// a linked chart's active zone highlight, an active replay worker
+    /// scan order block, or a linked scanner pane's top ranked row for
+    /// that instrument. Unlinked scanners (`link_group == None`) and
+    /// selections for a different instrument never produce a snapshot.
+    pub(super) fn paper_scanner_snapshot(
+        &self,
+        instrument: InstrumentId,
+    ) -> Option<ScannerSnapshot> {
+        let mut selected_snapshot = None;
+        let mut chart_snapshot = None;
+        let mut ranked_snapshot = None;
+        for state in self.iter_all_pane_states() {
+            let Some(group) = state.link_group else {
+                continue;
+            };
+            match &state.content {
+                pane::Content::Scanner(Some(panel)) => {
+                    if let Some(highlight) = panel.selected_highlight()
+                        && highlight.instrument == instrument
+                        && highlight.is_valid()
+                    {
+                        selected_snapshot = Some(ScannerSnapshot {
+                            highlight,
+                            pane_uuid: Some(state.unique_id()),
+                            link_group: Some(group),
+                        });
+                    } else if let Some(row) = panel
+                        .cached_ranked_rows()
+                        .iter()
+                        .find(|row| row.instrument == instrument && row.lower < row.upper)
+                    {
+                        ranked_snapshot = Some(ScannerSnapshot {
+                            highlight: ZoneHighlight {
+                                zone_id: row.zone_id.clone(),
+                                instrument: row.instrument,
+                                timeframe: row.timeframe,
+                                lower: row.lower,
+                                upper: row.upper,
+                            },
+                            pane_uuid: Some(state.unique_id()),
+                            link_group: Some(group),
+                        });
+                    }
+                }
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } => {
+                    if let Some(highlight) = chart.scanner_zone_highlight()
+                        && highlight.instrument == instrument
+                        && highlight.is_valid()
+                    {
+                        chart_snapshot = Some(ScannerSnapshot {
+                            highlight: highlight.clone(),
+                            pane_uuid: Some(state.unique_id()),
+                            link_group: Some(group),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if selected_snapshot.is_some() {
+            return selected_snapshot;
+        }
+        if chart_snapshot.is_some() {
+            return chart_snapshot;
+        }
+        if self.replay_session().is_active()
+            && self
+                .replay_session()
+                .ticker_info()
+                .is_some_and(|ticker| ticker.instrument_id() == instrument)
+        {
+            let worker_scan = self
+                .replay_session()
+                .player()
+                .and_then(|player| player.painted_worker_scan())
+                .or_else(|| self.replay_session().painted_worker_scan());
+            if let Some(scan) = worker_scan {
+                let block = scan
+                    .series_scans
+                    .iter()
+                    .flat_map(|(tf, series)| {
+                        series
+                            .order_blocks
+                            .iter()
+                            .filter(|ob| {
+                                ob.low_price < ob.high_price
+                                    && matches!(
+                                        ob.state,
+                                        OrderBlockState::Fresh | OrderBlockState::Touched
+                                    )
+                            })
+                            .map(move |ob| (*tf, ob))
+                    })
+                    .next()
+                    .or_else(|| {
+                        scan.series_scans
+                            .iter()
+                            .flat_map(|(tf, series)| {
+                                series
+                                    .order_blocks
+                                    .iter()
+                                    .filter(|ob| ob.low_price < ob.high_price)
+                                    .map(move |ob| (*tf, ob))
+                            })
+                            .next()
+                    });
+                if let Some((timeframe, ob)) = block {
+                    return Some(ScannerSnapshot {
+                        highlight: ZoneHighlight {
+                            zone_id: format!("replay-ob-{}-{}", timeframe, ob.id),
+                            instrument,
+                            timeframe,
+                            lower: ob.low_price,
+                            upper: ob.high_price,
+                        },
+                        pane_uuid: None,
+                        link_group: self.replay_session().link_group(),
+                    });
+                }
+            }
+        }
+        ranked_snapshot
+    }
+
+    /// Seed one simulated quote from a chart's latest bar so a market
+    /// ticket can fill outside replay, forwarding `scanner` and
+    /// `replay_position` provenance so any resting working order filled
+    /// by this quote records its originating scanner zone. Skipped when
+    /// the chart's latest time is behind the paper clock (the ledger
+    /// never rewinds). Returns how many new fills were created.
+    fn seed_paper_quote_from_charts(
+        &mut self,
+        ticker: TickerInfo,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> usize {
+        let instrument = ticker.instrument_id();
+        let Some(clock) = self.paper.engine().map(|engine| engine.clock()) else {
+            return 0;
+        };
+        let mut quote = None;
+        for state in self.iter_all_pane_states() {
+            let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &state.content
+            else {
+                continue;
+            };
+            let snap = chart.snapshot();
+            if snap.series_instruments.contains(&instrument)
+                && let (Some(price), Some(time)) = (snap.latest_price, snap.latest_time)
+                && time >= clock
+            {
+                quote = Some(PaperMarketQuote::last_only(instrument, time, price));
+                break;
+            }
+        }
+        if let Some(quote) = quote {
+            self.paper
+                .on_market_quote_with_position(quote, scanner, replay_position)
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Forward a completed/live kline into the simulated paper session
+    /// when paper trading is initialized outside replay, linking any fill
+    /// to the current scanner snapshot for that instrument.
+    pub(super) fn on_paper_live_kline(&mut self, ticker: TickerInfo, kline: Kline) {
+        if !self.paper.is_initialized() || self.replay_session().is_active() {
+            return;
+        }
+        let Some(clock) = self.paper.engine().map(|engine| engine.clock()) else {
+            return;
+        };
+        if kline.time < clock {
+            return;
+        }
+        let instrument = ticker.instrument_id();
+        let scanner = self.paper_scanner_snapshot(instrument);
+        match self
+            .paper
+            .on_bar(instrument, kline, kline.time, scanner.as_ref(), None)
+        {
+            Ok(fills) if fills > 0 => self.push_paper_markers_to_charts(),
+            Ok(_) => {}
+            Err(err) => self.paper.set_error(err),
+        }
+    }
+
+    /// Push the ledger's chart markers to every candlestick chart.
+    /// Charts keep only markers for instruments they carry.
+    pub(super) fn push_paper_markers_to_charts(&mut self) {
+        let markers = self.paper.chart_markers().unwrap_or_default();
+        for state in self.panes.iter_mut().map(|(_, state)| state).chain(
+            self.popout
+                .values_mut()
+                .flat_map(|(panes, _)| panes.iter_mut().map(|(_, state)| state)),
+        ) {
+            if let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &mut state.content
+            {
+                chart.set_paper_chart_markers(&markers);
+            }
+        }
+    }
+
+    /// Sync paper quotes/fills from a replay snapshot after replay
+    /// panes have been updated. No-op without a paper session, and
+    /// skipped when the replay clock has rewound behind the paper
+    /// clock (inspecting an older fill must not rewrite the ledger).
+    pub(super) fn sync_paper_from_replay_snapshot(&mut self, snapshot: &ReplayPlayerSnapshot) {
+        if !self.paper.is_initialized() {
+            return;
+        }
+        let scanner = self.paper_scanner_snapshot(snapshot.instrument);
+        if let Err(err) = self.paper.sync_from_replay(snapshot, scanner.as_ref()) {
+            self.paper.set_error(err);
+        }
+        self.push_paper_markers_to_charts();
+    }
+
+    /// Submit the drawer ticket form. The order's fill (if any) captures
+    /// the current scanner snapshot for its instrument and, while
+    /// replay is active, the live replay stream position as its provenance.
+    pub(super) fn submit_paper_ticket(&mut self) -> Result<u64, String> {
+        let ticker = self
+            .paper_ticket_instrument()
+            .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
+        self.paper.set_ticket_ticker(Some(ticker));
+        let replay_active = self.replay_session().is_active();
+        let live_snapshot = if replay_active {
+            self.replay_session()
+                .player()
+                .map(ReplayPlayer::snapshot)
+                .or_else(|| self.replay_session().snapshot().cloned())
+        } else {
+            None
+        };
+        let as_of = live_snapshot
+            .as_ref()
+            .map(|snap| snap.as_of)
+            .or_else(|| self.replay_session().clock().filter(|_| replay_active))
+            .unwrap_or_else(|| {
+                self.paper
+                    .engine()
+                    .map(|engine| engine.clock())
+                    .unwrap_or_else(UnixMs::now)
+            });
+        let replay_position = if replay_active {
+            match live_snapshot.as_ref() {
+                Some(snap) if snap.as_of == as_of => Some(ReplayPosition::from_snapshot(snap)),
+                _ => Some(ReplayPosition::from_clock(as_of)),
+            }
+        } else {
+            None
+        };
+        let scanner = self.paper_scanner_snapshot(ticker.instrument_id());
+        let seeded_fills = if !replay_active {
+            self.seed_paper_quote_from_charts(ticker, scanner.as_ref(), replay_position)
+        } else {
+            0
+        };
+        let result =
+            self.paper
+                .submit_ticket_with_replay_position(as_of, scanner.as_ref(), replay_position);
+        if seeded_fills > 0 || result.is_ok() {
+            self.push_paper_markers_to_charts();
+        }
+        result
+    }
+
+    pub(super) fn cancel_paper_order(&mut self, order_id: u64) -> Result<(), String> {
+        let as_of = self
+            .replay_session()
+            .clock()
+            .filter(|_| self.replay_session().is_active())
+            .unwrap_or_else(|| {
+                self.paper
+                    .engine()
+                    .map(|engine| engine.clock())
+                    .unwrap_or_else(UnixMs::now)
+            });
+        self.paper.cancel_order(order_id, as_of)?;
+        self.push_paper_markers_to_charts();
+        Ok(())
+    }
+
+    /// Clicking a journal fill: validate its exact ledger identity,
+    /// seek replay to the fill's captured replay position, highlight
+    /// its originating scanner zone (fill-time snapshot bounds) and the
+    /// fill itself on the linked charts, and focus the first chart
+    /// that accepted the zone highlight. A wrong fill identity changes
+    /// nothing.
+    pub(super) fn select_paper_journal_fill(
+        &mut self,
+        main_window: window::Id,
+        selection: FillSelection,
+    ) -> Result<FillLink, String> {
+        let link = self.paper.select_fill(selection)?;
+
+        if self.replay_session().is_active() {
+            self.replay_seek(link.replay_target());
+        }
+
+        let fill_highlight = pane::PaperFillHighlight {
+            ledger_event_index: link.selection.ledger_event_index,
+            fill_id: link.selection.fill_id,
+            order_id: link.selection.order_id,
+            instrument: link.instrument,
+            fill_price: link.fill_price,
+            ledger_time: link.ledger_time,
+            replay_time: link.replay_time,
+        };
+        let scanner = link.scanner.as_ref();
+        let replay_active = self.replay_session().is_active();
+        let targets: Vec<(window::Id, iced::widget::pane_grid::Pane)> = self
+            .iter_all_panes(main_window)
+            .map(|(window, pane_id, _)| (window, pane_id))
+            .collect();
+        let mut focus_target = None;
+        for (target_window, target_pane) in targets {
+            let in_scope = {
+                let Some(state) = self.get_pane(main_window, target_window, target_pane) else {
+                    continue;
+                };
+                match scanner {
+                    Some(snapshot) => {
+                        snapshot.link_group.is_some() && state.link_group == snapshot.link_group
+                    }
+                    None if replay_active => self.replay_session().drives_pane(state),
+                    None => true,
+                }
+            };
+            let Some(state) = self.get_mut_pane(main_window, target_window, target_pane) else {
+                continue;
+            };
+            let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &mut state.content
+            else {
+                continue;
+            };
+            if !in_scope {
+                chart.set_paper_fill_highlight(None);
+                continue;
+            }
+            if let Some(snapshot) = scanner
+                && chart.accepts_scanner_zone_highlight(&snapshot.highlight)
+            {
+                chart.set_scanner_zone_highlight(Some(snapshot.highlight.clone()));
+                focus_target.get_or_insert((target_window, target_pane));
+            }
+            if chart.accepts_paper_fill_highlight(&fill_highlight) {
+                focus_target.get_or_insert((target_window, target_pane));
+            }
+            chart.set_paper_fill_highlight(Some(fill_highlight.clone()));
+        }
+        if let Some((target_window, target_pane)) = focus_target {
+            self.set_focus(target_window, target_pane);
+        }
+        Ok(link)
+    }
+
+    fn paper_summary_line(&self) -> Option<String> {
+        let summary = self.paper.summary().ok()?;
+        Some(format!(
+            "{} [{}] · account {} · cash {}c · equity {}c · fees {}c · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
+            summary.paper_label,
+            summary.transport.label(),
+            summary.account_id,
+            summary.cash_balance_cents,
+            summary.equity_cents,
+            summary.total_fees_cents,
+            summary.working_order_count,
+            summary.fill_count,
+            summary.ledger_event_count,
+            summary.ambiguous_bar_tie_break,
+            summary.ambiguous_bar_count,
+        ))
+    }
+
+    fn paper_working_order_items(&self) -> Result<Vec<(u64, String)>, String> {
+        self.paper.working_orders().map(|orders| {
+            orders
+                .into_iter()
+                .map(|order| {
+                    let line = format!(
+                        "[{}] #{} {} {:?} {:?} qty {:.8} remaining {:.8} @ {}",
+                        order.paper_label,
+                        order.order_id,
+                        order.instrument,
+                        order.side,
+                        order.order_type,
+                        order.submitted_qty.to_f64(),
+                        order.remaining_qty.to_f64(),
+                        order.trigger_or_limit_price.map_or_else(
+                            || "market".to_string(),
+                            |price| price.to_f64().to_string()
+                        ),
+                    );
+                    (order.order_id, line)
+                })
+                .collect()
+        })
+    }
+
+    fn paper_position_lines(&self) -> Result<Vec<String>, String> {
+        self.paper.positions().map(|positions| {
+            positions
+                .into_iter()
+                .map(|position| {
+                    format!(
+                        "[{}] {} {:?} qty {:.8} (signed {} units) avg {:.8} unrealized {}c total {}c",
+                        position.paper_label,
+                        position.instrument,
+                        position.side,
+                        position.abs_qty.to_f64(),
+                        position.signed_qty_units,
+                        position.avg_entry_price.map_or(0.0, |price| price.to_f64()),
+                        position.unrealized_pnl_cents,
+                        position.total_pnl_cents,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn paper_journal_render_data(&self) -> (String, Result<Vec<(FillSelection, String)>, String>) {
+        let review_line = match self.paper.validate_journal_review() {
+            Ok(rows) => format!("PAPER REVIEW: OK ({} verified fills)", rows.len()),
+            Err(err) => format!("PAPER REVIEW_FAIL: {err}"),
+        };
+        let row_items = self.paper.journal_rows().map(|rows| {
+            rows.into_iter()
+                .map(|row| {
+                    let mut label = row.line();
+                    if let Err(err) = row.validate_review() {
+                        label.push_str(&format!(" · REVIEW_WARN={err}"));
+                    }
+                    (row.selection, label)
+                })
+                .collect()
+        });
+        (review_line, row_items)
+    }
+
+    /// Plain-text lines rendered by `orders_drawer_content` for `kind`,
+    /// sharing the exact formatting and `validate_journal_review()` status.
+    pub(super) fn orders_drawer_render_lines(&self, kind: DrawerKind) -> Vec<String> {
+        if !self.paper.is_initialized() {
+            let mut lines = vec![
+                "PAPER (simulated) — start a paper session to enter simulated orders. Nothing is sent to a broker."
+                    .to_string(),
+            ];
+            if let Some(err) = self.paper.error() {
+                lines.push(err.to_string());
+            }
+            return lines;
+        }
+        let mut lines = Vec::new();
+        if let Some(summary) = self.paper_summary_line() {
+            lines.push(summary);
+        }
+        if kind == DrawerKind::PaperOrders {
+            let instrument = self.paper_ticket_instrument().map_or_else(
+                || "—".to_string(),
+                |ticker| ticker.instrument_id().to_string(),
+            );
+            lines.push(format!("PAPER ticket · {instrument}"));
+            lines.push("Working orders (PAPER)".to_string());
+            match self.paper_working_order_items() {
+                Ok(items) if items.is_empty() => lines.push("No working orders".to_string()),
+                Ok(items) => lines.extend(items.into_iter().map(|(_, line)| line)),
+                Err(err) => lines.push(err),
+            }
+        }
+        if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
+            lines.push("Positions (PAPER)".to_string());
+            match self.paper_position_lines() {
+                Ok(pos_lines) if pos_lines.is_empty() => lines.push("No positions".to_string()),
+                Ok(pos_lines) => lines.extend(pos_lines),
+                Err(err) => lines.push(err),
+            }
+        }
+        if kind == DrawerKind::Journal {
+            lines.push(
+                "Journal (PAPER · simulated ledger, distinct from REPLAY) — click a fill to trace its scanner snapshot, replay position, fee line, and tie-break"
+                    .to_string(),
+            );
+            let (review_line, row_items) = self.paper_journal_render_data();
+            lines.push(review_line);
+            match row_items {
+                Ok(items) if items.is_empty() => lines.push("No fills yet".to_string()),
+                Ok(items) => lines.extend(items.into_iter().map(|(_, line)| line)),
+                Err(err) => lines.push(err),
+            }
+            if let Some(export) = self.paper.last_export() {
+                lines.push(export.to_string());
+            }
+        }
+        if let Some(err) = self.paper.error() {
+            lines.push(err.to_string());
+        }
+        lines
+    }
+
+    /// Bottom-drawer content for the Paper orders / Positions / Journal
+    /// tabs, rendered from `orders_drawer_render_lines`: the summary,
+    /// uninitialized notice, journal header/review status and export
+    /// text are taken from those lines, while interactive widgets
+    /// (ticket form, cancel and journal-fill buttons) are built from
+    /// the same ledger-fold helpers that produce the lines
+    /// (`paper_working_order_items`, `paper_journal_render_data`), so
+    /// the widget tree and the plain-text lines cannot diverge.
+    pub(super) fn orders_drawer_content<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
+        let lines = self.orders_drawer_render_lines(kind);
+        if !self.paper.is_initialized() {
+            let mut body = column![
+                text(lines.first().cloned().unwrap_or_else(|| {
+                    "PAPER (simulated) — start a paper session to enter simulated orders. \
+                             Nothing is sent to a broker."
+                        .to_string()
+                }))
+                .size(style::text_size::SMALL),
+                button(text("Start paper session").size(style::text_size::SMALL))
+                    .on_press(Message::PaperStartSession),
+            ]
+            .spacing(4);
+            if let Some(err_line) = lines.get(1) {
+                body = body.push(text(err_line.clone()).size(style::text_size::SMALL));
+            }
+            return body.into();
+        }
+
+        let mut body = column![].spacing(4);
+        if self.paper_summary_line().is_some()
+            && let Some(summary_line) = lines.first()
+        {
+            body = body.push(text(summary_line.clone()).size(style::text_size::SMALL));
+        }
+
+        if kind == DrawerKind::PaperOrders {
+            body = body.push(self.paper_ticket_row());
+            body = body.push(self.paper_working_orders());
+        }
+        if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
+            body = body.push(self.paper_positions_section());
+        }
+        if kind == DrawerKind::Journal {
+            body = body.push(self.paper_journal_section(&lines));
+        }
+        if let Some(err) = self.paper.error() {
+            body = body.push(text(err).size(style::text_size::SMALL));
+        }
+        body.into()
+    }
+
+    fn paper_ticket_row<'a>(&'a self) -> Element<'a, Message> {
+        let instrument = self.paper_ticket_instrument().map_or_else(
+            || "—".to_string(),
+            |ticker| ticker.instrument_id().to_string(),
+        );
+        let side_btn = |side: PaperOrderSide, label: &'static str| {
+            let selected = self.paper.side() == side;
+            button(text(label).size(style::text_size::SMALL))
+                .style(move |theme, status| style::button::menu_body(theme, status, selected))
+                .on_press(Message::PaperSideChanged(side))
+        };
+        let kind_btn = |kind: TicketOrderKind| {
+            let selected = self.paper.kind() == kind;
+            button(text(kind.label()).size(style::text_size::SMALL))
+                .style(move |theme, status| style::button::menu_body(theme, status, selected))
+                .on_press(Message::PaperKindChanged(kind))
+        };
+        let mut form = row![
+            text(format!("PAPER ticket · {instrument}")).size(style::text_size::SMALL),
+            side_btn(PaperOrderSide::Buy, "Buy"),
+            side_btn(PaperOrderSide::Sell, "Sell"),
+            kind_btn(TicketOrderKind::Market),
+            kind_btn(TicketOrderKind::Limit),
+            kind_btn(TicketOrderKind::StopMarket),
+            text_input("Qty", self.paper.qty_input())
+                .on_input(Message::PaperQtyChanged)
+                .size(style::text_size::SMALL)
+                .width(Length::Fixed(90.0)),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6);
+        if self.paper.kind() != TicketOrderKind::Market {
+            form = form.push(
+                text_input("Price", self.paper.price_input())
+                    .on_input(Message::PaperPriceChanged)
+                    .size(style::text_size::SMALL)
+                    .width(Length::Fixed(110.0)),
+            );
+        }
+        form = form.push(
+            button(text("Submit PAPER order").size(style::text_size::SMALL))
+                .on_press(Message::PaperSubmitTicket),
+        );
+        form.into()
+    }
+
+    fn paper_working_orders<'a>(&'a self) -> Element<'a, Message> {
+        let mut section =
+            column![text("Working orders (PAPER)").size(style::text_size::SMALL)].spacing(2);
+        match self.paper_working_order_items() {
+            Ok(orders) if orders.is_empty() => {
+                section = section.push(text("No working orders").size(style::text_size::SMALL));
+            }
+            Ok(orders) => {
+                for (order_id, line) in orders {
+                    section = section.push(
+                        row![
+                            text(line).size(style::text_size::SMALL),
+                            button(text("Cancel").size(style::text_size::TINY))
+                                .on_press(Message::PaperCancelOrder(order_id)),
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(6),
+                    );
+                }
+            }
+            Err(err) => {
+                section = section.push(text(err).size(style::text_size::SMALL));
+            }
+        }
+        section.into()
+    }
+
+    fn paper_positions_section<'a>(&'a self) -> Element<'a, Message> {
+        let mut section =
+            column![text("Positions (PAPER)").size(style::text_size::SMALL)].spacing(2);
+        match self.paper_position_lines() {
+            Ok(positions) if positions.is_empty() => {
+                section = section.push(text("No positions").size(style::text_size::SMALL));
+            }
+            Ok(positions) => {
+                for line in positions {
+                    section = section.push(text(line).size(style::text_size::SMALL));
+                }
+            }
+            Err(err) => {
+                section = section.push(text(err).size(style::text_size::SMALL));
+            }
+        }
+        section.into()
+    }
+
+    fn paper_journal_section<'a>(&'a self, lines: &[String]) -> Element<'a, Message> {
+        let (computed_review_line, row_items) = self.paper_journal_render_data();
+        let header_line = lines
+            .iter()
+            .find(|line| line.starts_with("Journal (PAPER"))
+            .cloned()
+            .unwrap_or_else(|| {
+                "Journal (PAPER · simulated ledger, distinct from REPLAY) — click a fill to trace its scanner snapshot, replay position, fee line, and tie-break"
+                    .to_string()
+            });
+        let review_line = lines
+            .iter()
+            .find(|line| line.starts_with("PAPER REVIEW"))
+            .cloned()
+            .unwrap_or(computed_review_line);
+        let mut section = column![
+            row![
+                text(header_line).size(style::text_size::SMALL),
+                button(text("Export journal CSV").size(style::text_size::TINY))
+                    .on_press(Message::PaperExportJournal),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+            text(review_line).size(style::text_size::SMALL),
+            rule::horizontal(1.0),
+        ]
+        .spacing(4);
+        match row_items {
+            Ok(rows) if rows.is_empty() => {
+                section = section.push(text("No fills yet").size(style::text_size::SMALL));
+            }
+            Ok(rows) => {
+                let selected = self.paper.selected_fill();
+                for (selection, label) in rows {
+                    let is_selected = selected == Some(selection);
+                    section = section.push(
+                        button(text(label).size(style::text_size::SMALL))
+                            .style(move |theme, status| {
+                                style::button::menu_body(theme, status, is_selected)
+                            })
+                            .on_press(Message::PaperJournalFillSelected(selection)),
+                    );
+                }
+            }
+            Err(err) => {
+                section = section.push(text(err).size(style::text_size::SMALL));
+            }
+        }
+        let export_line = lines
+            .iter()
+            .find(|line| line.starts_with("# MODE=PAPER"))
+            .cloned()
+            .or_else(|| self.paper.last_export().map(ToString::to_string));
+        if let Some(export) = export_line {
+            section = section.push(
+                scrollable(
+                    container(text(export).size(style::text_size::TINY))
+                        .height(Length::Fixed(120.0)),
+                )
+                .height(Length::Fixed(120.0)),
+            );
+        }
+        section.into()
+    }
+}
+
+fn parse_positive_f64(raw: &str, field: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid paper {field} '{raw}'"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("paper {field} must be positive, got '{raw}'"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_qty(raw: &str) -> Result<Qty, String> {
+    let qty = Qty::from_f64(parse_positive_f64(raw, "quantity")?);
+    if qty.units <= 0 {
+        return Err(format!("paper quantity is below one lot unit: '{raw}'"));
+    }
+    Ok(qty)
+}
+
+fn parse_positive_price(raw: &str) -> Result<Price, String> {
+    let price = Price::from_f64(parse_positive_f64(raw, "price")?);
+    if price.units <= 0 {
+        return Err(format!("paper price is below one tick unit: '{raw}'"));
+    }
+    Ok(price)
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::paper::{PaperConfig, PaperMarketQuote, PaperOrderSide};
+    use exchange::{
+        Ticker, Timeframe,
+        adapter::Exchange,
+        unit::{Price, Qty},
+    };
+
+    fn btc() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+
+    fn eth() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+            0.01,
+            0.001,
+            None,
+        )
+    }
+
+    fn zone(id: &str, ticker: TickerInfo, lower: f64, upper: f64) -> ScannerSnapshot {
+        ScannerSnapshot {
+            highlight: ZoneHighlight {
+                zone_id: id.to_string(),
+                instrument: ticker.instrument_id(),
+                timeframe: Timeframe::M5,
+                lower: Price::from_f64(lower),
+                upper: Price::from_f64(upper),
+            },
+            pane_uuid: Some(uuid::Uuid::from_u128(7)),
+            link_group: Some(LinkGroup::A),
+        }
+    }
+
+    fn quote(ticker: TickerInfo, as_of: u64, bid: f64, ask: f64) -> PaperMarketQuote {
+        PaperMarketQuote::mid_or_mark(
+            ticker.instrument_id(),
+            UnixMs::new(as_of),
+            Price::from_f64(bid),
+            Price::from_f64(ask),
+        )
+    }
+
+    fn started_session(ticker: TickerInfo, started_at: u64) -> PaperSession {
+        let mut session = PaperSession::new();
+        session.set_ticket_ticker(Some(ticker));
+        session
+            .init(
+                PaperConfig::new(100_000_000, 5).expect("config"),
+                UnixMs::new(started_at),
+            )
+            .expect("init");
+        session
+    }
+
+    #[test]
+    fn m53_ticket_fill_links_exact_scanner_zone_and_replay_time() {
+        let t0 = 1_700_000_000_000u64;
+        let t1 = t0 + 60_000;
+        let t2 = t0 + 120_000;
+        let ticker = btc();
+        let mut session = started_session(ticker, t0);
+        session
+            .on_market_quote(quote(ticker, t1, 64_001.0, 64_003.0), None, None)
+            .expect("quote");
+
+        // Market buy with the BTC scanner zone selected and replay at t1.
+        session.set_qty_input("0.5".to_string());
+        session.set_side(PaperOrderSide::Buy);
+        session.set_kind(TicketOrderKind::Market);
+        let mid = zone("mid", ticker, 63_990.0, 64_010.0);
+        let order_id = session
+            .submit_ticket(UnixMs::new(t1), Some(&mid), Some(UnixMs::new(t1)))
+            .expect("market buy fills");
+
+        let rows = session.journal_rows().expect("journal");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.selection.order_id, order_id);
+        assert_eq!(row.timestamp, UnixMs::new(t1));
+
+        let link = session.fill_link(row.selection).expect("fill linked");
+        let scanner = link.scanner.as_ref().expect("scanner snapshot linked");
+        assert_eq!(scanner.selection().zone_id, "mid");
+        assert_eq!(scanner.highlight.lower, Price::from_f64(63_990.0));
+        assert_eq!(scanner.highlight.upper, Price::from_f64(64_010.0));
+        assert_eq!(link.replay_time, Some(UnixMs::new(t1)));
+        assert_eq!(link.replay_target(), UnixMs::new(t1));
+        assert_eq!(link.ledger_time, UnixMs::new(t1));
+
+        // A later fill whose current scanner zone is for ETH must not
+        // link the BTC fill to the ETH zone.
+        session
+            .on_market_quote(quote(ticker, t2, 64_010.0, 64_012.0), None, None)
+            .expect("quote2");
+        let eth_zone = zone("eth-zone", eth(), 3_000.0, 3_010.0);
+        session
+            .submit_ticket(UnixMs::new(t2), Some(&eth_zone), Some(UnixMs::new(t2)))
+            .expect("second buy fills");
+        let rows = session.journal_rows().expect("journal2");
+        assert_eq!(rows.len(), 2);
+        let link2 = session.fill_link(rows[1].selection).expect("link2");
+        assert!(
+            link2.scanner.is_none(),
+            "a BTC fill must never link to the ETH scanner zone: {link2:?}"
+        );
+        assert_eq!(link2.replay_target(), UnixMs::new(t2));
+
+        // Selecting the first fill resolves to the first fill's exact
+        // link, not the second fill's (row position / wrong timestamp).
+        let selected = session
+            .select_fill(rows[0].selection)
+            .expect("select first");
+        assert_eq!(selected.selection, rows[0].selection);
+        assert_eq!(selected.replay_target(), UnixMs::new(t1));
+        assert_eq!(
+            selected.scanner.as_ref().expect("zone").selection().zone_id,
+            "mid"
+        );
+
+        // A tampered fill id is rejected and keeps the prior selection.
+        let mut wrong = rows[0].selection;
+        wrong.fill_id += 999;
+        assert!(session.select_fill(wrong).is_err());
+        assert_eq!(session.selected_fill(), Some(rows[0].selection));
+    }
+
+    #[test]
+    fn m53_working_limit_fill_captures_scanner_and_replay_at_fill_time() {
+        let t0 = 1_700_000_000_000u64;
+        let t1 = t0 + 60_000;
+        let t2 = t0 + 180_000;
+        let ticker = btc();
+        let mut session = started_session(ticker, t0);
+        session
+            .on_market_quote(quote(ticker, t1, 64_001.0, 64_003.0), None, None)
+            .expect("quote");
+
+        session.set_qty_input("1".to_string());
+        session.set_price_input("64000".to_string());
+        session.set_side(PaperOrderSide::Buy);
+        session.set_kind(TicketOrderKind::Limit);
+        let at_submit = zone("at-submit", ticker, 63_900.0, 64_100.0);
+        let order_id = session
+            .submit_ticket(UnixMs::new(t1), Some(&at_submit), Some(UnixMs::new(t1)))
+            .expect("limit accepted");
+        assert_eq!(session.working_orders().expect("working").len(), 1);
+        assert!(session.journal_rows().expect("journal").is_empty());
+
+        // Price drops through the limit at t2 with a different zone
+        // selected: the fill must link to the t2 snapshot and t2 replay
+        // clock, not the submit-time ones.
+        let at_fill = zone("at-fill", ticker, 63_990.0, 64_000.5);
+        let created = session
+            .on_market_quote(
+                quote(ticker, t2, 63_999.0, 64_000.0),
+                Some(&at_fill),
+                Some(UnixMs::new(t2)),
+            )
+            .expect("crossing quote");
+        assert_eq!(created, 1);
+        assert!(session.working_orders().expect("working").is_empty());
+
+        let rows = session.journal_rows().expect("journal");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].selection.order_id, order_id);
+        assert_eq!(rows[0].timestamp, UnixMs::new(t2));
+        let link = session.fill_link(rows[0].selection).expect("link");
+        assert_eq!(
+            link.scanner.as_ref().expect("zone").selection().zone_id,
+            "at-fill"
+        );
+        assert_eq!(link.replay_target(), UnixMs::new(t2));
+    }
+
+    #[test]
+    fn m53_export_contains_same_ledger_ids_as_journal_and_positions() {
+        let t0 = 1_700_000_000_000u64;
+        let ticker = btc();
+        let mut session = started_session(ticker, t0);
+        session
+            .on_market_quote(quote(ticker, t0 + 1_000, 64_001.0, 64_003.0), None, None)
+            .expect("quote");
+        session.set_qty_input("0.5".to_string());
+        session.set_side(PaperOrderSide::Buy);
+        session.set_kind(TicketOrderKind::Market);
+        session
+            .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+            .expect("buy");
+
+        let rows = session.journal_rows().expect("journal");
+        let positions = session.positions().expect("positions");
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_qty_units, Qty::from_f64(0.5).units);
+
+        let export = session.export_journal_csv().expect("export");
+        for row in &rows {
+            let expected = format!(
+                "FILL,{},{}",
+                row.selection.ledger_event_index, row.selection.fill_id
+            );
+            assert!(
+                export.contains(&expected),
+                "export missing journal identity {expected}:\n{export}"
+            );
+            assert!(
+                export.contains(&format!(
+                    "{},{},{},PAPER,",
+                    row.selection.ledger_event_index, row.selection.fill_id, row.selection.order_id
+                )),
+                "export missing order id:\n{export}"
+            );
+        }
+        let position_line = export
+            .lines()
+            .find(|line| line.starts_with("POSITION,"))
+            .expect("position row exported");
+        assert!(
+            position_line.contains(&positions[0].signed_qty_units.to_string()),
+            "exported position diverges from on-screen {positions:?}:\n{position_line}"
+        );
+        assert!(
+            position_line.contains(&positions[0].total_pnl_cents.to_string()),
+            "exported position pnl diverges:\n{position_line}"
+        );
+
+        // After a sell, a regenerated export must reflect the new
+        // ledger, not replay the first export's stale rows.
+        session.set_side(PaperOrderSide::Sell);
+        session
+            .on_market_quote(quote(ticker, t0 + 2_000, 64_005.0, 64_007.0), None, None)
+            .expect("quote2");
+        // Sell submitted at t0+2000 needs its quote already on the clock:
+        // (clock is t0+2000 after the quote above)
+        session
+            .submit_ticket(UnixMs::new(t0 + 2_000), None, None)
+            .expect("sell closes");
+        let rows2 = session.journal_rows().expect("journal2");
+        assert_eq!(rows2.len(), 2);
+        let export2 = session.export_journal_csv().expect("export2");
+        let fill_rows = export2.lines().filter(|l| l.starts_with("FILL,")).count();
+        assert_eq!(
+            fill_rows,
+            rows2.len(),
+            "export fill rows track journal:\n{export2}"
+        );
+        assert_ne!(export, export2);
+    }
+
+    #[test]
+    fn m53_ticket_rejects_uninitialized_and_bad_inputs_without_touching_ledger() {
+        let t0 = 1_700_000_000_000u64;
+        let ticker = btc();
+        let mut session = PaperSession::new();
+        session.set_ticket_ticker(Some(ticker));
+        session.set_qty_input("1".to_string());
+        assert!(session.submit_ticket(UnixMs::new(t0), None, None).is_err());
+
+        session
+            .init(
+                PaperConfig::new(100_000_000, 5).expect("config"),
+                UnixMs::new(t0),
+            )
+            .expect("init");
+        let entries_before = session.ledger_entries().len();
+        assert_eq!(entries_before, 1, "only AccountInitialized");
+
+        for bad_qty in ["", "0", "-1", "abc"] {
+            session.set_qty_input(bad_qty.to_string());
+            session.set_kind(TicketOrderKind::Market);
+            assert!(
+                session
+                    .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                    .is_err(),
+                "qty {bad_qty:?} must be rejected"
+            );
+        }
+        session.set_qty_input("1".to_string());
+        session.set_kind(TicketOrderKind::Limit);
+        session.set_price_input("not-a-price".to_string());
+        assert!(
+            session
+                .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                .is_err()
+        );
+        session.set_price_input("0".to_string());
+        assert!(
+            session
+                .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                .is_err()
+        );
+
+        assert_eq!(
+            session.ledger_entries().len(),
+            entries_before,
+            "rejected tickets must not append ledger events"
+        );
+
+        // Re-init is refused: the append-only ledger is never replaced.
+        assert!(
+            session
+                .init(PaperConfig::new(1, 5).expect("config"), UnixMs::new(t0))
+                .is_err()
+        );
+    }
+
+    fn m54_replay_player(
+        ticker: TickerInfo,
+    ) -> (
+        data::replay::ReplayPlayer,
+        data::replay::ReplayPlayerSnapshot,
+        data::replay::ReplayPlayerSnapshot,
+    ) {
+        use data::replay::{
+            HistoryKind, NormalizedEvent, ReplayPlayer, ReplayPlayerConfig, ReplayRecorder,
+            ReplayRecorderConfig, ReplaySpeed, ReplayStepMode, ReplayStream,
+        };
+        use data::scanner::OrderBlockConfig;
+        use exchange::{Kline, UpdateCoverage, Volume, unit::PriceStep};
+
+        let instrument = ticker.instrument_id();
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(60_000),
+                50_100.0,
+                50_200.0,
+                49_800.0,
+                50_050.0,
+                Volume::TotalOnly(Qty::from_f64(1.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(120_000)),
+        ))
+        .expect("bar1");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(120_000),
+                50_050.0,
+                50_100.0,
+                49_500.0,
+                49_900.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(180_000)),
+        ))
+        .expect("bar2");
+
+        let seg = rec.finish_segment();
+        let stream = ReplayStream::from_segments(vec![seg]).expect("replay stream");
+        let player_cfg = ReplayPlayerConfig {
+            instrument,
+            ticker_info: ticker,
+            default_timeframe: Timeframe::M1,
+            price_step: PriceStep::from(ticker.min_ticksize),
+            scanner_config: OrderBlockConfig::default(),
+            step_mode: ReplayStepMode::Event,
+            initial_speed: ReplaySpeed::X1,
+        };
+        let player = ReplayPlayer::new(stream.clone(), player_cfg.clone()).expect("replay player");
+
+        let mut probe = ReplayPlayer::new(stream, player_cfg).expect("probe player");
+        probe.step().expect("step 1");
+        let snap1 = probe.snapshot();
+        probe.step().expect("step 2");
+        let snap2 = probe.snapshot();
+        (player, snap1, snap2)
+    }
+
+    #[test]
+    fn m55_journal_review_after_m54_sequence_traces_snapshot_replay_fee_and_paper_labels() {
+        use data::paper::{
+            PAPER_MODE_BADGE, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLiquidityRole,
+            PaperTransportMode,
+        };
+
+        let ticker = btc();
+        let instrument = ticker.instrument_id();
+        let (mut player, snap1, snap2) = m54_replay_player(ticker);
+
+        let cfg = PaperConfig::new(10_000_000, 10)
+            .expect("config")
+            .with_fees(5, 15)
+            .expect("fees")
+            .with_max_bar_participation_bps(Some(4_000))
+            .expect("participation");
+        let mut session = PaperSession::new();
+        session.set_ticket_ticker(Some(ticker));
+        session.init(cfg, UnixMs::from_millis(1_000)).expect("init");
+
+        // 1. Submit GTC Buy Limit 1.0 @ $50,000.00
+        let entry_order_id = session
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(50_000.0),
+                )
+                .with_client_tag("m5-4-partial"),
+                UnixMs::from_millis(1_500),
+                None,
+                None,
+            )
+            .expect("limit submitted");
+
+        // 2. Replay bar 1 with linked scanner snapshot -> 0.4 BTC partial fill @ $50,000.00 (5 bps maker = 1,000c)
+        let entry_zone = zone("m54-entry-ob", ticker, 49_800.0, 50_200.0);
+        let fills_step1 = session
+            .step_replay(&mut player, Some(&entry_zone))
+            .expect("step replay 1");
+        assert_eq!(fills_step1, 1);
+
+        // 3. Cancel remainder (0.6 BTC)
+        session
+            .cancel_order(entry_order_id, UnixMs::from_millis(121_000))
+            .expect("cancel remainder");
+
+        // 4. Duplicate fill delivery before restart -> suppressed
+        let partial_fill_entry = session
+            .ledger_entries()
+            .into_iter()
+            .find(|e| matches!(e.kind, PaperLedgerEventKind::OrderFilled { .. }))
+            .expect("partial fill ledger entry");
+        let dup_delivery =
+            PaperFillDelivery::from_ledger_entry(&partial_fill_entry).expect("delivery");
+        assert!(matches!(
+            session
+                .deliver_fill(dup_delivery.clone(), Some(&entry_zone), None)
+                .expect("dup 1"),
+            PaperFillDeliveryOutcome::SuppressedDuplicate { .. }
+        ));
+        assert!(matches!(
+            session
+                .replay_fill_entry(&partial_fill_entry, Some(&entry_zone), None)
+                .expect("dup 2"),
+            PaperFillDeliveryOutcome::SuppressedDuplicate { .. }
+        ));
+
+        // 5. Persist versioned session journal to disk and restart
+        let temp_dir = std::env::temp_dir().join(format!(
+            "flowsurface_m5_5_journal_restart_{}_{}",
+            std::process::id(),
+            partial_fill_entry.timestamp.as_u64()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("temp dir");
+        let journal_path = temp_dir.join("paper_session_journal.json");
+        session
+            .save_journal_to_path(&journal_path)
+            .expect("save session journal");
+
+        let mut restarted =
+            PaperSession::load_journal_from_path(&journal_path).expect("reload session journal");
+
+        // 6. Duplicate fill after restart -> still suppressed
+        assert!(matches!(
+            restarted
+                .deliver_fill(dup_delivery, Some(&entry_zone), None)
+                .expect("dup after restart"),
+            PaperFillDeliveryOutcome::SuppressedDuplicate { .. }
+        ));
+
+        // 7. Advance replay to bar 2 -> cancelled remainder does NOT fill; then market sell closes
+        let exit_zone = zone("m54-exit-ob", ticker, 49_500.0, 50_100.0);
+        let fills_step2 = restarted
+            .step_replay(&mut player, Some(&exit_zone))
+            .expect("step replay 2");
+        assert_eq!(fills_step2, 0, "cancelled remainder must not fill");
+
+        let exit_pos = ReplayPosition::from_snapshot(&snap2);
+        let exit_order_id = restarted
+            .submit_order_with_replay_position(
+                PaperOrderRequest::market(instrument, PaperOrderSide::Sell, Qty::from_f64(0.4)),
+                UnixMs::from_millis(181_000),
+                Some(&exit_zone),
+                Some(exit_pos),
+            )
+            .expect("closing market sell");
+
+        // 8. Open journal and trace every fill to snapshot, replay position, fee line, and PAPER label
+        let rows = restarted
+            .validate_journal_review()
+            .expect("M5.5 journal review validation passes");
+        assert_eq!(rows.len(), 2);
+
+        let r0 = &rows[0];
+        assert_eq!(r0.selection.order_id, entry_order_id);
+        assert_eq!(r0.paper_label.as_str(), PAPER_MODE_BADGE);
+        assert_eq!(r0.transport, PaperTransportMode::SimulatedLedgerOnly);
+        assert_eq!(r0.liquidity, PaperLiquidityRole::Maker);
+        assert_eq!(r0.fee_bps, 5);
+        assert_eq!(r0.fee_cents, 1_000);
+        assert_eq!(r0.notional_cents, 2_000_000);
+        assert_eq!(
+            r0.scanner_snapshot
+                .as_ref()
+                .expect("r0 snapshot")
+                .highlight
+                .zone_id,
+            "m54-entry-ob"
+        );
+        assert_eq!(
+            r0.replay_position,
+            Some(ReplayPosition::from_snapshot(&snap1))
+        );
+        assert!(!r0.ambiguous_bar);
+        assert_eq!(r0.assumed_tie_break, None);
+
+        let r1 = &rows[1];
+        assert_eq!(r1.selection.order_id, exit_order_id);
+        assert_eq!(r1.paper_label.as_str(), PAPER_MODE_BADGE);
+        assert_eq!(r1.transport, PaperTransportMode::SimulatedLedgerOnly);
+        assert_eq!(r1.liquidity, PaperLiquidityRole::Taker);
+        assert_eq!(r1.fee_bps, 15);
+        assert!(r1.fee_cents > 0);
+        assert_eq!(
+            r1.scanner_snapshot
+                .as_ref()
+                .expect("r1 snapshot")
+                .highlight
+                .zone_id,
+            "m54-exit-ob"
+        );
+        assert_eq!(r1.replay_position, Some(exit_pos));
+        assert!(!r1.ambiguous_bar);
+        assert_eq!(r1.assumed_tie_break, None);
+
+        let lines = restarted.journal_lines();
+        assert_eq!(lines.len(), 2);
+        for (idx, line) in lines.iter().enumerate() {
+            assert!(line.contains("PAPER"), "line {idx} missing PAPER: {line}");
+            assert!(
+                !line.to_ascii_uppercase().contains("LIVE"),
+                "line {idx} must never contain LIVE: {line}"
+            );
+            assert!(line.contains("fee "), "line {idx} missing fee line: {line}");
+            assert!(
+                line.contains("replay_pos="),
+                "line {idx} missing replay position: {line}"
+            );
+            assert!(
+                !line.contains("MISSING"),
+                "line {idx} must not have MISSING provenance: {line}"
+            );
+        }
+        assert!(lines[0].contains("m54-entry-ob"));
+        assert!(lines[0].contains("5bps Maker"));
+        assert!(lines[0].contains(&format!("@{}ms", snap1.as_of.as_u64())));
+        assert!(lines[1].contains("m54-exit-ob"));
+        assert!(lines[1].contains("15bps Taker"));
+        assert!(lines[1].contains(&format!("@{}ms", snap2.as_of.as_u64())));
+
+        let csv = restarted.export_journal_csv().expect("export csv");
+        assert!(csv.contains("# MODE=PAPER,"));
+        assert!(!csv.to_ascii_uppercase().contains("LIVE"));
+        let fill_csv_lines: Vec<&str> = csv.lines().filter(|l| l.starts_with("FILL,")).collect();
+        assert_eq!(fill_csv_lines.len(), 2);
+        assert!(fill_csv_lines[0].contains("m54-entry-ob"));
+        assert!(fill_csv_lines[0].contains("PAPER_SIMULATED_LEDGER_ONLY"));
+        assert!(fill_csv_lines[0].contains(&snap1.as_of.as_u64().to_string()));
+        assert!(fill_csv_lines[1].contains("m54-exit-ob"));
+        assert!(fill_csv_lines[1].contains(&snap2.as_of.as_u64().to_string()));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn setup_replay_dashboard_with_scanner(
+        ticker: TickerInfo,
+        stream: data::replay::ReplayStream,
+        zones: &[(&str, f64, f64)],
+    ) -> (
+        Dashboard,
+        window::Id,
+        iced::widget::pane_grid::Pane,
+        iced::widget::pane_grid::Pane,
+    ) {
+        use crate::screen::dashboard::pane::{SeededZone, ZoneSelection};
+        use data::layout::pane::ContentKind;
+        use data::replay::{ReplayPlayerConfig, ReplaySpeed, ReplayStepMode};
+        use data::scanner::OrderBlockConfig;
+        use exchange::unit::PriceStep;
+
+        let mut dash = Dashboard::blank();
+        let client = reqwest::Client::new();
+        let ds = crate::screen::dashboard::DataSources {
+            api_http: client.clone(),
+            exchange: exchange::adapter::AdapterHandles::spawn_venues(
+                &client,
+                std::iter::empty::<exchange::adapter::Venue>(),
+                None,
+            ),
+            server: None,
+        };
+        let main = window::Id::unique();
+        let panes: Vec<_> = dash.panes.iter().map(|(pane, _)| *pane).collect();
+        let (scanner_pane, linked_chart) = (panes[0], panes[1]);
+        dash.panes.get_mut(scanner_pane).unwrap().link_group = Some(LinkGroup::A);
+        dash.panes.get_mut(linked_chart).unwrap().link_group = Some(LinkGroup::A);
+
+        dash.set_focus(main, scanner_pane);
+        let _ = dash.init_focused_pane(&ds, main, ticker, ContentKind::Scanner);
+        dash.set_focus(main, linked_chart);
+        let _ = dash.init_focused_pane(&ds, main, ticker, ContentKind::CandlestickChart);
+
+        {
+            let state = dash.panes.get_mut(scanner_pane).unwrap();
+            let pane::Content::Scanner(Some(panel)) = &mut state.content else {
+                panic!("expected scanner pane");
+            };
+            for (zone_id, lower, upper) in zones {
+                let mut z = SeededZone::new(
+                    *zone_id,
+                    ticker,
+                    Timeframe::M1,
+                    Price::from_f64(*lower),
+                    Price::from_f64(*upper),
+                );
+                z.last_price = Some(Price::from_f64((*lower + *upper) * 0.5));
+                z.last_seen_ms = Some(UnixMs::new(10_000));
+                z.observed_flow_units = Some(100_000);
+                panel.seed_zone(z).expect("seed zone");
+            }
+            panel.pump_until_idle();
+            if let Some((first_id, _, _)) = zones.first() {
+                let sel = ZoneSelection::from_row(
+                    panel
+                        .cached_ranked_rows()
+                        .iter()
+                        .find(|r| r.zone_id == *first_id)
+                        .expect("first zone ranked"),
+                );
+                let _ = panel.select_zone(sel);
+            }
+        }
+
+        let player_cfg = ReplayPlayerConfig {
+            instrument: ticker.instrument_id(),
+            ticker_info: ticker,
+            default_timeframe: Timeframe::M1,
+            price_step: PriceStep::from(ticker.min_ticksize),
+            scanner_config: OrderBlockConfig::default(),
+            step_mode: ReplayStepMode::Event,
+            initial_speed: ReplaySpeed::X1,
+        };
+        dash.set_focus(main, linked_chart);
+        dash.load_replay_stream(main, stream, player_cfg)
+            .expect("load replay stream");
+        (dash, main, scanner_pane, linked_chart)
+    }
+
+    #[test]
+    fn m55_ambiguous_bar_fill_shows_assumed_tie_break_and_ambiguous_flag() {
+        use data::paper::PaperBarTieBreak;
+        use data::replay::{
+            HistoryKind, NormalizedEvent, ReplayRecorder, ReplayRecorderConfig, ReplayStream,
+        };
+        use exchange::{Kline, UpdateCoverage, Volume};
+
+        let ticker = btc();
+        let instrument = ticker.instrument_id();
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(60_000),
+                50_000.0,
+                50_200.0,
+                49_800.0,
+                50_000.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(120_000)),
+        ))
+        .expect("bar1");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(120_000),
+                50_500.0,
+                52_500.0,
+                48_500.0,
+                51_500.0,
+                Volume::TotalOnly(Qty::from_f64(50.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(180_000)),
+        ))
+        .expect("ambiguous bar2");
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+
+        let (mut dash, _main, scanner_pane, _chart) = setup_replay_dashboard_with_scanner(
+            ticker,
+            stream,
+            &[
+                ("ambig-entry", 49_900.0, 50_100.0),
+                ("ambig-stop", 48_500.0, 49_100.0),
+            ],
+        );
+        let cfg = PaperConfig::new(10_000_000, 10)
+            .expect("cfg")
+            .with_fees(5, 10)
+            .expect("fees")
+            .with_ambiguous_bar_tie_break(PaperBarTieBreak::StopFirstPessimistic)
+            .expect("tie break");
+        dash.init_paper_session(cfg, UnixMs::from_millis(1_000))
+            .expect("init");
+        dash.paper.set_ticket_ticker(Some(ticker));
+
+        // Step 1 via production Dashboard::replay_step -> PaperSession::step_replay.
+        dash.replay_step();
+        let snap1 = dash.replay_session().player().expect("player").snapshot();
+        let expected_pos1 = ReplayPosition::from_snapshot(&snap1);
+
+        // Submit market buy via production ticket path.
+        dash.paper.set_qty_input("1".to_string());
+        dash.paper.set_side(PaperOrderSide::Buy);
+        dash.paper.set_kind(TicketOrderKind::Market);
+        dash.submit_paper_ticket().expect("long entry");
+
+        // Target Limit submitted BEFORE StopMarket so order_id ordering cannot resolve target first.
+        let as_of = dash.replay_session().clock().expect("clock");
+        let _target_id = dash
+            .paper
+            .submit_order_with_replay_position(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(52_000.0),
+                )
+                .with_reduce_only(true),
+                as_of,
+                None,
+                Some(expected_pos1),
+            )
+            .expect("target limit");
+        let stop_id = dash
+            .paper
+            .submit_order_with_replay_position(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(49_000.0),
+                )
+                .with_reduce_only(true),
+                as_of,
+                None,
+                Some(expected_pos1),
+            )
+            .expect("stop market");
+
+        // Switch scanner selection to the stop zone before stepping onto the ambiguous bar.
+        {
+            use crate::screen::dashboard::pane::ZoneSelection;
+            let state = dash.panes.get_mut(scanner_pane).unwrap();
+            let pane::Content::Scanner(Some(panel)) = &mut state.content else {
+                panic!("scanner pane");
+            };
+            let sel = ZoneSelection::from_row(
+                panel
+                    .cached_ranked_rows()
+                    .iter()
+                    .find(|r| r.zone_id == "ambig-stop")
+                    .expect("stop zone ranked"),
+            );
+            let _ = panel.select_zone(sel);
+        }
+
+        // Step 2 via production Dashboard::replay_step -> PaperSession::step_replay processes ambiguous bar2.
+        dash.replay_step();
+        let snap2 = dash.replay_session().player().expect("player").snapshot();
+        let expected_pos2 = ReplayPosition::from_snapshot(&snap2);
+        assert!(expected_pos2.applied_event_count.is_some());
+        assert!(expected_pos2.snapshot_checksum.is_some());
+
+        let rows = dash
+            .paper
+            .validate_journal_review()
+            .expect("ambiguous journal passes review");
+        assert_eq!(rows.len(), 2);
+
+        assert!(!rows[0].ambiguous_bar);
+        assert_eq!(rows[0].assumed_tie_break, None);
+        assert_eq!(rows[0].replay_position, Some(expected_pos1));
+
+        let ambig_row = &rows[1];
+        assert_eq!(ambig_row.selection.order_id, stop_id);
+        assert!(ambig_row.ambiguous_bar);
+        assert_eq!(
+            ambig_row.assumed_tie_break,
+            Some(PaperBarTieBreak::StopFirstPessimistic)
+        );
+        assert_eq!(ambig_row.replay_position, Some(expected_pos2));
+        let detail = ambig_row
+            .ambiguous_bar_detail
+            .as_ref()
+            .expect("ambiguous bar detail");
+        assert_eq!(detail.resolved_order_id, Some(stop_id));
+        assert_eq!(detail.competing_order_ids.len(), 2);
+
+        let line = ambig_row.line();
+        assert!(line.contains("ambiguous_bar=true"), "{line}");
+        assert!(line.contains("tie_break=StopFirstPessimistic"), "{line}");
+        assert!(line.contains("ambig-stop"), "{line}");
+        assert!(
+            line.contains(&format!("@{}ms", snap2.as_of.as_u64())),
+            "{line}"
+        );
+        assert!(line.contains("PAPER"), "{line}");
+        assert!(!line.to_ascii_uppercase().contains("LIVE"), "{line}");
+
+        let drawer_lines = dash.orders_drawer_render_lines(DrawerKind::Journal);
+        assert!(
+            drawer_lines
+                .iter()
+                .any(|l| l.contains("PAPER REVIEW: OK (2 verified fills)")),
+            "{drawer_lines:?}"
+        );
+        assert!(
+            drawer_lines
+                .iter()
+                .any(|l| l.contains("ambiguous_bar=true") && l.contains("ambig-stop")),
+            "{drawer_lines:?}"
+        );
+
+        let csv = dash
+            .paper
+            .export_validated_journal_csv()
+            .expect("strict validated csv");
+        assert!(csv.contains("REVIEW_STATUS=PASS"), "{csv}");
+        let ambig_csv = csv
+            .lines()
+            .filter(|l| l.starts_with("FILL,"))
+            .nth(1)
+            .expect("second fill csv");
+        assert!(
+            ambig_csv.contains("true,StopFirstPessimistic"),
+            "{ambig_csv}"
+        );
+        assert!(ambig_csv.ends_with(",OK"), "{ambig_csv}");
+    }
+
+    #[test]
+    fn m55_negative_missing_snapshot_or_replay_ambiguous_without_tie_break_or_live_label_fails() {
+        use data::paper::{PaperBarTieBreak, PaperLabel};
+        use data::replay::{
+            HistoryKind, NormalizedEvent, ReplayRecorder, ReplayRecorderConfig, ReplayStream,
+        };
+        use exchange::{Kline, UpdateCoverage, Volume};
+
+        let t0 = 1_700_000_000_000u64;
+        let t1 = t0 + 60_000;
+        let ticker = btc();
+        let instrument = ticker.instrument_id();
+
+        // Negative 1: Unlinked fill (missing scanner snapshot) driven through Dashboard
+        // fails review and strict CSV (but persists structurally), and is explicitly flagged in CSV and drawer UI.
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(60_000),
+                64_000.0,
+                64_010.0,
+                63_990.0,
+                64_002.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(120_000)),
+        ))
+        .expect("bar");
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+        let (mut no_snap_dash, _main, scanner_pane, _chart) =
+            setup_replay_dashboard_with_scanner(ticker, stream.clone(), &[]);
+        // Unlink scanner so no snapshot is captured.
+        no_snap_dash.panes.get_mut(scanner_pane).unwrap().link_group = None;
+        no_snap_dash
+            .init_paper_session(
+                PaperConfig::new(10_000_000, 5).expect("cfg"),
+                UnixMs::from_millis(1_000),
+            )
+            .expect("init");
+        no_snap_dash.replay_step();
+        no_snap_dash.paper.set_ticket_ticker(Some(ticker));
+        no_snap_dash.paper.set_qty_input("0.5".to_string());
+        no_snap_dash
+            .submit_paper_ticket()
+            .expect("fill without snapshot");
+
+        let err = no_snap_dash
+            .paper
+            .validate_journal_review()
+            .expect_err("fill with no snapshot must fail");
+        assert!(err.contains("snapshot"), "{err}");
+        assert!(no_snap_dash.paper.export_validated_journal_csv().is_err());
+        // Structural persistence still succeeds (labels/fees/checksums
+        // are sound); only strict review/export reject the missing
+        // scanner link, before and after a save/reload round-trip.
+        let no_snap_json = no_snap_dash
+            .paper
+            .to_journal_json()
+            .expect("structurally sound journal without scanner link persists");
+        let no_snap_reloaded =
+            PaperSession::from_journal_json(&no_snap_json).expect("reload without scanner link");
+        assert!(no_snap_reloaded.validate_journal_review().is_err());
+        let flagged_csv = no_snap_dash
+            .paper
+            .export_journal_csv()
+            .expect("flagged csv");
+        assert!(flagged_csv.contains("REVIEW_STATUS=FAIL:"), "{flagged_csv}");
+        let csv_fill = flagged_csv
+            .lines()
+            .find(|l| l.starts_with("FILL,"))
+            .expect("fill");
+        assert!(
+            csv_fill.contains(",MISSING,MISSING,MISSING,MISSING,"),
+            "{csv_fill}"
+        );
+        assert!(csv_fill.contains("FAIL:"), "{csv_fill}");
+        let drawer_lines = no_snap_dash.orders_drawer_render_lines(DrawerKind::Journal);
+        assert!(
+            drawer_lines
+                .iter()
+                .any(|l| l.contains("PAPER REVIEW_FAIL:")),
+            "{drawer_lines:?}"
+        );
+        assert!(
+            drawer_lines
+                .iter()
+                .any(|l| l.contains("snapshot=MISSING") && l.contains("REVIEW_WARN=")),
+            "{drawer_lines:?}"
+        );
+
+        // Negative 2: Fill with no replay position driven through Dashboard outside replay
+        // fails review and strict export (but persists structurally), and flags MISSING in CSV and drawer.
+        let mut no_replay_dash = Dashboard::blank();
+        no_replay_dash
+            .init_paper_session(
+                PaperConfig::new(10_000_000, 5).expect("cfg"),
+                UnixMs::new(t0),
+            )
+            .expect("init");
+        no_replay_dash
+            .paper
+            .on_market_quote(quote(ticker, t1, 64_001.0, 64_003.0), None, None)
+            .expect("quote");
+        let snap_zone = zone("neg-zone", ticker, 63_990.0, 64_010.0);
+        no_replay_dash.paper.set_ticket_ticker(Some(ticker));
+        no_replay_dash.paper.set_qty_input("0.5".to_string());
+        no_replay_dash
+            .paper
+            .submit_ticket(UnixMs::new(t1), Some(&snap_zone), None)
+            .expect("fill without replay");
+        let err = no_replay_dash
+            .paper
+            .validate_journal_review()
+            .expect_err("fill with no replay link must fail");
+        assert!(err.contains("replay"), "{err}");
+        assert!(no_replay_dash.paper.export_validated_journal_csv().is_err());
+        // No-replay (live-path) fills still persist structurally so the
+        // shutdown save in main.rs is not dropped; review keeps failing.
+        let no_replay_json = no_replay_dash
+            .paper
+            .to_journal_json()
+            .expect("structurally sound journal without replay link persists");
+        let no_replay_reloaded =
+            PaperSession::from_journal_json(&no_replay_json).expect("reload without replay link");
+        assert!(
+            no_replay_reloaded
+                .validate_journal_review()
+                .is_err_and(|e| e.contains("replay"))
+        );
+        let flagged_csv2 = no_replay_dash
+            .paper
+            .export_journal_csv()
+            .expect("flagged csv2");
+        assert!(
+            flagged_csv2.contains("REVIEW_STATUS=FAIL:"),
+            "{flagged_csv2}"
+        );
+        let csv_fill2 = flagged_csv2
+            .lines()
+            .find(|l| l.starts_with("FILL,"))
+            .expect("fill2");
+        assert!(
+            csv_fill2.contains(",MISSING,MISSING,MISSING,MISSING,"),
+            "{csv_fill2}"
+        );
+        let drawer_lines2 = no_replay_dash.orders_drawer_render_lines(DrawerKind::Journal);
+        assert!(
+            drawer_lines2
+                .iter()
+                .any(|l| l.contains("replay_pos=MISSING") && l.contains("REVIEW_WARN=")),
+            "{drawer_lines2:?}"
+        );
+
+        // Negative 3: Ambiguous bar without tie-break resolution (`RejectBarOnAmbiguity`)
+        // refuses to emit an unflagged ambiguous fill on the real ReplayPlayer path; and
+        // persisted JSON with `scanner: null` or `replay_position: null` is rejected.
+        let mut ambig_rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            2,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder2");
+        ambig_rec
+            .record(NormalizedEvent::completed_bar(
+                instrument,
+                units,
+                Timeframe::M1,
+                Kline::new(
+                    UnixMs::from_millis(60_000),
+                    50_000.0,
+                    50_100.0,
+                    49_900.0,
+                    50_000.0,
+                    Volume::TotalOnly(Qty::from_f64(10.0)),
+                    ticker.min_ticksize,
+                ),
+                UpdateCoverage::Complete,
+                Some(UnixMs::from_millis(120_000)),
+            ))
+            .expect("b1");
+        ambig_rec
+            .record(NormalizedEvent::completed_bar(
+                instrument,
+                units,
+                Timeframe::M1,
+                Kline::new(
+                    UnixMs::from_millis(120_000),
+                    50_500.0,
+                    52_500.0,
+                    48_500.0,
+                    51_500.0,
+                    Volume::TotalOnly(Qty::from_f64(50.0)),
+                    ticker.min_ticksize,
+                ),
+                UpdateCoverage::Complete,
+                Some(UnixMs::from_millis(180_000)),
+            ))
+            .expect("b2");
+        let ambig_stream =
+            ReplayStream::from_segments(vec![ambig_rec.finish_segment()]).expect("stream");
+        let (mut reject_dash, _m, _sp, _ch) = setup_replay_dashboard_with_scanner(
+            ticker,
+            ambig_stream,
+            &[("reject-zone", 49_900.0, 50_100.0)],
+        );
+        let reject_cfg = PaperConfig::new(10_000_000, 5)
+            .expect("cfg")
+            .with_ambiguous_bar_tie_break(PaperBarTieBreak::RejectBarOnAmbiguity)
+            .expect("reject tie-break");
+        reject_dash
+            .init_paper_session(reject_cfg, UnixMs::from_millis(1_000))
+            .expect("init");
+        reject_dash.replay_step();
+        reject_dash.paper.set_ticket_ticker(Some(ticker));
+        reject_dash.paper.set_qty_input("1".to_string());
+        reject_dash.submit_paper_ticket().expect("entry");
+        let snap_now = reject_dash.replay_session().player().unwrap().snapshot();
+        let pos_now = ReplayPosition::from_snapshot(&snap_now);
+        reject_dash
+            .paper
+            .submit_order_with_replay_position(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(52_000.0),
+                )
+                .with_reduce_only(true),
+                snap_now.as_of,
+                None,
+                Some(pos_now),
+            )
+            .expect("target");
+        reject_dash
+            .paper
+            .submit_order_with_replay_position(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(49_000.0),
+                )
+                .with_reduce_only(true),
+                snap_now.as_of,
+                None,
+                Some(pos_now),
+            )
+            .expect("stop");
+        reject_dash.replay_step();
+        assert!(
+            reject_dash
+                .paper
+                .error()
+                .is_some_and(|e| e.contains("ambiguous bar")),
+            "ambiguous bar without tie-break must error: {:?}",
+            reject_dash.paper.error()
+        );
+        assert_eq!(
+            reject_dash.paper.journal_rows().expect("rows").len(),
+            1,
+            "rejected ambiguous bar must not create an unflagged fill"
+        );
+
+        // Negative 4: Paper label conflating PAPER with REPLAY or LIVE fails on real session
+        // through journal_rows(), validate_journal_review(), export_journal_csv(), and persistence.
+        for bad_label in ["LIVE", "PAPER LIVE", "BROKER", "REAL_MONEY"] {
+            assert!(
+                PaperLabel::new(bad_label).is_err(),
+                "PaperLabel must reject {bad_label:?}"
+            );
+        }
+        let mut conflated_cfg = PaperConfig::new(10_000_000, 5).expect("cfg");
+        conflated_cfg.paper_label = PaperLabel::new("PAPER REPLAY").expect("constructed");
+        let mut conflated_session = PaperSession::new();
+        conflated_session.set_ticket_ticker(Some(ticker));
+        conflated_session
+            .init(conflated_cfg, UnixMs::new(t0))
+            .expect("init");
+        conflated_session
+            .on_market_quote(quote(ticker, t1, 64_001.0, 64_003.0), None, None)
+            .expect("quote");
+        conflated_session.set_qty_input("0.5".to_string());
+        conflated_session
+            .submit_ticket(UnixMs::new(t1), Some(&snap_zone), Some(UnixMs::new(t1)))
+            .expect("fill");
+        assert!(
+            conflated_session.journal_rows().is_err(),
+            "journal_rows must reject PAPER REPLAY label"
+        );
+        assert!(
+            conflated_session.validate_journal_review().is_err(),
+            "validate_journal_review must reject PAPER REPLAY label"
+        );
+        assert!(
+            conflated_session.export_journal_csv().is_err(),
+            "export_journal_csv must reject PAPER REPLAY label"
+        );
+        assert!(
+            conflated_session.to_journal_json().is_err(),
+            "to_journal_json must reject PAPER REPLAY label"
+        );
+
+        // Negative 5: Persisted JSON tampered with LIVE label/transport fails
+        // structurally; None scanner/replay links load structurally but fail
+        // strict review; a row whose net != gross - fee fails structure.
+        let (mut valid_dash, _m, _sp, _ch) = setup_replay_dashboard_with_scanner(
+            ticker,
+            stream,
+            &[("valid-zone", 63_990.0, 64_010.0)],
+        );
+        valid_dash
+            .init_paper_session(
+                PaperConfig::new(10_000_000, 5).expect("cfg"),
+                UnixMs::from_millis(1_000),
+            )
+            .expect("init");
+        valid_dash.replay_step();
+        valid_dash.paper.set_ticket_ticker(Some(ticker));
+        valid_dash.paper.set_qty_input("0.5".to_string());
+        valid_dash.submit_paper_ticket().expect("valid fill");
+        let valid_json = valid_dash.paper.to_journal_json().expect("valid json");
+        let mut parsed: serde_json::Value = serde_json::from_str(&valid_json).expect("json");
+        parsed["fill_links"][0]["scanner"] = serde_json::Value::Null;
+        let no_scanner_loaded = PaperSession::from_journal_json(&parsed.to_string())
+            .expect("structural load keeps fill without scanner link");
+        assert!(
+            no_scanner_loaded
+                .validate_journal_review()
+                .is_err_and(|e| e.contains("snapshot")),
+            "review must reject None scanner link"
+        );
+        let mut parsed2: serde_json::Value = serde_json::from_str(&valid_json).expect("json");
+        parsed2["fill_links"][0]["replay_position"] = serde_json::Value::Null;
+        parsed2["fill_links"][0]["replay_time"] = serde_json::Value::Null;
+        let no_replay_loaded = PaperSession::from_journal_json(&parsed2.to_string())
+            .expect("structural load keeps fill without replay link");
+        assert!(
+            no_replay_loaded
+                .validate_journal_review()
+                .is_err_and(|e| e.contains("replay")),
+            "review must reject None replay_position link"
+        );
+        let tampered_live = valid_json.replace("\"PAPER\"", "\"LIVE\"");
+        assert!(
+            PaperSession::from_journal_json(&tampered_live).is_err(),
+            "from_journal_json must reject LIVE label"
+        );
+        let tampered_transport = valid_json.replace("SimulatedLedgerOnly", "Live");
+        assert!(
+            PaperSession::from_journal_json(&tampered_transport).is_err(),
+            "from_journal_json must reject Live transport"
+        );
+        // Row-level marker/net verification: net must equal gross - fee
+        // from the ledger/fee entries, not whatever a marker claims.
+        let valid_rows = valid_dash.paper.journal_rows().expect("valid rows");
+        let mut tampered_net_row = valid_rows[0].clone();
+        tampered_net_row.net_realized_pnl_cents =
+            tampered_net_row.gross_realized_pnl_cents - tampered_net_row.fee_cents + 1;
+        assert!(
+            tampered_net_row
+                .validate_structure()
+                .is_err_and(|e| e.contains("net")),
+            "net != gross - fee must fail structural validation"
+        );
+        assert!(tampered_net_row.validate_review().is_err());
+        for bad_row_text in [
+            "LIVE fill #1 order #1 @1000ms BTCUSDT",
+            "PAPER LIVE fill #1 order #1 @1000ms BTCUSDT",
+            "REPLAY fill #1 order #1 @1000ms BTCUSDT",
+        ] {
+            assert!(
+                validate_paper_row_text(bad_row_text).is_err(),
+                "row text {bad_row_text:?} must fail paper label validation"
+            );
+        }
+    }
+
+    #[test]
+    fn m55_journal_drawer_view_builds_with_traceable_rows() {
+        use data::paper::PaperBarTieBreak;
+        use data::replay::{
+            HistoryKind, NormalizedEvent, ReplayRecorder, ReplayRecorderConfig, ReplayStream,
+        };
+        use exchange::{Kline, UpdateCoverage, Volume};
+
+        let ticker = btc();
+        let instrument = ticker.instrument_id();
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(60_000),
+                64_000.0,
+                64_010.0,
+                63_990.0,
+                64_003.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(120_000)),
+        ))
+        .expect("bar");
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+
+        let (mut dash, _main, _scanner_pane, linked_chart) = setup_replay_dashboard_with_scanner(
+            ticker,
+            stream,
+            &[("drawer-zone", 63_990.0, 64_010.0)],
+        );
+        let cfg = PaperConfig::new(10_000_000, 10)
+            .expect("cfg")
+            .with_ambiguous_bar_tie_break(PaperBarTieBreak::StopFirstPessimistic)
+            .expect("tie break");
+        dash.init_paper_session(cfg, UnixMs::from_millis(1_000))
+            .expect("init");
+        dash.replay_step();
+        let snap = dash.replay_session().player().expect("player").snapshot();
+        dash.paper.set_ticket_ticker(Some(ticker));
+        dash.paper.set_qty_input("0.5".to_string());
+        dash.submit_paper_ticket().expect("buy");
+
+        // Save and reload via Dashboard persistence API.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "flowsurface_m55_drawer_persist_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("temp dir");
+        let journal_path = temp_dir.join("paper_journal.json");
+        dash.save_paper_journal_to_path(&journal_path)
+            .expect("save journal");
+        dash.load_paper_journal_from_path(&journal_path)
+            .expect("load journal");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Chart markers were pushed on reload.
+        if let pane::Content::Kline {
+            chart: Some(chart), ..
+        } = &dash.panes.get(linked_chart).unwrap().content
+        {
+            assert!(!chart.paper_chart_markers().is_empty());
+        } else {
+            panic!("linked chart expected");
+        }
+
+        // Inspect rendered drawer lines AND exercise the iced Element widget tree.
+        let lines = dash.orders_drawer_render_lines(DrawerKind::Journal);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("PAPER [PAPER_SIMULATED_LEDGER_ONLY]")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("PAPER REVIEW: OK (1 verified fills)")),
+            "{lines:?}"
+        );
+        let fill_line = lines
+            .iter()
+            .find(|l| l.contains("fill #1"))
+            .expect("rendered fill line");
+        assert!(fill_line.contains("drawer-zone"), "{fill_line}");
+        assert!(
+            fill_line.contains(&format!("@{}ms", snap.as_of.as_u64())),
+            "{fill_line}"
+        );
+        assert!(fill_line.contains("events="), "{fill_line}");
+        assert!(fill_line.contains("chk="), "{fill_line}");
+        assert!(fill_line.contains("fee "), "{fill_line}");
+        assert!(fill_line.contains("ambiguous_bar=false"), "{fill_line}");
+        assert!(!fill_line.contains("MISSING"), "{fill_line}");
+        assert!(!fill_line.contains("REVIEW_WARN"), "{fill_line}");
+        assert!(
+            !fill_line.to_ascii_uppercase().contains("LIVE"),
+            "{fill_line}"
+        );
+
+        let element = dash.orders_drawer_content(DrawerKind::Journal);
+        let size_hint = element.as_widget().size_hint();
+        assert!(size_hint.width != iced::Length::Fixed(0.0));
+        let rows = dash.paper.validate_journal_review().expect("valid review");
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn m55_production_live_kline_on_bar_links_scanner_and_pushes_markers() {
+        use crate::screen::dashboard::pane::{SeededZone, ZoneSelection};
+        use data::layout::pane::ContentKind;
+        use exchange::{UpdateCoverage, UpdateMeta, Volume, adapter::StreamKind};
+
+        let ticker = btc();
+        let mut dash = Dashboard::blank();
+        let client = reqwest::Client::new();
+        let ds = crate::screen::dashboard::DataSources {
+            api_http: client.clone(),
+            exchange: exchange::adapter::AdapterHandles::spawn_venues(
+                &client,
+                std::iter::empty::<exchange::adapter::Venue>(),
+                None,
+            ),
+            server: None,
+        };
+        let main = window::Id::unique();
+        let panes: Vec<_> = dash.panes.iter().map(|(pane, _)| *pane).collect();
+        let (scanner_pane, linked_chart) = (panes[0], panes[1]);
+        dash.panes.get_mut(scanner_pane).unwrap().link_group = Some(LinkGroup::A);
+        dash.panes.get_mut(linked_chart).unwrap().link_group = Some(LinkGroup::A);
+        dash.set_focus(main, scanner_pane);
+        let _ = dash.init_focused_pane(&ds, main, ticker, ContentKind::Scanner);
+        dash.set_focus(main, linked_chart);
+        let _ = dash.init_focused_pane(&ds, main, ticker, ContentKind::CandlestickChart);
+
+        {
+            let state = dash.panes.get_mut(scanner_pane).unwrap();
+            let pane::Content::Scanner(Some(panel)) = &mut state.content else {
+                panic!("scanner pane");
+            };
+            let mut z = SeededZone::new(
+                "live-bar-zone",
+                ticker,
+                Timeframe::M5,
+                Price::from_f64(63_900.0),
+                Price::from_f64(64_100.0),
+            );
+            z.last_price = Some(Price::from_f64(64_000.0));
+            z.last_seen_ms = Some(UnixMs::new(10_000));
+            z.observed_flow_units = Some(100_000);
+            panel.seed_zone(z).expect("seed");
+            panel.pump_until_idle();
+            let sel = ZoneSelection::from_row(&panel.cached_ranked_rows()[0]);
+            let _ = panel.select_zone(sel);
+        }
+
+        let t0 = 1_700_000_000_000u64;
+        let t1 = t0 + 300_000;
+        let t2 = t0 + 600_000;
+        dash.init_paper_session(
+            PaperConfig::new(10_000_000, 5).expect("cfg"),
+            UnixMs::new(t0),
+        )
+        .expect("init");
+        dash.paper
+            .on_market_quote(quote(ticker, t1, 64_500.0, 64_505.0), None, None)
+            .expect("quote");
+        dash.paper.set_ticket_ticker(Some(ticker));
+        dash.paper.set_qty_input("0.5".to_string());
+        dash.paper.set_price_input("64000".to_string());
+        dash.paper.set_side(PaperOrderSide::Buy);
+        dash.paper.set_kind(TicketOrderKind::Limit);
+        let limit_id = dash.submit_paper_ticket().expect("resting limit");
+        assert!(dash.paper.journal_rows().expect("empty").is_empty());
+
+        let stream = dash
+            .panes
+            .get(linked_chart)
+            .unwrap()
+            .streams
+            .ready_iter()
+            .expect("ready streams")
+            .find(|s| matches!(s, StreamKind::Kline { ticker_info, .. } if *ticker_info == ticker))
+            .copied()
+            .expect("kline stream");
+        let generation = dash
+            .panes
+            .get(linked_chart)
+            .unwrap()
+            .subscription_generation;
+        let bar = Kline::new(
+            UnixMs::new(t2),
+            64_400.0,
+            64_450.0,
+            63_950.0,
+            64_050.0,
+            Volume::TotalOnly(Qty::from_f64(25.0)),
+            ticker.min_ticksize,
+        );
+        let _ = dash.ingest_live_kline(
+            &stream,
+            &bar,
+            UpdateMeta::new(
+                generation,
+                ticker,
+                UnixMs::new(t2),
+                UnixMs::new(t2),
+                Some(1),
+                None,
+                UpdateCoverage::Complete,
+            ),
+            main,
+        );
+
+        let rows = dash.paper.journal_rows().expect("journal after live bar");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].selection.order_id, limit_id);
+        assert_eq!(
+            rows[0]
+                .scanner_snapshot
+                .as_ref()
+                .expect("scanner")
+                .highlight
+                .zone_id,
+            "live-bar-zone"
+        );
+        assert_eq!(rows[0].timestamp, UnixMs::new(t2));
+        assert!(rows[0].marker_id.is_some());
+        // Live-path fill has no replay position: it must still persist
+        // structurally (shutdown save must not drop it) while strict
+        // M5.5 review/export continue to flag the missing replay link.
+        assert_eq!(rows[0].replay_position, None);
+        let live_json = dash
+            .paper
+            .to_journal_json()
+            .expect("live fill persists structurally");
+        let live_reloaded =
+            PaperSession::from_journal_json(&live_json).expect("live journal reloads");
+        assert!(live_reloaded.validate_journal_structure().is_ok());
+        assert!(live_reloaded.validate_journal_review().is_err());
+    }
+}

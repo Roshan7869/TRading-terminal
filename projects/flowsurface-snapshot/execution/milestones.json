@@ -1,0 +1,232 @@
+{
+  "M1": [
+    {
+      "id": "M1.1",
+      "owner": "muse",
+      "task": "After pinning revision 40bc2dab284eb0eac2b78569766b2601cf80574c and snapshotting the saved layout with a temporary FLOWSURFACE_DATA_PATH, update src/screen/dashboard.rs:64,410 and src/layout.rs to distinguish first boot from restored layouts, add +src/screen/dashboard/preset.rs to construct Orderflow while retaining Blank, relabel the workspace top row with workspace, venue/instrument, interval, tick grouping, Fit footprint, Bid x Ask / Delta / Volume, session, source and age, and offer existing users Open as new workspace without overwriting a saved layout or treating corrupt state as new; keep rollback ready by disabling the new preset and restoring the saved layout copy.",
+      "proof": "Production-path fixture starts from an empty temporary data path, shows exactly the Orderflow preset and no starter panes, then restart restores it; old saved layout opens unchanged via Open as new workspace; corrupt layout shows a recovery error. Negative: corrupt state mistaken for first boot, an overwritten saved layout, or starter panes on a fresh preset fails the gate."
+    },
+    {
+      "id": "M1.2",
+      "owner": "agy",
+      "task": "Wire src/screen/dashboard.rs:254,802 and src/screen/dashboard/pane/state.rs to one selected instrument per link group including venue, market kind and contract rather than ticker alone, add a supported public instrument selector, tag updates with subscription generation, exchange and arrival times, source sequence, tick/lot units, session and coverage, reject old generations, pause dependent analytics on gaps while resyncing depth from a snapshot, preserve native, inferred and unknown sides separately, use immutable snapshots for the UI, and clear all stale chart, ladder and tape state before accepting data for a newly selected instrument.",
+      "proof": "Feed the real update path trades for instrument A, switch to B, and verify no A price, depth or tape row remains in the linked group or in an unlinked pane; out-of-generation and gapped updates are visibly rejected. Negative: rapid A-to-B-to-A switching resurrects stale state, an old-generation update mutates the chart, or a gap silently continues analytics."
+    },
+    {
+      "id": "M1.3",
+      "owner": "agy",
+      "task": "Populate a clearly and persistently labelled offline DEMO through the normal Rust trade and depth update paths with deterministic trades and depth, keep DEMO, replay, paper and live routing as distinct labelled states, coalesce paints but never trades using bounded queues, split execution commands from market events, and never substitute simulated data for a disconnected live feed in src/screen/dashboard.rs and src/screen/dashboard/pane/state.rs; no JS or Python service is introduced.",
+      "proof": "Disconnect the source and confirm the workspace shows disconnected or unavailable data with the last labelled DEMO state clearly separate and no fabricated live ticks; reconnect recovers live data. Negative: simulated trades appearing as live data after disconnect, or DEMO passing the public-feed acceptance check, fails the gate."
+    },
+    {
+      "id": "M1.4",
+      "owner": "muse",
+      "task": "In src/screen/dashboard/pane/content/kline/viewport.rs:64, src/widget/chart/kline/painting/plot.rs:57 and src/widget/chart/kline/footprint.rs compute a preset-only initial fit from measured labels, row height and tick size so qualifying rows clear the 24 px detail gate without lowering the gate globally, respect manual zoom and saved candle mode, show overview or cluster state with a Fit action, label every panel with its link group, and collapse scanner and drawer before shrinking the chart at laptop width.",
+      "proof": "Capture 1366x768 and 1920x1080 at start, after zoom and after restart; rendered rows are at least 24 px, labels are untruncated, manual zoom survives preset fit, and the chart keeps usable width as side panels collapse. Negative: 23.9 px detail rows, globally lowered thresholds, truncated price labels, or a saved candle layout forced into footprint mode fails."
+    },
+    {
+      "id": "M1.5",
+      "owner": "muse",
+      "task": "Use src/screen/dashboard/pane/content/kline.rs with its settings.rs and studies.rs to enable existing POC, diagonal markers, profile on the price axis, bar stats and data/indicators/sources/cumulative-volume-delta.ind below the footprint for the preset, plus the right-side depth ladder and tape switchable toward heatmap and the bottom drawer homes for alerts, replay, paper orders, positions, journal and research, showing unavailable trade data rather than zero delta when side data is missing.",
+      "proof": "With sells 3 and buys 7 at one price, actual rendered footprint text and tape show 3 x 7, volume 10 and delta +4, with profile, POC and CVD visible. Negative: missing side data rendering delta 0, CVD drawn from incomplete trades, or profile detached from the price axis fails."
+    },
+    {
+      "id": "M1.6",
+      "owner": "muse",
+      "task": "Run the M1 acceptance pass over src/screen/dashboard.rs, src/screen/dashboard/pane/state.rs, src/screen/dashboard/pane/content/kline/viewport.rs and src/widget/chart/kline/footprint.rs, capturing 1366x768 and 1920x1080 screenshots at start, after zoom and after restart, checking the 24 px gate, truncated labels, offline recovery, old layout restore, rapid A-to-B-to-A switching and unlinked pane isolation, and separately capturing a populated public feed because DEMO does not pass live acceptance; stop for visual sign-off before M2.",
+      "proof": "Screenshot set and rendered-text assertions match the live public feed capture while DEMO captures are labelled as offline evidence only. Negative: any starter pane on a fresh preset, stale data after switching, cross-group pane contamination, or using DEMO screenshots as live-feed proof blocks sign-off and reopens M1."
+    }
+  ],
+  "M2": [
+    {
+      "id": "M2.1",
+      "owner": "agy",
+      "task": "After M1 sign-off, extend data/src/chart/kline/footprint.rs to compute consecutive same-side qualifying levels from the existing per-bar delta profile before screen coalescing, with configurable ratio, minimum volume and an explicit zero-denominator policy, keeping native, inferred and unknown sides separate.",
+      "proof": "Fixture bars with bid x ask 3 x 7 at one price and adjacent same-side levels produce the expected imbalance levels independent of zoom. Negative: two adjacent qualifying levels, a gap between qualifying levels, or a zero-denominator level silently counted as imbalance fails."
+    },
+    {
+      "id": "M2.2",
+      "owner": "muse",
+      "task": "Extend src/widget/chart/kline/footprint.rs and reuse existing diagonal markers to render confirmed footprint zones, extending each zone until explicit mitigation or expiry, and show volume, delta, delta percent, trades count and coverage by bar without changing zone identity or boundaries under zoom or screen coalescing.",
+      "proof": "Three adjacent qualifying levels form one zone across zoom in and out, and the zone remains highlighted until a mitigation or expiry bar closes it. Negative: two levels or a gapped pair forming a zone, or zoom changing zone identity, fails."
+    },
+    {
+      "id": "M2.3",
+      "owner": "agy",
+      "task": "Extend data/src/chart/kline/studies/volume_profile.rs for session and weekly delta profile, POC and value area, clearly distinguishing viewport profile from session profile and marking coverage and gaps so incomplete sessions are not presented as complete.",
+      "proof": "A session fixture yields the hand-checked session POC, value area and delta while a viewport-only view yields different, labelled viewport values. Negative: viewport values shown as session values, or a gapped session rendered as complete, fails."
+    },
+    {
+      "id": "M2.4",
+      "owner": "agy",
+      "task": "Keep data/indicators/sources/vwap.ind per-bar, add separate session weighted moments in data/src/chart/kline/series.rs with overlay via indicator-engine/src/frame.rs, and reset session moments on the venue session boundary rather than machine midnight.",
+      "proof": "Equal volumes at prices 100 and 102 yield session mean 101 and population sigma 1, and the next venue session starts fresh even within the same machine day. Negative: machine-midnight reset, sample sigma instead of population sigma, or session moments leaking into the next session fails."
+    },
+    {
+      "id": "M2.5",
+      "owner": "agy",
+      "task": "Add inferred book-change derivation with a visible suspended state on book sequence loss to the ladder data feeding src/screen/dashboard/pane/content/ladder.rs, resyncing depth from snapshot after loss and making no order-identity claims from aggregated depth.",
+      "proof": "A recorded depth sequence produces inferred changes, then a dropped sequence visibly suspends derived changes until a fresh snapshot resyncs. Negative: derived changes continuing across a sequence gap, or UI copy claiming individual order identity, fails."
+    },
+    {
+      "id": "M2.6",
+      "owner": "muse",
+      "task": "Add the large-print filter and inferred book-change display to src/screen/dashboard/pane/content/ladder.rs, invalidate complete delta when either side is missing using the missing coverage flag from data/src/chart/kline/footprint.rs, and label inferred versus native depth changes distinctly in the renderer.",
+      "proof": "Filtering by minimum trade size shows only qualifying prints and a bar missing one side shows delta as unavailable rather than a number. Negative: unfiltered small prints passing the large-print filter, inferred changes styled as native executions, or incomplete delta shown as complete fails."
+    }
+  ],
+  "M3": [
+    {
+      "id": "M3.1",
+      "owner": "agy",
+      "task": "After M2, add +data/src/scanner.rs to detect, from completed bars only, configurable displacement beyond the prior range, mark the last opposing bar as a candidate only on confirmation, track fresh, touched, mitigated, invalidated and expired states, and keep order blocks distinct from footprint imbalance zones.",
+      "proof": "A displacement fixture produces a candidate at the last opposing bar only after the confirming bar closes, then transitions through touched and mitigated or invalidated and expired in order. Negative: a candidate emitted before confirmation, later bars rewriting earlier zone state, or an order block merged into a footprint zone fails."
+    },
+    {
+      "id": "M3.2",
+      "owner": "muse",
+      "task": "Add +src/screen/dashboard/pane/content/scanner.rs and register the pane in data/src/layout/pane.rs and dashboard dispatch, with the left collapsible watchlist/scanner showing timeframe, bounds, age, coverage and reason, ranking by distance in ticks, freshness and optional observed flow with each contribution exposed and a stable tie-break, using bounded workers and a bounded watchlist.",
+      "proof": "Seeded zones display underneath ranked rows whose distance, freshness and flow contributions sum visibly to the order, and event-lag measurement is recorded before any subscription increase. Negative: missing coverage or reason shown as blank-as-zero, unstable ordering on equal scores, or unbounded subscription growth fails."
+    },
+    {
+      "id": "M3.3",
+      "owner": "muse",
+      "task": "Wire scanner row selection in +src/screen/dashboard/pane/content/scanner.rs to focus the linked chart in src/screen/dashboard/pane/content/kline.rs and highlight the exact zone bounds, keeping the selected row and chart highlight stable across re-sorts, refreshes and new bars.",
+      "proof": "Select a mid-list row, trigger resort and new bars, and confirm the same zone stays selected and highlighted at its exact bounds in the linked chart only. Negative: selection jumping to a different zone after resort, or highlighting in an unlinked pane, fails."
+    },
+    {
+      "id": "M3.4",
+      "owner": "agy",
+      "task": "Add local alert rules keyed by venue, instrument, timeframe, zone and transition with mute and history in +data/src/scanner.rs and +src/screen/dashboard/pane/content/scanner.rs, deduplicating duplicate data and reconnect replays so each transition emits at most one alert.",
+      "proof": "Duplicate delivery and a reconnect replay of the same transition produce exactly one alert entry, muting suppresses new alerts but keeps history, and re-enabling resumes only future transitions. Negative: duplicate alerts on replay, alerts for stale rows, or alerts emitted when required inputs are missing instead of unavailable fails."
+    },
+    {
+      "id": "M3.5",
+      "owner": "agy",
+      "task": "Harden +data/src/scanner.rs against stale and incomplete inputs by stamping rows with generation, session and coverage, suppressing alerts from stale rows, showing unavailable instead of fabricated values for missing inputs, and preserving input order so later bars cannot rewrite earlier rankings; validate lag on the bounded watchlist in src/screen/dashboard.rs before adding subscriptions.",
+      "proof": "Feed out-of-order, stale-generation and missing-coverage bars and verify rankings for earlier timestamps are unchanged, stale rows never alert, and missing inputs read unavailable. Negative: any earlier ranking changing after later bars arrive, or a stale row alerting, blocks M3 acceptance."
+    }
+  ],
+  "M4": [
+    {
+      "id": "M4.1",
+      "owner": "agy",
+      "task": "After M3 selection can drive research, add +data/src/replay.rs recording normalized events with schema version, snapshot, ordering, checksum and gap markers, including availability time on historical data, so bar-only history visibly disables depth reconstruction.",
+      "proof": "Record a fixture stream, then corrupt one event checksum and truncate a segment; replay loads the intact stream and fails visibly with a gap marker on the damaged segment. Negative: altered future data changing prior snapshots, or bar-only history reconstructing depth, fails."
+    },
+    {
+      "id": "M4.2",
+      "owner": "agy",
+      "task": "Implement replay through the same Rust reducers used live in +data/src/replay.rs, with pause, step, speed and seek that cancel outstanding bounded-worker tasks on seek, and as-of joins requiring events to be both confirmed and received by the simulation clock.",
+      "proof": "Sequential playback and a seek to the same timestamp produce identical snapshots and ledgers, and seek cancels pending tasks so no stale result paints after the jump. Negative: sequential versus seeked snapshot mismatch, or an event with future availability time joining an earlier as-of query, fails."
+    },
+    {
+      "id": "M4.3",
+      "owner": "muse",
+      "task": "Add +src/screen/dashboard/replay.rs as the bottom-drawer replay surface with pause, step, speed and seek controls tied to the linked chart, session, source and age labels, and visible gap or unavailable states when replay data is truncated or depth is unavailable.",
+      "proof": "Drive transport controls from the drawer and confirm the linked footprint, ladder and tape follow the simulation clock while a truncated segment shows an explicit failure state. Negative: transport controls desynchronising panels, or playback continuing silently past a gap, fails."
+    },
+    {
+      "id": "M4.4",
+      "owner": "agy",
+      "task": "Add +data/src/research.rs so every run config, costs, calendar, dataset hash, seed and code revision travel with each report, and reports show chronological holdouts, drawdown, net expectancy, trade count, a random-entry comparator and multiple-test corrections when parameters are searched.",
+      "proof": "Run a seeded parameter search and verify each report carries its hash, seed, revision and cost model, with holdout-only metrics and a random-entry baseline beside the strategy numbers. Negative: a report missing its dataset hash or seed, in-sample metrics presented as holdout results, or uncorrected multiple comparisons presented as significant fails."
+    },
+    {
+      "id": "M4.5",
+      "owner": "agy",
+      "task": "Prove +data/src/replay.rs and +data/src/research.rs determinism by repeating seeded runs and comparing full ledgers rather than totals alone, and ensure large runs cancel promptly without freezing chart input in src/screen/dashboard.rs through bounded workers.",
+      "proof": "Two seeded runs produce byte-identical ledgers, cancelling a large run returns control to chart navigation immediately, and future-data alteration leaves prior events unchanged. Negative: ledger divergence on repeat runs, a frozen chart during cancellation, or truncated input replaying as complete fails the gate."
+    }
+  ],
+  "M5": [
+    {
+      "id": "M5.1",
+      "owner": "agy",
+      "task": "After M4 replay exists, add +data/src/paper.rs with one event ledger as the single source for the simulated ticket, chart markers, working orders, positions, fees, realized and unrealized P and L and export, keeping paper persistently labelled and unable to instantiate any live transport.",
+      "proof": "Submit, fill and close a paper trade and verify ticket, marker, position and fee entries all derive from the same ledger events and reconcile to the cent. Negative: paper code constructing a live broker client, or position totals disagreeing with ledger sums, fails."
+    },
+    {
+      "id": "M5.2",
+      "owner": "agy",
+      "task": "Model latency, spread, partial fills, rejection, cancel and replace and slippage in +data/src/paper.rs, distinguish touch from cross, expose the assumed tie-break plus an ambiguous-bar count, never infer queue priority from candles, and never silently resolve simultaneous exits optimistically.",
+      "proof": "A fixture bar that only touches the limit price produces no fill, a crossing bar fills, and an ambiguous bar increments the ambiguous count with the tie-break shown. Negative: touch treated as cross, invented queue priority, or silent optimistic resolution of simultaneous stop and target exits fails."
+    },
+    {
+      "id": "M5.3",
+      "owner": "muse",
+      "task": "Add +src/screen/dashboard/orders.rs for the paper ticket, working orders, positions and journal in the bottom drawer, rendering ledger-driven chart markers and linking each fill to its scanner snapshot from +src/screen/dashboard/pane/content/scanner.rs and its replay position from +src/screen/dashboard/replay.rs.",
+      "proof": "Clicking a journal fill highlights the originating scanner zone and the replay timestamp on the linked chart, and export contains the same ledger identifiers. Negative: a fill linking to the wrong zone or timestamp, or exported rows diverging from on-screen positions, fails."
+    },
+    {
+      "id": "M5.4",
+      "owner": "agy",
+      "task": "Harden +data/src/paper.rs for restart recovery, duplicate-fill suppression and exactly-once reconciliation of positions and fees across partial fill, cancel-remainder and restart sequences, persisting client-side order state with the versioned journal rather than rewinding it.",
+      "proof": "Replay a partial fill, cancel the remainder, deliver the same fill twice and restart the app; positions and fees reconcile exactly once and the journal survives restart intact. Negative: double-counted fills or fees after restart, or a duplicate fill creating a second position, fails."
+    },
+    {
+      "id": "M5.5",
+      "owner": "muse",
+      "task": "Complete the M5 journal review surface in +src/screen/dashboard/orders.rs so every fill shows its scanner snapshot reference, replay position, assumed tie-break where relevant and ambiguous-bar flags, with paper state persistently labelled distinct from replay and any future live state.",
+      "proof": "Open the journal after the M5.4 sequence and trace each fill to its snapshot, replay position and fee line. Negative: a fill with no snapshot or replay link, ambiguous fills lacking the tie-break flag, or paper rows labelled as live fails."
+    }
+  ],
+  "M6": [
+    {
+      "id": "M6.1",
+      "owner": "agy",
+      "task": "After M5, run cargo test --workspace --locked -j2 and cargo build --locked -j2 --bin flowsurface from the workspace root defined by Cargo.toml, recording every failure and every ignored test with its reason rather than silently skipping them.",
+      "proof": "The recorded command output is archived with the pass, failure and ignored counts for the exact pinned revision. Negative: a green claim while failures or ignored tests exist unrecorded, or results from a different revision, fails qualification."
+    },
+    {
+      "id": "M6.2",
+      "owner": "agy",
+      "task": "Check formatting and Clippy for flowsurface and its data, exchange and indicator-engine crates against the recorded baseline, fixing or explicitly waiving each new warning in the change under review.",
+      "proof": "Formatter check passes and the Clippy report shows no new warnings versus baseline, or each waiver is listed with rationale. Negative: new Clippy warnings merged without waiver, or formatting failures left in touched files, fails."
+    },
+    {
+      "id": "M6.3",
+      "owner": "gpt-6.2-sol",
+      "task": "Measure identical recorded input on the target laptop with one pane, multiple panes and scanner off and on, targeting p95 input-to-paint below 100 ms, no unreported loss, bounded queues and no monotonic memory growth after warmup over 30 minutes, exercising src/screen/dashboard.rs and the scanner pane under load.",
+      "proof": "The measurement harness reports p95 latency, loss count, queue high-water marks and a flat post-warmup memory curve for each configuration. Negative: p95 at or above 100 ms, any silently dropped trade, unbounded queue growth, or steady memory climb over 30 minutes fails the targets.",
+      "historical_owner": "agy"
+    },
+    {
+      "id": "M6.4",
+      "owner": "gpt-6-luna",
+      "task": "Archive the pinned revision, exact commands, raw measurements, 1366x768 and 1920x1080 screenshots, failing-fixture reruns and the independent reviewer verdict together for M1 through M5, document rollback in reverse dependency order including disabling the new preset, restoring the saved layout copy and retaining versioned raw data and journals, and never claim parity from test counts alone.",
+      "proof": "The archive opens with revision, logs, measurements, screenshots and verdict present and mutually consistent, and the rollback steps are rehearsed on a copy. Negative: missing raw measurements, a verdict recorded before evidence, or parity asserted from test counts fails qualification and reopens the responsible milestone.",
+      "historical_owner": "muse"
+    }
+  ],
+  "M7": [
+    {
+      "id": "M7.1",
+      "owner": "gpt-6-luna",
+      "task": "Planning only, blocked on M6 plus explicit owner approval: draft the live-routing decision record for a future docs/live-routing-decision.md covering broker choice, supported contracts, data entitlements and account limits, with no code, credential handling or order path created in this plan.",
+      "proof": "The draft decision record lists each open choice with options, costs and risks and remains visibly unapproved. Negative: any broker code, enabled order button or assumed approval appearing before the owner decision fails the planning-only gate.",
+      "historical_owner": "muse"
+    },
+    {
+      "id": "M7.2",
+      "owner": "gpt-6-luna",
+      "task": "Planning only: specify the isolated future +exchange/src/broker.rs boundary with read-only reconciliation designed first and a sandbox second, defining how venue state is read back independently before any submit path is sketched, without writing the module.",
+      "proof": "The written boundary spec shows read-only reconciliation covering balances, open orders and fills, with sandbox explicitly sequenced before any live submit. Negative: a design that submits orders before reconciliation exists, or broker logic planned inside UI modules, fails review.",
+      "historical_owner": "agy"
+    },
+    {
+      "id": "M7.3",
+      "owner": "gpt-6-luna",
+      "task": "Planning only: specify the live safety controls on paper for +exchange/src/broker.rs including explicit live arming per session, credential store, size and exposure limits, stale-feed rejection, independent cancel controls, persistent client IDs, venue reconciliation after timeout, duplicate suppression, disabling new orders on unknown state and never retrying blindly, with execution commands kept separate from market events.",
+      "proof": "A tabletop walkthrough of timeout, stale feed and unknown-state scenarios against the spec shows new orders disabled and reconciliation required before resuming. Negative: any scenario where the spec permits a blind retry, order on unknown state or a reused client ID fails the plan review.",
+      "historical_owner": "agy"
+    },
+    {
+      "id": "M7.4",
+      "owner": "gpt-6-luna",
+      "task": "Planning only: define the sandbox acceptance gate for a future broker module covering disconnect, restart, rejects, partial fills and emergency cancel, state that no real-money enablement is in this plan, and record that external order state is never rewound by reverting code; require fresh owner approval after sandbox evidence exists.",
+      "proof": "The gate checklist enumerates each sandbox scenario with observable pass criteria and an emergency-cancel drill, and the plan ends without any real-money enablement item. Negative: missing emergency-cancel coverage, a plan step enabling real orders, or rollback instructions that rewind venue order state fails the gate.",
+      "historical_owner": "muse"
+    }
+  ]
+}
