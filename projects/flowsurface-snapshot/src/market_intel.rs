@@ -278,6 +278,12 @@ pub struct MarketIntel {
     http: reqwest::Client,
 }
 
+/// Full detail goes to the log; the drawer has room for one short line.
+fn short_error(error: exchange::adapter::AdapterError) -> String {
+    log::warn!("Market intel request failed: {error}");
+    error.ui_message()
+}
+
 impl MarketIntel {
     /// Loads rules and history from `alerts_file` (relative names resolve
     /// against the data directory).
@@ -343,7 +349,7 @@ impl MarketIntel {
                     async move {
                         exchange::derivatives::fetch_perp_snapshots(&http, venue)
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(short_error)
                     },
                     move |result| Message::Snapshots { venue, id, result },
                 )
@@ -370,7 +376,7 @@ impl MarketIntel {
                     async move {
                         exchange::options::fetch_deribit_options(&http, currency.code())
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(short_error)
                     },
                     move |result| Message::OptionQuotes {
                         currency,

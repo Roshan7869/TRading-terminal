@@ -308,7 +308,7 @@ impl MarketIntel {
             || "No ticker chosen".to_owned(),
             |t| format!("{} ({})", t.display_as_str(), t.exchange),
         );
-        let mut head = row![
+        let head = row![
             small(ticker_text),
             chip("Use focused pane", false).on_press_maybe(focused.map(Message::SetFormTicker)),
             small("Timeframe"),
@@ -321,13 +321,6 @@ impl MarketIntel {
         ]
         .align_y(Alignment::Center)
         .spacing(6);
-        head = head.push(small("Cooldown (min)")).push(
-            text_input("5", &form.cooldown_minutes)
-                .on_input(Message::SetFormCooldown)
-                .size(text_size::SMALL)
-                .width(50),
-        );
-
         let mut editor = column![head].spacing(4);
         for (index, condition) in form.conditions.iter().enumerate() {
             editor = editor.push(
@@ -361,8 +354,14 @@ impl MarketIntel {
                     (form.conditions.len() < data::alerts::MAX_METRIC_ALERT_CONDITIONS)
                         .then_some(Message::AddCondition)
                 ),
+                small("Cooldown (min)"),
+                text_input("5", &form.cooldown_minutes)
+                    .on_input(Message::SetFormCooldown)
+                    .size(text_size::SMALL)
+                    .width(50),
                 chip("Add rule", true).on_press(Message::AddRule),
             ]
+            .align_y(Alignment::Center)
             .spacing(6),
         );
         if let Some(error) = &form.error {
@@ -456,8 +455,8 @@ impl MarketIntel {
                 "{}{timeframe}: {conditions}",
                 rule.ticker.display_as_str()
             )),
+            small(status_text(rule, self.alerts.status(id, self.now))),
             row![
-                small(status_text(rule, self.alerts.status(id, self.now))),
                 space::horizontal(),
                 chip(if rule.muted { "Unmute" } else { "Mute" }, rule.muted)
                     .on_press(Message::SetMuted(id, !rule.muted)),
