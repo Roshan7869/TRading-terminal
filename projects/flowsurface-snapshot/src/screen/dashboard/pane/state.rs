@@ -344,6 +344,8 @@ impl State {
             self.units = None;
             self.streams = ResolvedStream::Ready(Vec::new());
             self.content = Content::placeholder(self.content.kind());
+            // Without an instrument there is no book to resync.
+            self.depth_sync = data::snapshot::DepthSyncStatus::Uninit;
         }
         self.sync_content_feed_source();
         self.refresh_ui_snapshot();
