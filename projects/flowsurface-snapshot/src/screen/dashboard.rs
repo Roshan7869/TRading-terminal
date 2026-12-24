@@ -1,5 +1,3 @@
-mod trade_snapshots;
-
 pub mod demo;
 pub mod orders;
 pub mod pane;
@@ -11,6 +9,8 @@ mod tape_links;
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
 use demo::{DemoPipeline, FeedSource};
+
+mod trade_snapshots;
 
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
