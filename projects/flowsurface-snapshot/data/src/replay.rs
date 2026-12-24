@@ -858,6 +858,14 @@ impl ReplayRecorder {
 }
 
 impl SegmentHeader {
+    /// Parse one JSONL line; `None` when it is not a header record.
+    pub fn from_jsonl_line(line: &str) -> Option<Self> {
+        match serde_json::from_str(line) {
+            Ok(JsonlRecord::Header(header)) => Some(header),
+            _ => None,
+        }
+    }
+
     /// One JSONL line (with trailing newline) for streaming writers.
     pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
         let mut buf = Vec::new();
@@ -867,15 +875,67 @@ impl SegmentHeader {
 }
 
 impl RecordedEvent {
+    /// Wrap `event` in a checksummed envelope.
+    pub fn new(segment_id: u64, sequence: u64, event: NormalizedEvent) -> Self {
+        let checksum = compute_event_checksum(REPLAY_SCHEMA_VERSION, segment_id, sequence, &event);
+        Self {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id,
+            sequence,
+            event,
+            checksum,
+        }
+    }
+
     /// One JSONL line (with trailing newline) for streaming writers.
     pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        self.clone().into_jsonl_line()
+    }
+
+    /// Like [`Self::to_jsonl_line`], without copying the event payload.
+    pub fn into_jsonl_line(self) -> Result<Vec<u8>, ReplayError> {
         let mut buf = Vec::new();
-        write_jsonl_line(&mut buf, &JsonlRecord::Event(Box::new(self.clone())))?;
+        write_jsonl_line(&mut buf, &JsonlRecord::Event(Box::new(self)))?;
         Ok(buf)
     }
 }
 
 impl SegmentFooter {
+    /// Footer for a segment written one event at a time. `checksums` holds the
+    /// event checksums in order, for the contiguous sequences starting at
+    /// `header.first_sequence`.
+    pub fn for_contiguous(
+        header: &SegmentHeader,
+        checksums: &[u64],
+        min_availability_time: Option<UnixMs>,
+        max_availability_time: Option<UnixMs>,
+    ) -> Self {
+        let count = checksums.len() as u64;
+        let first = header.first_sequence;
+        Self {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id: header.segment_id,
+            event_count: count,
+            first_sequence: (count > 0).then_some(first),
+            last_sequence: (count > 0).then(|| first.saturating_add(count - 1)),
+            min_availability_time,
+            max_availability_time,
+            segment_checksum: segment_checksum_from_pairs(
+                header,
+                count,
+                (first..).zip(checksums.iter().copied()),
+            ),
+        }
+    }
+
+    /// Parse one JSONL line; `None` when it is not a footer record.
+    pub fn from_jsonl_line(line: &str) -> Option<Self> {
+        match serde_json::from_str(line) {
+            Ok(JsonlRecord::Footer(footer)) => Some(footer),
+            _ => None,
+        }
+    }
+
     /// One JSONL line (with trailing newline) for streaming writers.
     pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
         let mut buf = Vec::new();
@@ -1806,6 +1866,13 @@ pub enum ReplayError {
     Scanner(String),
 }
 
+/// Sidecar file holding the bookmarks of the recording at `recording`.
+pub fn bookmark_path(recording: &std::path::Path) -> std::path::PathBuf {
+    let mut name = recording.as_os_str().to_owned();
+    name.push(".bookmarks.json");
+    name.into()
+}
+
 fn bar_close_time(open_time: UnixMs, timeframe: Timeframe) -> UnixMs {
     open_time.saturating_add(timeframe.to_milliseconds())
 }
@@ -2548,6 +2615,21 @@ fn compute_event_checksum(
 }
 
 fn compute_segment_checksum(header: &SegmentHeader, events: &[RecordedEvent]) -> u64 {
+    segment_checksum_from_pairs(
+        header,
+        events.len() as u64,
+        events.iter().map(|ev| (ev.sequence, ev.checksum)),
+    )
+}
+
+/// The segment hash writes the event count before the events, so it cannot be
+/// updated while the count is still unknown. A streaming writer keeps one
+/// `u64` per event instead of the events themselves.
+fn segment_checksum_from_pairs(
+    header: &SegmentHeader,
+    event_count: u64,
+    pairs: impl Iterator<Item = (u64, u64)>,
+) -> u64 {
     let mut h = CanonicalHasher::new();
     h.write_str("flowsurface-replay-segment-v1");
     h.write_u32(header.schema_version);
@@ -2555,10 +2637,10 @@ fn compute_segment_checksum(header: &SegmentHeader, events: &[RecordedEvent]) ->
     h.write_instrument(header.instrument);
     h.write_history_kind(header.history_kind);
     h.write_u64(header.first_sequence);
-    h.write_u64(events.len() as u64);
-    for ev in events {
-        h.write_u64(ev.sequence);
-        h.write_u64(ev.checksum);
+    h.write_u64(event_count);
+    for (sequence, checksum) in pairs {
+        h.write_u64(sequence);
+        h.write_u64(checksum);
     }
     h.finish_u64()
 }

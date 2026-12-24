@@ -7,6 +7,7 @@ pub mod log;
 pub mod metadata;
 pub mod panel;
 pub mod paper;
+pub mod recorder;
 pub mod replay;
 pub mod research;
 pub mod scanner;
