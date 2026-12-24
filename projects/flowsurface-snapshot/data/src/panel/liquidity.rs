@@ -1058,6 +1058,23 @@ mod tests {
         assert!(feed.flow(90.0).is_none());
     }
 
+    #[test]
+    fn a_thin_side_has_no_median_so_no_wall() {
+        let mut tracker = LiquidityTracker::default();
+        let bids = book(&[(100.0, 50.0), (99.0, 1.0), (98.0, 1.0), (97.0, 1.0)]);
+        let asks = book(&[
+            (101.0, 1.0),
+            (102.0, 1.0),
+            (103.0, 1.0),
+            (104.0, 1.0),
+            (105.0, 1.0),
+        ]);
+        for time in (0..=8_000).step_by(1_000) {
+            tracker.on_book(&bids, &asks, UnixMs::new(time));
+        }
+        assert_eq!(tracker.walls().count(), 0);
+    }
+
     fn wall_feed() -> Feed {
         let mut feed = Feed::new();
         for time in (0..=6_000).step_by(1_000) {
