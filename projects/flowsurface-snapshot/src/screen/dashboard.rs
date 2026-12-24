@@ -8339,4 +8339,190 @@ mod tests {
         );
         assert!(dash.replay_session().painted_worker_scan().is_none());
     }
+
+    #[test]
+    fn trade_batch_with_prev_matching_last_is_not_a_sequence_gap() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            pane,
+            binance,
+            ContentKind::TimeAndSales,
+        );
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // A normal Binance batch of three trades: seq 103 with prev 100 == last.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[
+                native_trade(101.0, false),
+                native_trade(102.0, false),
+                native_trade(103.0, false),
+            ],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(100),
+                UpdateCoverage::Complete,
+            ),
+        );
+
+        let snap = ui(&dash, main, pane);
+        assert_eq!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::Active
+        );
+        assert_eq!(snap.rejected_count, 0);
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Complete));
+    }
+
+    #[test]
+    fn trade_gap_still_pauses_when_prev_differs_or_jumps_without_prev() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            pane,
+            binance,
+            ContentKind::TimeAndSales,
+        );
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // prev 101 does not equal last 100: a real gap.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(101.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(101),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert!(matches!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::PausedOnGap { .. }
+        ));
+        assert_eq!(snap.rejected_count, 1);
+
+        // No prev: seq 106 jumps past last 103 + 1, so it is a gap.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(102.0, false)],
+            meta(gen0, binance, Some(106), None, UpdateCoverage::Complete),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.rejected_count, 2);
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Gapped));
+    }
+
+    #[test]
+    fn ladder_trade_gap_does_not_force_depth_resync() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(&mut dash, &ds, main, pane, binance, ContentKind::Ladder);
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_depth(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &depth(99.0, 101.0),
+            meta(gen0, binance, Some(10), None, UpdateCoverage::Snapshot),
+        );
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // Trade gap (prev 101 != last 100): depth is not affected, so it stays synced.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(101.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(101),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.depth_sync, DepthSyncStatus::Synced);
+        assert!(matches!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::PausedOnGap { .. }
+        ));
+
+        // Contiguous trades resume analytics without a depth snapshot.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(102.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(104),
+                Some(103),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.depth_sync, DepthSyncStatus::Synced);
+        assert_eq!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::Active
+        );
+    }
 }
