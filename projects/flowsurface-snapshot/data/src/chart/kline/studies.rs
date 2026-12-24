@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod big_trades;
 pub mod tpo;
+pub mod tpo_shape;
 pub mod volume_profile;
 
 pub use big_trades::{

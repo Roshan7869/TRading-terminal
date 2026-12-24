@@ -8,6 +8,7 @@ use super::super::{CHAR_W, TEXT_SIZE};
 use super::{LayerHit, LayerPaintPhase, LayerPointerInput, StudyObjectKey};
 use crate::style;
 use data::chart::Basis;
+use data::chart::kline::studies::tpo_shape::distribution_shape;
 use data::chart::kline::{TpoBoundaryEdits, TpoColorConfig, TpoProfile, TpoProfileStatus};
 use data::config::theme::ACCENT_COUNT;
 use exchange::{UnixMs, unit::Price};
@@ -20,6 +21,8 @@ const TPO_ACTION_BUTTON_WIDTH_PX: f32 = 62.0;
 const TPO_ACTION_BUTTON_HEIGHT_PX: f32 = 20.0;
 const TPO_RESET_BUTTON_WIDTH_PX: f32 = 48.0;
 const TPO_ACTION_BUTTON_GAP_PX: f32 = 3.0;
+/// Narrower sessions are too small to carry a shape label.
+const TPO_SHAPE_LABEL_MIN_WIDTH_PX: f32 = 80.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TpoInteraction {
@@ -554,6 +557,26 @@ impl TpoView<'_> {
                         colors.initial_balance,
                         line_width,
                     );
+                }
+
+                if profile_width >= TPO_SHAPE_LABEL_MIN_WIDTH_PX
+                    && let Some(shape) = distribution_shape(profile)
+                    && let Some(high) = profile.session_high
+                {
+                    frame.fill_text(canvas::Text {
+                        content: shape.label().to_owned(),
+                        position: Point::new(
+                            line_start + profile_width * 0.5,
+                            scene.map_primary_plot_with_anchor_f32(high.to_f32_lossy(), anchor)
+                                - 4.0,
+                        ),
+                        color: color(colors.letters),
+                        size: TEXT_SIZE.into(),
+                        align_x: iced::Alignment::Center.into(),
+                        align_y: iced::Alignment::End.into(),
+                        font: style::AZERET_MONO,
+                        ..Default::default()
+                    });
                 }
 
                 if !show_letters {
