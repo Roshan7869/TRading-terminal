@@ -293,6 +293,20 @@ impl LayoutManager {
         }
     }
 
+    /// Moves the single paper trading account to the layout becoming active.
+    pub fn move_paper_session(&mut self, to: Uuid) {
+        let session = self
+            .layouts
+            .iter_mut()
+            .find(|layout| layout.id.unique != to && layout.dashboard.holds_paper_account())
+            .map(|layout| layout.dashboard.take_paper_session());
+        if let Some(session) = session
+            && let Some(target) = self.get_mut(to)
+        {
+            target.dashboard.adopt_paper_session(session);
+        }
+    }
+
     pub fn park_inactive_layouts(&mut self, active_layout_id: Uuid, main_window: window::Id) {
         self.layouts
             .iter_mut()

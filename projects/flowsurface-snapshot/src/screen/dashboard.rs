@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod orders;
 pub mod pane;
+mod paper_desk;
 pub mod preset;
 pub mod replay;
 
@@ -112,6 +113,8 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
+    /// Paper risk desk, bracket/size inputs and trade journal actions.
+    PaperDesk(paper_desk::Message),
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -567,6 +570,7 @@ pub struct Dashboard {
     replay: replay::ReplaySession,
     research: ResearchSession,
     paper: orders::PaperSession,
+    paper_accounts: orders::PaperAccounts,
 }
 
 impl Default for Dashboard {
@@ -913,6 +917,7 @@ impl Dashboard {
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
             paper: orders::PaperSession::default(),
+            paper_accounts: orders::PaperAccounts::default(),
         }
     }
 
@@ -1478,6 +1483,9 @@ impl Dashboard {
                 if let Err(err) = self.paper.export_validated_journal_csv() {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperDesk(message) => {
+                self.paper_desk_update(message);
             }
             Message::RequestPalette => {
                 return (Task::none(), Some(Event::RequestPalette));
@@ -2460,9 +2468,12 @@ impl Dashboard {
 
         if found_match
             && dispatch_source != Some(FeedSource::Replay)
-            && let StreamKind::Kline { ticker_info, .. } = stream
+            && let StreamKind::Kline {
+                ticker_info,
+                timeframe,
+            } = stream
         {
-            self.on_paper_live_kline(*ticker_info, *kline);
+            self.on_paper_live_kline(*ticker_info, *timeframe, *kline, meta.arrival_time);
         }
 
         if found_match || dispatch_source.is_some() {
@@ -2482,6 +2493,7 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2492,14 +2504,23 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_depth(stream, update_t, &depth, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_depth(stream, update_t, &depth, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
             });
+
+        // Only a book some pane accepted as in sync may price paper fills.
+        if accepted
+            && dispatch_source != Some(FeedSource::Replay)
+            && let StreamKind::Depth { ticker_info, .. } = stream
+        {
+            self.on_paper_live_depth(*ticker_info, &depth, meta.arrival_time);
+        }
 
         for pane_uuid in painted_demo_panes {
             self.demo.request_paint(pane_uuid);
@@ -2923,6 +2944,7 @@ impl Dashboard {
             self.step_demo(main_window, now);
         }
         self.tick_replay_wall_clock(now);
+        self.autosave_paper_journal(now);
         self.research.pump_once();
         Task::batch(tasks)
     }
@@ -6024,7 +6046,8 @@ mod tests {
         let _ = dash.ingest_live_kline(
             &stream,
             &bar_t2,
-            meta(generation, btc, Some(1), None, UpdateCoverage::Complete),
+            meta(generation, btc, Some(1), None, UpdateCoverage::Complete)
+                .with_arrival_time(UnixMs::new(t2)),
             main,
         );
 
@@ -6092,7 +6115,8 @@ mod tests {
         let _ = dash.ingest_live_kline(
             &stream,
             &bar_t3,
-            meta(generation, btc, Some(2), None, UpdateCoverage::Complete),
+            meta(generation, btc, Some(2), None, UpdateCoverage::Complete)
+                .with_arrival_time(UnixMs::new(t3)),
             main,
         );
         dash.paper.set_qty_input("0".to_string());
