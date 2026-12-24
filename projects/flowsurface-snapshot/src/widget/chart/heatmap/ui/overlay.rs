@@ -32,6 +32,25 @@ const MARKER_HOVER_PX: f32 = 4.0;
 const MARKER_INFO_PADDING: f32 = 6.0;
 const MARKER_INFO_LINE_HEIGHT: f32 = 13.0;
 const MARKER_INFO_CHAR_WIDTH: f32 = 0.62;
+/// Dark backing behind marker labels, so they read over trade bubbles.
+const MARKER_LABEL_BG_ALPHA: f32 = 0.6;
+const MARKER_LABEL_PAD_PX: f32 = 3.0;
+/// Gap between a marker's row and the label drawn beside it.
+const MARKER_LABEL_GAP_PX: f32 = 4.0;
+
+/// Which side of its anchor point a marker label is drawn on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelSide {
+    /// Text ends at the anchor and extends to the left.
+    Before,
+    /// Text starts at the anchor and extends to the right.
+    After,
+}
+
+fn marker_label_width(content: &str) -> f32 {
+    content.chars().count() as f32 * style::text_size::TINY * MARKER_INFO_CHAR_WIDTH
+        + 2.0 * MARKER_LABEL_PAD_PX
+}
 
 const HIGHLIGHT_CROSSHAIR_GAP_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_WIDTH_PX: f32 = 1.0;
@@ -593,28 +612,40 @@ impl<'a> OverlayCanvas<'a> {
                          content: String,
                          position: Point,
                          color,
+                         side: LabelSide,
                          align_y: iced::alignment::Vertical| {
             let size = style::text_size::TINY;
-            let width = content.chars().count() as f32 * size * MARKER_INFO_CHAR_WIDTH;
+            let width = marker_label_width(&content);
             let top = match align_y {
                 iced::alignment::Vertical::Bottom => position.y - size,
-                _ => position.y - size * 0.5,
+                iced::alignment::Vertical::Center => position.y - size * 0.5,
+                _ => position.y,
             };
-            let area = Rectangle::new(
-                Point::new(position.x - width, top),
-                iced::Size::new(width, size),
-            );
+            let left = match side {
+                LabelSide::Before => position.x - width,
+                LabelSide::After => position.x,
+            };
+            let area = Rectangle::new(Point::new(left, top), iced::Size::new(width, size));
             if placed.iter().any(|other| other.intersects(&area)) {
                 return;
             }
             placed.push(area);
+            frame.fill_rectangle(
+                Point::new(left, top),
+                iced::Size::new(width, size),
+                iced::Color::BLACK.scale_alpha(MARKER_LABEL_BG_ALPHA),
+            );
+            let (text_x, align_x) = match side {
+                LabelSide::Before => (position.x - MARKER_LABEL_PAD_PX, Alignment::End),
+                LabelSide::After => (position.x + MARKER_LABEL_PAD_PX, Alignment::Start),
+            };
             frame.fill_text(canvas::Text {
                 content,
-                position,
+                position: Point::new(text_x, position.y),
                 color,
                 size: iced::Pixels(size),
                 font: style::AZERET_MONO,
-                align_x: Alignment::End.into(),
+                align_x: align_x.into(),
                 align_y,
                 ..canvas::Text::default()
             });
@@ -631,13 +662,25 @@ impl<'a> OverlayCanvas<'a> {
                 if point.y < 0.0 || point.y > bounds.height {
                     continue;
                 }
-                let x = point.x.clamp(0.0, bounds.width);
+                // Right of the row's marker while it fits in the plot,
+                // otherwise left of it.
+                let content = format!("Iceberg candidate {}", iceberg.score);
+                let width = marker_label_width(&content);
+                let (x, side) = if point.x + MARKER_LABEL_GAP_PX + width <= bounds.width {
+                    (point.x + MARKER_LABEL_GAP_PX, LabelSide::After)
+                } else {
+                    (
+                        (point.x - MARKER_LABEL_GAP_PX).max(width),
+                        LabelSide::Before,
+                    )
+                };
                 label(
                     &mut frame,
-                    format!("Iceberg candidate {}", iceberg.score),
+                    content,
                     Point::new(x, point.y),
                     side_color(iceberg.is_bid),
-                    Alignment::Start.into(),
+                    side,
+                    Alignment::Center.into(),
                 );
                 if hover.is_some_and(|hover| {
                     (hover.y - point.y).abs() <= row_half(iceberg.price)
@@ -679,6 +722,7 @@ impl<'a> OverlayCanvas<'a> {
                     text,
                     Point::new(to.x.min(bounds.width), to.y),
                     color,
+                    LabelSide::Before,
                     Alignment::End.into(),
                 );
                 if hover.is_some_and(|hover| {

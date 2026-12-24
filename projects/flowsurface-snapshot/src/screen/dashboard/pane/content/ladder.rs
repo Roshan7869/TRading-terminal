@@ -157,6 +157,19 @@ impl Ladder {
         ])
     }
 
+    /// One short footer line for the liquidity readouts that are switched
+    /// on; the full wording is in `liquidity_notes`, shown as its tooltip.
+    fn liquidity_note_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.config.show_pull_stack {
+            parts.push(format!("+added ~-pulled {}", self.config.pull_window));
+        }
+        if self.config.show_icebergs {
+            parts.push("ICE = iceberg candidate".to_owned());
+        }
+        (!parts.is_empty()).then(|| format!("{}, inferred", parts.join(", ")))
+    }
+
     /// Lines explaining the liquidity readouts that are switched on.
     fn liquidity_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
@@ -248,8 +261,15 @@ impl Ladder {
                 footer = footer.push(small(line));
             }
         }
-        for note in self.liquidity_notes() {
-            footer = footer.push(small(note));
+        if let Some(note) = self.liquidity_note_line() {
+            let details = container(small(self.liquidity_notes().join("\n")))
+                .style(style::chart_info_tooltip)
+                .padding([4, 8]);
+            footer = footer.push(iced::widget::tooltip(
+                small(note),
+                details,
+                iced::widget::tooltip::Position::Top,
+            ));
         }
         let delta_row = iced::widget::column![
             container(footer).width(iced::Length::Fill).padding([0, 8]),
@@ -1963,6 +1983,50 @@ mod tests {
             ladder.row_book_changes(Price::from_f64(100.0)),
             (None, None)
         );
+    }
+
+    #[test]
+    fn liquidity_note_line_is_one_short_line_with_full_wording_in_notes() {
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let line_for = |show_pull_stack, show_icebergs| {
+            let config = Config {
+                show_pull_stack,
+                show_icebergs,
+                ..Config::default()
+            };
+            Ladder::new(Some(config), test_ticker(), step).liquidity_note_line()
+        };
+
+        assert_eq!(
+            line_for(true, true).as_deref(),
+            Some("+added ~-pulled 15 s, ICE = iceberg candidate, inferred")
+        );
+        assert_eq!(
+            line_for(true, false).as_deref(),
+            Some("+added ~-pulled 15 s, inferred")
+        );
+        assert_eq!(
+            line_for(false, true).as_deref(),
+            Some("ICE = iceberg candidate, inferred")
+        );
+        // Nothing switched on: no footer line at all.
+        assert_eq!(line_for(false, false), None);
+
+        let config = Config {
+            show_pull_stack: true,
+            show_icebergs: true,
+            ..Config::default()
+        };
+        let ladder = Ladder::new(Some(config), test_ticker(), step);
+        let full = ladder.liquidity_notes().join("\n");
+        assert!(
+            full.contains("100 ms"),
+            "caveat kept in the tooltip: {full}"
+        );
+        assert!(full.contains("(pulled is inferred)"), "{full}");
+        assert!(full.contains("Iceberg candidate"), "{full}");
     }
 
     #[test]

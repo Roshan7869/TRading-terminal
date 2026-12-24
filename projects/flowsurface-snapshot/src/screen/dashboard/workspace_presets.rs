@@ -372,9 +372,9 @@ fn tpo_profile() -> KlineStudy {
 
 // Workspaces
 
-/// 4h (order blocks, volume), 1h (session profile with nodes, key levels),
-/// 15m (anchored VWAP with bands, market structure), and a 30m TPO chart
-/// underneath.
+/// A 2 x 2 grid: 4h (order blocks, volume) and 1h (session profile with
+/// nodes, key levels) on top; 15m (anchored VWAP with bands, market
+/// structure) and a 30m TPO chart underneath.
 fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
     let four_hour = kline_pane(
         Timeframe::H4,
@@ -420,14 +420,14 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
     );
     split(
         pane_grid::Axis::Horizontal,
-        0.6,
+        0.5,
+        split(pane_grid::Axis::Vertical, 0.5, four_hour, one_hour),
         split(
             pane_grid::Axis::Vertical,
-            0.34,
-            four_hour,
-            split(pane_grid::Axis::Vertical, 0.5, one_hour, fifteen_minute),
+            0.5,
+            fifteen_minute,
+            thirty_minute_tpo,
         ),
-        thirty_minute_tpo,
     )
 }
 
@@ -960,6 +960,44 @@ mod tests {
                 template.name()
             );
         }
+    }
+
+    #[test]
+    fn demo_context_fills_session_and_tpo_profiles() {
+        install_bundled_catalog_for_tests();
+        let mut dash = WorkspaceTemplate::Context.dashboard(true);
+        for _ in 0..3 {
+            dash.step_demo(window::Id::unique(), std::time::Instant::now());
+        }
+        let mut session = None;
+        let mut tpo = None;
+        for (_, state) in dash.panes.iter() {
+            let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &state.content
+            else {
+                continue;
+            };
+            assert!(
+                !chart.has_pending_fetch(),
+                "{:?} chart must not keep re-requesting its profile source",
+                chart.basis()
+            );
+            let (tpo_profiles, session_profiles) = chart.study_profile_counts();
+            match chart.basis() {
+                Basis::Time(Timeframe::H1) => session = Some(session_profiles),
+                Basis::Time(Timeframe::M30) => tpo = Some(tpo_profiles),
+                _ => {}
+            }
+        }
+        assert!(
+            session.is_some_and(|count| count > 0),
+            "1h session profile must draw in the demo, got {session:?}"
+        );
+        assert!(
+            tpo.is_some_and(|count| count > 0),
+            "30m TPO profile must draw in the demo, got {tpo:?}"
+        );
     }
 
     #[test]
