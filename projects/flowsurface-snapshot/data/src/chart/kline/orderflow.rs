@@ -380,10 +380,15 @@ pub fn order_flow_overlay(
         return OrderFlowOverlay::default();
     }
 
-    let later_extremes = (end..series.point_count())
-        .filter_map(|index| series.point_at(index))
-        .map(|point| (point.kline.high, point.kline.low))
-        .reduce(|(high, low), next| (high.max(next.0), low.min(next.1)));
+    let later_extremes = config
+        .unfinished_auction
+        .then(|| {
+            (end..series.point_count())
+                .filter_map(|index| series.point_at(index))
+                .map(|point| (point.kline.high, point.kline.low))
+                .reduce(|(high, low), next| (high.max(next.0), low.min(next.1)))
+        })
+        .flatten();
 
     let mut signals = signals_in(&bars, start - first, later_extremes, config);
     let mut zones = if config.zones {
