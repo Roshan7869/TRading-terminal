@@ -11,6 +11,9 @@ use crate::widget::chart::kline::drawing::{
 use crate::widget::{color_swatch_button, tooltip};
 use data::chart::kline::DrawingSettings;
 use data::chart::kline::composition::{ChartComposition, PanelId};
+use data::chart::kline::drawing::clamp_note;
+use data::chart::kline::studies::analysis::NodeSettings;
+use data::chart::kline::{NoteSize, VwapBands};
 use data::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 
 use iced::widget::{checkbox, pick_list, row, text, tooltip::Position as TooltipPosition};
@@ -26,6 +29,9 @@ const DRAWING_TOOLBAR_STYLE_TARGET_WIDTH: f32 = 72.0;
 const DRAWING_TOOLBAR_WIDTH_CONTROL_WIDTH: f32 = 64.0;
 const DRAWING_TOOLBAR_EXTEND_WIDTH: f32 = 92.0;
 const DRAWING_TOOLBAR_DIVIDER_HEIGHT: f32 = 24.0;
+const DRAWING_TOOLBAR_NOTE_WIDTH: f32 = 220.0;
+const HVN_PERCENT_CHOICES: [u8; 5] = [40, 50, 60, 70, 80];
+const LVN_PERCENT_CHOICES: [u8; 5] = [15, 25, 35, 45, 55];
 
 fn ensure_fill_color(style: &mut DrawingStyle) {
     if style.fill_color.is_none() {
@@ -272,7 +278,7 @@ pub(super) struct DrawingState {
     pub(super) floating_toolbar: FloatingToolbarState,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Tools(DrawingMessage),
     FloatingToolbar(FloatingToolbarEvent),
@@ -281,6 +287,14 @@ pub enum Event {
 impl DrawingState {
     pub(super) fn update(&mut self, event: Event, settings: &mut DrawingSettings) -> DrawingUpdate {
         let update = match event {
+            Event::Tools(DrawingMessage::SetNoteText(text)) => {
+                let before = self.tools.edit_state();
+                if let Some(id) = self.tools.set_note_text(&text) {
+                    self.history.record_typing(id, before, &self.tools);
+                    return DrawingUpdate::Visual;
+                }
+                DrawingUpdate::None
+            }
             Event::Tools(
                 message @ (DrawingMessage::SetSelectedDrawingStrokeColor(_)
                 | DrawingMessage::SetSelectedDrawingStrokeShade(_)
@@ -292,6 +306,9 @@ impl DrawingState {
                 | DrawingMessage::SetTrendlineExtend(_)
                 | DrawingMessage::SetFibExtendRight(_)
                 | DrawingMessage::SetFibExtensions(_)
+                | DrawingMessage::SetNoteSize(_)
+                | DrawingMessage::SetProfileNodes(_)
+                | DrawingMessage::SetVwapBand(..)
                 | DrawingMessage::ToggleDrawingLocked(_)
                 | DrawingMessage::ToggleDrawingVisible(_)
                 | DrawingMessage::DeleteSelectedDrawing
@@ -497,6 +514,9 @@ struct SelectionCapabilities {
     editable_horizontal_line_count: usize,
     editable_trendline_count: usize,
     editable_fib_count: usize,
+    editable_note_count: usize,
+    editable_profile_count: usize,
+    editable_vwap_count: usize,
 }
 
 impl SelectionCapabilities {
@@ -542,6 +562,28 @@ struct DrawingSelectionSummary<'a> {
 }
 
 impl DrawingSelectionSummary<'_> {
+    /// Node options of the first editable selected profile.
+    fn nodes(&self) -> Option<NodeSettings> {
+        self.selected
+            .iter()
+            .filter(|drawing| !drawing.locked)
+            .find_map(|drawing| match drawing.object {
+                DrawingObject::RangeProfile { nodes, .. }
+                | DrawingObject::AnchoredProfile { nodes, .. } => Some(nodes),
+                _ => None,
+            })
+    }
+
+    fn vwap_bands(&self) -> Option<VwapBands> {
+        self.selected
+            .iter()
+            .filter(|drawing| !drawing.locked)
+            .find_map(|drawing| match drawing.object {
+                DrawingObject::AnchoredVwap { bands, .. } => Some(bands),
+                _ => None,
+            })
+    }
+
     fn title(&self) -> String {
         if self.selected.len() == 1 {
             self.selected[0].object.title().to_string()
@@ -606,6 +648,9 @@ enum DrawingObjectChange {
     TrendlineExtend(LineExtend),
     FibExtendRight(bool),
     FibExtensions(bool),
+    NoteSize(NoteSize),
+    ProfileNodes(NodeSettings),
+    VwapBand(usize, bool),
 }
 
 impl DrawingObjectChange {
@@ -632,6 +677,15 @@ impl DrawingObjectChange {
             (Self::FibExtensions(value), DrawingObject::FibRetracement { extensions, .. }) => {
                 Some(set(extensions, value))
             }
+            (Self::NoteSize(value), DrawingObject::Text { size, .. }) => Some(set(size, value)),
+            (
+                Self::ProfileNodes(value),
+                DrawingObject::RangeProfile { nodes, .. }
+                | DrawingObject::AnchoredProfile { nodes, .. },
+            ) => Some(set(nodes, value)),
+            (Self::VwapBand(index, value), DrawingObject::AnchoredVwap { bands, .. }) => {
+                bands.get_mut(index).map(|band| set(band, value))
+            }
             _ => None,
         }
     }
@@ -645,12 +699,19 @@ impl DrawingObjectChange {
             Self::TrendlineExtend(value) => settings.trendline_extend = value,
             Self::FibExtendRight(value) => settings.fib_extend_right = value,
             Self::FibExtensions(value) => settings.fib_extensions = value,
+            Self::NoteSize(value) => settings.note_size = value,
+            Self::ProfileNodes(value) => settings.profile_nodes = value,
+            Self::VwapBand(index, value) => {
+                if let Some(band) = settings.vwap_bands.get_mut(index) {
+                    *band = value;
+                }
+            }
         }
         *settings != before
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DrawingMessage {
     SelectTool(DrawingTool),
     ToggleMagnet,
@@ -670,6 +731,10 @@ pub enum DrawingMessage {
     SetTrendlineExtend(LineExtend),
     SetFibExtendRight(bool),
     SetFibExtensions(bool),
+    SetNoteText(String),
+    SetNoteSize(NoteSize),
+    SetProfileNodes(NodeSettings),
+    SetVwapBand(usize, bool),
     ToggleDrawingLocked(DrawingId),
     ToggleDrawingVisible(DrawingId),
     DeleteSelectedDrawing,
@@ -902,6 +967,16 @@ impl DrawingTools {
             editable_fib_count: count(|object| {
                 matches!(object, DrawingObject::FibRetracement { .. })
             }),
+            editable_note_count: count(|object| matches!(object, DrawingObject::Text { .. })),
+            editable_profile_count: count(|object| {
+                matches!(
+                    object,
+                    DrawingObject::RangeProfile { .. } | DrawingObject::AnchoredProfile { .. }
+                )
+            }),
+            editable_vwap_count: count(|object| {
+                matches!(object, DrawingObject::AnchoredVwap { .. })
+            }),
         }
     }
 
@@ -1098,6 +1173,22 @@ impl DrawingTools {
             DrawingMessage::SetFibExtensions(enabled) => {
                 self.edit_selected_object(DrawingObjectChange::FibExtensions(enabled), settings)
             }
+            DrawingMessage::SetNoteText(text) => {
+                if self.set_note_text(&text).is_some() {
+                    DrawingUpdate::AtomicEdit
+                } else {
+                    DrawingUpdate::None
+                }
+            }
+            DrawingMessage::SetNoteSize(size) => {
+                self.edit_selected_object(DrawingObjectChange::NoteSize(size), settings)
+            }
+            DrawingMessage::SetProfileNodes(nodes) => {
+                self.edit_selected_object(DrawingObjectChange::ProfileNodes(nodes), settings)
+            }
+            DrawingMessage::SetVwapBand(index, shown) => {
+                self.edit_selected_object(DrawingObjectChange::VwapBand(index, shown), settings)
+            }
             DrawingMessage::ToggleDrawingLocked(id) => {
                 let Some(index) = self.drawing_index(id) else {
                     return DrawingUpdate::None;
@@ -1285,6 +1376,78 @@ impl DrawingTools {
                         DrawingMessage::SetHorizontalLineRay,
                         on_sidebar_message,
                     ));
+            }
+        }
+
+        if let [drawing] = selection.selected[..]
+            && !drawing.locked
+            && let DrawingObject::Text { text, size, .. } = &drawing.object
+        {
+            controls = controls
+                .push(drawing_toolbar_divider())
+                .push(
+                    iced::widget::text_input("Note text", text)
+                        .on_input(move |value| {
+                            on_sidebar_message(DrawingMessage::SetNoteText(value))
+                        })
+                        .size(12)
+                        .width(DRAWING_TOOLBAR_NOTE_WIDTH),
+                )
+                .push(
+                    pick_list(NoteSize::ALL, Some(*size), move |size| {
+                        on_sidebar_message(DrawingMessage::SetNoteSize(size))
+                    })
+                    .padding(4),
+                );
+        }
+        if selection.capabilities.editable_profile_count > 0
+            && let Some(nodes) = selection.nodes()
+        {
+            controls = controls.push(drawing_toolbar_divider()).push(
+                checkbox(nodes.enabled)
+                    .label("HVN/LVN")
+                    .spacing(8)
+                    .on_toggle(move |enabled| {
+                        on_sidebar_message(DrawingMessage::SetProfileNodes(NodeSettings {
+                            enabled,
+                            ..nodes
+                        }))
+                    }),
+            );
+            if nodes.enabled {
+                controls = controls
+                    .push(iced::widget::text("HVN %").size(12))
+                    .push(
+                        pick_list(HVN_PERCENT_CHOICES, Some(nodes.hvn_percent), move |value| {
+                            on_sidebar_message(DrawingMessage::SetProfileNodes(NodeSettings {
+                                hvn_percent: value,
+                                ..nodes
+                            }))
+                        })
+                        .padding(4),
+                    )
+                    .push(iced::widget::text("LVN %").size(12))
+                    .push(
+                        pick_list(LVN_PERCENT_CHOICES, Some(nodes.lvn_percent), move |value| {
+                            on_sidebar_message(DrawingMessage::SetProfileNodes(NodeSettings {
+                                lvn_percent: value,
+                                ..nodes
+                            }))
+                        })
+                        .padding(4),
+                    );
+            }
+        }
+        if selection.capabilities.editable_vwap_count > 0
+            && let Some(bands) = selection.vwap_bands()
+        {
+            controls = controls
+                .push(drawing_toolbar_divider())
+                .push(iced::widget::text("hlc3 x volume (bar approximation)").size(12));
+            for (index, label) in ["1 sd", "2 sd", "3 sd"].into_iter().enumerate() {
+                controls = controls.push(checkbox(bands[index]).label(label).spacing(6).on_toggle(
+                    move |shown| on_sidebar_message(DrawingMessage::SetVwapBand(index, shown)),
+                ));
             }
         }
 
@@ -1479,12 +1642,17 @@ impl DrawingTools {
     where
         Message: Clone + 'a,
     {
-        let mut tools = iced::widget::Column::new()
-            .spacing(6)
-            .height(iced::Length::Fill);
+        let mut tools = iced::widget::Column::new().spacing(6);
 
         for tool in DrawingTool::all().iter().copied() {
             let selected = self.active_tool == tool;
+            let text_label = match tool {
+                DrawingTool::TextNote => Some("T"),
+                DrawingTool::RangeProfile => Some("FR"),
+                DrawingTool::AnchoredProfile => Some("AP"),
+                DrawingTool::AnchoredVwap => Some("AV"),
+                _ => None,
+            };
             let icon = match tool {
                 DrawingTool::Cursor => style::Icon::Crosshair,
                 DrawingTool::Trendline => style::Icon::Trendline,
@@ -1495,13 +1663,26 @@ impl DrawingTools {
                 DrawingTool::ParallelChannel => style::Icon::ParallelChannel,
                 DrawingTool::LongPosition => style::Icon::LongPosition,
                 DrawingTool::ShortPosition => style::Icon::ShortPosition,
-                DrawingTool::Measure => style::Icon::Ruler,
+                DrawingTool::Measure
+                | DrawingTool::TextNote
+                | DrawingTool::RangeProfile
+                | DrawingTool::AnchoredProfile
+                | DrawingTool::AnchoredVwap => style::Icon::Ruler,
+            };
+            let content: Element<'a, Message> = match text_label {
+                Some(label) => text(label)
+                    .size(12)
+                    .width(iced::Length::Fill)
+                    .align_x(iced::Alignment::Center)
+                    .into(),
+                None => style::icon_text(icon, 16)
+                    .align_x(iced::Alignment::Center)
+                    .into(),
             };
 
-            let btn =
-                iced::widget::button(style::icon_text(icon, 16).align_x(iced::Alignment::Center))
-                    .style(move |theme, status| style::button::transparent(theme, status, selected))
-                    .width(iced::Length::Fill);
+            let btn = iced::widget::button(content)
+                .style(move |theme, status| style::button::transparent(theme, status, selected))
+                .width(iced::Length::Fill);
 
             let button = if selected {
                 btn
@@ -1511,7 +1692,16 @@ impl DrawingTools {
             tools = tools.push(tooltip(button, Some(tool.label()), TooltipPosition::Right));
         }
 
-        tools = tools.push(iced::widget::space::vertical());
+        // The tool list scrolls when the pane is too short to show all of it.
+        let tools_list = iced::widget::scrollable(tools)
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::hidden(),
+            ))
+            .height(iced::Length::Fill);
+        let mut tools = iced::widget::Column::new()
+            .spacing(6)
+            .height(iced::Length::Fill)
+            .push(tools_list);
 
         let magnet_enabled = self.magnet_enabled;
         let magnet_active = self.magnet_active();
@@ -1815,6 +2005,41 @@ impl DrawingTools {
         }
     }
 
+    /// Replaces the text of the only selected note, returning its id if it changed.
+    fn set_note_text(&mut self, value: &str) -> Option<DrawingId> {
+        let [id] = self.selected_drawings[..] else {
+            return None;
+        };
+        let index = self.drawing_index(id)?;
+        if self.drawings[index].locked {
+            return None;
+        }
+        let DrawingObject::Text { text, .. } = &mut self.drawings[index].object else {
+            return None;
+        };
+        let value = clamp_note(value);
+        (*text != value).then(|| {
+            *text = value;
+            id
+        })
+    }
+
+    /// Places a drawing defined by one point and selects it, so its settings show.
+    fn place_point_drawing(
+        &mut self,
+        anchor: DrawingAnchor,
+        object: DrawingObject,
+        settings: &DrawingSettings,
+    ) {
+        let style = settings.style_defaults.style_for(self.active_tool);
+        self.push_drawing(object, style);
+        if anchor.panel_id.is_main()
+            && let Some(drawing) = self.drawings.last()
+        {
+            self.selected_drawings = vec![drawing.id];
+        }
+    }
+
     fn remove_drawing(&mut self, id: DrawingId) -> bool {
         let Some(index) = self.drawings.iter().position(|drawing| drawing.id == id) else {
             return false;
@@ -1858,14 +2083,48 @@ impl DrawingTools {
         if !self.accepts_anchor(anchor) {
             return false;
         }
+        // Profiles and VWAP are priced against the main chart.
+        if matches!(
+            self.active_tool,
+            DrawingTool::RangeProfile | DrawingTool::AnchoredProfile | DrawingTool::AnchoredVwap
+        ) && !anchor.panel_id.is_main()
+        {
+            return false;
+        }
         match self.active_tool {
             DrawingTool::Cursor | DrawingTool::Measure => false,
+            DrawingTool::TextNote => {
+                let object = DrawingObject::Text {
+                    anchor,
+                    text: String::new(),
+                    size: settings.note_size,
+                };
+                self.place_point_drawing(anchor, object, settings);
+                true
+            }
+            DrawingTool::AnchoredProfile => {
+                let object = DrawingObject::AnchoredProfile {
+                    start: anchor,
+                    nodes: settings.profile_nodes,
+                };
+                self.place_point_drawing(anchor, object, settings);
+                true
+            }
+            DrawingTool::AnchoredVwap => {
+                let object = DrawingObject::AnchoredVwap {
+                    start: anchor,
+                    bands: settings.vwap_bands,
+                };
+                self.place_point_drawing(anchor, object, settings);
+                true
+            }
             DrawingTool::Trendline
             | DrawingTool::Box
             | DrawingTool::FibRetracement
             | DrawingTool::ParallelChannel
             | DrawingTool::LongPosition
-            | DrawingTool::ShortPosition => {
+            | DrawingTool::ShortPosition
+            | DrawingTool::RangeProfile => {
                 let Some(draft) = DrawingDraft::begin(self.active_tool, anchor, settings) else {
                     return false;
                 };
@@ -2420,7 +2679,7 @@ mod tests {
 
         let message = Event::Tools(DrawingMessage::SetTrendlineExtend(LineExtend::Ray));
         assert_eq!(
-            state.update(message, &mut settings),
+            state.update(message.clone(), &mut settings),
             DrawingUpdate::AtomicEdit
         );
         assert_eq!(state.update(message, &mut settings), DrawingUpdate::None);

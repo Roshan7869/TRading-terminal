@@ -1,5 +1,7 @@
 use super::painting::PaintInputs;
 mod big_trades;
+mod developing;
+mod nodes;
 mod tpo;
 mod volume_profile;
 

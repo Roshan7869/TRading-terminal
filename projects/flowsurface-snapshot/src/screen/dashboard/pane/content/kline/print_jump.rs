@@ -81,12 +81,12 @@ impl KlineChart {
                 }
                 axis.unit_from_time(bar)
             }
-            Basis::Tick(tick_count) => {
+            Basis::Tick(_) | Basis::Bar(_) => {
                 let index = entry
                     .raw_trades()
                     .iter()
                     .rposition(|trade| trade.time == time)?;
-                let bar = index / usize::from(tick_count.0).max(1);
+                let bar = entry.trade_bar_of_trade(index);
                 let from_latest = entry.point_count().checked_sub(bar + 1)?;
                 axis.unit_from_tick(TickIndex::from_u64(from_latest as u64))
             }

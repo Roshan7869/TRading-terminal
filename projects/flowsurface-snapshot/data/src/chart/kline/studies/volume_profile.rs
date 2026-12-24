@@ -1,6 +1,7 @@
 use super::{MAX_PROFILE_PRICE_ROWS, StudyDataSource};
 use crate::chart::Basis;
 use crate::chart::kline::poc::{NPoc, PocLineTracker, PocProfile, PointOfControl};
+use crate::chart::kline::studies::analysis::NodeSettings;
 use crate::config::theme::{ThemeColor, ThemeColorRole, ThemeColorShade};
 use chrono::Datelike;
 use exchange::{
@@ -35,6 +36,10 @@ const fn default_show_volume_profile_poc() -> bool {
 
 const fn default_show_volume_profile_npoc() -> bool {
     true
+}
+
+const fn default_show_volume_profile_developing() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +104,12 @@ pub struct VolumeProfileColorConfig {
     pub show_poc: bool,
     #[serde(default = "default_show_volume_profile_npoc")]
     pub show_npoc: bool,
+    /// Developing POC and value area lines through the current recurring period.
+    #[serde(default = "default_show_volume_profile_developing")]
+    pub show_developing: bool,
+    /// High and low volume node markers.
+    #[serde(default)]
+    pub nodes: NodeSettings,
 }
 
 impl Default for VolumeProfileColorConfig {
@@ -116,6 +127,8 @@ impl VolumeProfileColorConfig {
             filled_poc: ThemeColor::new(ThemeColorRole::Neutral, ThemeColorShade::Strong),
             show_poc: false,
             show_npoc: true,
+            show_developing: false,
+            nodes: NodeSettings::defaults(),
         }
     }
 
@@ -170,6 +183,17 @@ impl VolumeProfileColorConfig {
 
     pub const fn with_show_npoc(self, show_npoc: bool) -> Self {
         Self { show_npoc, ..self }
+    }
+
+    pub const fn with_show_developing(self, show_developing: bool) -> Self {
+        Self {
+            show_developing,
+            ..self
+        }
+    }
+
+    pub const fn with_nodes(self, nodes: NodeSettings) -> Self {
+        Self { nodes, ..self }
     }
 }
 
@@ -466,6 +490,7 @@ fn saturating_qty_from_i128(units: i128) -> Qty {
     Qty::from_units(units.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
 }
 
+#[derive(Clone)]
 pub(crate) struct ProfileAccumulator {
     levels: BTreeMap<Price, (Qty, Qty)>,
     max_qty: Qty,
@@ -544,7 +569,7 @@ impl ProfileAccumulator {
         })
     }
 
-    fn add_kline(&mut self, bar: &Kline) {
+    pub(crate) fn add_kline(&mut self, bar: &Kline) {
         let tick_size = self.price_step;
         let (up_total, down_total) = bar.volume.buy_sell().unwrap_or_else(|| {
             let total = bar.volume.total();
@@ -1473,6 +1498,17 @@ mod tests {
             kline_at(utc_ms(2026, 1, 5, 16, 0), 104.0, 10.0, 20.0),
             kline_at(utc_ms(2026, 1, 5, 20, 0), 105.0, 5.0, 5.0),
         ]
+    }
+
+    #[test]
+    fn saved_color_config_without_developing_lines_still_loads_with_them_off() {
+        let saved = r##"{"buy":{"role":"Secondary","shade":"Strong"},"sell":{"role":"Secondary","shade":"Soft"},"naked_poc":{"role":"Warning","shade":"Strong"},"filled_poc":{"role":"Neutral","shade":"Strong"},"show_poc":true,"show_npoc":false}"##;
+        let config: VolumeProfileColorConfig = serde_json::from_str(saved).unwrap();
+        assert!(config.show_poc && !config.show_npoc);
+        assert!(!config.show_developing);
+        let round_trip = serde_json::to_string(&config.with_show_developing(true)).unwrap();
+        let reloaded: VolumeProfileColorConfig = serde_json::from_str(&round_trip).unwrap();
+        assert!(reloaded.show_developing);
     }
 
     #[test]

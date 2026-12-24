@@ -42,6 +42,7 @@ pub use layout::{IndicatorCommand, IndicatorInputCommand, IndicatorStyleCommand}
 pub use settings::Message as SettingsMessage;
 pub use updates::DataUpdate;
 
+use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::{
     Basis,
     kline::viewport::PanelValueScale,
@@ -116,6 +117,7 @@ pub struct KlineChart {
     fetch: FetchCoordinator,
     drawings: DrawingState,
     studies: StudyState,
+    analysis: AnalysisCache,
     inspector: InspectorState,
     indicator_browser: indicator_browser::State,
     drawing_sidebar_visible: bool,
@@ -453,6 +455,7 @@ impl KlineChart {
             indicators,
             fetch: FetchCoordinator::new(&[]),
             drawings: DrawingState::default(),
+            analysis: AnalysisCache::default(),
             studies: StudyState::default(),
             inspector: InspectorState::default(),
             indicator_browser: indicator_browser::State::default(),
@@ -1444,7 +1447,7 @@ impl KlineChart {
                         self.indicators.pending_input_ids(&self.data, &self.fetch),
                     );
                 let trade_data_enabled = self.trade_data_enabled();
-                let drawing_snapshot = self.drawings.tools.snapshot();
+                let drawing_snapshot = self.drawings.tools.snapshot().with_analysis(&self.analysis);
                 let chart = KlineWidget::new(
                     self.data.series(),
                     self.data.indicator_host(),
@@ -1466,6 +1469,7 @@ impl KlineChart {
                         &self.data,
                         trade_data_enabled,
                         self.render_invalidation.revision(),
+                        &self.analysis,
                     )
                     .with_legend_visibility(self.options.legend_visibility);
 
@@ -2412,6 +2416,7 @@ impl KlineChart {
             self.drawings.clear_history();
         }
         self.drawings.tools.set_basis(basis);
+        self.analysis.history_changed();
         // Tick bars anchor drawings by trade position and the other trade-built
         // bars by bar index, so anchors do not carry across those.
         if basis_changed
@@ -2581,6 +2586,11 @@ impl KlineChart {
                 self.render_invalidation.request_data_redraw();
                 self.redraw_data_if_due(Instant::now());
             }
+        }
+        match effect {
+            DataUpdateEffect::Unchanged => {}
+            DataUpdateEffect::HistoricalChanged => self.analysis.history_changed(),
+            DataUpdateEffect::LiveChanged => self.analysis.live_changed(),
         }
         if !self.analytics_paused {
             self.studies
@@ -2844,6 +2854,16 @@ impl KlineChart {
     }
 
     fn apply_drawing_update(&mut self, update: DrawingUpdate) {
+        if update == DrawingUpdate::AtomicEdit {
+            self.analysis.retain_drawings(
+                self.drawings
+                    .tools
+                    .snapshot()
+                    .entities
+                    .iter()
+                    .map(|drawing| drawing.id),
+            );
+        }
         if update.should_bump() {
             self.render_invalidation.invalidate();
         }
