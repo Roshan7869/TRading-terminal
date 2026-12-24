@@ -2015,18 +2015,28 @@ where
             if n < slow_period {
                 return Ok(signals);
             }
+            // Exact integer prefix sums keep this O(n), and ties on flat
+            // prices are compared without floating-point rounding.
+            let mut prefix = Vec::with_capacity(n + 1);
+            prefix.push(0i128);
+            for bar in bars {
+                prefix.push(prefix[prefix.len() - 1] + i128::from(bar.close.units));
+            }
+            // Ordering of the fast mean against the slow mean for the windows
+            // ending just before index `end`.
+            let compare = |end: usize| {
+                let fast = prefix[end] - prefix[end - fast_period];
+                let slow = prefix[end] - prefix[end - slow_period];
+                (fast * slow_period as i128).cmp(&(slow * fast_period as i128))
+            };
             for i in slow_period..n {
                 if (i - slow_period) & 63 == 0 && should_cancel() {
                     return Err(ResearchError::Cancelled);
                 }
-                let fast_now = mean(&closes[i + 1 - fast_period..=i]);
-                let slow_now = mean(&closes[i + 1 - slow_period..=i]);
-                let fast_prev = mean(&closes[i - fast_period..i]);
-                let slow_prev = mean(&closes[i - slow_period..i]);
-
-                if fast_prev <= slow_prev && fast_now > slow_now {
+                let (previous, now) = (compare(i), compare(i + 1));
+                if previous.is_le() && now.is_gt() {
                     signals[i] = Some(TradeDirection::Long);
-                } else if fast_prev >= slow_prev && fast_now < slow_now {
+                } else if previous.is_ge() && now.is_lt() {
                     signals[i] = Some(TradeDirection::Short);
                 }
             }
@@ -2097,7 +2107,7 @@ where
                         ResearchError::InvalidDataset(format!("scanner step failed: {e:?}"))
                     })?;
                 if let Some(zone_id) = outcome.confirmed_zone_id
-                    && let Some(zone) = scanner.order_blocks().iter().find(|ob| ob.id == zone_id)
+                    && let Some(zone) = scanner.order_blocks().iter().rfind(|ob| ob.id == zone_id)
                 {
                     signals[i] = Some(match zone.direction {
                         OrderBlockDirection::Bullish => TradeDirection::Long,
