@@ -61,7 +61,7 @@ def _classes(path):
                 if isinstance(target, ast.Name) and target.id in FIELDS:
                     try:
                         attrs[target.id] = ast.literal_eval(value)
-                    except ValueError:
+                    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
                         attrs[target.id] = None  # computed, not a literal
         found.append((node.name, [_name(b) for b in node.bases], attrs))
     return found
