@@ -5,6 +5,11 @@
 //! `costs`, `calendar`, `dataset_hash`, `seed`, `code_revision`) and enforces
 //! strict chronological holdout isolation and multiple-test significance rules.
 
+pub mod dataset_io;
+pub mod lab;
+pub mod signals;
+pub mod stats;
+
 use crate::replay::CanonicalHasher;
 use crate::scanner::{OrderBlockConfig, OrderBlockDirection, OrderBlockScanner, ScannerBar};
 use chrono::{Datelike, Timelike};
