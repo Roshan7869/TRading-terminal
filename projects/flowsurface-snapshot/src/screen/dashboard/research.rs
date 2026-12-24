@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use data::research::CostModel;
 use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
+use data::research::lab::{Combination, FactorAnalysis, FamilyStability};
 use data::research::signals::LookaheadStatus;
 use data::research::workbench::{
     self, LabJob, LabRun, ResultRow, RowSource, RowVerdict, SkippedFile, WorkbenchError,
@@ -110,6 +111,13 @@ pub struct ResultsView {
     /// Verdict reasons for the built-in candidate picked on in-sample data.
     pub reasons: Vec<String>,
     pub skipped: Vec<SkippedFile>,
+    pub combination_note: String,
+    /// One line per combined strategy.
+    pub combination_members: Vec<String>,
+    /// Highest pair correlation and the portfolio result.
+    pub combination_summary: Vec<String>,
+    pub factor_lines: Vec<String>,
+    pub stability_lines: Vec<String>,
 }
 
 impl ResultsView {
@@ -132,8 +140,75 @@ impl ResultsView {
             rows: run.rows.clone(),
             reasons: run.picked.verdict.reasons.clone(),
             skipped: run.skipped.clone(),
+            combination_note: run.combination_note.clone(),
+            combination_members: run.combination.as_ref().map_or_else(Vec::new, |c| {
+                c.members
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{} · in sample {} bps per trade · {} holdout trades",
+                            m.label,
+                            fmt_num(m.in_sample_bps, 2),
+                            m.holdout_trades
+                        )
+                    })
+                    .collect()
+            }),
+            combination_summary: run
+                .combination
+                .as_ref()
+                .map_or_else(Vec::new, combination_summary_lines),
+            factor_lines: std::iter::once(factor_line("Picked strategy", &run.picked_factors))
+                .chain(
+                    run.combination
+                        .iter()
+                        .flat_map(|c| c.members.iter().map(|m| factor_line(&m.label, &m.factors))),
+                )
+                .collect(),
+            stability_lines: run.parameter_stability.iter().map(stability_line).collect(),
         }
     }
+}
+
+fn combination_summary_lines(combination: &Combination) -> Vec<String> {
+    let pair = match &combination.highest_pair {
+        Some(pair) => format!(
+            "Highest correlation: {} and {} at {}",
+            pair.first,
+            pair.second,
+            fmt_num(Some(pair.correlation), 2)
+        ),
+        None => "Highest correlation: n/a".to_owned(),
+    };
+    let portfolio = format!(
+        "Equal-weight portfolio: net PnL {}, worst drawdown {}% of starting capital",
+        fmt_num(Some(combination.portfolio.total_net_pnl), 2),
+        fmt_num(Some(combination.portfolio.max_drawdown_pct * 100.0), 1)
+    );
+    vec![pair, portfolio]
+}
+
+fn factor_line(label: &str, factors: &FactorAnalysis) -> String {
+    format!(
+        "{label} · alpha {} bps a day (t {}) · market beta {} · R² {} · {} days",
+        fmt_num(factors.alpha_bps_per_day, 2),
+        fmt_num(factors.alpha_t, 2),
+        fmt_num(factors.market_beta, 2),
+        fmt_num(factors.r_squared, 2),
+        factors.days
+    )
+}
+
+fn stability_line(family: &FamilyStability) -> String {
+    format!(
+        "{} · {} · best {} at {} bps · median {} bps · {}% of settings positive",
+        family.family,
+        family.verdict.label(),
+        family.best_label.as_deref().unwrap_or("n/a"),
+        fmt_num(family.best_in_sample_bps, 2),
+        fmt_num(family.median_in_sample_bps, 2),
+        fmt_num(family.positive_share.map(|s| s * 100.0), 0)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -860,6 +935,35 @@ fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
     .spacing(6)
     .width(Length::Fill);
 
+    section = section.push(label("Combination of strategies (holdout, equal weight)"));
+    section = section.push(small(results.combination_note.clone()));
+    for line in results
+        .combination_members
+        .iter()
+        .chain(&results.combination_summary)
+    {
+        section = section.push(small(line.clone()));
+    }
+    section = section.push(small(
+        "Strategies that move together add little. Low correlation means one loses on days the other gains.",
+    ));
+
+    section = section.push(label("Factor analysis (holdout, daily)"));
+    for line in &results.factor_lines {
+        section = section.push(small(line.clone()));
+    }
+    section = section.push(small(
+        "Alpha is the return left after the market move and volatility changes. A t-value above 2 would be the interesting case.",
+    ));
+
+    section = section.push(label("Parameter stability (built-in grid, in sample)"));
+    for line in &results.stability_lines {
+        section = section.push(small(line.clone()));
+    }
+    section = section.push(small(
+        "A plateau means nearby settings work too, so the result does not hinge on one lucky setting. An isolated peak suggests it does.",
+    ));
+
     section = section.push(label("Why the picked strategy got its verdict"));
     if results.reasons.is_empty() {
         section = section.push(small("No reasons were recorded."));
@@ -955,6 +1059,11 @@ mod tests {
                     file: "broken_strategy.py".to_owned(),
                     reason: "no signal columns".to_owned(),
                 }],
+                combination_note: "Built from 2 strategies picked on in-sample results.".to_owned(),
+                combination_members: vec!["ema_cross_fast · in sample 12.00 bps per trade · 40 holdout trades".to_owned()],
+                combination_summary: vec!["Highest correlation: n/a".to_owned()],
+                factor_lines: vec!["Picked strategy · alpha n/a bps a day (t n/a) · market beta n/a · R² n/a · 0 days".to_owned()],
+                stability_lines: vec!["Average crossover · plateau · best ema_cross_fast at 12.00 bps · median 4.00 bps · 67% of settings positive".to_owned()],
             },
             run: None,
         }

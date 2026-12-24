@@ -1473,6 +1473,346 @@ pub fn portfolio(
     }
 }
 
+/// Fewest UTC days for a factor regression to be reported.
+const MIN_FACTOR_DAYS: usize = 60;
+/// Share of a family's settings that must be positive for a plateau.
+const PLATEAU_SHARE: f64 = 0.6;
+/// Most strategies in an equal-weight combination.
+pub const MAX_MEMBERS: usize = 8;
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite())
+}
+
+/// Net basis points per trade, or `None` with no trades.
+pub fn net_bps_per_trade(trades: &[SimulatedTrade], notional: f64) -> Option<f64> {
+    finite((!trades.is_empty()).then(|| {
+        bps(
+            trades.iter().map(|t| t.net_pnl).sum::<f64>() / trades.len() as f64,
+            notional,
+        )
+    }))
+}
+
+/// One UTC day of the factor regression.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FactorDay {
+    /// Net return of the strategy that day in bps of notional; zero without a position.
+    pub strategy_bps: f64,
+    /// Close-to-close market return that day in bps.
+    pub market_bps: f64,
+    /// Realised volatility of the day before minus that of the day before it,
+    /// in bps. Uses nothing from the day being explained.
+    pub volatility_change_bps: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorAnalysis {
+    /// Days in the regression, zero-return days included.
+    pub days: usize,
+    pub alpha_bps_per_day: Option<f64>,
+    pub alpha_t: Option<f64>,
+    pub market_beta: Option<f64>,
+    /// Return per 1 bp change in realised volatility.
+    pub volatility_change_coefficient: Option<f64>,
+    pub r_squared: Option<f64>,
+}
+
+impl FactorAnalysis {
+    fn undefined(days: usize) -> Self {
+        Self {
+            days,
+            alpha_bps_per_day: None,
+            alpha_t: None,
+            market_beta: None,
+            volatility_change_coefficient: None,
+            r_squared: None,
+        }
+    }
+}
+
+/// Daily strategy return on the market's return and the change in realised
+/// volatility, with an intercept (alpha). Below 60 days every figure is `None`.
+pub fn factor_analysis(days: &[FactorDay]) -> FactorAnalysis {
+    if days.len() < MIN_FACTOR_DAYS {
+        return FactorAnalysis::undefined(days.len());
+    }
+    let y: Vec<f64> = days.iter().map(|d| d.strategy_bps).collect();
+    let market: Vec<f64> = days.iter().map(|d| d.market_bps).collect();
+    let volatility: Vec<f64> = days.iter().map(|d| d.volatility_change_bps).collect();
+    match stats::ols_with_intercept(&y, &[&market, &volatility]) {
+        None => FactorAnalysis::undefined(days.len()),
+        Some(fit) => FactorAnalysis {
+            days: days.len(),
+            alpha_bps_per_day: finite(Some(fit.intercept)),
+            alpha_t: finite(fit.intercept_t),
+            market_beta: finite(fit.slopes.first().copied()),
+            volatility_change_coefficient: finite(fit.slopes.get(1).copied()),
+            r_squared: finite(fit.r_squared),
+        },
+    }
+}
+
+/// Factor rows for every UTC day of `window`. Market and volatility use only
+/// bars up to the day they describe, so nothing later leaks in.
+fn factor_days(
+    dataset: &ResearchDataset,
+    window: TimeWindow,
+    notional: f64,
+    daily: &BTreeMap<u64, f64>,
+) -> Vec<FactorDay> {
+    let mut closes: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut squared_returns: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut previous: Option<f64> = None;
+    for bar in dataset.bars.iter().take_while(|b| b.time <= window.end) {
+        let close = bar.close.to_f64();
+        let day = bar.time.as_u64() / DAY_MS;
+        closes.insert(day, close);
+        if let Some(prior) = previous.filter(|p| *p > 0.0 && close > 0.0) {
+            *squared_returns.entry(day).or_insert(0.0) += (close / prior).ln().powi(2);
+        }
+        previous = Some(close);
+    }
+    let realised: BTreeMap<u64, f64> = squared_returns
+        .iter()
+        .map(|(&day, &sum)| (day, sum.sqrt() * 10_000.0))
+        .collect();
+    let first = window.start.as_u64() / DAY_MS;
+    let last = window.end.as_u64() / DAY_MS;
+    (first..=last)
+        .filter_map(|day| {
+            let prior = *closes.range(..day).next_back()?.1;
+            let today = *closes.get(&day)?;
+            let yesterday = realised.get(&day.checked_sub(1)?)?;
+            let day_before = realised.get(&day.checked_sub(2)?)?;
+            let strategy = daily.get(&day).copied().unwrap_or(0.0);
+            (prior > 0.0).then(|| FactorDay {
+                strategy_bps: strategy / notional * 10_000.0,
+                market_bps: (today / prior - 1.0) * 10_000.0,
+                volatility_change_bps: yesterday - day_before,
+            })
+        })
+        .collect()
+}
+
+/// Factor analysis of one strategy's holdout trades, after costs and funding.
+pub fn factors_of(
+    dataset: &ResearchDataset,
+    window: TimeWindow,
+    notional: f64,
+    trades: &[SimulatedTrade],
+) -> FactorAnalysis {
+    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
+    let daily = daily_pnl(trades, bar_ms);
+    factor_analysis(&factor_days(dataset, window, notional, &daily))
+}
+
+/// A strategy offered to the combination. Only its in-sample trades decide
+/// whether it is a member; the holdout trades feed the figures afterwards.
+#[derive(Debug, Clone)]
+pub struct CombinationCandidate {
+    pub label: String,
+    /// False for strategies whose look-ahead check failed or did not run.
+    pub eligible: bool,
+    pub in_sample: Vec<SimulatedTrade>,
+    /// Holdout trades with the same funding treatment as the rows.
+    pub holdout: Vec<SimulatedTrade>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CombinationMember {
+    pub label: String,
+    pub in_sample_bps: Option<f64>,
+    pub holdout_trades: usize,
+    pub factors: FactorAnalysis,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairCorrelation {
+    pub first: String,
+    pub second: String,
+    pub correlation: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Combination {
+    pub members: Vec<CombinationMember>,
+    pub correlation: CorrelationMatrix,
+    pub highest_pair: Option<PairCorrelation>,
+    /// Equal weight, holdout only.
+    pub portfolio: PortfolioReport,
+}
+
+/// Indices of the members: eligible strategies with enough in-sample trades,
+/// best in-sample result first, one per identical in-sample trade list, at most
+/// [`MAX_MEMBERS`]. Reads in-sample trades only.
+fn select_members(
+    candidates: &[CombinationCandidate],
+    notional: f64,
+    min_trades: usize,
+) -> Vec<usize> {
+    let mut ranked: Vec<(usize, f64)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.eligible && c.in_sample.len() >= min_trades)
+        .filter_map(|(i, c)| net_bps_per_trade(&c.in_sample, notional).map(|bps| (i, bps)))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| candidates[a.0].label.cmp(&candidates[b.0].label))
+    });
+    let mut chosen: Vec<usize> = Vec::new();
+    for (index, _) in ranked {
+        if chosen.len() == MAX_MEMBERS {
+            break;
+        }
+        let same = chosen
+            .iter()
+            .any(|&j| candidates[j].in_sample == candidates[index].in_sample);
+        if !same {
+            chosen.push(index);
+        }
+    }
+    chosen
+}
+
+fn highest_pair(labels: &[String], matrix: &CorrelationMatrix) -> Option<PairCorrelation> {
+    let mut best: Option<PairCorrelation> = None;
+    for (i, row) in matrix.values.iter().enumerate() {
+        for (j, value) in row.iter().enumerate().skip(i + 1) {
+            let Some(correlation) = finite(*value) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| correlation > b.correlation) {
+                best = Some(PairCorrelation {
+                    first: labels[i].clone(),
+                    second: labels[j].clone(),
+                    correlation,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// The equal-weight combination of the members, or the reason there is none.
+pub fn build_combination(
+    dataset: &ResearchDataset,
+    window: TimeWindow,
+    notional: f64,
+    capital: f64,
+    min_trades: usize,
+    candidates: &[CombinationCandidate],
+) -> Result<Combination, String> {
+    let chosen = select_members(candidates, notional, min_trades);
+    if chosen.len() < 2 {
+        return Err(format!(
+            "Only {} strategy or strategies pass: a clean look-ahead check, at least {min_trades} in-sample trades, and different trades from the others. Two are needed.",
+            chosen.len()
+        ));
+    }
+    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
+    let labels: Vec<String> = chosen
+        .iter()
+        .map(|&i| candidates[i].label.clone())
+        .collect();
+    let holdout: Vec<&[SimulatedTrade]> = chosen
+        .iter()
+        .map(|&i| candidates[i].holdout.as_slice())
+        .collect();
+    let correlation = trade_correlation(&holdout, bar_ms);
+    let highest_pair = highest_pair(&labels, &correlation);
+    let combined = portfolio(&holdout, bar_ms, capital);
+    let members = chosen
+        .iter()
+        .map(|&i| {
+            let candidate = &candidates[i];
+            CombinationMember {
+                label: candidate.label.clone(),
+                in_sample_bps: net_bps_per_trade(&candidate.in_sample, notional),
+                holdout_trades: candidate.holdout.len(),
+                factors: factors_of(dataset, window, notional, &candidate.holdout),
+            }
+        })
+        .collect();
+    Ok(Combination {
+        members,
+        correlation,
+        highest_pair,
+        portfolio: combined,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Stability {
+    /// Median positive and most settings positive: a region that works.
+    Plateau,
+    /// Some setting is positive, but the family is not a region.
+    IsolatedPeak,
+    NoPositiveSettings,
+}
+
+impl Stability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plateau => "plateau",
+            Self::IsolatedPeak => "isolated peak",
+            Self::NoPositiveSettings => "no positive settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FamilyStability {
+    pub family: String,
+    pub settings: usize,
+    pub best_label: Option<String>,
+    pub best_in_sample_bps: Option<f64>,
+    pub median_in_sample_bps: Option<f64>,
+    /// Share of all settings in the family that are positive, 0 to 1.
+    pub positive_share: Option<f64>,
+    pub verdict: Stability,
+}
+
+/// Classifies one family from its settings' in-sample net bps per trade. A
+/// setting without trades counts as not positive.
+pub fn family_stability(family: &str, settings: &[(String, Option<f64>)]) -> FamilyStability {
+    let defined: Vec<(&str, f64)> = settings
+        .iter()
+        .filter_map(|(label, value)| finite(*value).map(|v| (label.as_str(), v)))
+        .collect();
+    let positive = defined.iter().filter(|(_, v)| *v > 0.0).count();
+    let share = (!settings.is_empty()).then(|| positive as f64 / settings.len() as f64);
+    let mut sorted: Vec<f64> = defined.iter().map(|(_, v)| *v).collect();
+    sorted.sort_by(f64::total_cmp);
+    let median = match sorted.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(sorted[n / 2]),
+        n => Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0),
+    };
+    let best = defined
+        .iter()
+        .copied()
+        .reduce(|a, b| if b.1 > a.1 { b } else { a });
+    let plateau = median.is_some_and(|m| m > 0.0) && share.is_some_and(|s| s >= PLATEAU_SHARE);
+    let verdict = if plateau {
+        Stability::Plateau
+    } else if best.is_some_and(|(_, v)| v > 0.0) {
+        Stability::IsolatedPeak
+    } else {
+        Stability::NoPositiveSettings
+    };
+    FamilyStability {
+        family: family.to_owned(),
+        settings: settings.len(),
+        best_label: best.map(|(label, _)| label.to_owned()),
+        best_in_sample_bps: best.map(|(_, v)| v),
+        median_in_sample_bps: median,
+        positive_share: share,
+        verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -1844,6 +2184,235 @@ mod tests {
         let combined = portfolio(&[&longs, &shorts], HOUR, CAPITAL);
         assert!(combined.total_net_pnl.abs() < 1e-9);
         assert_eq!(combined.points.len(), 9);
+    }
+
+    #[test]
+    fn identical_strategies_correlate_at_one() {
+        let data = walk(6, 24 * 10, 0.0);
+        let zero = CostModel::zero();
+        let longs: Vec<_> = (0..9)
+            .map(|d| trade(&data, d * 24 + 1, d * 24 + 5, TradeDirection::Long, zero))
+            .collect();
+        let matrix = trade_correlation(&[&longs, &longs], HOUR);
+        assert!((matrix.values[0][1].unwrap() - 1.0).abs() < 1e-9);
+        assert!((matrix.values[1][0].unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    fn window_of(data: &ResearchDataset) -> TimeWindow {
+        TimeWindow {
+            start: data.bars[0].time,
+            end: data.bars[data.bars.len() - 1].time,
+            bar_count: data.bars.len(),
+        }
+    }
+
+    fn strategy_trades(data: &ResearchDataset, offset: usize, hold: usize) -> Vec<SimulatedTrade> {
+        (0..10)
+            .map(|d| {
+                trade(
+                    data,
+                    d * 24 + offset,
+                    d * 24 + offset + hold,
+                    TradeDirection::Long,
+                    CostModel::zero(),
+                )
+            })
+            .collect()
+    }
+
+    fn candidate(
+        label: &str,
+        eligible: bool,
+        in_sample: Vec<SimulatedTrade>,
+        holdout: Vec<SimulatedTrade>,
+    ) -> CombinationCandidate {
+        CombinationCandidate {
+            label: label.to_owned(),
+            eligible,
+            in_sample,
+            holdout,
+        }
+    }
+
+    #[test]
+    fn members_are_chosen_on_in_sample_results_only() {
+        let data = walk(8, 24 * 12, 0.0);
+        let window = window_of(&data);
+        let (a, b, c) = (
+            strategy_trades(&data, 1, 4),
+            strategy_trades(&data, 2, 6),
+            strategy_trades(&data, 3, 2),
+        );
+        let build = |holdouts: [Vec<SimulatedTrade>; 3]| {
+            let [ha, hb, hc] = holdouts;
+            let candidates = [
+                candidate("A", true, a.clone(), ha),
+                candidate("B", true, b.clone(), hb),
+                candidate("C", true, c.clone(), hc),
+            ];
+            build_combination(&data, window, NOTIONAL, CAPITAL, 5, &candidates).unwrap()
+        };
+        let first = build([
+            strategy_trades(&data, 5, 1),
+            strategy_trades(&data, 6, 1),
+            strategy_trades(&data, 7, 3),
+        ]);
+        // Holdout results that point the other way must not change the members.
+        let second = build([
+            strategy_trades(&data, 7, 3),
+            strategy_trades(&data, 3, 9),
+            strategy_trades(&data, 1, 1),
+        ]);
+        let labels = |c: &Combination| -> Vec<String> {
+            c.members.iter().map(|m| m.label.clone()).collect()
+        };
+        assert_eq!(labels(&first), labels(&second));
+        assert_eq!(first.members.len(), 3);
+        let identical_in_sample = [
+            candidate("X", true, a.clone(), a.clone()),
+            candidate("Y", true, a.clone(), b.clone()),
+        ];
+        assert_eq!(
+            build_combination(&data, window, NOTIONAL, CAPITAL, 5, &identical_in_sample),
+            Err("Only 1 strategy or strategies pass: a clean look-ahead check, at least 5 in-sample trades, and different trades from the others. Two are needed.".to_owned())
+        );
+    }
+
+    #[test]
+    fn strategies_that_read_the_future_never_become_members() {
+        let data = walk(9, 24 * 12, 0.0);
+        let window = window_of(&data);
+        // The flagged strategy has by far the best in-sample result.
+        let mut best = strategy_trades(&data, 1, 4);
+        for trade in &mut best {
+            trade.net_pnl = 500.0;
+        }
+        let candidates = [
+            candidate("Leaky", false, best, strategy_trades(&data, 1, 4)),
+            candidate(
+                "Honest",
+                true,
+                strategy_trades(&data, 2, 6),
+                strategy_trades(&data, 2, 6),
+            ),
+            candidate(
+                "Other",
+                true,
+                strategy_trades(&data, 3, 2),
+                strategy_trades(&data, 3, 2),
+            ),
+        ];
+        let combination =
+            build_combination(&data, window, NOTIONAL, CAPITAL, 5, &candidates).unwrap();
+        let labels: Vec<&str> = combination
+            .members
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Honest", "Other"]);
+        let alone = [candidates[0].clone(), candidates[1].clone()];
+        assert!(build_combination(&data, window, NOTIONAL, CAPITAL, 5, &alone).is_err());
+    }
+
+    #[test]
+    fn factor_regression_of_a_strategy_equal_to_the_market() {
+        let mut rng = SplitMix64::new(21);
+        let days: Vec<FactorDay> = (0..120)
+            .map(|_| {
+                let market = 100.0 * gauss(&mut rng);
+                FactorDay {
+                    strategy_bps: market + 0.01 * gauss(&mut rng),
+                    market_bps: market,
+                    volatility_change_bps: 5.0 * gauss(&mut rng),
+                }
+            })
+            .collect();
+        let fit = factor_analysis(&days);
+        assert_eq!(fit.days, 120);
+        assert!((fit.market_beta.unwrap() - 1.0).abs() < 0.01);
+        assert!(fit.alpha_bps_per_day.unwrap().abs() < 0.01);
+        assert!(fit.r_squared.unwrap() > 0.99);
+    }
+
+    #[test]
+    fn factor_regression_recovers_a_planted_constant() {
+        let mut rng = SplitMix64::new(22);
+        let days: Vec<FactorDay> = (0..120)
+            .map(|_| FactorDay {
+                strategy_bps: 3.0 + 0.5 * gauss(&mut rng),
+                market_bps: 100.0 * gauss(&mut rng),
+                volatility_change_bps: 5.0 * gauss(&mut rng),
+            })
+            .collect();
+        let fit = factor_analysis(&days);
+        assert!((fit.alpha_bps_per_day.unwrap() - 3.0).abs() < 0.2);
+        assert!(fit.alpha_t.unwrap() > 10.0);
+        assert!(fit.market_beta.unwrap().abs() < 0.05);
+    }
+
+    #[test]
+    fn factor_regression_needs_sixty_days() {
+        let day = FactorDay {
+            strategy_bps: 1.0,
+            market_bps: 2.0,
+            volatility_change_bps: 0.5,
+        };
+        let short = factor_analysis(&vec![day; 59]);
+        assert_eq!(short.days, 59);
+        assert_eq!(short.alpha_bps_per_day, None);
+        assert_eq!(short.market_beta, None);
+    }
+
+    #[test]
+    fn days_without_a_position_count_as_zero_return() {
+        let data = walk(7, 24 * 90, 0.0);
+        let fit = factors_of(&data, window_of(&data), NOTIONAL, &[]);
+        assert!(fit.days >= 60, "days {}", fit.days);
+        assert!(fit.alpha_bps_per_day.unwrap().abs() < 1e-9);
+    }
+
+    #[test]
+    fn plateau_needs_a_positive_median_and_most_settings_positive() {
+        let settings = |values: &[Option<f64>]| -> Vec<(String, Option<f64>)> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (format!("s{i}"), *v))
+                .collect()
+        };
+        let plateau = family_stability(
+            "Momentum breakout",
+            &settings(&[Some(5.0), Some(3.0), Some(4.0), Some(-1.0), Some(2.0)]),
+        );
+        assert_eq!(plateau.verdict, Stability::Plateau);
+        assert_eq!(plateau.median_in_sample_bps, Some(3.0));
+        assert_eq!(plateau.positive_share, Some(0.8));
+
+        // Exactly 60% positive with a positive median is still a plateau.
+        let boundary = family_stability(
+            "Average crossover",
+            &settings(&[Some(4.0), Some(3.0), Some(2.0), Some(-1.0), Some(-2.0)]),
+        );
+        assert_eq!(boundary.verdict, Stability::Plateau);
+
+        let peak = family_stability(
+            "Mean reversion",
+            &settings(&[Some(9.0), Some(-2.0), Some(-3.0), Some(-1.0), Some(-4.0)]),
+        );
+        assert_eq!(peak.verdict, Stability::IsolatedPeak);
+        assert_eq!(peak.best_label.as_deref(), Some("s0"));
+
+        // Settings without trades count as not positive.
+        let untraded = family_stability(
+            "Order block",
+            &settings(&[Some(5.0), None, None, None, Some(1.0)]),
+        );
+        assert_eq!(untraded.verdict, Stability::IsolatedPeak);
+
+        let none = family_stability("Order block", &settings(&[Some(-1.0), Some(-2.0), None]));
+        assert_eq!(none.verdict, Stability::NoPositiveSettings);
+        assert_eq!(none.best_in_sample_bps, Some(-1.0));
+        assert_eq!(family_stability("Order block", &[]).positive_share, None);
     }
 
     /// Momentum variants only: similar candidates give a low Sharpe variance
