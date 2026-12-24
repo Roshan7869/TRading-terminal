@@ -1,8 +1,11 @@
+mod bars;
+
 use crate::{
     style::{self, icon_text},
     widget::numeric_input_box,
 };
 
+use bars::{BarInput, BarKind};
 use data::chart::Basis;
 use exchange::{
     StreamPairKind, TickMultiplier, Timeframe,
@@ -122,6 +125,19 @@ pub enum SelectedTab {
         parsed_input: Option<data::aggr::TickCount>,
         is_input_valid: bool,
     },
+    Bars {
+        kind: BarKind,
+        input: BarInput,
+    },
+}
+
+impl SelectedTab {
+    fn bars(kind: BarKind) -> Self {
+        Self::Bars {
+            kind,
+            input: BarInput::default(),
+        }
+    }
 }
 
 pub enum Action {
@@ -137,6 +153,7 @@ pub enum Message {
     TicksizeInputChanged(String),
     TicksizeSelected(TickMultiplier),
     TickCountInputChanged(String),
+    BarSizeInputChanged(String),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -249,7 +266,22 @@ impl Modifier {
                         None
                     }
                 }
+                Basis::Bar(size) => {
+                    let SelectedTab::Bars { kind, input } = &mut self.tab else {
+                        return None;
+                    };
+                    if kind.parse(input.text()) != Some(size) {
+                        *input = BarInput::default();
+                    }
+                    Some(Action::BasisSelected(basis))
+                }
             },
+            Message::BarSizeInputChanged(value) => {
+                if let SelectedTab::Bars { kind, input } = &mut self.tab {
+                    *input = BarInput::typed(*kind, &value);
+                }
+                None
+            }
             Message::TicksizeSelected(new_ticksize) => {
                 if let ViewMode::TicksizeSelection {
                     ref mut raw_input_buf,
@@ -370,6 +402,7 @@ impl Modifier {
                     let (timeframe_tab_is_selected, tick_count_tab_is_selected) = match self.tab {
                         SelectedTab::Timeframe => (true, false),
                         SelectedTab::TickCount { .. } => (false, true),
+                        SelectedTab::Bars { .. } => (false, false),
                     };
 
                     let tabs_row = {
@@ -404,7 +437,7 @@ impl Modifier {
                                     }
                                 };
 
-                            row![
+                            let tabs_row = row![
                                 tab_button(
                                     text("Timeframe"),
                                     if timeframe_tab_is_selected {
@@ -439,16 +472,38 @@ impl Modifier {
                                         Some(Message::TabSelected(tick_count_tab))
                                     },
                                     !tick_count_tab_is_selected,
-                                    !is_timeframe_selected,
+                                    matches!(selected_basis, Some(Basis::Tick(_))),
                                 ),
                             ]
-                            .spacing(4)
+                            .spacing(4);
+
+                            let mut bar_tabs = row![].spacing(4);
+                            for bar_kind in BarKind::ALL {
+                                let is_open = matches!(
+                                    self.tab,
+                                    SelectedTab::Bars { kind, .. } if kind == bar_kind
+                                );
+                                bar_tabs = bar_tabs.push(tab_button(
+                                    text(bar_kind.label()),
+                                    (!is_open)
+                                        .then(|| Message::TabSelected(SelectedTab::bars(bar_kind))),
+                                    !is_open,
+                                    matches!(
+                                        selected_basis,
+                                        Some(Basis::Bar(size)) if BarKind::of(size) == bar_kind
+                                    ),
+                                ));
+                            }
+
+                            column![tabs_row, bar_tabs].spacing(4).into()
                         } else {
                             let text_content = match kind {
                                 ModifierKind::Comparison(_) => "Timeframe",
                                 _ => "Aggregation",
                             };
-                            row![text(text_content).size(crate::style::text_size::EMPHASIS)]
+                            Element::from(row![
+                                text(text_content).size(crate::style::text_size::EMPHASIS)
+                            ])
                         }
                     };
 
@@ -511,6 +566,33 @@ impl Modifier {
                         };
                         basis_selection_column = basis_selection_column.push(custom_input);
                         basis_selection_column = basis_selection_column.push(tick_count_grid);
+                    }
+                    SelectedTab::Bars { kind, input } => {
+                        let selected_size = match selected_basis {
+                            Some(Basis::Bar(size)) => Some(size),
+                            _ => None,
+                        };
+
+                        let custom_input = numeric_input_box::<_, Message>(
+                            "Custom: ",
+                            kind.placeholder(),
+                            input.text(),
+                            input.is_valid(kind),
+                            Message::BarSizeInputChanged,
+                            kind.parse(input.text())
+                                .map(|size| Message::BasisSelected(Basis::Bar(size))),
+                        );
+                        let size_grid = modifiers_grid(
+                            kind.presets(),
+                            selected_size,
+                            |size| Message::BasisSelected(Basis::Bar(size)),
+                            &create_button,
+                            3,
+                        );
+                        basis_selection_column = basis_selection_column
+                            .push(custom_input)
+                            .push(size_grid)
+                            .push(text(kind.note()).size(crate::style::text_size::SMALL));
                     }
                 }
 
@@ -745,6 +827,10 @@ impl From<&ModifierKind> for SelectedTab {
                     },
                     parsed_input: if tc.is_custom() { Some(*tc) } else { None },
                     is_input_valid: true,
+                },
+                Basis::Bar(size) => SelectedTab::Bars {
+                    kind: BarKind::of(*size),
+                    input: BarInput::for_size(*size),
                 },
             },
         }

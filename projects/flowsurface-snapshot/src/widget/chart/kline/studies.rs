@@ -1,5 +1,7 @@
 use super::painting::PaintInputs;
 mod big_trades;
+mod developing;
+mod nodes;
 mod tpo;
 mod volume_profile;
 
@@ -56,6 +58,8 @@ pub enum LayerPaintPhase {
 #[derive(Debug, Clone, Copy)]
 pub enum StudyObjectEvent {
     Tpo(TpoInteraction),
+    /// A big-trade bubble was clicked: the time of its first trade.
+    BigTradeClicked(exchange::UnixMs),
 }
 
 pub enum StudyObject<'a> {
@@ -105,6 +109,7 @@ impl StudyObject<'_> {
             (Self::Tpo(object), Some(StudyObjectState::Tpo(state))) => {
                 object.hit_test(context, state)
             }
+            (Self::BigTrades(object), _) => object.hit_test(context),
             _ => None,
         }
     }
@@ -119,6 +124,9 @@ impl StudyObject<'_> {
             (Self::Tpo(object), Some(StudyObjectState::Tpo(state))) => object
                 .pointer(input, context, state)
                 .map_events(StudyObjectEvent::Tpo),
+            (Self::BigTrades(object), _) => object
+                .pointer(input, context)
+                .map_events(StudyObjectEvent::BigTradeClicked),
             _ => LayerEffects::default(),
         }
     }

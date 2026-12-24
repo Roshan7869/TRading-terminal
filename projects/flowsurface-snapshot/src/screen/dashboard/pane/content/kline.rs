@@ -4,6 +4,7 @@ mod history;
 mod indicator_browser;
 mod layout;
 mod presentation;
+mod print_jump;
 mod profile;
 mod rebuild;
 mod settings;
@@ -41,6 +42,7 @@ pub use layout::{IndicatorCommand, IndicatorInputCommand, IndicatorStyleCommand}
 pub use settings::Message as SettingsMessage;
 pub use updates::DataUpdate;
 
+use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::{
     Basis,
     kline::viewport::PanelValueScale,
@@ -84,6 +86,11 @@ pub enum Action {
     OpenNetworkSettings,
     FocusWidget(iced::widget::Id),
     SharedChartResources(Box<ChartResourcesMessage>),
+    /// A big-trade bubble was clicked: bring its time up on linked tapes.
+    ShowOnTape {
+        instrument: InstrumentId,
+        time: UnixMs,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +117,7 @@ pub struct KlineChart {
     fetch: FetchCoordinator,
     drawings: DrawingState,
     studies: StudyState,
+    analysis: AnalysisCache,
     inspector: InspectorState,
     indicator_browser: indicator_browser::State,
     drawing_sidebar_visible: bool,
@@ -132,6 +140,8 @@ pub struct KlineChart {
     paper_fill_highlight: Option<PaperFillHighlight>,
     replay_worker_scan: Option<data::replay::ReplayWorkerScan>,
     snapshot: Arc<ChartSnapshot>,
+    /// Print picked on a linked tape, marked for a moment.
+    print_mark: Option<print_jump::PrintMark>,
 }
 
 /// Canvas band marking the selected scanner zone at its exact
@@ -445,6 +455,7 @@ impl KlineChart {
             indicators,
             fetch: FetchCoordinator::new(&[]),
             drawings: DrawingState::default(),
+            analysis: AnalysisCache::default(),
             studies: StudyState::default(),
             inspector: InspectorState::default(),
             indicator_browser: indicator_browser::State::default(),
@@ -458,6 +469,7 @@ impl KlineChart {
             paper_markers: Vec::new(),
             paper_fill_highlight: None,
             replay_worker_scan: None,
+            print_mark: None,
             snapshot: Arc::new(ChartSnapshot {
                 base_instrument: base_ticker.instrument_id(),
                 series_instruments: Vec::new(),
@@ -1064,6 +1076,7 @@ impl KlineChart {
     }
 
     pub fn clear_state(&mut self) {
+        self.print_mark = None;
         let base_ticker = self.data.base_ticker();
         let multiplier = self.data.tick_multiplier();
         self.data = KlineData::new(base_ticker, multiplier);
@@ -1179,6 +1192,12 @@ impl KlineChart {
                             .drawings
                             .handle_widget_drawing_event(event, &chart_settings.drawing);
                         self.apply_drawing_update(update);
+                    }
+                    KlineWidgetEvent::Study(StudyObjectEvent::BigTradeClicked(time)) => {
+                        return Some(Action::ShowOnTape {
+                            instrument: self.data.base_ticker().instrument_id(),
+                            time,
+                        });
                     }
                     KlineWidgetEvent::Study(event) => {
                         let _ = self.apply_command(ChartCommand::StudyInteraction(event));
@@ -1428,7 +1447,7 @@ impl KlineChart {
                         self.indicators.pending_input_ids(&self.data, &self.fetch),
                     );
                 let trade_data_enabled = self.trade_data_enabled();
-                let drawing_snapshot = self.drawings.tools.snapshot();
+                let drawing_snapshot = self.drawings.tools.snapshot().with_analysis(&self.analysis);
                 let chart = KlineWidget::new(
                     self.data.series(),
                     self.data.indicator_host(),
@@ -1450,6 +1469,7 @@ impl KlineChart {
                         &self.data,
                         trade_data_enabled,
                         self.render_invalidation.revision(),
+                        &self.analysis,
                     )
                     .with_legend_visibility(self.options.legend_visibility);
 
@@ -1495,6 +1515,11 @@ impl KlineChart {
                 )
             } else {
                 chart_stack
+            };
+
+            let chart_stack = match self.print_mark_overlay() {
+                Some(mark) => chart_stack.push(mark),
+                None => chart_stack,
             };
 
             // Ledger-driven paper markers drawn at their exact fill
@@ -1622,6 +1647,8 @@ impl KlineChart {
     }
 
     pub fn invalidate(&mut self, now: Option<Instant>) -> Option<ChartAction> {
+        self.expire_print_mark();
+
         if let Some(ts) = now {
             self.last_maintenance_at = ts;
 
@@ -2097,7 +2124,7 @@ impl KlineChart {
             )
             .map(|(start, _)| start)
             .unwrap_or_else(UnixMs::now),
-            Basis::Tick(_) => UnixMs::now(),
+            Basis::Tick(_) | Basis::Bar(_) => UnixMs::now(),
         };
         self.indicators
             .history_requirement(active_indicators, self.basis, reference_time)
@@ -2337,7 +2364,7 @@ impl KlineChart {
                 timeframe,
                 visible_points,
             ),
-            Basis::Tick(_) => None,
+            Basis::Tick(_) | Basis::Bar(_) => None,
         };
         let study_ranges = self.studies.fetch_ranges(
             self.basis,
@@ -2389,7 +2416,15 @@ impl KlineChart {
             self.drawings.clear_history();
         }
         self.drawings.tools.set_basis(basis);
-        if matches!(basis, Basis::Tick(_)) {
+        self.analysis.history_changed();
+        // Tick bars anchor drawings by trade position and the other trade-built
+        // bars by bar index, so anchors do not carry across those.
+        if basis_changed
+            && (matches!(previous_basis, Basis::Bar(_)) || matches!(basis, Basis::Bar(_)))
+        {
+            self.drawings.tools.clear_tick_drawings();
+        }
+        if !basis.is_time() {
             let base_ticker = self.data.base_ticker();
             let secondary_tickers = self
                 .data
@@ -2403,7 +2438,11 @@ impl KlineChart {
         }
         let preserve_raw_trades = matches!(
             (previous_basis, basis),
-            (Basis::Time(_), Basis::Time(_)) | (Basis::Tick(_), Basis::Tick(_))
+            (Basis::Time(_), Basis::Time(_))
+                | (
+                    Basis::Tick(_) | Basis::Bar(_),
+                    Basis::Tick(_) | Basis::Bar(_)
+                )
         );
         self.basis = basis;
         self.studies.set_basis(basis);
@@ -2547,6 +2586,11 @@ impl KlineChart {
                 self.render_invalidation.request_data_redraw();
                 self.redraw_data_if_due(Instant::now());
             }
+        }
+        match effect {
+            DataUpdateEffect::Unchanged => {}
+            DataUpdateEffect::HistoricalChanged => self.analysis.history_changed(),
+            DataUpdateEffect::LiveChanged => self.analysis.live_changed(),
         }
         if !self.analytics_paused {
             self.studies
@@ -2810,6 +2854,16 @@ impl KlineChart {
     }
 
     fn apply_drawing_update(&mut self, update: DrawingUpdate) {
+        if update == DrawingUpdate::AtomicEdit {
+            self.analysis.retain_drawings(
+                self.drawings
+                    .tools
+                    .snapshot()
+                    .entities
+                    .iter()
+                    .map(|drawing| drawing.id),
+            );
+        }
         if update.should_bump() {
             self.render_invalidation.invalidate();
         }
@@ -2989,8 +3043,8 @@ impl KlineChart {
     }
 
     fn trade_data_setting_lock_reason(&self) -> Option<&'static str> {
-        if matches!(self.basis, Basis::Tick(_)) {
-            return Some("Trade data is required for tick-based charts");
+        if !self.basis.is_time() {
+            return Some("Trade data is required for trade-built charts");
         }
 
         self.consumer_data_requirements()
@@ -3002,8 +3056,7 @@ impl KlineChart {
         let mut requirements = self
             .indicators
             .data_requirements(self.basis, self.data.base_ticker());
-        requirements.trades |=
-            matches!(self.basis, Basis::Tick(_)) || self.studies.requires_trade_data();
+        requirements.trades |= !self.basis.is_time() || self.studies.requires_trade_data();
         requirements
     }
 
@@ -3133,7 +3186,7 @@ impl KlineChart {
                 streams.extend(self.studies.additional_streams(self.basis, &self.data));
                 streams
             }
-            Basis::Tick(_) => vec![StreamKind::Trades {
+            Basis::Tick(_) | Basis::Bar(_) => vec![StreamKind::Trades {
                 ticker_info: self.data.base_ticker(),
             }],
         }
@@ -3408,6 +3461,25 @@ mod tests {
     fn insert_test_kline_and_trades(chart: &mut KlineChart) {
         insert_test_kline(chart);
         insert_test_trades(chart);
+    }
+
+    #[test]
+    fn volume_bar_chart_needs_only_trades_and_builds_from_live_ones() {
+        let size = data::aggr::bars::BarSize::VOLUME_PRESETS[0];
+        let ticker = demo_ticker();
+        let mut chart = KlineChart::new(Basis::Bar(size), &[ticker]);
+        assert_eq!(
+            chart.desired_streams(),
+            vec![StreamKind::Trades {
+                ticker_info: ticker
+            }]
+        );
+        assert!(chart.trade_data_enabled());
+
+        insert_test_trades(&mut chart);
+        let series = chart.data.base_series().expect("base series");
+        assert_eq!(series.basis(), Basis::Bar(size));
+        assert!(series.point_count() > 0);
     }
 
     #[test]
