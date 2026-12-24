@@ -10,7 +10,7 @@ use exchange::unit::Qty;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
-/// Positive, exact quantity threshold, in the same unit as `Trade::qty`.
+/// Positive, exact quantity threshold in base asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "i64", into = "i64")]
 pub struct BarQty(i64);

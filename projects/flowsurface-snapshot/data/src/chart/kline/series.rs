@@ -1,5 +1,6 @@
 use super::viewport::{BarUnitWindow, TickIndex, XAxis};
 use crate::aggr::{
+    bars::BarRule,
     ticks::{TickAccumulation, TickAggr},
     time::TimeSeries,
 };
@@ -21,8 +22,12 @@ use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::chart::{Basis, PlotData};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 use exchange::{
-    Kline, TickerInfo, Timeframe, Trade, UnixMs,
-    unit::{Price, PriceStep, qty::Qty},
+    Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs,
+    adapter::MarketKind,
+    unit::{
+        Price, PriceStep,
+        qty::{Qty, volume_size_unit},
+    },
 };
 use indicator_engine::{ChartFrame, IndicatorFrame, InstrumentContext, TimeOrTick, TradeAggregate};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -642,7 +647,7 @@ impl KlineSeries {
         basis: Basis,
         tick_size: PriceStep,
     ) -> Self {
-        let data = empty_plot_data_with_trades(basis, tick_size, ticker_info.tick_step(), &[]);
+        let data = empty_plot_data_with_trades(basis, tick_size, ticker_info, &[]);
         let vwap_moments = VwapMomentsCache::for_data(&data, &[]);
         Self {
             ticker_info,
@@ -864,8 +869,8 @@ impl KlineSeries {
         } else {
             Vec::new()
         };
-        let min_tick = self.ticker_info.tick_step();
-        self.data = empty_plot_data_with_trades(basis, self.tick_size(), min_tick, &raw_trades);
+        self.data =
+            empty_plot_data_with_trades(basis, self.tick_size(), self.ticker_info, &raw_trades);
         self.vwap_moments = VwapMomentsCache::for_data(&self.data, &raw_trades);
         if !preserve_raw_trades {
             self.raw_trades.clear();
@@ -2160,19 +2165,30 @@ fn merge_sorted_time_index(existing: &[UnixMs], timestamps: &[UnixMs]) -> Vec<Un
 fn empty_plot_data_with_trades(
     basis: Basis,
     tick_size: PriceStep,
-    min_tick: PriceStep,
+    ticker_info: TickerInfo,
     raw_trades: &[Trade],
 ) -> PlotData<KlineDataPoint> {
+    let trade_built = |rule: BarRule| {
+        // Adapters report inverse perpetuals in quote value whatever the setting.
+        let unit = if ticker_info.market_type() == MarketKind::InversePerps {
+            SizeUnit::Quote
+        } else {
+            volume_size_unit()
+        };
+        PlotData::TickBased(TickAggr::new(
+            rule,
+            tick_size,
+            ticker_info.tick_step(),
+            unit,
+            raw_trades,
+        ))
+    };
     match basis {
         Basis::Time(interval) => {
             PlotData::TimeBased(TimeSeries::<KlineDataPoint>::new(interval, tick_size, &[]))
         }
-        Basis::Tick(count) => {
-            PlotData::TickBased(TickAggr::new(count, tick_size, min_tick, raw_trades))
-        }
-        Basis::Bar(size) => {
-            PlotData::TickBased(TickAggr::new(size, tick_size, min_tick, raw_trades))
-        }
+        Basis::Tick(count) => trade_built(count.into()),
+        Basis::Bar(size) => trade_built(size.into()),
     }
 }
 
@@ -2344,8 +2360,9 @@ mod tests {
                 Qty::from_f64(qty),
             )
         };
-        series.insert_tick_trades(&[trade(100.0, 4.0)]);
-        series.insert_tick_trades(&[trade(102.0, 6.0), trade(110.0, 3.0)]);
+        // Quantities arrive in quote value by default: 4, 6 and 3 base.
+        series.insert_tick_trades(&[trade(100.0, 400.0)]);
+        series.insert_tick_trades(&[trade(102.0, 612.0), trade(110.0, 330.0)]);
 
         let check = |series: &KlineSeries| {
             assert_eq!(series.basis(), Basis::Bar(size));

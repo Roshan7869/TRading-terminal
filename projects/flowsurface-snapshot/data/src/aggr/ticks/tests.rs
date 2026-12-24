@@ -39,7 +39,7 @@ fn range(ticks: u32) -> BarSize {
 }
 
 fn build(size: BarSize, trades: &[Trade]) -> TickAggr {
-    TickAggr::new(size, step(), step(), trades)
+    TickAggr::new(size, step(), step(), SizeUnit::Base, trades)
 }
 
 fn counts(bars: &TickAggr) -> Vec<usize> {
@@ -128,6 +128,9 @@ fn a_gap_starts_a_new_range_bar_without_filling_the_old_one() {
         &[trade(1, 100, 1, NativeBuy), trade(2, 120, 1, NativeBuy)],
     );
     assert_eq!(counts(&bars), [1, 1]);
+    // Closed by the later bar although short of its size.
+    assert!(bars.is_bar_full(0));
+    assert!(!bars.is_bar_full(1));
     assert_eq!(bars.datapoints[0].kline.high, bars.datapoints[0].kline.low);
     assert_eq!(bars.datapoints[1].kline.open.units, 120 * TICK);
 }
@@ -136,7 +139,7 @@ fn a_gap_starts_a_new_range_bar_without_filling_the_old_one() {
 fn range_counts_instrument_ticks_not_footprint_rows() {
     let trades = [trade(1, 100, 1, NativeBuy), trade(2, 105, 1, NativeBuy)];
     let coarse = PriceStep { units: TICK * 10 };
-    let mut bars = TickAggr::new(range(5), coarse, step(), &trades);
+    let mut bars = TickAggr::new(range(5), coarse, step(), SizeUnit::Base, &trades);
     assert_eq!(counts(&bars), [2]);
     assert!(bars.is_bar_full(0));
     bars.change_tick_size(step());
@@ -189,8 +192,8 @@ fn incremental_insert_equals_batch_insert() {
         range(8).into(),
     ];
     for rule in rules {
-        let batch = TickAggr::new(rule, step(), step(), &trades);
-        let mut live = TickAggr::new(rule, step(), step(), &[]);
+        let batch = TickAggr::new(rule, step(), step(), SizeUnit::Base, &trades);
+        let mut live = TickAggr::new(rule, step(), step(), SizeUnit::Base, &[]);
         for chunk in trades.chunks(3) {
             live.insert_trades(chunk);
         }
@@ -250,4 +253,43 @@ fn a_saved_zero_size_falls_back_without_losing_the_settings() {
             .expect("settings");
     assert_eq!(settings.selected_basis, None);
     assert!(settings.tick_multiply.is_some());
+}
+
+#[test]
+fn volume_and_delta_sizes_are_base_quantity_when_trades_arrive_in_quote() {
+    let quoted = |price: f64, value: f64, side: AggressorSide| {
+        let mut trade = Trade::native(
+            UnixMs::new(1),
+            false,
+            Price::from_f64(price),
+            Qty::from_f64(value),
+        );
+        trade.side = side;
+        trade
+    };
+    // 6 base then 4 base; 1000 quote alone must not close a 10 base bar.
+    let trades = [
+        quoted(50_000.0, 300_000.0, NativeBuy),
+        quoted(25_000.0, 100_000.0, NativeSell),
+        quoted(50_000.0, 1_000.0, NativeBuy),
+    ];
+    let bars = TickAggr::new(volume(10), step(), step(), SizeUnit::Quote, &trades);
+    assert_eq!(counts(&bars), [2, 1]);
+    assert_eq!(
+        bars.datapoints[0].base_volume.units,
+        BarQty::whole(10).units()
+    );
+    assert_eq!(
+        bars.datapoints[0].base_delta.units,
+        BarQty::whole(2).units()
+    );
+    assert!(!bars.is_bar_full(1));
+}
+
+#[test]
+fn a_quote_trade_without_a_price_adds_no_base_quantity() {
+    let trades = [trade(1, 0, 50, NativeBuy)];
+    let bars = TickAggr::new(volume(10), step(), step(), SizeUnit::Quote, &trades);
+    assert_eq!(bars.datapoints[0].base_volume, Qty::ZERO);
+    assert!(!bars.is_bar_full(0));
 }

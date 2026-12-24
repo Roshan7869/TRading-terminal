@@ -592,10 +592,7 @@ impl Modifier {
                         basis_selection_column = basis_selection_column
                             .push(custom_input)
                             .push(size_grid)
-                            .push(
-                                text("Built from trades received while the chart is open")
-                                    .size(crate::style::text_size::SMALL),
-                            );
+                            .push(text(kind.note()).size(crate::style::text_size::SMALL));
                     }
                 }
 

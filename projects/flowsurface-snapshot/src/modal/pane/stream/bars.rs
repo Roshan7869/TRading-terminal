@@ -41,6 +41,15 @@ impl BarKind {
         }
     }
 
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Volume | Self::Delta => {
+                "Sizes are in base asset. Built from trades received while the chart is open"
+            }
+            Self::Range => "Built from trades received while the chart is open",
+        }
+    }
+
     pub fn presets(self) -> &'static [BarSize] {
         match self {
             Self::Volume => &BarSize::VOLUME_PRESETS,

@@ -3,19 +3,23 @@ use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
 use crate::chart::kline::poc::NPoc;
 use exchange::unit::Qty;
 use exchange::unit::price::{Price, PriceStep};
-use exchange::{Kline, Trade, Volume};
+use exchange::{Kline, SizeUnit, Trade, Volume};
 
 #[derive(Debug, Clone)]
 pub struct TickAccumulation {
     pub tick_count: usize,
     /// Arrival ordinal of the bar's first trade within the series.
     pub first_trade: usize,
+    /// Traded and net classified quantity in base asset, whatever unit trades
+    /// arrive in. Volume and delta bars close on these.
+    pub base_volume: Qty,
+    pub base_delta: Qty,
     pub kline: Kline,
     pub footprint: KlineTrades,
 }
 
 impl TickAccumulation {
-    pub fn new(trade: &Trade, step: PriceStep) -> Self {
+    pub fn new(trade: &Trade, step: PriceStep, unit: SizeUnit) -> Self {
         let mut footprint = KlineTrades::new();
         footprint.add_trade_to_nearest_bin(trade, step);
 
@@ -28,15 +32,31 @@ impl TickAccumulation {
             volume: Volume::empty_classified().add_classified_trade(trade.side, trade.qty),
         };
 
-        Self {
+        let mut bar = Self {
             tick_count: 1,
             first_trade: 0,
+            base_volume: Qty::ZERO,
+            base_delta: Qty::ZERO,
             kline,
             footprint,
+        };
+        bar.count_base(trade, unit);
+        bar
+    }
+
+    fn count_base(&mut self, trade: &Trade, unit: SizeUnit) {
+        let Some(qty) = base_qty(trade, unit) else {
+            return;
+        };
+        self.base_volume.units = self.base_volume.units.saturating_add(qty);
+        if !trade.side.is_unknown() {
+            let signed = if trade.side.is_sell() { -qty } else { qty };
+            self.base_delta.units = self.base_delta.units.saturating_add(signed);
         }
     }
 
-    pub fn update_with_trade(&mut self, trade: &Trade, step: PriceStep) {
+    pub fn update_with_trade(&mut self, trade: &Trade, step: PriceStep, unit: SizeUnit) {
+        self.count_base(trade, unit);
         self.tick_count += 1;
         self.kline.high = self.kline.high.max(trade.price);
         self.kline.low = self.kline.low.min(trade.price);
@@ -64,12 +84,9 @@ impl TickAccumulation {
     pub fn is_full(&self, rule: BarRule, min_tick: PriceStep) -> bool {
         match rule {
             BarRule::Ticks(count) => self.tick_count >= count.0 as usize,
-            BarRule::Sized(BarSize::Volume(size)) => {
-                self.footprint.bar_delta_summary().total_qty.units >= size.units()
-            }
+            BarRule::Sized(BarSize::Volume(size)) => self.base_volume.units >= size.units(),
             BarRule::Sized(BarSize::Delta(size)) => {
-                let delta = self.footprint.bar_delta_summary().delta.units;
-                delta.unsigned_abs() >= size.units().unsigned_abs()
+                self.base_delta.units.unsigned_abs() >= size.units().unsigned_abs()
             }
             BarRule::Sized(BarSize::Range(ticks)) => {
                 self.kline.high.units.saturating_sub(self.kline.low.units)
@@ -106,6 +123,27 @@ impl TickAccumulation {
     }
 }
 
+/// Base-asset units of a trade whose `qty` is in `unit`, rounded to the nearest
+/// unit. `None` when it cannot be known.
+fn base_qty(trade: &Trade, unit: SizeUnit) -> Option<i64> {
+    let qty = trade.qty.units;
+    if qty < 0 {
+        return None;
+    }
+    match unit {
+        SizeUnit::Base => Some(qty),
+        SizeUnit::Quote => {
+            let price = i128::from(trade.price.units);
+            if price <= 0 {
+                return None;
+            }
+            let one = i128::from(Price::from_f64(1.0).units);
+            let base = (i128::from(qty) * one + price / 2) / price;
+            Some(i64::try_from(base).unwrap_or(i64::MAX))
+        }
+    }
+}
+
 fn range_units(ticks: u32, min_tick: PriceStep) -> i64 {
     i64::from(ticks).saturating_mul(min_tick.units)
 }
@@ -117,6 +155,8 @@ pub struct TickAggr {
     pub tick_size: PriceStep,
     /// Instrument price tick; `tick_size` is the footprint row step.
     min_tick: PriceStep,
+    /// Unit of `Trade::qty`.
+    unit: SizeUnit,
 }
 
 impl TickAggr {
@@ -124,6 +164,7 @@ impl TickAggr {
         rule: impl Into<BarRule>,
         tick_size: PriceStep,
         min_tick: PriceStep,
+        unit: SizeUnit,
         raw_trades: &[Trade],
     ) -> Self {
         let mut tick_aggr = Self {
@@ -131,6 +172,7 @@ impl TickAggr {
             rule: rule.into(),
             tick_size,
             min_tick,
+            unit,
         };
 
         if !raw_trades.is_empty() {
@@ -147,10 +189,12 @@ impl TickAggr {
         }
     }
 
+    /// Whether bar `index` is closed: a later bar exists, or it met its rule. A
+    /// range bar left behind by a gap is closed short of its size.
     pub fn is_bar_full(&self, index: usize) -> bool {
-        self.datapoints
-            .get(index)
-            .is_some_and(|bar| bar.is_full(self.rule, self.min_tick))
+        self.datapoints.get(index).is_some_and(|bar| {
+            index + 1 < self.datapoints.len() || bar.is_full(self.rule, self.min_tick)
+        })
     }
 
     /// Arrival ordinal of the first trade in bar `index`; the trade count of
@@ -189,9 +233,9 @@ impl TickAggr {
                 .last_mut()
                 .filter(|last| last.accepts(trade, rule, min_tick))
             {
-                last.update_with_trade(trade, self.tick_size);
+                last.update_with_trade(trade, self.tick_size, self.unit);
             } else {
-                let mut bar = TickAccumulation::new(trade, self.tick_size);
+                let mut bar = TickAccumulation::new(trade, self.tick_size, self.unit);
                 bar.first_trade = self.first_trade(self.datapoints.len());
                 self.datapoints.push(bar);
             }
