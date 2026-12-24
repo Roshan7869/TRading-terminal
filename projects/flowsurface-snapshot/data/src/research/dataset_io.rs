@@ -66,14 +66,14 @@ pub struct CandleFile {
     pub funding_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct DataGap {
     pub after: UnixMs,
     pub before: UnixMs,
     pub missing_bars: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct DataQuality {
     pub rows_read: u64,
     pub bars_kept: u64,
