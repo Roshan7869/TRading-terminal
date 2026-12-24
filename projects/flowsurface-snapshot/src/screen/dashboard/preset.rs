@@ -475,6 +475,8 @@ mod tests {
             kinds,
             vec![
                 DrawerKind::Alerts,
+                DrawerKind::MarketScan,
+                DrawerKind::Options,
                 DrawerKind::Replay,
                 DrawerKind::PaperOrders,
                 DrawerKind::Positions,
@@ -483,11 +485,18 @@ mod tests {
             ]
         );
         for surface in &surfaces {
-            assert!(
-                surface
+            // The market intelligence drawers are wired; their live feed
+            // state is drawn inside the drawer itself.
+            let wired = matches!(
+                surface.kind,
+                DrawerKind::Alerts | DrawerKind::MarketScan | DrawerKind::Options
+            );
+            assert_eq!(
+                !surface
                     .availability
                     .to_ascii_lowercase()
                     .contains("unavailable"),
+                wired,
                 "{} must state its availability honestly, got {:?}",
                 surface.title,
                 surface.availability

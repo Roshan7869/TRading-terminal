@@ -5,8 +5,11 @@ use crate::widget::chart::heatmap::scene::depth_grid::GridRing;
 use crate::widget::chart::heatmap::ui;
 use crate::widget::chart::heatmap::view;
 
+use data::panel::ladder::Side;
+use data::panel::liquidity::{ICEBERG_CAVEAT, IcebergCandidate, LiquidityTracker, Wall, WallState};
 use data::util::abbr_large_numbers;
-use exchange::unit::Qty;
+use exchange::UnixMs;
+use exchange::unit::{MinTicksize, Qty};
 use exchange::unit::{Price, PriceStep};
 
 use iced::widget::canvas::Path;
@@ -22,6 +25,13 @@ const OVERLAY_SCALE_LABEL_TEXT_SIZE: f32 = style::text_size::TINY;
 
 const TOOLTIP_ROW_OFFSETS: [i64; 3] = [1, 0, -1];
 const TOOLTIP_COL_OFFSETS: [i64; 4] = [-2, -1, 0, 1];
+
+const WALL_LINE_WIDTH_PX: f32 = 2.0;
+/// Nearest distance at which a marker counts as hovered.
+const MARKER_HOVER_PX: f32 = 4.0;
+const MARKER_INFO_PADDING: f32 = 6.0;
+const MARKER_INFO_LINE_HEIGHT: f32 = 13.0;
+const MARKER_INFO_CHAR_WIDTH: f32 = 0.62;
 
 const HIGHLIGHT_CROSSHAIR_GAP_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_WIDTH_PX: f32 = 1.0;
@@ -156,6 +166,14 @@ pub struct OverlayCanvas<'a> {
     pub volume_profile_max_qty: Option<Qty>,
 
     pub is_paused: bool,
+
+    pub liquidity: &'a LiquidityTracker,
+    pub show_walls: bool,
+    pub show_icebergs: bool,
+    /// Width of a time bucket.
+    pub interval_ms: u64,
+    pub price_precision: MinTicksize,
+    pub latest_bucket: i64,
 }
 
 impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
@@ -314,12 +332,17 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 }
             });
 
+        // Walls and candidates are few and bounded, so they are not cached.
+        let markers = self.draw_markers(renderer, theme, bounds, cursor);
+        let base =
+            |markers: Option<canvas::Geometry>| markers.into_iter().chain([scale_labels]).collect();
+
         let Some(pos) = cursor.position_over(bounds) else {
-            return vec![scale_labels];
+            return base(markers);
         };
 
         if self.is_paused && self.paused_control_contains(bounds, pos) {
-            return vec![scale_labels];
+            return base(markers);
         }
 
         let tooltip = self.tooltip_cache.draw(renderer, bounds.size(), |frame| {
@@ -480,7 +503,9 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             }
         });
 
-        vec![tooltip, scale_labels]
+        std::iter::once(tooltip)
+            .chain(base(markers))
+            .collect::<Vec<_>>()
     }
 
     fn mouse_interaction(
@@ -506,6 +531,222 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 }
 
 impl<'a> OverlayCanvas<'a> {
+    /// Screen position of a price row and of the start of a time bucket.
+    fn marker_point(
+        &self,
+        base_price: Price,
+        price: Price,
+        time: UnixMs,
+        bounds: Rectangle,
+    ) -> Option<Point> {
+        let origin = self.scene.params.origin_x();
+        let cell_width = self.scene.cell.width_world();
+        if !origin.is_finite() || cell_width <= 0.0 || self.interval_ms == 0 {
+            return None;
+        }
+        let bucket = (time.as_u64() / self.interval_ms) as i64;
+        let world_x = ((bucket - self.scroll_ref_bucket) as f32 - origin) * cell_width;
+        let steps = (price.units - base_price.units) / self.step.units.max(1);
+        let world_y = -((steps as f32 + 0.5) * self.scene.cell.height_world());
+        let [x, y] =
+            self.scene
+                .camera
+                .world_to_screen(world_x, world_y, bounds.width, bounds.height);
+        (x.is_finite() && y.is_finite()).then_some(Point::new(x, y))
+    }
+
+    fn draw_markers(
+        &self,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Geometry> {
+        if !self.show_walls && !self.show_icebergs {
+            return None;
+        }
+        let base_price = self.base_price?;
+        let palette = theme.extended_palette();
+        let hover = cursor.position_in(bounds);
+        let row_half = |a: Price| {
+            let next = Price::from_units(a.units.saturating_add(self.step.units));
+            let time = UnixMs::new(0);
+            self.marker_point(base_price, a, time, bounds)
+                .zip(self.marker_point(base_price, next, time, bounds))
+                .map_or(MARKER_HOVER_PX, |(a, b)| {
+                    ((a.y - b.y).abs() * 0.5).max(MARKER_HOVER_PX)
+                })
+        };
+
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let mut info = Vec::new();
+        let side_color = |is_bid: bool| {
+            if is_bid {
+                palette.success.strong.color
+            } else {
+                palette.danger.strong.color
+            }
+        };
+        let label = |frame: &mut canvas::Frame, content: String, position, color, align_y| {
+            frame.fill_text(canvas::Text {
+                content,
+                position,
+                color,
+                size: iced::Pixels(style::text_size::TINY),
+                font: style::AZERET_MONO,
+                align_x: Alignment::End.into(),
+                align_y,
+                ..canvas::Text::default()
+            });
+        };
+
+        if self.show_walls {
+            for wall in self.liquidity.walls() {
+                let end = UnixMs::new(wall.last_seen.as_u64().saturating_add(self.interval_ms));
+                let (Some(from), Some(to)) = (
+                    self.marker_point(base_price, wall.price, wall.first_seen, bounds),
+                    self.marker_point(base_price, wall.price, end, bounds),
+                ) else {
+                    continue;
+                };
+                if to.x < 0.0 || from.x > bounds.width || to.y < 0.0 || to.y > bounds.height {
+                    continue;
+                }
+                let state = wall.state();
+                let active = state == WallState::Active;
+                let color = side_color(wall.is_bid).scale_alpha(if active { 0.95 } else { 0.55 });
+                frame.stroke(
+                    &Path::line(from, to),
+                    canvas::Stroke::default()
+                        .with_color(color)
+                        .with_width(WALL_LINE_WIDTH_PX),
+                );
+                let text = if active {
+                    format!("Wall {}", abbr_large_numbers(wall.last.to_f64()))
+                } else {
+                    format!("Wall {}", state.label())
+                };
+                label(
+                    &mut frame,
+                    text,
+                    Point::new(to.x.min(bounds.width), to.y),
+                    color,
+                    Alignment::End.into(),
+                );
+                if hover.is_some_and(|hover| {
+                    (from.x..=to.x).contains(&hover.x)
+                        && (hover.y - to.y).abs() <= row_half(wall.price)
+                }) {
+                    info = self.wall_info(wall);
+                }
+            }
+        }
+
+        if self.show_icebergs {
+            for iceberg in self.liquidity.icebergs() {
+                let now = UnixMs::new(
+                    (self.latest_bucket.max(0) as u64).saturating_mul(self.interval_ms),
+                );
+                let Some(point) = self.marker_point(base_price, iceberg.price, now, bounds) else {
+                    continue;
+                };
+                if point.y < 0.0 || point.y > bounds.height {
+                    continue;
+                }
+                let x = point.x.clamp(0.0, bounds.width);
+                label(
+                    &mut frame,
+                    format!("Iceberg candidate {}", iceberg.score),
+                    Point::new(x, point.y),
+                    side_color(iceberg.is_bid),
+                    Alignment::Start.into(),
+                );
+                if hover.is_some_and(|hover| {
+                    (hover.y - point.y).abs() <= row_half(iceberg.price)
+                        && (x - hover.x).abs() <= 48.0
+                }) {
+                    info = self.iceberg_info(iceberg);
+                }
+            }
+        }
+
+        if !info.is_empty() {
+            let chars = info.iter().map(|line| line.chars().count()).max();
+            let width = chars.unwrap_or(0) as f32 * style::text_size::TINY * MARKER_INFO_CHAR_WIDTH
+                + 2.0 * MARKER_INFO_PADDING;
+            let height = info.len() as f32 * MARKER_INFO_LINE_HEIGHT + 2.0 * MARKER_INFO_PADDING;
+            frame.fill_rectangle(
+                Point::new(MARKER_INFO_PADDING, MARKER_INFO_PADDING),
+                iced::Size::new(width, height),
+                palette.background.weakest.color.scale_alpha(0.92),
+            );
+            for (row, line) in info.into_iter().enumerate() {
+                frame.fill_text(canvas::Text {
+                    content: line,
+                    position: Point::new(
+                        2.0 * MARKER_INFO_PADDING,
+                        2.0 * MARKER_INFO_PADDING + row as f32 * MARKER_INFO_LINE_HEIGHT,
+                    ),
+                    color: palette.background.base.text,
+                    size: iced::Pixels(style::text_size::TINY),
+                    font: style::AZERET_MONO,
+                    ..canvas::Text::default()
+                });
+            }
+        }
+
+        Some(frame.into_geometry())
+    }
+
+    fn wall_info(&self, wall: &Wall) -> Vec<String> {
+        let quantity = |qty: Qty| abbr_large_numbers(qty.to_f64());
+        let side = if wall.is_bid { Side::Bid } else { Side::Ask };
+        vec![
+            format!(
+                "{} wall {}  {}",
+                if side.is_bid() { "Bid" } else { "Ask" },
+                wall.price.to_string(self.price_precision),
+                wall.state().label()
+            ),
+            format!(
+                "peak {}  avg {}  last {}",
+                quantity(wall.peak),
+                quantity(wall.average()),
+                quantity(wall.last)
+            ),
+            format!("lasted {:.1} s", wall.duration_ms() as f64 / 1_000.0),
+            format!(
+                "traded {}  pulled (inferred) {}",
+                quantity(wall.traded),
+                quantity(wall.pulled())
+            ),
+            format!("replenished {}x", wall.replenished),
+        ]
+    }
+
+    fn iceberg_info(&self, iceberg: IcebergCandidate) -> Vec<String> {
+        let quantity = |qty: Qty| abbr_large_numbers(qty.to_f64());
+        let mut lines = vec![
+            format!(
+                "Iceberg candidate {}  score {}",
+                iceberg.price.to_string(self.price_precision),
+                iceberg.score
+            ),
+            format!(
+                "traded {}  max shown {}  refills {}",
+                quantity(iceberg.traded),
+                quantity(iceberg.max_displayed),
+                iceberg.refills
+            ),
+        ];
+        lines.extend(
+            ICEBERG_CAVEAT
+                .split_inclusive(". ")
+                .map(|sentence| sentence.trim_end().to_owned()),
+        );
+        lines
+    }
+
     fn paused_control_contains(&self, bounds: Rectangle, point_abs: Point) -> bool {
         ui::paused_control_rect(bounds).contains(point_abs)
     }

@@ -3,6 +3,9 @@ use data::panel::ladder::{
     BookChangeStatus, ChaseTracker, Config, GroupedDepth, InferredBookChange, InferredBookTracker,
     Side, TradeStore,
 };
+use data::panel::liquidity::{
+    self, BandSide, ICEBERG_CAVEAT, LevelFlow, LiquiditySummary, LiquidityTracker,
+};
 use data::snapshot::LadderSnapshot;
 use exchange::Trade;
 use exchange::unit::qty::Qty;
@@ -45,6 +48,9 @@ const ACTIVE_BOOK_CHANGES_NOTICE: &str =
 /// Native executed-trade quantities never carry it, so inferred changes
 /// cannot be read as native executions.
 const INFERRED_BOOK_CHANGE_MARKER: &str = "~";
+
+/// Shown where the received book does not reach the end of a band.
+const UNREACHED_BAND_TEXT: &str = "n/a";
 
 /// Shown for rows beyond the received book, where the size is not known.
 const UNKNOWN_DEPTH_TEXT: &str = "—";
@@ -106,6 +112,64 @@ impl Ladder {
         self.snapshot.asks.is_empty()
             && self.snapshot.bids.is_empty()
             && self.snapshot.trade_bins.is_empty()
+    }
+
+    fn tracks_liquidity(config: &Config) -> bool {
+        config.show_pull_stack || config.show_icebergs
+    }
+
+    /// Near and far depth lines, each side and its balance.
+    fn summary_lines(&self) -> Option<[String; 2]> {
+        let summary = self.liquidity_summary.filter(|_| self.depth_synced)?;
+        let quantity = |qty: Option<Qty>| {
+            qty.map_or(UNREACHED_BAND_TEXT.to_owned(), |qty| {
+                self.format_quantity(qty)
+            })
+        };
+        let balance = |bid, ask| {
+            liquidity::balance(bid, ask).map_or(UNREACHED_BAND_TEXT.to_owned(), |value| {
+                format!("{value:+.2}")
+            })
+        };
+        let share = |side: BandSide| {
+            side.concentration
+                .map_or(UNREACHED_BAND_TEXT.to_owned(), |share| {
+                    format!("{:.0}%", share * 100.0)
+                })
+        };
+        let LiquiditySummary { bid, ask } = summary;
+        let (near, far) = (self.config.near_bps, self.config.far_bps);
+        Some([
+            format!(
+                "≤{near}bp  bid {} ask {}  bal {}  top3 {} / {}",
+                quantity(bid.near),
+                quantity(ask.near),
+                balance(bid.near, ask.near),
+                share(bid),
+                share(ask),
+            ),
+            format!(
+                "{near}-{far}bp  bid {} ask {}  bal {}",
+                quantity(bid.far),
+                quantity(ask.far),
+                balance(bid.far, ask.far),
+            ),
+        ])
+    }
+
+    /// Lines explaining the liquidity readouts that are switched on.
+    fn liquidity_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.config.show_pull_stack {
+            notes.push(format!(
+                "+added ~-pulled over {} (pulled is inferred)",
+                self.config.pull_window
+            ));
+        }
+        if self.config.show_icebergs {
+            notes.push(format!("ICE = Iceberg candidate, score. {ICEBERG_CAVEAT}"));
+        }
+        notes
     }
 
     pub fn book_change_notice(&self) -> Option<&'static str> {
@@ -173,6 +237,25 @@ impl Ladder {
         .align_y(Alignment::Center)
         .padding([4, 8]);
 
+        let small = |content: String| {
+            text(content)
+                .size(crate::style::text_size::TINY)
+                .font(style::AZERET_MONO)
+        };
+        let mut footer = iced::widget::column![].spacing(2);
+        if self.config.show_liquidity_summary {
+            for line in self.summary_lines().into_iter().flatten() {
+                footer = footer.push(small(line));
+            }
+        }
+        for note in self.liquidity_notes() {
+            footer = footer.push(small(note));
+        }
+        let delta_row = iced::widget::column![
+            container(footer).width(iced::Length::Fill).padding([0, 8]),
+            delta_row
+        ];
+
         if let Some(notice) = self.book_change_notice() {
             let status = self.book_changes.status();
             let banner = container(text(notice).size(crate::style::text_size::SMALL).style(
@@ -213,6 +296,8 @@ pub struct Ladder {
     last_exchange_ts_ms: Option<UnixMs>,
     orderbook: [GroupedDepth; 2],
     book_changes: InferredBookTracker,
+    liquidity: LiquidityTracker,
+    liquidity_summary: Option<LiquiditySummary>,
     trades: TradeStore,
     pending_tick_size: Option<PriceStep>,
     raw_price_spread: Option<Price>,
@@ -246,6 +331,8 @@ impl Ladder {
             last_exchange_ts_ms: None,
             orderbook: [GroupedDepth::new(), GroupedDepth::new()],
             book_changes: InferredBookTracker::new(),
+            liquidity: LiquidityTracker::default(),
+            liquidity_summary: None,
             raw_price_spread: None,
             pending_tick_size: None,
             analytics_paused: false,
@@ -266,6 +353,7 @@ impl Ladder {
                 ask_book_changes: BTreeMap::new(),
             }),
         };
+        ladder.liquidity.set_window(ladder.config.pull_window);
         ladder.refresh_snapshot();
         ladder
     }
@@ -305,6 +393,8 @@ impl Ladder {
             self.chase_tracker_mut(Side::Bid).reset();
             self.chase_tracker_mut(Side::Ask).reset();
             self.book_changes.suspend();
+            self.liquidity.reset();
+            self.liquidity_summary = None;
             if changed || was_synced || !was_suspended {
                 self.refresh_snapshot();
                 self.invalidate(Some(Instant::now()));
@@ -326,6 +416,8 @@ impl Ladder {
     pub fn clear_state(&mut self) {
         self.orderbook = [GroupedDepth::new(), GroupedDepth::new()];
         self.book_changes.reset_uninit();
+        self.liquidity.clear();
+        self.liquidity_summary = None;
         self.trades.clear();
         self.last_exchange_ts_ms = None;
         self.raw_price_spread = None;
@@ -340,6 +432,9 @@ impl Ladder {
 
     pub fn insert_trades(&mut self, buffer: &[Trade]) {
         self.trades.insert_trades(buffer, self.step);
+        if Self::tracks_liquidity(&self.config) {
+            self.liquidity.on_trades(buffer, self.step);
+        }
         self.refresh_snapshot();
     }
 
@@ -402,10 +497,8 @@ impl Ladder {
         }
 
         self.regroup_from_depth(depth);
-        let step = self.step;
         let bids = &self.orderbook[Side::Bid.idx()].orders;
         let asks = &self.orderbook[Side::Ask.idx()].orders;
-        let _ = step;
         if is_snapshot {
             self.book_changes.resync_from_snapshot(bids, asks);
         } else if step_changed {
@@ -413,6 +506,26 @@ impl Ladder {
         } else {
             self.book_changes.derive_update(bids, asks);
         }
+        if step_changed {
+            self.liquidity.clear();
+        } else if is_snapshot {
+            self.liquidity.reset();
+        }
+        if Self::tracks_liquidity(&self.config) {
+            self.liquidity.on_book(bids, asks, update_t);
+        }
+        self.liquidity_summary = self
+            .config
+            .show_liquidity_summary
+            .then(|| {
+                liquidity::liquidity_summary(
+                    &depth.bids,
+                    &depth.asks,
+                    self.config.near_bps,
+                    self.config.far_bps,
+                )
+            })
+            .flatten();
         self.last_exchange_ts_ms = Some(update_t);
         self.refresh_snapshot();
     }
@@ -592,6 +705,16 @@ impl Ladder {
     /// resetting chase trackers if disabled, and republishing the snapshot.
     pub fn set_config(&mut self, mut config: Config) {
         config.min_trade_qty = Self::normalize_min_trade_qty(config.min_trade_qty);
+        // Nothing was measured while switched off, so start over.
+        if !Self::tracks_liquidity(&config) || !Self::tracks_liquidity(&self.config) {
+            self.liquidity.clear();
+        }
+        if !config.show_liquidity_summary
+            || (config.near_bps, config.far_bps) != (self.config.near_bps, self.config.far_bps)
+        {
+            self.liquidity_summary = None;
+        }
+        self.liquidity.set_window(config.pull_window);
         self.config = config;
         if !self.config.show_chase_tracker {
             self.chase_tracker_mut(Side::Bid).reset();
@@ -733,6 +856,15 @@ impl canvas::Program<Message> for Ladder {
                                 ask_change,
                                 &cols,
                             );
+                            self.draw_liquidity(
+                                frame,
+                                visible_row.y,
+                                price,
+                                qty,
+                                false,
+                                &cols,
+                                inferred_delta_color,
+                            );
                         }
                         DomRow::Bid { price, qty } => {
                             let (bid_change, ask_change) = self.row_book_changes(price);
@@ -754,6 +886,15 @@ impl canvas::Program<Message> for Ladder {
                                 bid_change,
                                 ask_change,
                                 &cols,
+                            );
+                            self.draw_liquidity(
+                                frame,
+                                visible_row.y,
+                                price,
+                                qty,
+                                true,
+                                &cols,
+                                inferred_delta_color,
                             );
                         }
                         DomRow::Spread => {
@@ -997,7 +1138,11 @@ impl Ladder {
         &self,
         price: Price,
     ) -> (Option<InferredBookChange>, Option<InferredBookChange>) {
-        if !self.config.show_book_changes || !self.book_changes.status().is_active() {
+        // Windowed pulling and stacking takes the place of per-update changes.
+        if !self.config.show_book_changes
+            || self.config.show_pull_stack
+            || !self.book_changes.status().is_active()
+        {
             return (None, None);
         }
         (
@@ -1053,6 +1198,75 @@ impl Ladder {
         let col_width = col_range.1 - col_range.0;
         if let Some(delta_txt) = self.fit_book_change_text(change, col_width, occupied_chars) {
             Self::draw_cell_text(frame, &delta_txt, x_anchor, y, inferred_delta_color, align);
+        }
+    }
+
+    /// Longest to shortest text for what happened at one side of a price.
+    /// The caller draws the first that fits.
+    fn liquidity_labels(&self, side: Side, price: Price) -> Vec<String> {
+        if let Some(iceberg) = self
+            .config
+            .show_icebergs
+            .then(|| self.liquidity.iceberg_at(side, price))
+            .flatten()
+        {
+            return vec![format!("ICE {}", iceberg.score), "ICE".to_owned()];
+        }
+        if !self.config.show_pull_stack {
+            return Vec::new();
+        }
+        let Some(flow) = self.liquidity.flow_at(side, price) else {
+            return Vec::new();
+        };
+        self.pull_stack_labels(flow)
+    }
+
+    fn pull_stack_labels(&self, flow: LevelFlow) -> Vec<String> {
+        let marker = INFERRED_BOOK_CHANGE_MARKER;
+        let (added, pulled) = (flow.added, flow.pulled());
+        let added_text = format!("+{}", self.format_quantity(added));
+        let pulled_text = format!("{marker}-{}", self.format_quantity(pulled));
+        match (added.units > 0, pulled.units > 0) {
+            (false, false) => Vec::new(),
+            (true, false) => vec![added_text],
+            (false, true) => vec![pulled_text],
+            (true, true) => vec![format!("{added_text} {pulled_text}"), pulled_text],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_liquidity(
+        &self,
+        frame: &mut iced::widget::canvas::Frame,
+        y: f32,
+        price: Price,
+        order_qty: Qty,
+        is_bid_row: bool,
+        cols: &ColumnRanges,
+        color: iced::Color,
+    ) {
+        if !Self::tracks_liquidity(&self.config) {
+            return;
+        }
+        let qty_chars = self.format_quantity(order_qty).chars().count();
+        for side in [Side::Bid, Side::Ask] {
+            let (range, x, align) = if side.is_bid() {
+                (cols.bid_order, cols.bid_order.1 - 6.0, Alignment::End)
+            } else {
+                (cols.ask_order, cols.ask_order.0 + 6.0, Alignment::Start)
+            };
+            let occupied = if side.is_bid() == is_bid_row {
+                qty_chars + 1
+            } else {
+                0
+            };
+            let fits = |label: &String| {
+                range.1 - range.0
+                    >= Self::mono_text_width_px(occupied + label.chars().count()) + 14.0
+            };
+            if let Some(label) = self.liquidity_labels(side, price).into_iter().find(fits) {
+                Self::draw_cell_text(frame, &label, x, y, color, align);
+            }
         }
     }
 
@@ -1743,6 +1957,51 @@ mod tests {
             ladder.row_book_changes(Price::from_f64(100.0)),
             (None, None)
         );
+    }
+
+    #[test]
+    fn liquidity_readouts_follow_settings_and_clear_on_sequence_loss() {
+        let config = Config {
+            show_pull_stack: true,
+            show_liquidity_summary: true,
+            ..Config::default()
+        };
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let mut ladder = Ladder::new(Some(config), test_ticker(), step);
+        let book = |bid_qty| {
+            make_depth(
+                &[(9_990.0, 1.0), (10_000.0, bid_qty)],
+                &[(10_001.0, 1.0), (10_012.0, 1.0)],
+            )
+        };
+        let price = Price::from_f64(10_000.0);
+        ladder.resync_depth_snapshot(&book(2.0), UnixMs::from_millis(100));
+        ladder.insert_depth(&book(6.0), UnixMs::from_millis(200));
+        ladder.insert_depth(&book(5.0), UnixMs::from_millis(300));
+        assert_eq!(
+            ladder.liquidity_labels(Side::Bid, price),
+            vec!["+4.00 ~-1.00".to_owned(), "~-1.00".to_owned()]
+        );
+        assert_eq!(ladder.row_book_changes(price), (None, None));
+        let [near, far] = ladder.summary_lines().expect("summary");
+        assert_eq!(near, "≤5bp  bid 5.00 ask 1.00  bal +0.67  top3 100% / 100%");
+        // Both sides stop short of 25 bps.
+        assert_eq!(far, "5-25bp  bid n/a ask n/a  bal n/a");
+        for note in ladder.liquidity_notes() {
+            assert_no_order_identity_claims(&note);
+        }
+
+        ladder.set_analytics_paused(true);
+        assert!(ladder.liquidity_labels(Side::Bid, price).is_empty());
+        assert!(ladder.summary_lines().is_none());
+        ladder.resync_depth_snapshot(&book(50.0), UnixMs::from_millis(400));
+        assert!(ladder.liquidity_labels(Side::Bid, price).is_empty());
+
+        ladder.set_config(Config::default());
+        ladder.insert_depth(&book(60.0), UnixMs::from_millis(500));
+        assert!(ladder.liquidity_labels(Side::Bid, price).is_empty());
     }
 
     fn native_trade(time_ms: u64, is_sell: bool, price: f64, qty: f64) -> Trade {

@@ -63,6 +63,13 @@ pub enum IntrinsicState {
         price_volume: f64,
         volume: f64,
     },
+    AnchoredStdev {
+        anchor: i64,
+        weight: f64,
+        mean: f64,
+        /// Weighted sum of squared deviations from the mean.
+        squares: f64,
+    },
 }
 
 impl IntrinsicState {
@@ -90,7 +97,8 @@ impl IntrinsicState {
             | Self::Rma { .. }
             | Self::Cum { .. }
             | Self::TrueRange { .. }
-            | Self::AnchoredVwap { .. } => state_bytes,
+            | Self::AnchoredVwap { .. }
+            | Self::AnchoredStdev { .. } => state_bytes,
             Self::PreviousWhen { value } => state_bytes.saturating_add(
                 value
                     .as_ref()
@@ -277,7 +285,8 @@ impl IntrinsicRegistry {
             definitions: Vec::new(),
             ids: BTreeMap::new(),
         };
-        registry.register("math.abs", math_abs(), IntrinsicEffects::PURE, eval_abs);
+        registry.register("math.abs", math_unary(), IntrinsicEffects::PURE, eval_abs);
+        registry.register("math.sqrt", math_unary(), IntrinsicEffects::PURE, eval_sqrt);
         registry.register(
             "math.max",
             math_min_max(true),
@@ -361,6 +370,12 @@ impl IntrinsicRegistry {
             ta_avwap_signature(),
             IntrinsicEffects::STATEFUL,
             eval_anchored_vwap,
+        );
+        registry.register(
+            "ta.avwap_stdev",
+            ta_avwap_signature(),
+            IntrinsicEffects::STATEFUL,
+            eval_anchored_stdev,
         );
         registry.register("nz", nz_signature(), IntrinsicEffects::PURE, eval_nz);
         registry.register(
@@ -567,7 +582,7 @@ fn number(name: &'static str, qualifier: Qualifier) -> ArgumentSignature {
     }
 }
 
-fn math_abs() -> IntrinsicSignature {
+fn math_unary() -> IntrinsicSignature {
     signature(
         vec![number("value", Qualifier::Series)],
         Type::series(ValueType::Float),
@@ -789,6 +804,18 @@ fn eval_abs(
         return Ok(Value::Na);
     };
     Ok(float_value(value.abs()))
+}
+
+fn eval_sqrt(
+    _context: &mut IntrinsicEvalContext<'_>,
+    _site: CallSiteId,
+    args: &[Value],
+) -> Result<Value, IntrinsicError> {
+    let Some(value) = args.first().and_then(Value::as_float) else {
+        return Ok(Value::Na);
+    };
+    // A negative input has no real root and becomes `na`.
+    Ok(float_value(value.sqrt()))
 }
 
 fn eval_max(
@@ -1835,6 +1862,70 @@ fn eval_anchored_vwap(
     }
     if *volume > f64::EPSILON {
         Ok(float_value(*price_volume / *volume))
+    } else {
+        Ok(Value::Na)
+    }
+}
+
+/// Volume-weighted population standard deviation around `ta.avwap`, updated
+/// incrementally so large prices do not lose precision.
+fn eval_anchored_stdev(
+    context: &mut IntrinsicEvalContext<'_>,
+    site: CallSiteId,
+    args: &[Value],
+) -> Result<Value, IntrinsicError> {
+    let Some(Value::String(anchor_name)) = args.get(2) else {
+        return Err(IntrinsicError::InvalidArguments(
+            "ta.avwap_stdev anchor must be a string",
+        ));
+    };
+    let Some(anchor) = anchored_start(context.bar_time, anchor_name) else {
+        return Ok(Value::Na);
+    };
+    let state = context
+        .states
+        .entry(site)
+        .or_insert_with(|| IntrinsicState::AnchoredStdev {
+            anchor: 0,
+            weight: 0.0,
+            mean: 0.0,
+            squares: 0.0,
+        });
+    let IntrinsicState::AnchoredStdev {
+        anchor: current_anchor,
+        weight,
+        mean,
+        squares,
+    } = state
+    else {
+        return Err(IntrinsicError::InvalidState(
+            "ta.avwap_stdev call site has incompatible state",
+        ));
+    };
+    if *current_anchor != anchor {
+        *current_anchor = anchor;
+        *weight = 0.0;
+        *mean = 0.0;
+        *squares = 0.0;
+    }
+    if let (Some(source), Some(volume)) = (
+        args.first().and_then(Value::as_float),
+        args.get(1).and_then(Value::as_float),
+    ) && volume > 0.0
+    {
+        let next_weight = *weight + volume;
+        let delta = source - *mean;
+        let next_mean = *mean + delta * (volume / next_weight);
+        let next_squares = *squares + volume * delta * (source - next_mean);
+        if !next_weight.is_finite() || !next_mean.is_finite() || !next_squares.is_finite() {
+            return Ok(Value::Na);
+        }
+        *weight = next_weight;
+        *mean = next_mean;
+        *squares = next_squares;
+    }
+    if *weight > f64::EPSILON {
+        Ok(float_value((*squares / *weight).max(0.0).sqrt()))
     } else {
         Ok(Value::Na)
     }

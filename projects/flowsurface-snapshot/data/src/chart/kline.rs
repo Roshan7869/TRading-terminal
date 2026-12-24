@@ -42,7 +42,10 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
-pub use orderflow::{BarEdge, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind};
+pub use orderflow::{
+    BarEdge, OrderFlowOverlay, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind,
+    OrderFlowZone, ZoneState,
+};
 pub use series::{KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints, KlineUpdate, SeriesColor};
 pub use studies::tpo::{
     TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits, TpoCalculationError, TpoProfile,
@@ -57,11 +60,12 @@ pub use studies::volume_profile::{
     kline_viewport_volume_profile, kline_volume_profile, recurring_kline_volume_profiles,
 };
 pub use studies::{
-    BigTradesConfig, DEFAULT_BIG_TRADES_THRESHOLD, DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL,
-    DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT, DEFAULT_TPO_LETTER_PERIOD,
-    DEFAULT_TPO_VALUE_AREA_PERCENT, DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT,
-    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT, DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT, KlineStudy,
-    KlineStudyId, MAX_BIG_TRADES_THRESHOLD, MAX_TPO_VALUE_AREA_PERCENT,
+    BigTradesConfig, ClusterSettings, DEFAULT_BIG_TRADES_THRESHOLD,
+    DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL, DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
+    DEFAULT_TPO_LETTER_PERIOD, DEFAULT_TPO_VALUE_AREA_PERCENT,
+    DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT, DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
+    DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT, KlineStudy, KlineStudyId, MAX_BIG_TRADES_THRESHOLD,
+    MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS, MAX_TPO_VALUE_AREA_PERCENT,
     MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT,
     MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD, MIN_TPO_VALUE_AREA_PERCENT,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_VALUE_AREA_PERCENT,
@@ -1321,7 +1325,7 @@ impl ChartOptions {
     pub fn set_trade_data_requested(&mut self, enabled: bool, basis: Basis) -> bool {
         let mut changed = self.trade_data_requested != enabled;
         self.trade_data_requested = enabled;
-        if !matches!(basis, Basis::Tick(_)) {
+        if basis.is_time() {
             changed |= self.footprint.visible != enabled;
             self.footprint = self.footprint.with_visible(enabled);
         }
@@ -1495,7 +1499,7 @@ pub enum ValuePrecision {
 
 pub use drawing::{
     DrawingAnchor, DrawingColor, DrawingEntity, DrawingObject, DrawingSettings, DrawingStyle,
-    DrawingStyleDefaults, DrawingTool,
+    DrawingStyleDefaults, DrawingTool, NoteSize, VwapBands,
 };
 pub type DrawingConfig = DrawingEntity;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

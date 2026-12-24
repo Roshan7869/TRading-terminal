@@ -8,6 +8,7 @@ use super::{
     ThemeAccent,
 };
 use crate::chart::Basis;
+use crate::chart::kline::ClusterSettings;
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -139,9 +140,9 @@ impl KlineData {
         }
     }
 
-    pub fn configure_big_trades_threshold(&mut self, threshold: Option<u64>) {
+    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
         if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_big_trades_threshold(threshold);
+            base_series.configure_big_trades(settings);
         }
     }
 
@@ -460,7 +461,7 @@ impl KlineData {
             Basis::Time(timeframe) => self
                 .closed_trade_correction_start(trades, timeframe)
                 .is_some(),
-            Basis::Tick(_) => false,
+            Basis::Tick(_) | Basis::Bar(_) => false,
         }
     }
 
@@ -553,7 +554,7 @@ impl KlineData {
         let correction_start = is_base
             .then(|| match basis {
                 Basis::Time(timeframe) => self.closed_trade_correction_start(trades, timeframe),
-                Basis::Tick(_) => None,
+                Basis::Tick(_) | Basis::Bar(_) => None,
             })
             .flatten();
         let previous_committed_len = if is_base {
@@ -564,10 +565,10 @@ impl KlineData {
             0
         };
         let scope = match basis {
-            Basis::Tick(_) => self.series[index].insert_tick_trades(trades),
+            Basis::Tick(_) | Basis::Bar(_) => self.series[index].insert_tick_trades(trades),
             Basis::Time(_) => self.series[index].insert_time_trades(trades),
         };
-        let committed_len = if matches!(basis, Basis::Tick(_)) && is_base {
+        let committed_len = if !basis.is_time() && is_base {
             self.base_series()
                 .map(|series| series.point_count().saturating_sub(1))
                 .unwrap_or_default()

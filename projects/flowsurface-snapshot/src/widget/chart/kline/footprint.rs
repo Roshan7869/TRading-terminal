@@ -13,7 +13,7 @@ use data::chart::kline::series::KlineSeries;
 use data::chart::kline::viewport::{TickIndex, XAxis};
 use data::chart::kline::{
     BarEdge, CandlestickColorSlot, CandlestickConfig, FootprintConfig, FootprintImbalanceConfig,
-    FootprintPocColorSlot, OrderFlowSignalKind, orderflow::order_flow_signals,
+    FootprintPocColorSlot, OrderFlowSignalKind, OrderFlowZone, orderflow::order_flow_overlay,
 };
 use data::config::theme::ACCENT_COUNT;
 use data::config::theme::{composite_color, contrast_ratio};
@@ -520,7 +520,7 @@ fn footprint_bar_is_closed(series: &KlineSeries, index: usize) -> bool {
                 .saturating_add(timeframe.to_milliseconds())
                 <= UnixMs::now().as_u64()
         }
-        Basis::Tick(count) => point.bar_delta_summary().event_count >= u64::from(count.0),
+        Basis::Tick(_) | Basis::Bar(_) => series.trade_bar_is_full(index),
     }
 }
 
@@ -2002,6 +2002,59 @@ fn footprint_visible_point_range(scene: &Scene, base_series: &KlineSeries) -> Op
     })
 }
 
+/// An absorption or exhaustion zone, from its bar to the bar that ended it or
+/// else the latest bar. Confirmed zones are filled and edged more strongly.
+#[allow(clippy::too_many_arguments)]
+fn draw_order_flow_zone(
+    frame: &mut PaintInputs,
+    zone: &OrderFlowZone,
+    scene: &Scene,
+    series: &KlineSeries,
+    anchor: Option<f32>,
+    pixels: PixelGeometry,
+    width: f32,
+    palette: &Extended,
+) {
+    let last = zone.end.unwrap_or(series.point_count().saturating_sub(1));
+    let (Some(from), Some(to)) = (
+        series.bar_unit_at_index(scene.x.axis, zone.origin),
+        series.bar_unit_at_index(scene.x.axis, last),
+    ) else {
+        return;
+    };
+    let left = scene.map_x_plot(from) - width * 0.5;
+    let right = scene.map_x_plot(to) + width * 0.5;
+    let top = scene.map_primary_plot_with_anchor_f32(zone.top.to_f32_lossy(), anchor);
+    let bottom = scene.map_primary_plot_with_anchor_f32(zone.bottom.to_f32_lossy(), anchor);
+    if !(left < right && top.is_finite() && bottom.is_finite()) {
+        return;
+    }
+    let color = match zone.edge {
+        BarEdge::High => palette.danger.base.color,
+        BarEdge::Low => palette.success.base.color,
+    };
+    let (fill, border) = if zone.confirmed_at.is_some() {
+        (0.18, 0.8)
+    } else {
+        (0.05, 0.35)
+    };
+    let origin = Point::new(left, top.min(bottom));
+    let size = Size::new(
+        right - left,
+        (bottom - top)
+            .abs()
+            .max(pixels.logical_width_from_physical(1)),
+    );
+    frame.fill_rectangle(origin, size, color.scale_alpha(fill));
+    frame.stroke_rectangle(
+        origin,
+        size,
+        canvas::Stroke::default()
+            .with_color(color.scale_alpha(border))
+            .with_width(pixels.quantized_stroke_width(1.0).0),
+    );
+}
+
 /// Confirmed zones whose origin may highlight into `visible_range`, shared
 /// by the cluster overlay and the zones-only fallback. The derivation is
 /// the M2.1 data-layer scan over pre-coalescing profiles, so zone identity
@@ -2113,7 +2166,8 @@ impl FootprintRenderer<'_> {
     }
 
     /// Tags closed bars with their order-flow signals: above the bar for
-    /// signals at its high, below for signals at its low.
+    /// signals at its high, below for signals at its low. Absorption and
+    /// exhaustion zones are drawn under the tags.
     pub(super) fn fill_order_flow_signals(
         &self,
         frame: &mut PaintInputs,
@@ -2128,13 +2182,14 @@ impl FootprintRenderer<'_> {
         let Some(visible) = footprint_visible_point_range(scene, series) else {
             return;
         };
-        let signals = order_flow_signals(
+        let overlay = order_flow_overlay(
             series,
             visible,
             footprint_zone_closed_point_count(series),
             config,
         );
-        if signals.is_empty() {
+        let signals = overlay.signals;
+        if signals.is_empty() && overlay.zones.is_empty() {
             return;
         }
 
@@ -2154,6 +2209,9 @@ impl FootprintRenderer<'_> {
             ORDER_FLOW_DOT_PX + 2.0
         };
         frame.with_clip(*scene.primary_plot(), |frame| {
+            for zone in &overlay.zones {
+                draw_order_flow_zone(frame, zone, scene, series, anchor, pixels, width, palette);
+            }
             let mut next = 0;
             scene.for_each_bar(self.series, |series_index, index, _, x_unit, point| {
                 if series_index != 0 {

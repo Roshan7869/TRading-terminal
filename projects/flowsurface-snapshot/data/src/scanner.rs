@@ -775,6 +775,7 @@ pub fn closed_bar_count_in_series(series: &KlineSeries, as_of: UnixMs) -> usize 
                 <= as_of.as_u64()
         }
         Basis::Tick(count) => last.bar_delta_summary().event_count >= u64::from(count.0),
+        Basis::Bar(_) => series.trade_bar_is_full(last_index),
     };
     if last_closed { point_count } else { last_index }
 }

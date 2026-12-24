@@ -1928,6 +1928,10 @@ where
                     return;
                 }
 
+                if self.drawing_snapshot.is_editing_note() {
+                    return;
+                }
+
                 if cursor.is_over(layout.bounds())
                     && let Some(event) = history_shortcut(key.as_ref(), *modifiers)
                 {
