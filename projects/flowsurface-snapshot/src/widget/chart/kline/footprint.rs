@@ -2232,9 +2232,9 @@ impl FootprintRenderer<'_> {
                 let mut stacked = [0usize; 2];
                 while let Some(signal) = signals.get(next).filter(|signal| signal.index == index) {
                     next += 1;
-                    let (price, direction, slot, edge_color) = match signal.edge {
-                        BarEdge::High => (point.kline.high, -1.0, 0, palette.danger.strong.color),
-                        BarEdge::Low => (point.kline.low, 1.0, 1, palette.success.strong.color),
+                    let (price, direction, slot) = match signal.edge {
+                        BarEdge::High => (point.kline.high, -1.0, 0),
+                        BarEdge::Low => (point.kline.low, 1.0, 1),
                     };
                     let price = if has_rows {
                         price.round_to_step(step)
@@ -2253,8 +2253,10 @@ impl FootprintRenderer<'_> {
                             palette.warning.base.color,
                         );
                         palette.warning.base.color
+                    } else if signal.favours_buyers() {
+                        palette.success.strong.color
                     } else {
-                        edge_color
+                        palette.danger.strong.color
                     };
 
                     let offset = (stacked[slot] as f32 + 0.5) * line_height + 3.0;

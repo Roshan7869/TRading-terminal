@@ -221,6 +221,7 @@ impl OrderFlowSignalKind {
 
 /// The end of the bar that a signal belongs to. Signals at a high lean against
 /// buyers or show selling; signals at a low lean against sellers or show buying.
+/// [`OrderFlowSignalKind::Acceptance`] is the exception: it goes with its side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BarEdge {
     High,
@@ -232,6 +233,14 @@ pub struct OrderFlowSignal {
     pub index: usize,
     pub kind: OrderFlowSignalKind,
     pub edge: BarEdge,
+}
+
+impl OrderFlowSignal {
+    /// Whether the signal reads as bullish. Acceptance above an extreme is
+    /// buyers holding it; every other signal at a high reads against them.
+    pub fn favours_buyers(&self) -> bool {
+        (self.edge == BarEdge::Low) != (self.kind == OrderFlowSignalKind::Acceptance)
+    }
 }
 
 /// Volume traded at one footprint row.
@@ -1006,6 +1015,22 @@ mod tests {
         assert!(found(&[out]).is_empty());
         assert!(found(&[out, held, held]).is_empty());
         assert!(found(&[out, bar(111.0, 108.0, 110.0, 100.0, 0.0)]).is_empty());
+    }
+
+    #[test]
+    fn acceptance_leans_with_its_side_and_the_rest_against_it() {
+        let lean = |kind, edge| {
+            OrderFlowSignal {
+                index: 0,
+                kind,
+                edge,
+            }
+            .favours_buyers()
+        };
+        assert!(lean(OrderFlowSignalKind::Acceptance, HIGH));
+        assert!(!lean(OrderFlowSignalKind::Acceptance, LOW));
+        assert!(!lean(OrderFlowSignalKind::FailedBreakout, HIGH));
+        assert!(lean(OrderFlowSignalKind::FailedBreakout, LOW));
     }
 
     #[test]
