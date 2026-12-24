@@ -338,6 +338,8 @@ pub struct KlineTrades {
     exact_trades: FxHashMap<Price, GroupedTrades>,
     pub poc: Option<PointOfControl>,
     delta_summary: BarDeltaSummary,
+    /// Trades are known to be missing from this footprint (feed gap).
+    gapped: bool,
 }
 
 /// Aggregated directional trade quantities and counts for one footprint.
@@ -359,6 +361,7 @@ impl KlineTrades {
             exact_trades: FxHashMap::default(),
             poc: None,
             delta_summary: BarDeltaSummary::default(),
+            gapped: false,
         }
     }
 
@@ -373,7 +376,15 @@ impl KlineTrades {
     /// Ordered-path delta summary for this bar (see [`BarDeltaSummary`]).
     /// `event_count == 0` means no observed trade coverage for this bar.
     pub fn bar_delta_summary(&self) -> BarDeltaSummary {
-        self.delta_summary
+        let mut summary = self.delta_summary;
+        summary.incomplete |= self.gapped;
+        summary
+    }
+
+    /// Flags that trades are missing from this footprint, so its delta and
+    /// volume breakdown are never presented as complete.
+    pub fn mark_gapped(&mut self) {
+        self.gapped = true;
     }
 
     pub fn trade_summary(&self) -> Option<TradeSummary> {
@@ -605,6 +616,7 @@ impl KlineTrades {
         self.trades.clear();
         self.exact_trades.clear();
         self.poc = None;
+        self.gapped = false;
     }
 }
 

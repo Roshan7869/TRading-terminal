@@ -1050,6 +1050,11 @@ impl KlineChart {
         ))
     }
 
+    pub fn mark_trade_gap(&mut self, ticker_info: &TickerInfo, resumed: &[exchange::Trade]) {
+        self.data.mark_trade_gap(ticker_info, resumed);
+        self.render_invalidation.invalidate();
+    }
+
     pub fn set_analytics_paused(&mut self, paused: bool) {
         if self.analytics_paused != paused {
             self.analytics_paused = paused;

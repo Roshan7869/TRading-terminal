@@ -1185,7 +1185,9 @@ impl Scanner {
     }
 
     pub fn ingest_trades(&mut self, ticker_info: TickerInfo, trades: &[Trade]) {
-        if trades.is_empty() || self.analytics_paused {
+        // Trades are real executions: flow keeps counting them while alerts
+        // are paused on a feed gap.
+        if trades.is_empty() {
             return;
         }
         let instrument = ticker_info.instrument_id();

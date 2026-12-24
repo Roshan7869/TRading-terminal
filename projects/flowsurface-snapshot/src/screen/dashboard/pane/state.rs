@@ -668,12 +668,19 @@ impl State {
             .zip(last_seq)
             .is_some_and(|(seq, last)| seq > last.saturating_add(1));
 
-        if meta.coverage == UpdateCoverage::Gapped || prev_gap || jump_gap {
+        let gapped = meta.coverage == UpdateCoverage::Gapped || prev_gap || jump_gap;
+        let mut meta = meta;
+        if gapped {
+            // The batch holds real executions, so it is ingested: dropping it
+            // would make volume and delta wrong. The gap stays visible as
+            // paused analytics, gapped coverage, incomplete bars and a gap
+            // record.
             let kind = if meta.coverage == UpdateCoverage::Gapped {
                 RejectionKind::CoverageGap
             } else {
                 RejectionKind::SequenceGap
             };
+            meta.coverage = UpdateCoverage::Gapped;
             self.pause_analytics_on_gap(
                 format!(
                     "trade gap at seq {:?} (last {last_seq:?})",
@@ -681,35 +688,25 @@ impl State {
                 ),
                 true,
             );
-            // Re-anchor the chain at the gapped update so the next delivery
-            // (whose `prev` chains onto this sequence) is recognized as the
-            // resumption point instead of gapping forever. The gapped
-            // update itself is still rejected and analytics stay paused
-            // until that contiguous resumption (or a snapshot) arrives.
-            if let Some(seq) = meta.source_sequence {
-                self.last_trade_sequence = Some(seq);
-                self.last_trade_sequences.insert(inst_id, seq);
-            }
             self.record_rejection(
                 kind,
                 format!(
-                    "trade gap (seq {:?}, last {last_seq:?}); dependent analytics paused",
+                    "trades missing before seq {:?} (last {last_seq:?}); dependent analytics paused",
                     meta.source_sequence
                 ),
                 &meta,
             );
-            return false;
-        }
-
-        // Contiguous resumption after a re-anchored gap: ingest normally and
-        // lift the pause on non-depth panes. Ladder/heatmap panes stay
-        // paused until their depth snapshot resyncs.
-        let resumed = self.analytics_status.is_paused()
+            self.content.mark_trade_gap(stream, buffer);
+        } else if self.analytics_status.is_paused()
+            && !depth_backed
             && last_seq.is_some_and(|last| {
                 meta.prev_source_sequence == Some(last)
                     || meta.source_sequence == Some(last.saturating_add(1))
-            });
-        if resumed && !depth_backed {
+            })
+        {
+            // Contiguous resumption after a gap lifts the pause on non-depth
+            // panes. Ladder/heatmap panes stay paused until their depth
+            // snapshot resyncs.
             self.analytics_status = AnalyticsStatus::Active;
             self.content.set_analytics_paused(false);
         }

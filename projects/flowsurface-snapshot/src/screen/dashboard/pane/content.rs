@@ -335,6 +335,18 @@ impl Content {
         }
     }
 
+    /// Flags analytics that accumulate trades as missing some, ahead of
+    /// inserting the batch that arrived after a feed gap.
+    pub fn mark_trade_gap(&mut self, stream: &StreamKind, resumed: &[Trade]) {
+        match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => chart.mark_trade_gap(&stream.ticker_info(), resumed),
+            Self::Ladder(Some(panel)) => panel.mark_trade_gap(resumed),
+            _ => {}
+        }
+    }
+
     pub fn ingest_live_trades(&mut self, stream: &StreamKind, trades: &[Trade], update_t: UnixMs) {
         match self {
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {

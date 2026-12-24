@@ -297,6 +297,8 @@ impl GroupedDepth {
 pub struct TradeStore {
     pub raw: VecDeque<Trade>,
     pub grouped: KlineTrades,
+    /// Arrival point of the latest feed gap still inside the retained window.
+    gap_at: Option<UnixMs>,
 }
 
 impl Default for TradeStore {
@@ -304,6 +306,7 @@ impl Default for TradeStore {
         Self {
             raw: VecDeque::new(),
             grouped: KlineTrades::new(),
+            gap_at: None,
         }
     }
 }
@@ -324,8 +327,21 @@ impl TradeStore {
         }
     }
 
+    /// Records that trades are missing before `resumed_at`.
+    pub fn mark_gap(&mut self, resumed_at: UnixMs) {
+        self.gap_at = Some(resumed_at);
+        self.grouped.mark_gapped();
+    }
+
+    pub fn has_gap(&self) -> bool {
+        self.gap_at.is_some()
+    }
+
     pub fn rebuild_grouped(&mut self, step: PriceStep) {
         self.grouped.clear();
+        if self.has_gap() {
+            self.grouped.mark_gapped();
+        }
         for trade in &self.raw {
             self.grouped.add_trade_to_side_bin(trade, step);
         }
@@ -342,6 +358,7 @@ impl TradeStore {
     pub fn clear(&mut self) {
         self.raw.clear();
         self.grouped.clear();
+        self.gap_at = None;
     }
 
     pub fn price_side_breakdowns(&self) -> BTreeMap<Price, crate::snapshot::TradeSideBreakdown> {
@@ -391,6 +408,9 @@ impl TradeStore {
         }
 
         if removed > 0 {
+            if self.gap_at.is_some_and(|at| at < keep_from_ms) {
+                self.gap_at = None;
+            }
             self.rebuild_grouped(step);
             return true;
         }
@@ -815,5 +835,40 @@ mod tests {
         let encoded = serde_json::to_string(&updated).expect("serialize config");
         let decoded: Config = serde_json::from_str(&encoded).expect("deserialize config");
         assert_eq!(decoded, updated);
+    }
+}
+
+#[cfg(test)]
+mod trade_gap_tests {
+    use super::*;
+
+    #[test]
+    fn gap_marks_retained_delta_until_it_leaves_the_window() {
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let trade = |time: u64| {
+            Trade::native(
+                UnixMs::new(time),
+                false,
+                Price::from_f64(100.0),
+                Qty::from_f64(1.0),
+            )
+        };
+        let retention = Duration::from_secs(60);
+        let mut store = TradeStore::new();
+        store.insert_trades(&[trade(1_000)], step);
+        store.mark_gap(UnixMs::new(50_000));
+        store.insert_trades(&[trade(50_000), trade(100_000)], step);
+        assert!(store.grouped.bar_delta_summary().incomplete);
+
+        // Regrouping after old prints expire keeps the flag while the
+        // resumption point is still retained.
+        assert!(store.maybe_cleanup(UnixMs::new(80_000), retention, step));
+        assert!(store.grouped.bar_delta_summary().incomplete);
+
+        assert!(store.maybe_cleanup(UnixMs::new(150_000), retention, step));
+        assert!(!store.has_gap());
+        assert!(!store.grouped.bar_delta_summary().incomplete);
     }
 }
