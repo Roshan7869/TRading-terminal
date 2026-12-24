@@ -1,11 +1,11 @@
 //! Real market data import: algotrading/Freqtrade candle and funding files.
 
+use super::grid::default_settings;
 use super::{
     CandidateReport, CodeRevision, CostModel, HoldoutSpec, MultipleTestCorrectionMethod,
     ResearchBar, ResearchDataset, ResearchRunConfig, StrategyParams, TradingCalendar,
 };
 use crate::replay::CanonicalHasher;
-use crate::scanner::OrderBlockConfig;
 use arrow_array::{
     Array, Float64Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray,
@@ -737,7 +737,7 @@ pub fn load_funding(path: &Path) -> Result<Vec<FundingPoint>, DatasetIoError> {
 }
 
 /// A power of ten near one basis point of the typical price.
-fn scanner_price_step(dataset: &ResearchDataset) -> f64 {
+pub(super) fn scanner_price_step(dataset: &ResearchDataset) -> f64 {
     let mut closes: Vec<i64> = dataset.bars.iter().map(|b| b.close.units).collect();
     if closes.is_empty() {
         return 0.01;
@@ -751,48 +751,7 @@ fn scanner_price_step(dataset: &ResearchDataset) -> f64 {
 /// The standard run on imported data: 60/40 chronological holdout, costs of
 /// 10 bps per side, and a fixed grid of 12 candidates sized for 1h bars.
 pub fn default_run_config(dataset: &ResearchDataset, seed: u64) -> ResearchRunConfig {
-    use StrategyParams::{
-        MeanReversionZScore as Reversion, MomentumBreakout as Momentum,
-        MovingAverageCrossover as Crossover, OrderBlockSignal as OrderBlock,
-    };
-    let crossover = |fast_period, slow_period, hold_bars| Crossover {
-        fast_period,
-        slow_period,
-        hold_bars,
-    };
-    let momentum = |lookback, threshold_bps, hold_bars| Momentum {
-        lookback,
-        threshold_bps,
-        hold_bars,
-    };
-    let reversion = |lookback, entry_z, hold_bars| Reversion {
-        lookback,
-        entry_z,
-        hold_bars,
-    };
-    let price_step_f64 = scanner_price_step(dataset);
-    let order_block = |prior_range_bars, hold_bars| OrderBlock {
-        config: OrderBlockConfig {
-            prior_range_bars,
-            ..OrderBlockConfig::default()
-        },
-        hold_bars,
-        price_step_f64,
-    };
-    let candidate_grid = vec![
-        crossover(12, 48, 24),
-        crossover(24, 96, 48),
-        crossover(50, 200, 72),
-        momentum(24, 150.0, 12),
-        momentum(72, 300.0, 24),
-        momentum(168, 500.0, 48),
-        reversion(24, 2.0, 12),
-        reversion(48, 2.0, 24),
-        reversion(96, 2.5, 24),
-        order_block(5, 12),
-        order_block(10, 24),
-        order_block(20, 48),
-    ];
+    let candidate_grid = default_settings(scanner_price_step(dataset));
     ResearchRunConfig {
         run_id: format!("imported-{}-{seed}", dataset.dataset_hash().as_str()),
         instrument: dataset.instrument,
