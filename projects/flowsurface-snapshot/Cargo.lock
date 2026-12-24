@@ -1210,6 +1210,7 @@ dependencies = [
  "chrono",
  "dirs-next",
  "enum-map",
+ "flate2",
  "flowsurface-exchange",
  "flowsurface-indicator-engine",
  "iced_core",
