@@ -41,6 +41,24 @@ const DEMO_MAX_HISTORY_TRADES: u64 = 64;
 const DEMO_STACKED_ZONE_BUY_QTY: f64 = 3.5;
 const DEMO_STACKED_ZONE_SELL_QTY: f64 = 0.5;
 
+/// Levels per side of the demo book, enough for the near and far liquidity
+/// bands (5 and 25 bp) to be measured.
+const DEMO_BOOK_LEVELS: u64 = 60;
+/// Tick gaps between neighbouring levels, cycled. Uneven on purpose; the
+/// average gap puts the outermost level about 31 bp from mid.
+const DEMO_BOOK_TICK_GAPS: [u64; 10] = [10, 20, 35, 50, 25, 40, 15, 60, 30, 55];
+/// Typical level size in base units; sizes vary around it by step and level.
+const DEMO_BOOK_TYPICAL_QTY: f64 = 2.0;
+/// One wall per side: a level at this many times the typical size, shown
+/// for `DEMO_WALL_STEPS` steps (7.5 s, past the 5 s wall minimum) once per
+/// `DEMO_WALL_CYCLE_STEPS` (60 s), starting `DEMO_WALL_START_STEP` in.
+const DEMO_WALL_MULTIPLE: f64 = 8.0;
+const DEMO_WALL_CYCLE_STEPS: u64 = 240;
+const DEMO_WALL_START_STEP: u64 = 20;
+const DEMO_WALL_STEPS: u64 = 30;
+const DEMO_BID_WALL_LEVEL: u64 = 12;
+const DEMO_ASK_WALL_LEVEL: u64 = 9;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FeedSource {
     #[default]
@@ -678,19 +696,46 @@ fn deterministic_kline_at(step: u64, bar_time: UnixMs, ticker: TickerInfo) -> Kl
     }
 }
 
+/// Whether a demo wall is on the book at `step`.
+fn demo_wall_active(step: u64) -> bool {
+    let phase = step % DEMO_WALL_CYCLE_STEPS;
+    (DEMO_WALL_START_STEP..DEMO_WALL_START_STEP + DEMO_WALL_STEPS).contains(&phase)
+}
+
+/// Size of one demo level in base units, deterministic in level and step.
+fn demo_book_qty(level: u64, step: u64, side_offset: u64, wall: bool) -> f64 {
+    if wall {
+        return DEMO_BOOK_TYPICAL_QTY * DEMO_WALL_MULTIPLE;
+    }
+    let spread = ((level * 7 + step * 3 + side_offset) % 7) as f64;
+    DEMO_BOOK_TYPICAL_QTY * (0.8 + spread * 0.1)
+}
+
+/// A full demo book: `DEMO_BOOK_LEVELS` levels a side on the tick grid,
+/// reaching past 30 bp from mid, with one wall per side on the cycle above.
 fn deterministic_depth(step: u64, ticker: TickerInfo) -> Depth {
     let tick = tick_step(ticker);
     let mid = deterministic_mid(step, ticker);
+    let wall = demo_wall_active(step);
     let mut bids = BTreeMap::new();
     let mut asks = BTreeMap::new();
 
-    for level in 1..=10u64 {
-        let bid_price = Price::from_f64(mid - (level as f64) * tick);
-        let ask_price = Price::from_f64(mid + (level as f64) * tick);
-        let bid_qty = Qty::from_f64(2.0 + ((level + step) % 7) as f64 * 0.75);
-        let ask_qty = Qty::from_f64(1.8 + ((level + step * 2) % 7) as f64 * 0.75);
-        bids.insert(bid_price, bid_qty);
-        asks.insert(ask_price, ask_qty);
+    let mut ticks = 0u64;
+    for level in 1..=DEMO_BOOK_LEVELS {
+        ticks += DEMO_BOOK_TICK_GAPS[((level - 1) % DEMO_BOOK_TICK_GAPS.len() as u64) as usize];
+        let offset = ticks as f64 * tick;
+        let bid_price = Price::from_f64(mid - offset);
+        let ask_price = Price::from_f64(mid + offset);
+        let bid_wall = wall && level == DEMO_BID_WALL_LEVEL;
+        let ask_wall = wall && level == DEMO_ASK_WALL_LEVEL;
+        bids.insert(
+            bid_price,
+            Qty::from_f64(demo_book_qty(level, step, 0, bid_wall)),
+        );
+        asks.insert(
+            ask_price,
+            Qty::from_f64(demo_book_qty(level, step, 3, ask_wall)),
+        );
     }
 
     Depth { bids, asks }
@@ -1180,5 +1225,72 @@ mod tests {
             origin_index + 1 < series.point_count(),
             "actual startup must include the zone successor bar"
         );
+    }
+
+    /// Size of the largest level on a side, if it is at least five times the
+    /// side's median: the wall rule the liquidity tracker applies.
+    fn wall_levels(side: &BTreeMap<Price, Qty>) -> usize {
+        let mut sizes: Vec<f64> = side.values().map(|qty| qty.to_f64()).collect();
+        sizes.sort_by(f64::total_cmp);
+        let median = sizes[sizes.len() / 2];
+        sizes.iter().filter(|size| **size >= 5.0 * median).count()
+    }
+
+    #[test]
+    fn demo_book_is_deep_uneven_on_the_tick_grid_and_deterministic() {
+        let ticker = demo_ticker();
+        let tick = tick_step(ticker);
+        let mid = deterministic_mid(0, ticker);
+        let depth = deterministic_depth(0, ticker);
+        assert_eq!(depth.bids.len(), DEMO_BOOK_LEVELS as usize);
+        assert_eq!(depth.asks.len(), DEMO_BOOK_LEVELS as usize);
+
+        // Both sides reach past the 25 bp far band, so near and far
+        // liquidity are measured rather than "n/a".
+        let thirty_bp = mid * 0.0030;
+        let furthest_bid = depth.bids.keys().next().expect("bid levels").to_f64();
+        let furthest_ask = depth.asks.keys().next_back().expect("ask levels").to_f64();
+        assert!(mid - furthest_bid >= thirty_bp, "bid depth {furthest_bid}");
+        assert!(furthest_ask - mid >= thirty_bp, "ask depth {furthest_ask}");
+
+        // Every price sits on the tick grid, and the gaps are uneven.
+        let mut gaps = BTreeSet::new();
+        let mut previous = mid;
+        for price in depth.asks.keys() {
+            let ticks = (price.to_f64() - mid) / tick;
+            assert!((ticks - ticks.round()).abs() < 1e-6, "off grid: {price:?}");
+            gaps.insert(((price.to_f64() - previous) / tick).round() as i64);
+            previous = price.to_f64();
+        }
+        assert!(gaps.len() >= 4, "gaps must vary: {gaps:?}");
+
+        let again = deterministic_depth(0, ticker);
+        assert!(depth.bids == again.bids && depth.asks == again.asks);
+    }
+
+    #[test]
+    fn demo_book_walls_hold_past_the_minimum_then_go() {
+        let ticker = demo_ticker();
+        let mut wall_steps = Vec::new();
+        for step in 0..DEMO_WALL_CYCLE_STEPS {
+            let depth = deterministic_depth(step, ticker);
+            let bid_walls = wall_levels(&depth.bids);
+            let ask_walls = wall_levels(&depth.asks);
+            assert_eq!(bid_walls, ask_walls, "one wall per side at step {step}");
+            assert!(bid_walls <= 1, "at most one wall a side at step {step}");
+            if bid_walls == 1 {
+                wall_steps.push(step);
+            }
+        }
+
+        // One contiguous stretch, long enough to pass the 5 s minimum, then
+        // gone for the rest of the cycle.
+        assert_eq!(wall_steps.len() as u64, DEMO_WALL_STEPS);
+        assert_eq!(wall_steps[0], DEMO_WALL_START_STEP);
+        assert_eq!(
+            wall_steps.last().copied(),
+            Some(DEMO_WALL_START_STEP + DEMO_WALL_STEPS - 1)
+        );
+        assert!(DEMO_WALL_STEPS * DEMO_STEP_INTERVAL_MS >= 5_000);
     }
 }
