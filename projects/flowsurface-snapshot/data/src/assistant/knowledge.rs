@@ -475,18 +475,28 @@ fn passages_of(
     format: Format,
     text: &str,
 ) -> Vec<Passage> {
-    chunk(stem, format, &redact(text))
+    // The stem and the file name end up in titles and paths, which are shown and
+    // sent, so they are redacted like the body.
+    let path = redacted_file_name(path);
+    chunk(&redact(stem), format, &redact(text))
         .into_iter()
         .map(|c| Passage {
             id: 0,
             kind,
             title: c.title,
-            path: path.to_path_buf(),
+            path: path.clone(),
             first_line: c.first_line,
             last_line: c.last_line,
             text: c.text,
         })
         .collect()
+}
+
+fn redacted_file_name(path: &Path) -> PathBuf {
+    match path.file_name() {
+        Some(name) => path.with_file_name(redact(&name.to_string_lossy())),
+        None => path.to_path_buf(),
+    }
 }
 
 struct Section {
@@ -1088,6 +1098,38 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(redact(input), expected, "input: {input}");
         }
+    }
+
+    #[test]
+    fn titles_and_file_names_are_redacted_too() {
+        let secret = "Ab3".repeat(12);
+        let path = PathBuf::from(format!("/notes/{secret}.md"));
+        let passages = passages_of(
+            &path,
+            SourceKind::Document,
+            &secret,
+            Format::Markdown,
+            "# Plan\nbody here\n",
+        );
+        assert_eq!(passages.len(), 1);
+        assert_eq!(passages[0].title, "[redacted] > Plan");
+        assert!(!passages[0].path.to_string_lossy().contains(&secret));
+        assert!(
+            passages[0]
+                .path
+                .to_string_lossy()
+                .ends_with("[redacted].md")
+        );
+
+        let heading = passages_of(
+            Path::new("/notes/plan.md"),
+            SourceKind::Document,
+            "plan",
+            Format::Markdown,
+            "# api_key = fake-key-123\nbody\n",
+        );
+        assert_eq!(heading[0].title, "plan > api_key = [redacted]");
+        assert!(!heading[0].text.contains("fake-key-123"));
     }
 
     #[test]

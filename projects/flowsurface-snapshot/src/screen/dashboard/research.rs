@@ -40,7 +40,7 @@ const FOLDERS_FILE: &str = "research/folders.json";
 /// Same funding assumption as the standard research run.
 const FUNDING_BPS_PER_DAY: f64 = 1.0;
 const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
-const REPORT_DIR: &str = "research";
+pub(super) const REPORT_DIR: &str = "research";
 
 /// A candle file as shown in the dataset pick list, for example
 /// "BTCUSDT perp, 1h".
@@ -690,6 +690,15 @@ impl ResearchLab {
         self.saving = true;
         self.save_status = None;
         Task::perform(save_to_data_dir(run), Message::ReportSaved)
+    }
+
+    /// The run behind the results on screen, if a run has finished. The
+    /// assistant reads it to answer questions about the latest report.
+    pub fn latest_run(&self) -> Option<Arc<LabRun>> {
+        match &self.run {
+            RunState::Finished(finished) => finished.run.clone(),
+            _ => None,
+        }
     }
 
     fn folder_error(&self) -> Option<&str> {

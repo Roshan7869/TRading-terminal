@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod demo;
 pub mod orders;
 pub mod pane;
@@ -105,6 +106,8 @@ pub enum Message {
     ResearchCancel,
     /// Messages of the Research drawer's candle-file lab.
     Research(research::Message),
+    /// Messages of the Assistant drawer.
+    Assistant(assistant::Message),
     /// Start the simulated paper session (ledger-only; no broker).
     PaperStartSession,
     PaperQtyChanged(String),
@@ -140,10 +143,11 @@ pub enum DrawerKind {
     Positions,
     Journal,
     Research,
+    Assistant,
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Alerts,
         Self::MarketScan,
         Self::Options,
@@ -152,6 +156,7 @@ impl DrawerKind {
         Self::Positions,
         Self::Journal,
         Self::Research,
+        Self::Assistant,
     ];
 }
 
@@ -581,6 +586,7 @@ pub struct Dashboard {
     replay: replay::ReplaySession,
     research: ResearchSession,
     research_lab: research::ResearchLab,
+    assistant: assistant::AssistantPanel,
     paper: orders::PaperSession,
     paper_accounts: orders::PaperAccounts,
 }
@@ -769,6 +775,14 @@ impl Dashboard {
                     detail: "Find your candle files, then run research on them. No live \
                              data or broker connection is wired.",
                 },
+                DrawerKind::Assistant => DrawerSurface {
+                    kind,
+                    title: "Assistant",
+                    availability: "Available — searches your reports, journal and chart; \
+                                   Claude answers only after a second press",
+                    detail: "Find sources works offline. Ask Claude sends the question and \
+                             the listed sources to Anthropic. The assistant cannot place orders.",
+                },
             })
             .collect()
     }
@@ -944,6 +958,7 @@ impl Dashboard {
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
             research_lab: research::ResearchLab::default(),
+            assistant: assistant::AssistantPanel::default(),
             paper: orders::PaperSession::default(),
             paper_accounts: orders::PaperAccounts::default(),
         }
@@ -1424,6 +1439,10 @@ impl Dashboard {
                 if kind == DrawerKind::Replay {
                     let _ = self.refresh_streams(main_window.id);
                 }
+                if kind == DrawerKind::Assistant && self.drawer_open == Some(DrawerKind::Assistant)
+                {
+                    return (self.assistant.open().map(Message::Assistant), None);
+                }
             }
             Message::ReplayPlay => {
                 self.replay_play();
@@ -1486,6 +1505,17 @@ impl Dashboard {
             Message::Research(message) => {
                 return (
                     self.research_lab.update(message).map(Message::Research),
+                    None,
+                );
+            }
+            Message::Assistant(message) => {
+                let live = if message.needs_context() {
+                    self.assistant_context(main_window.id)
+                } else {
+                    assistant::Live::default()
+                };
+                return (
+                    self.assistant.update(message, live).map(Message::Assistant),
                     None,
                 );
             }
@@ -1976,6 +2006,8 @@ impl Dashboard {
                 drawer = drawer.push(self.replay_drawer_content());
             } else if kind == DrawerKind::Research {
                 drawer = drawer.push(self.research_drawer_content());
+            } else if kind == DrawerKind::Assistant {
+                drawer = drawer.push(self.assistant.view().map(Message::Assistant));
             } else if matches!(
                 kind,
                 DrawerKind::PaperOrders | DrawerKind::Positions | DrawerKind::Journal
@@ -2042,6 +2074,90 @@ impl Dashboard {
         column![self.research_lab.view().map(Message::Research), demo]
             .spacing(8)
             .into()
+    }
+
+    /// What the assistant may read from the app: the focused chart (or the
+    /// first chart), the paper journal and the latest research run. Only
+    /// collected when the user searches or asks.
+    fn assistant_context(&self, main_window: window::Id) -> assistant::Live {
+        let mut live = assistant::Live::default();
+
+        let chart_pane = self
+            .focused_pane(main_window)
+            .filter(|state| is_kline_chart(state))
+            .or_else(|| {
+                self.panes
+                    .iter()
+                    .map(|(_, state)| state)
+                    .find(|state| is_kline_chart(state))
+            });
+        if let Some(state) = chart_pane
+            && let pane::Content::Kline {
+                chart: Some(kline), ..
+            } = &state.content
+        {
+            let source = match state.feed_source() {
+                FeedSource::Demo => "DEMO data (generated, not real prices)",
+                FeedSource::Replay => "REPLAY data",
+                FeedSource::Paper => "PAPER data",
+                FeedSource::Live { connected: true } => "live data",
+                FeedSource::Live { connected: false } => "live data, feed disconnected",
+                FeedSource::None => "data of unknown source",
+            };
+            let ticker = kline.base_ticker_info();
+            let info = assistant::ChartInfo {
+                ticker: ticker.ticker.to_string(),
+                timeframe: kline.basis().to_string(),
+                source,
+            };
+            let bars: Vec<assistant::ChartBar> = kline
+                .series()
+                .first()
+                .map(|series| {
+                    series
+                        .committed_points()
+                        .map(|point| assistant::ChartBar {
+                            time: point.kline.time,
+                            open: point.kline.open.to_f64(),
+                            high: point.kline.high.to_f64(),
+                            low: point.kline.low.to_f64(),
+                            close: point.kline.close.to_f64(),
+                            volume: point.kline.volume.total().to_f64(),
+                            native: assistant::native_buy_sell(point.kline.volume),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            live.items.extend(assistant::chart_context(&info, &bars));
+            if let data::chart::Basis::Time(timeframe) = kline.basis() {
+                let label = format!("{} {timeframe}", info.ticker);
+                match assistant::similar_input(label, ticker.instrument_id(), timeframe, &bars) {
+                    Ok(input) => live.similar = input,
+                    Err(error) => live
+                        .notes
+                        .push(format!("Similar setups were not checked: {error}.")),
+                }
+            }
+        }
+
+        if let Some(engine) = self.paper.engine() {
+            let ledger = engine.ledger();
+            let episodes = data::journal::build_episodes(ledger);
+            let equity = data::journal::equity_curve(ledger, engine.config().initial_cash_cents);
+            let drawdown = data::journal::max_drawdown_cents(&equity);
+            let companion = engine.companion();
+            live.items.extend(assistant::journal_context(
+                episodes,
+                &companion.annotations,
+                &companion.excursions,
+                drawdown,
+            ));
+        }
+
+        if let Some(run) = self.research_lab.latest_run() {
+            live.items.push(assistant::research_context(&run));
+        }
+        live
     }
 
     pub fn view_window<'a>(
@@ -3629,6 +3745,10 @@ impl From<fetcher::FetchUpdate> for Message {
             } => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(error, req_id)),
         }
     }
+}
+
+fn is_kline_chart(state: &pane::State) -> bool {
+    matches!(&state.content, pane::Content::Kline { chart: Some(_), .. })
 }
 
 fn build_research_fixture_with(

@@ -11,7 +11,7 @@ use anthropic::{ApiErrorKind, CallError, Client};
 
 const MODEL: &str = "claude-opus-5-6";
 const MAX_TOKENS: i64 = 16_000;
-const MAX_QUESTION_CHARS: usize = 4_000;
+pub const MAX_QUESTION_CHARS: usize = 4_000;
 const KEYCHAIN_SERVICE: &str = "flowsurface.anthropic";
 const KEYCHAIN_USER: &str = "api-key";
 
