@@ -143,7 +143,8 @@ impl SonicDepth {
                 if *prev_id == 0 {
                     // Futures update ids are not consecutive between events:
                     // the first one spans the snapshot id or chains onto it.
-                    let spans = de_depth.first_id <= last_update_id.saturating_add(1);
+                    let spans =
+                        de_depth.first_id <= last_update_id && last_update_id <= de_depth.final_id;
                     if !spans && de_depth.prev_final_id != last_update_id {
                         return ApplyDepthResult::NeedsResync(format!(
                             "Perp first event out of sync. first_id={}, final_id={}, snapshot_last_id={}",
@@ -978,5 +979,9 @@ mod depth_sync_tests {
         );
         assert_eq!(run(&[diff(105, 110, 100)]), "a");
         assert_eq!(run(&[diff(105, 110, 103)]), "r");
+        // U = lastUpdateId + 1 alone does not prove the chain: `pu` must match.
+        assert_eq!(run(&[diff(101, 110, 50)]), "r");
+        assert_eq!(run(&[diff(101, 110, 100)]), "a");
+        assert_eq!(run(&[diff(90, 100, 80)]), "a");
     }
 }
