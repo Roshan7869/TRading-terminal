@@ -1,0 +1,22 @@
+language(1)
+// Scripts cannot request a higher timeframe, so the delta is summed over bars of this one.
+indicator("Delta Windows", id = "core.delta-windows", sourceable = true, max_bars_back = 1,
+    description = "Volume delta summed over the last N bars of this chart, for three lengths. A window with missing data is left empty.")
+display(attachment = "panel")
+format(precision = "base_ticker_min_qty", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero")
+short_length = input.int(5, "Short window", min = 1, max = 1000)
+medium_length = input.int(15, "Medium window", min = 1, max = 1000)
+long_length = input.int(60, "Long window", min = 1, max = 1000)
+
+delta = select(chart.directional_volume_available, chart.buy_qty - chart.sell_qty, na)
+short_average = ta.sma(delta, short_length)
+medium_average = ta.sma(delta, medium_length)
+long_average = ta.sma(delta, long_length)
+
+plot(short_average * short_length, id = "value", title = "Short", precision = "instrument", color_slot = "short", layer_title = "S", width = 1.0)
+plot(medium_average * medium_length, id = "medium", title = "Medium", precision = "instrument", color_slot = "medium", layer_title = "M", width = 1.3)
+plot(long_average * long_length, id = "long", title = "Long", precision = "instrument", color_slot = "long", layer_title = "L", width = 1.6)
+
+style("short", title = "Short window", role = "secondary")
+style("medium", title = "Medium window", role = "primary")
+style("long", title = "Long window", role = "warning")

@@ -42,7 +42,10 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
-pub use orderflow::{BarEdge, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind};
+pub use orderflow::{
+    BarEdge, OrderFlowOverlay, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind,
+    OrderFlowZone, ZoneState,
+};
 pub use series::{KlineIndexChange, KlineSeriesPoint, KlineSeriesPoints, KlineUpdate, SeriesColor};
 pub use studies::tpo::{
     TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits, TpoCalculationError, TpoProfile,

@@ -9,6 +9,7 @@ use crate::chart::kline::footprint::{
     BarDeltaSummary, ClusterKind, KlineTrades, StackedImbalanceConfig, StackedImbalanceZone,
 };
 use crate::chart::kline::indicators::OpenInterestSeries;
+use crate::chart::kline::orderflow::ValueAreaCache;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::BigTradesCache;
@@ -532,9 +533,14 @@ pub struct KlineSeries {
     visible_profile_cache: Option<VisibleTradeProfileCache>,
     big_trades_cache: Option<BigTradesCache>,
     vwap_moments: VwapMomentsCache,
+    value_areas: ValueAreaCache,
 }
 
 impl KlineSeries {
+    pub(crate) fn value_areas(&self) -> &ValueAreaCache {
+        &self.value_areas
+    }
+
     pub fn bar_unit_window(
         &self,
         x_axis: XAxis,
@@ -659,6 +665,7 @@ impl KlineSeries {
             visible_profile_cache: None,
             big_trades_cache: None,
             vwap_moments: VwapMomentsCache::for_basis(basis, &[]),
+            value_areas: ValueAreaCache::default(),
         }
     }
 

@@ -1,0 +1,93 @@
+language(1)
+// A block appears when its displacement bar closes, and its box stops where price closes through it.
+indicator("Order Blocks", id = "core.order-blocks", max_bars_back = 2,
+    description = "Candidate order blocks inferred from candles: the last opposing candle before a large body closes beyond recent extremes.")
+display(view = "primary_overlay", layer_name = "Order Blocks")
+atr_length = input.int(14, "ATR period", min = 1, max = 200)
+body_multiple = input.float(1.5, "Body at least, in ATR", min = 0.5, max = 10.0, step = 0.1)
+breakout_length = input.int(10, "Bars to break", min = 1, max = 200)
+max_blocks = input.int(10, "Unmitigated blocks kept", min = 1, max = 50)
+
+true_range = ta.tr(chart.high, chart.low, chart.close)
+atr = ta.rma(true_range, atr_length)
+highest = ta.highest(chart.high, breakout_length)
+lowest = ta.lowest(chart.low, breakout_length)
+prior_atr = atr[1]
+prior_high = highest[1]
+prior_low = lowest[1]
+
+body = math.abs(chart.close - chart.open)
+large = coalesce(body >= body_multiple * prior_atr, false)
+bullish = large && chart.close > chart.open && coalesce(chart.close > prior_high, false)
+bearish = large && chart.close < chart.open && coalesce(chart.close < prior_low, false)
+
+// Each block is (key, top, bottom, is_bullish); the key is the bar of the opposing candle.
+var blocks = array.new()
+kept = array.new()
+for block in blocks {
+    (key, top, bottom, is_bullish) = block
+    mitigated = select(is_bullish, chart.close < bottom, chart.close > top)
+    if mitigated {
+        region(key = key, upper = top, lower = bottom, left_index = key, right_index = bar_index,
+               id = "blocks", extend_right = false, persistent = true,
+               border_color_slot = "mitigated", fill_color_slot = "mitigated")
+    } else {
+        kept := array.push(kept, block)
+    }
+}
+blocks := kept
+
+var down_key = na
+var down_top = na
+var down_bottom = na
+var up_key = na
+var up_top = na
+var up_bottom = na
+var used_down = -1
+var used_up = -1
+
+new_bullish = bullish && !na(down_key) && coalesce(down_key != used_down, false)
+new_bearish = bearish && !na(up_key) && coalesce(up_key != used_up, false)
+if new_bullish {
+    used_down := down_key
+    blocks := array.push(blocks, (down_key, down_top, down_bottom, true))
+    region(key = down_key, upper = down_top, lower = down_bottom, left_index = down_key, right_index = bar_index,
+           id = "blocks", extend_right = true, persistent = true,
+           border_color_slot = "bullish", fill_color_slot = "bullish")
+}
+if new_bearish {
+    used_up := up_key
+    blocks := array.push(blocks, (up_key, up_top, up_bottom, false))
+    region(key = up_key, upper = up_top, lower = up_bottom, left_index = up_key, right_index = bar_index,
+           id = "blocks", extend_right = true, persistent = true,
+           border_color_slot = "bearish", fill_color_slot = "bearish")
+}
+
+if array.size(blocks) > max_blocks {
+    (oldest_key, oldest_top, oldest_bottom, oldest_side) = array.get(blocks, 0)
+    region_remove(id = "blocks", key = oldest_key)
+    remaining = array.new()
+    for index = 1 to array.size(blocks) - 1 {
+        remaining := array.push(remaining, array.get(blocks, index))
+    }
+    blocks := remaining
+}
+
+if chart.close < chart.open {
+    down_key := bar_index
+    down_top := chart.high
+    down_bottom := chart.low
+}
+if chart.close > chart.open {
+    up_key := bar_index
+    up_top := chart.high
+    up_bottom := chart.low
+}
+
+plot(na, id = "anchor", title = "Order blocks", display = "none", pane = "main", layer = true)
+plot(new_bullish, id = "bullish_block", title = "New bullish block", display = "none", overlay = false, layer = false)
+plot(new_bearish, id = "bearish_block", title = "New bearish block", display = "none", overlay = false, layer = false)
+
+style("bullish", title = "Bullish block", role = "success", shade = "soft")
+style("bearish", title = "Bearish block", role = "danger", shade = "soft")
+style("mitigated", title = "Mitigated block", role = "secondary", shade = "faint")
