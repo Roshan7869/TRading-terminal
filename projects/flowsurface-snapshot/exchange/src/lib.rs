@@ -1,7 +1,9 @@
 pub mod adapter;
 pub mod depth;
+pub mod derivatives;
 mod error;
 mod serde_util;
+pub mod options;
 pub mod unit;
 
 pub use adapter::{Event, proxy};
