@@ -3,6 +3,7 @@ mod http;
 mod hub;
 mod limiter;
 pub mod proxy;
+pub mod tap;
 mod ws;
 
 use super::Timeframe;
