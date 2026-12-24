@@ -3175,6 +3175,7 @@ struct TimelineEntry {
     is_damage_gap: bool,
 }
 
+#[derive(Clone)]
 struct ReplayReducers {
     config: ReplayPlayerConfig,
     history_kind: HistoryKind,
@@ -3258,9 +3259,19 @@ impl ReplayReducers {
         })
     }
 
-    fn reset(&mut self, initial_history_kind: HistoryKind) -> Result<(), ReplayError> {
-        *self = Self::new(self.config.clone(), initial_history_kind)?;
-        Ok(())
+    /// Rough heap size, for bounding checkpoint memory. Errs high.
+    fn approximate_bytes(&self) -> usize {
+        // Trades are held here, in the ladder store and in every series.
+        let trade_copies = 2 + self.chart_series.len() + self.confirmed_series.len();
+        let levels = self
+            .raw_depth
+            .as_ref()
+            .map_or(0, |book| book.bids.len() + book.asks.len());
+        64 * 1024
+            + self.trades.len() * trade_copies * (std::mem::size_of::<Trade>() + 16)
+            + self.ledger.entries.len() * std::mem::size_of::<ReplayLedgerEntry>()
+            + self.confirmed_bars.len() * 4 * 1024
+            + levels * 4 * 48
     }
 
     fn ensure_series(&mut self, timeframe: Timeframe) {
@@ -3463,18 +3474,24 @@ impl ReplayReducers {
                 {
                     apply_delta_levels(&mut book.bids, bids);
                     apply_delta_levels(&mut book.asks, asks);
-                    self.grouped_bids.regroup_from_raw(
+                    let changed_bids = self.grouped_bids.regroup_changed(
                         &book.bids,
+                        bids.iter().map(|level| level.price),
                         Side::Bid,
                         self.config.price_step,
                     );
-                    self.grouped_asks.regroup_from_raw(
+                    let changed_asks = self.grouped_asks.regroup_changed(
                         &book.asks,
+                        asks.iter().map(|level| level.price),
                         Side::Ask,
                         self.config.price_step,
                     );
-                    self.book_tracker
-                        .derive_update(&self.grouped_bids.orders, &self.grouped_asks.orders);
+                    self.book_tracker.derive_changed(
+                        &self.grouped_bids.orders,
+                        &self.grouped_asks.orders,
+                        &changed_bids,
+                        &changed_asks,
+                    );
                     let chase_window = Duration::from_secs(30);
                     self.chase_bid.update(
                         book.bids.last_key_value().map(|(p, _)| *p),
@@ -3795,6 +3812,76 @@ impl ReplayReducers {
 /// installs a barrier hook to deterministically pause a worker job.
 pub type ReplayWorkerHook = Arc<dyn Fn(u64, UnixMs) + Send + Sync>;
 
+/// Reducer state after `cursor` timeline entries, applied from the start with
+/// `history_kind` as the initial kind.
+struct Checkpoint {
+    cursor: usize,
+    history_kind: HistoryKind,
+    bytes: usize,
+    reducers: ReplayReducers,
+}
+
+/// In-memory seek checkpoints, evenly spaced. When either bound is exceeded
+/// the spacing doubles and every other checkpoint is discarded.
+struct Checkpoints {
+    entries: Vec<Checkpoint>,
+    interval: usize,
+    max_count: usize,
+    max_bytes: usize,
+}
+
+impl Checkpoints {
+    const INTERVAL: usize = 1_000;
+    const MAX_COUNT: usize = 32;
+    /// Bound on the estimated size of all checkpoints together.
+    const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            interval: Self::INTERVAL,
+            max_count: Self::MAX_COUNT,
+            max_bytes: Self::MAX_BYTES,
+        }
+    }
+
+    fn offer(&mut self, cursor: usize, history_kind: HistoryKind, reducers: &ReplayReducers) {
+        if !cursor.is_multiple_of(self.interval) {
+            return;
+        }
+        let Err(position) = self
+            .entries
+            .binary_search_by_key(&(cursor, history_kind), |c| (c.cursor, c.history_kind))
+        else {
+            return;
+        };
+        self.entries.insert(
+            position,
+            Checkpoint {
+                cursor,
+                history_kind,
+                bytes: reducers.approximate_bytes(),
+                reducers: reducers.clone(),
+            },
+        );
+        while self.entries.len() > self.max_count
+            || self.entries.iter().map(|c| c.bytes).sum::<usize>() > self.max_bytes
+        {
+            self.interval = self.interval.saturating_mul(2);
+            let interval = self.interval;
+            self.entries.retain(|c| c.cursor.is_multiple_of(interval));
+        }
+    }
+
+    /// The latest checkpoint at or before `cursor`.
+    fn nearest(&self, cursor: usize, history_kind: HistoryKind) -> Option<&Checkpoint> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|c| c.cursor <= cursor && c.history_kind == history_kind)
+    }
+}
+
 struct ReplayWorkerJob {
     generation: u64,
     as_of: UnixMs,
@@ -3942,6 +4029,7 @@ fn spawn_replay_worker(
 /// generation-stamped bounded-worker cancellation on seek.
 pub struct ReplayPlayer {
     timeline: Vec<TimelineEntry>,
+    checkpoints: Checkpoints,
     segment_windows: Vec<(Option<UnixMs>, HistoryKind)>,
     stream_damage_gaps: Vec<GapMarker>,
     cursor: usize,
@@ -4126,6 +4214,7 @@ impl ReplayPlayer {
 
         Ok(Self {
             timeline,
+            checkpoints: Checkpoints::new(),
             segment_windows,
             stream_damage_gaps,
             cursor: 0,
@@ -4387,6 +4476,7 @@ impl ReplayPlayer {
         let scan_relevant = self.reducers.apply_entry(entry)?;
         self.cursor += 1;
         self.reducers.apply_history_kind(hk);
+        self.offer_playback_checkpoint();
 
         if scan_relevant {
             self.schedule_worker_scan();
@@ -4432,24 +4522,13 @@ impl ReplayPlayer {
         // Cancel any outstanding or pending bounded-worker task first.
         self.cancel_pending_scan();
 
-        // Reset reducers and replay deterministically from start up to `as_of`.
+        let end = self
+            .timeline
+            .partition_point(|entry| entry.event.event.availability_time <= as_of);
         let initial_hk = history_kind_from_windows(&self.segment_windows, as_of);
-        self.reducers.reset(initial_hk)?;
-        self.cursor = 0;
         self.clock = as_of;
-        self.sub_ms_remainder = 0;
-
-        let mut applied = 0usize;
-        while self.cursor < self.timeline.len() {
-            let entry = &self.timeline[self.cursor];
-            if entry.event.event.availability_time > as_of {
-                break;
-            }
-            let _ = self.reducers.apply_entry(entry)?;
-            self.cursor += 1;
-            applied += 1;
-        }
-        self.reducers.apply_history_kind(initial_hk);
+        self.rebuild_to(end, initial_hk)?;
+        let applied = end;
         if self.state == PlaybackState::Completed && self.cursor < self.timeline.len() {
             self.state = PlaybackState::Paused;
         }
@@ -4457,6 +4536,43 @@ impl ReplayPlayer {
         self.schedule_worker_scan();
         self.pump_worker();
         Ok(applied)
+    }
+
+    /// Leave the reducers exactly as if the first `end` entries had been
+    /// applied to new ones, starting from the nearest earlier checkpoint.
+    fn rebuild_to(&mut self, end: usize, initial_hk: HistoryKind) -> Result<(), ReplayError> {
+        if let Some(checkpoint) = self.checkpoints.nearest(end, initial_hk) {
+            self.reducers = checkpoint.reducers.clone();
+            self.cursor = checkpoint.cursor;
+        } else {
+            self.reducers = ReplayReducers::new(self.reducers.config.clone(), initial_hk)?;
+            self.cursor = 0;
+        }
+        self.sub_ms_remainder = 0;
+        while self.cursor < end {
+            self.reducers.apply_entry(&self.timeline[self.cursor])?;
+            self.cursor += 1;
+            self.checkpoints
+                .offer(self.cursor, initial_hk, &self.reducers);
+        }
+        self.reducers.apply_history_kind(initial_hk);
+        Ok(())
+    }
+
+    /// Checkpoint during playback, when the state equals a from-start rebuild:
+    /// only if every segment has full depth, so no kind change can intervene.
+    fn offer_playback_checkpoint(&mut self) {
+        if self
+            .segment_windows
+            .iter()
+            .all(|(_, kind)| *kind == HistoryKind::FullDepthAndTrades)
+        {
+            self.checkpoints.offer(
+                self.cursor,
+                HistoryKind::FullDepthAndTrades,
+                &self.reducers,
+            );
+        }
     }
 
     /// Poll the bounded background worker: discard any stale/cancelled results
@@ -4560,6 +4676,7 @@ impl ReplayPlayer {
             }
             self.cursor += 1;
             applied += 1;
+            self.offer_playback_checkpoint();
         }
         self.reducers.apply_history_kind(hk);
 
@@ -6935,3 +7052,6 @@ mod tests {
         release.wait();
     }
 }
+
+#[cfg(test)]
+mod bench_tests;

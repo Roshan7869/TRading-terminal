@@ -100,6 +100,7 @@ pub struct FootprintPocLine {
     pub poc: PointOfControl,
 }
 
+#[derive(Clone)]
 struct RecurringProfileCache {
     interval: Timeframe,
     exact_profiles: BTreeMap<UnixMs, FxHashMap<Price, (Qty, Qty)>>,
@@ -158,6 +159,7 @@ impl RecurringProfileCache {
     }
 }
 
+#[derive(Clone)]
 struct RecurringProfileProjection {
     interval: Timeframe,
     tick_size: PriceStep,
@@ -246,12 +248,14 @@ impl RecurringProfileProjection {
 }
 
 #[derive(Default)]
+#[derive(Clone)]
 struct VisibleTradeProfileRow {
     buy_qty: Qty,
     sell_qty: Qty,
     footprint_rows: usize,
 }
 
+#[derive(Clone)]
 struct VisibleTradeProfileCache {
     earliest: UnixMs,
     latest: UnixMs,
@@ -515,6 +519,7 @@ impl<'a> ExactSizeIterator for KlineSeriesPoints<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct KlineSeries {
     pub ticker_info: TickerInfo,
     data: PlotData<KlineDataPoint>,
