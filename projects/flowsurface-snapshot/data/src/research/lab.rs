@@ -1363,19 +1363,65 @@ pub fn walk_forward(
     })
 }
 
-/// Net PnL per UTC day of the exit instant.
-fn daily_pnl(trades: &[SimulatedTrade], bar_ms: u64) -> BTreeMap<u64, f64> {
+/// Net PnL per UTC day with open positions valued at each day's close, so that a
+/// position held for a week moves with the market on every one of those days.
+/// Costs are spread evenly over the days the position was held.
+fn daily_pnl(
+    dataset: &ResearchDataset,
+    notional: f64,
+    trades: &[SimulatedTrade],
+) -> BTreeMap<u64, f64> {
+    let bars = &dataset.bars;
+    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
+    let day_of = |index: usize| exit_instant(bars[index].time, bar_ms).saturating_sub(1) / DAY_MS;
     let mut days = BTreeMap::new();
     for trade in trades {
-        let day = exit_instant(trade.exit_time, bar_ms).saturating_sub(1) / DAY_MS;
-        *days.entry(day).or_insert(0.0) += trade.net_pnl;
+        let find = |time: UnixMs| bars.binary_search_by_key(&time, |bar| bar.time).ok();
+        let (Some(entry), Some(exit)) = (find(trade.entry_time), find(trade.exit_time)) else {
+            let day = exit_instant(trade.exit_time, bar_ms).saturating_sub(1) / DAY_MS;
+            *days.entry(day).or_insert(0.0) += trade.net_pnl;
+            continue;
+        };
+        let last_held = if left_at_open(trade, entry, exit) {
+            exit - 1
+        } else {
+            exit
+        };
+        let mut marks: Vec<(u64, f64)> = Vec::new();
+        for (index, bar) in bars.iter().enumerate().take(last_held + 1).skip(entry) {
+            let (day, close) = (day_of(index), bar.close.to_f64());
+            match marks.last_mut() {
+                Some(last) if last.0 == day => last.1 = close,
+                _ => marks.push((day, close)),
+            }
+        }
+        let cost_per_day = trade.cost / marks.len() as f64;
+        let units = direction_sign(trade.direction) * notional / trade.entry_price;
+        let final_day = marks.len() - 1;
+        let mut booked = 0.0;
+        for (position, &(day, close)) in marks.iter().enumerate() {
+            let total = if position == final_day {
+                trade.gross_pnl
+            } else {
+                units * (close - trade.entry_price)
+            };
+            *days.entry(day).or_insert(0.0) += total - booked - cost_per_day;
+            booked = total;
+        }
     }
     days
 }
 
 /// Each strategy's daily PnL over the union day range, zeros filled.
-fn aligned_daily(strategies: &[&[SimulatedTrade]], bar_ms: u64) -> (Vec<u64>, Vec<Vec<f64>>) {
-    let maps: Vec<_> = strategies.iter().map(|s| daily_pnl(s, bar_ms)).collect();
+fn aligned_daily(
+    dataset: &ResearchDataset,
+    notional: f64,
+    strategies: &[&[SimulatedTrade]],
+) -> (Vec<u64>, Vec<Vec<f64>>) {
+    let maps: Vec<_> = strategies
+        .iter()
+        .map(|s| daily_pnl(dataset, notional, s))
+        .collect();
     let first = maps.iter().filter_map(|m| m.keys().next()).min();
     let last = maps.iter().filter_map(|m| m.keys().next_back()).max();
     let days: Vec<u64> = match (first, last) {
@@ -1401,8 +1447,12 @@ pub struct CorrelationMatrix {
 }
 
 /// Pearson correlation of daily PnL between strategies.
-pub fn trade_correlation(strategies: &[&[SimulatedTrade]], bar_ms: u64) -> CorrelationMatrix {
-    let (days, series) = aligned_daily(strategies, bar_ms);
+pub fn trade_correlation(
+    dataset: &ResearchDataset,
+    notional: f64,
+    strategies: &[&[SimulatedTrade]],
+) -> CorrelationMatrix {
+    let (days, series) = aligned_daily(dataset, notional, strategies);
     let values = series
         .iter()
         .enumerate()
@@ -1443,11 +1493,12 @@ pub struct PortfolioReport {
 /// Equal-weight combination: capital is split evenly, so each day's PnL is the
 /// mean of the strategies' daily PnL.
 pub fn portfolio(
+    dataset: &ResearchDataset,
+    notional: f64,
     strategies: &[&[SimulatedTrade]],
-    bar_ms: u64,
     initial_capital: f64,
 ) -> PortfolioReport {
-    let (days, series) = aligned_daily(strategies, bar_ms);
+    let (days, series) = aligned_daily(dataset, notional, strategies);
     let mut equity = initial_capital;
     let points: Vec<PortfolioPoint> = days
         .iter()
@@ -1602,8 +1653,7 @@ pub fn factors_of(
     notional: f64,
     trades: &[SimulatedTrade],
 ) -> FactorAnalysis {
-    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
-    let daily = daily_pnl(trades, bar_ms);
+    let daily = daily_pnl(dataset, notional, trades);
     factor_analysis(&factor_days(dataset, window, notional, &daily))
 }
 
@@ -1711,7 +1761,6 @@ pub fn build_combination(
             chosen.len()
         ));
     }
-    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
     let labels: Vec<String> = chosen
         .iter()
         .map(|&i| candidates[i].label.clone())
@@ -1720,9 +1769,9 @@ pub fn build_combination(
         .iter()
         .map(|&i| candidates[i].holdout.as_slice())
         .collect();
-    let correlation = trade_correlation(&holdout, bar_ms);
+    let correlation = trade_correlation(dataset, notional, &holdout);
     let highest_pair = highest_pair(&labels, &correlation);
-    let combined = portfolio(&holdout, bar_ms, capital);
+    let combined = portfolio(dataset, notional, &holdout, capital);
     let members = chosen
         .iter()
         .map(|&i| {
@@ -2177,11 +2226,11 @@ mod tests {
         let shorts: Vec<_> = (0..9)
             .map(|d| trade(&data, d * 24 + 1, d * 24 + 5, TradeDirection::Short, zero))
             .collect();
-        let matrix = trade_correlation(&[&longs, &shorts, &[]], HOUR);
+        let matrix = trade_correlation(&data, NOTIONAL, &[&longs, &shorts, &[]]);
         assert_eq!(matrix.values[0][0], Some(1.0));
         assert!((matrix.values[0][1].unwrap() + 1.0).abs() < 1e-12);
         assert_eq!(matrix.values[0][2], None);
-        let combined = portfolio(&[&longs, &shorts], HOUR, CAPITAL);
+        let combined = portfolio(&data, NOTIONAL, &[&longs, &shorts], CAPITAL);
         assert!(combined.total_net_pnl.abs() < 1e-9);
         assert_eq!(combined.points.len(), 9);
     }
@@ -2193,7 +2242,7 @@ mod tests {
         let longs: Vec<_> = (0..9)
             .map(|d| trade(&data, d * 24 + 1, d * 24 + 5, TradeDirection::Long, zero))
             .collect();
-        let matrix = trade_correlation(&[&longs, &longs], HOUR);
+        let matrix = trade_correlation(&data, NOTIONAL, &[&longs, &longs]);
         assert!((matrix.values[0][1].unwrap() - 1.0).abs() < 1e-9);
         assert!((matrix.values[1][0].unwrap() - 1.0).abs() < 1e-9);
     }
@@ -2361,6 +2410,32 @@ mod tests {
         assert_eq!(short.days, 59);
         assert_eq!(short.alpha_bps_per_day, None);
         assert_eq!(short.market_beta, None);
+    }
+
+    #[test]
+    fn market_exposure_held_for_days_is_beta_and_not_alpha() {
+        let data = walk(9, 24 * 200, 0.0);
+        // Always long in ten-day holds: the exit bar of one trade is the bar
+        // before the entry bar of the next.
+        let trades: Vec<_> = (0..20)
+            .map(|i| {
+                trade(
+                    &data,
+                    i * 240,
+                    i * 240 + 239,
+                    TradeDirection::Long,
+                    CostModel::zero(),
+                )
+            })
+            .collect();
+        let fit = factors_of(&data, window_of(&data), NOTIONAL, &trades);
+        // Units are fixed at each entry, so beta drifts slightly around 1.
+        assert!((fit.market_beta.unwrap() - 1.0).abs() < 0.15, "{fit:?}");
+        assert!(fit.r_squared.unwrap() > 0.95, "{fit:?}");
+
+        let total: f64 = daily_pnl(&data, NOTIONAL, &trades).values().sum();
+        let net: f64 = trades.iter().map(|t| t.net_pnl).sum();
+        assert!((total - net).abs() < 1e-6);
     }
 
     #[test]
