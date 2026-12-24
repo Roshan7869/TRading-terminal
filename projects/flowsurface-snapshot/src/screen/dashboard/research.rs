@@ -1,0 +1,1199 @@
+//! Research drawer: find candle files, run the research lab in the background
+//! and show one verdict row per strategy.
+//!
+//! Heavy work never runs on the UI thread. A scan runs on a blocking thread
+//! with `Task::perform`; a research run runs through `Task::sip`, so progress
+//! steps and the final result arrive as messages without any mouse movement.
+//! Every run and scan carries a generation number, and results from an older
+//! generation are dropped, so a cancelled or superseded run cannot overwrite
+//! the current one.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use data::research::CostModel;
+use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
+use data::research::signals::LookaheadStatus;
+use data::research::workbench::{
+    self, LabJob, LabRun, ResultRow, RowSource, RowVerdict, SkippedFile, WorkbenchError,
+};
+use exchange::Timeframe;
+use iced::task::{Handle, Straw, sipper};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::{Element, Length, Task, Theme};
+
+use crate::style::text_size;
+
+/// Seed for the built-in candidate search. Fixed so that the same data and
+/// settings always give the same report.
+const RUN_SEED: u64 = 42;
+const MAX_COST_BPS: f64 = 100.0;
+/// Height of the drawer body. The body scrolls inside this box so the drawer
+/// stays usable on a 1366x768 screen.
+const BODY_HEIGHT: f32 = 340.0;
+const NO_CANDLES_TEXT: &str =
+    "No candle files found in this folder. Choose the folder that contains user_data.";
+const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
+const REPORT_DIR: &str = "research";
+
+/// A candle file as shown in the dataset pick list, for example
+/// "BTCUSDT perp, 1h".
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatasetChoice(pub CandleFile);
+
+impl DatasetChoice {
+    fn is_default(&self) -> bool {
+        self.0.symbol == "BTCUSDT"
+            && self.0.market == DataMarket::LinearPerp
+            && self.0.timeframe == Timeframe::H1
+    }
+
+    fn label(&self) -> String {
+        let market = match self.0.market {
+            DataMarket::Spot => "spot",
+            DataMarket::LinearPerp => "perp",
+        };
+        format!("{} {market}, {}", self.0.symbol, self.0.timeframe)
+    }
+}
+
+impl fmt::Display for DatasetChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    FolderChanged(String),
+    SignalsFolderChanged(String),
+    FeeChanged(String),
+    SlippageChanged(String),
+    FindData,
+    DataFound {
+        generation: u64,
+        result: Result<Vec<CandleFile>, String>,
+    },
+    DatasetPicked(DatasetChoice),
+    RunPressed,
+    CancelPressed,
+    RunProgress {
+        generation: u64,
+        step: String,
+    },
+    RunFinished {
+        generation: u64,
+        result: Result<Arc<LabRun>, String>,
+    },
+    SaveReport,
+    ReportSaved(Result<(PathBuf, PathBuf), String>),
+}
+
+/// The part of a finished run that the drawer shows. Built once from the
+/// [`LabRun`], so the table and the reasons never recompute anything.
+#[derive(Debug, Clone)]
+pub struct ResultsView {
+    pub pair: String,
+    pub timeframe: String,
+    pub period: String,
+    pub bars: u64,
+    pub gaps: usize,
+    pub missing_bars: u64,
+    pub source: String,
+    pub rows: Vec<ResultRow>,
+    /// Verdict reasons for the built-in candidate picked on in-sample data.
+    pub reasons: Vec<String>,
+    pub skipped: Vec<SkippedFile>,
+}
+
+impl ResultsView {
+    fn from_run(run: &LabRun) -> Self {
+        let period = match (
+            run.first_bar.format_utc("%Y-%m-%d"),
+            run.last_bar.format_utc("%Y-%m-%d"),
+        ) {
+            (Some(first), Some(last)) => format!("{first} to {last}"),
+            _ => "dates unknown".to_owned(),
+        };
+        Self {
+            pair: run.pair.clone(),
+            timeframe: run.timeframe.clone(),
+            period,
+            bars: run.quality.bars_kept,
+            gaps: run.quality.gaps.len(),
+            missing_bars: run.quality.missing_bars,
+            source: run.source.clone(),
+            rows: run.rows.clone(),
+            reasons: run.picked.verdict.reasons.clone(),
+            skipped: run.skipped.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishedRun {
+    pub results: ResultsView,
+    /// The full run, needed to save the report. `None` only for a results
+    /// view built without a run, which the save button then refuses.
+    pub run: Option<Arc<LabRun>>,
+}
+
+#[derive(Debug, Clone)]
+enum RunState {
+    Idle,
+    Running { step: String },
+    Finished(Box<FinishedRun>),
+    Failed(String),
+    Cancelled,
+}
+
+pub struct ResearchLab {
+    folder: String,
+    signals_folder: String,
+    fee: String,
+    slippage: String,
+    scan_generation: u64,
+    scanning: bool,
+    scan_error: Option<String>,
+    datasets: Vec<DatasetChoice>,
+    selected: Option<DatasetChoice>,
+    run_generation: u64,
+    run: RunState,
+    cancel: Option<Arc<AtomicBool>>,
+    run_handle: Option<Handle>,
+    saving: bool,
+    save_status: Option<Result<(PathBuf, PathBuf), String>>,
+}
+
+impl Default for ResearchLab {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            signals_folder: String::new(),
+            fee: "5".to_owned(),
+            slippage: "5".to_owned(),
+            scan_generation: 0,
+            scanning: false,
+            scan_error: None,
+            datasets: Vec::new(),
+            selected: None,
+            run_generation: 0,
+            run: RunState::Idle,
+            cancel: None,
+            run_handle: None,
+            saving: false,
+            save_status: None,
+        }
+    }
+}
+
+/// Parse one cost field. Only finite values from 0 to 100 basis points pass.
+fn parse_bps(input: &str) -> Result<f64, String> {
+    match input.trim().parse::<f64>() {
+        Ok(value) if value.is_finite() && (0.0..=MAX_COST_BPS).contains(&value) => Ok(value),
+        _ => Err(COST_RANGE_TEXT.to_owned()),
+    }
+}
+
+fn default_choice(datasets: &[DatasetChoice]) -> Option<DatasetChoice> {
+    datasets
+        .iter()
+        .find(|choice| choice.is_default())
+        .or_else(|| datasets.first())
+        .cloned()
+}
+
+fn scan_error_text(err: &DatasetIoError) -> String {
+    match err {
+        DatasetIoError::Io { .. } => {
+            "This folder could not be opened. Check the path, and that the app is allowed to read it."
+                .to_owned()
+        }
+        DatasetIoError::TooLarge(_) => {
+            "This folder holds too many files. Choose the user_data folder inside your algotrading checkout."
+                .to_owned()
+        }
+        _ => "This folder could not be searched. Choose the folder that contains user_data."
+            .to_owned(),
+    }
+}
+
+fn run_error_text(err: &WorkbenchError) -> String {
+    match err {
+        WorkbenchError::Data(DatasetIoError::NoData(_)) => {
+            "The candle file has no usable bars. Choose another dataset, or download the data again."
+                .to_owned()
+        }
+        WorkbenchError::Data(_) => {
+            "The candle file could not be read. Check that it is complete, or choose another dataset."
+                .to_owned()
+        }
+        WorkbenchError::Signals(_) => {
+            "The exported strategy signals could not be read. Check that the signals folder holds the files from export_signals.py, or leave it empty."
+                .to_owned()
+        }
+        WorkbenchError::Research(_) => {
+            "The research run failed with these settings. Check the fee and slippage values, then try again."
+                .to_owned()
+        }
+    }
+}
+
+async fn scan_folder(folder: PathBuf) -> Result<Vec<CandleFile>, String> {
+    tokio::task::spawn_blocking(move || dataset_io::scan_candle_dir(&folder))
+        .await
+        .map_err(|_| {
+            "Looking for candle files stopped unexpectedly. Try Find data again.".to_owned()
+        })?
+        .map_err(|err| scan_error_text(&err))
+}
+
+async fn save_to_data_dir(run: Arc<LabRun>) -> Result<(PathBuf, PathBuf), String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = data::data_path(Some(REPORT_DIR));
+        workbench::save_run(&run, &dir).map_err(|_| {
+            format!(
+                "The report could not be saved to {}. Check that the folder is writable, then try again.",
+                dir.display()
+            )
+        })
+    })
+    .await
+    .map_err(|_| "Saving the report stopped unexpectedly. Try again.".to_owned())?
+}
+
+/// Run the lab on a blocking thread. Progress steps stream out as they are
+/// reported; the cancel flag is checked by the lab between its steps.
+fn run_sipper(job: LabJob, cancel: Arc<AtomicBool>) -> impl Straw<LabRun, String, String> {
+    sipper(async move |mut progress| {
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let worker = tokio::task::spawn_blocking(move || {
+            workbench::run_lab(
+                &job,
+                |step| {
+                    let _ = step_tx.send(step.to_owned());
+                },
+                || cancel.load(Ordering::Acquire),
+            )
+        });
+        while let Some(step) = step_rx.recv().await {
+            progress.send(step).await;
+        }
+        match worker.await {
+            Ok(Ok(run)) => Ok(run),
+            Ok(Err(err)) => {
+                log::warn!("Research run failed: {err}");
+                Err(run_error_text(&err))
+            }
+            Err(_) => Err("The research run stopped unexpectedly. Try again.".to_owned()),
+        }
+    })
+}
+
+fn plain(_: &Theme) -> text::Style {
+    text::Style { color: None }
+}
+
+fn success_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.extended_palette().success.base.color),
+    }
+}
+
+fn danger_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.extended_palette().danger.base.color),
+    }
+}
+
+fn label<'a>(value: &str) -> Element<'a, Message> {
+    text(value.to_owned())
+        .size(text_size::SMALL)
+        .style(crate::style::text_color::muted)
+        .into()
+}
+
+fn small<'a>(value: impl Into<String>) -> Element<'a, Message> {
+    text(value.into()).size(text_size::SMALL).into()
+}
+
+fn fmt_num(value: Option<f64>, digits: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.digits$}"),
+        _ => "n/a".to_owned(),
+    }
+}
+
+fn ellipsize(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_owned()
+    } else {
+        let mut out: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn source_name(source: &str) -> String {
+    Path::new(source).file_name().map_or_else(
+        || source.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn verdict_style(verdict: RowVerdict) -> fn(&Theme) -> text::Style {
+    match verdict {
+        RowVerdict::Passed => success_text,
+        RowVerdict::LooksAhead | RowVerdict::NoEdge => danger_text,
+        RowVerdict::TooFewTrades | RowVerdict::Unchecked => crate::style::text_color::body,
+    }
+}
+
+/// Column headers and their fill portions. The widths sum to 34 units, so the
+/// table always fits the drawer width and never scrolls sideways.
+const COLUMNS: [(&str, u16); 10] = [
+    ("Strategy", 7),
+    ("Source", 3),
+    ("Trades", 2),
+    ("Net per trade (bps)", 3),
+    ("95% low (bps)", 3),
+    ("Total PnL", 3),
+    ("Max drawdown", 3),
+    ("Chance p", 2),
+    ("Corrected p", 3),
+    ("Verdict", 4),
+];
+
+fn cell<'a>(value: String, portion: u16, style: fn(&Theme) -> text::Style) -> Element<'a, Message> {
+    container(
+        text(value)
+            .size(text_size::SMALL)
+            .wrapping(Wrapping::None)
+            .style(style),
+    )
+    .width(Length::FillPortion(portion))
+    .clip(true)
+    .into()
+}
+
+fn table_row<'a>(cells: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    row(cells).spacing(6).width(Length::Fill).into()
+}
+
+fn results_table<'a>(results: &ResultsView) -> Element<'a, Message> {
+    let header = table_row(
+        COLUMNS
+            .iter()
+            .map(|(name, portion)| {
+                cell(
+                    (*name).to_owned(),
+                    *portion,
+                    crate::style::text_color::muted,
+                )
+            })
+            .collect(),
+    );
+
+    let mut body = column![header].spacing(4);
+    for row_data in &results.rows {
+        let dimmed = row_data.verdict == RowVerdict::LooksAhead
+            || row_data.lookahead == Some(LookaheadStatus::Biased);
+        let number_style: fn(&Theme) -> text::Style = if dimmed {
+            crate::style::text_color::muted
+        } else {
+            plain
+        };
+        let source = match row_data.source {
+            RowSource::BuiltIn => "Built-in",
+            RowSource::Python => "Python",
+        };
+        let cells = vec![
+            cell(ellipsize(&row_data.label, 36), COLUMNS[0].1, number_style),
+            cell(source.to_owned(), COLUMNS[1].1, number_style),
+            cell(row_data.trades.to_string(), COLUMNS[2].1, number_style),
+            cell(
+                fmt_num(row_data.net_bps_per_trade, 1),
+                COLUMNS[3].1,
+                number_style,
+            ),
+            cell(
+                fmt_num(row_data.ci_lower_bps, 1),
+                COLUMNS[4].1,
+                number_style,
+            ),
+            cell(
+                fmt_num(Some(row_data.total_net_pnl), 2),
+                COLUMNS[5].1,
+                number_style,
+            ),
+            cell(
+                format!("{}%", fmt_num(Some(row_data.max_drawdown_pct), 1)),
+                COLUMNS[6].1,
+                number_style,
+            ),
+            cell(
+                fmt_num(Some(row_data.random_p), 3),
+                COLUMNS[7].1,
+                number_style,
+            ),
+            cell(
+                fmt_num(Some(row_data.corrected_p), 3),
+                COLUMNS[8].1,
+                number_style,
+            ),
+            cell(
+                row_data.verdict.label().to_owned(),
+                COLUMNS[9].1,
+                verdict_style(row_data.verdict),
+            ),
+        ];
+        body = body.push(table_row(cells));
+    }
+    body.into()
+}
+
+impl ResearchLab {
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::FolderChanged(value) => {
+                self.folder = value;
+                Task::none()
+            }
+            Message::SignalsFolderChanged(value) => {
+                self.signals_folder = value;
+                Task::none()
+            }
+            Message::FeeChanged(value) => {
+                self.fee = value;
+                Task::none()
+            }
+            Message::SlippageChanged(value) => {
+                self.slippage = value;
+                Task::none()
+            }
+            Message::FindData => self.find_data(),
+            Message::DataFound { generation, result } => {
+                self.apply_scan(generation, result);
+                Task::none()
+            }
+            Message::DatasetPicked(choice) => {
+                self.selected = Some(choice);
+                Task::none()
+            }
+            Message::RunPressed => self.start_run(),
+            Message::CancelPressed => {
+                self.cancel_run();
+                Task::none()
+            }
+            Message::RunProgress { generation, step } => {
+                if self.is_current_run(generation)
+                    && let RunState::Running { step: current } = &mut self.run
+                {
+                    *current = step;
+                }
+                Task::none()
+            }
+            Message::RunFinished { generation, result } => {
+                self.apply_run(generation, result);
+                Task::none()
+            }
+            Message::SaveReport => self.save_report(),
+            Message::ReportSaved(result) => {
+                self.saving = false;
+                self.save_status = Some(result);
+                Task::none()
+            }
+        }
+    }
+
+    fn find_data(&mut self) -> Task<Message> {
+        let folder = self.folder.trim().to_owned();
+        if folder.is_empty() {
+            self.scan_error =
+                Some("Type or paste the folder that holds your candle files first.".to_owned());
+            return Task::none();
+        }
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        self.scanning = true;
+        self.scan_error = None;
+        Task::perform(scan_folder(PathBuf::from(folder)), move |result| {
+            Message::DataFound { generation, result }
+        })
+    }
+
+    fn apply_scan(&mut self, generation: u64, result: Result<Vec<CandleFile>, String>) {
+        if generation != self.scan_generation {
+            return;
+        }
+        self.scanning = false;
+        self.datasets.clear();
+        self.selected = None;
+        match result {
+            Ok(files) if files.is_empty() => self.scan_error = Some(NO_CANDLES_TEXT.to_owned()),
+            Ok(files) => {
+                let mut datasets: Vec<DatasetChoice> =
+                    files.into_iter().map(DatasetChoice).collect();
+                datasets.sort_by_key(DatasetChoice::label);
+                self.selected = default_choice(&datasets);
+                self.datasets = datasets;
+                self.scan_error = None;
+            }
+            Err(message) => self.scan_error = Some(message),
+        }
+    }
+
+    /// Cost fields as a validated model. Any invalid field blocks the run.
+    fn cost_model(&self) -> Result<CostModel, String> {
+        let fee = parse_bps(&self.fee)?;
+        let slippage = parse_bps(&self.slippage)?;
+        CostModel::new(fee, slippage, 0.0, 0.0).map_err(|_| COST_RANGE_TEXT.to_owned())
+    }
+
+    fn signals_path(&self) -> Result<Option<PathBuf>, String> {
+        let trimmed = self.signals_folder.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_dir() {
+            Ok(Some(path))
+        } else {
+            Err("The exported signals folder does not exist. Check the path, or leave that field empty to run only the built-in strategies.".to_owned())
+        }
+    }
+
+    fn start_run(&mut self) -> Task<Message> {
+        let Some(choice) = self.selected.clone() else {
+            self.run = RunState::Failed(
+                "Find your data and choose a dataset before running research.".to_owned(),
+            );
+            return Task::none();
+        };
+        // Invalid cost fields show their own message beside the field.
+        let Ok(costs) = self.cost_model() else {
+            return Task::none();
+        };
+        let signals_dir = match self.signals_path() {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.run = RunState::Failed(message);
+                return Task::none();
+            }
+        };
+
+        // A new run supersedes any run still in flight.
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.run_generation = self.run_generation.wrapping_add(1);
+        let generation = self.run_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+
+        let job = LabJob {
+            candles: choice.0,
+            signals_dir,
+            costs,
+            seed: RUN_SEED,
+        };
+        let (task, handle) = Task::sip(
+            run_sipper(job, cancel),
+            move |step| Message::RunProgress { generation, step },
+            move |result| Message::RunFinished {
+                generation,
+                result: result.map(Arc::new),
+            },
+        )
+        .abortable();
+        // Replacing the old handle aborts the superseded task.
+        self.run_handle = Some(handle.abort_on_drop());
+        self.run = RunState::Running {
+            step: "Starting".to_owned(),
+        };
+        self.save_status = None;
+        task
+    }
+
+    fn is_current_run(&self, generation: u64) -> bool {
+        generation == self.run_generation && matches!(self.run, RunState::Running { .. })
+    }
+
+    fn cancel_run(&mut self) {
+        if !matches!(self.run, RunState::Running { .. }) {
+            return;
+        }
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        // Dropping the handle aborts the task; the bumped generation makes any
+        // result that is already on its way stale.
+        self.run_handle = None;
+        self.run_generation = self.run_generation.wrapping_add(1);
+        self.run = RunState::Cancelled;
+    }
+
+    fn apply_run(&mut self, generation: u64, result: Result<Arc<LabRun>, String>) {
+        if !self.is_current_run(generation) {
+            return;
+        }
+        self.cancel = None;
+        self.run_handle = None;
+        self.run = match result {
+            Ok(run) => RunState::Finished(Box::new(FinishedRun {
+                results: ResultsView::from_run(&run),
+                run: Some(run),
+            })),
+            Err(message) => RunState::Failed(message),
+        };
+    }
+
+    fn save_report(&mut self) -> Task<Message> {
+        let RunState::Finished(finished) = &self.run else {
+            return Task::none();
+        };
+        let Some(run) = finished.run.clone() else {
+            self.save_status = Some(Err("There is no run to save yet.".to_owned()));
+            return Task::none();
+        };
+        self.saving = true;
+        self.save_status = None;
+        Task::perform(save_to_data_dir(run), Message::ReportSaved)
+    }
+
+    fn folder_error(&self) -> Option<&str> {
+        self.scan_error.as_deref()
+    }
+
+    fn fee_error(&self) -> Option<String> {
+        parse_bps(&self.fee).err()
+    }
+
+    fn slippage_error(&self) -> Option<String> {
+        parse_bps(&self.slippage).err()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let running = matches!(self.run, RunState::Running { .. });
+
+        let folder_input = row![
+            text_input("/home/you/Algotrading", &self.folder)
+                .on_input(Message::FolderChanged)
+                .on_submit(Message::FindData)
+                .size(text_size::SMALL)
+                .width(Length::Fill),
+            button(text("Find data").size(text_size::SMALL)).on_press(Message::FindData),
+        ]
+        .spacing(6);
+
+        let signals_input = text_input(
+            "Optional: the folder written by export_signals.py",
+            &self.signals_folder,
+        )
+        .on_input(Message::SignalsFolderChanged)
+        .size(text_size::SMALL)
+        .width(Length::Fill);
+
+        let scan_status: Element<'_, Message> = if self.scanning {
+            small("Looking for candle files...")
+        } else if let Some(message) = self.folder_error() {
+            text(message.to_owned())
+                .size(text_size::SMALL)
+                .style(danger_text)
+                .into()
+        } else if self.datasets.is_empty() {
+            small("No dataset found yet. Enter the folder and press Find data.")
+        } else {
+            small(format!("Found {} dataset(s).", self.datasets.len()))
+        };
+
+        let dataset_pick = pick_list(
+            self.datasets.clone(),
+            self.selected.clone(),
+            Message::DatasetPicked,
+        )
+        .placeholder("Find data first")
+        .text_size(text_size::SMALL)
+        .width(Length::Fill);
+
+        let cost_field = |name: &'static str,
+                          value: &'_ str,
+                          on_input: fn(String) -> Message,
+                          error: Option<String>| {
+            let mut field_row = row![
+                container(label(name)).width(Length::Fixed(180.0)),
+                text_input("5", value)
+                    .on_input(on_input)
+                    .size(text_size::SMALL)
+                    .width(Length::Fixed(90.0)),
+            ]
+            .spacing(8);
+            if let Some(message) = error {
+                field_row = field_row.push(text(message).size(text_size::SMALL).style(danger_text));
+            }
+            field_row
+        };
+        let costs = column![
+            cost_field(
+                "Fee per side (bps)",
+                &self.fee,
+                Message::FeeChanged,
+                self.fee_error(),
+            ),
+            cost_field(
+                "Slippage per side (bps)",
+                &self.slippage,
+                Message::SlippageChanged,
+                self.slippage_error(),
+            ),
+        ]
+        .spacing(4);
+
+        let run_button = button(text("Run research").size(text_size::SMALL))
+            .on_press_maybe(self.selected.is_some().then_some(Message::RunPressed));
+        let cancel_button = button(text("Cancel").size(text_size::SMALL))
+            .on_press_maybe(running.then_some(Message::CancelPressed));
+        let can_save =
+            matches!(&self.run, RunState::Finished(f) if f.run.is_some()) && !self.saving;
+        let save_button = button(text("Save report").size(text_size::SMALL))
+            .on_press_maybe(can_save.then_some(Message::SaveReport));
+        let actions = row![run_button, cancel_button, save_button].spacing(8);
+
+        let mut body = column![
+            small(
+                "Choose the folder that holds your candle files, for example the user_data folder of your algotrading checkout. Results use the holdout period only, after costs.",
+            ),
+            label("Data folder"),
+            folder_input,
+            label("Exported strategy signals folder (optional)"),
+            signals_input,
+            scan_status,
+            label("Dataset"),
+            dataset_pick,
+            costs,
+            actions,
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        if let Some(status) = &self.save_status {
+            body = body.push(match status {
+                Ok((first, second)) => text(format!(
+                    "Report saved: {} and {}",
+                    first.display(),
+                    second.display()
+                ))
+                .size(text_size::SMALL)
+                .style(success_text),
+                Err(message) => text(message.clone())
+                    .size(text_size::SMALL)
+                    .style(danger_text),
+            });
+        }
+
+        body = body.push(match &self.run {
+            RunState::Idle => small("Results appear here after a run."),
+            RunState::Running { step } => small(format!("Working: {step}")),
+            RunState::Cancelled => small("Run cancelled. Nothing from it was kept."),
+            RunState::Failed(message) => text(message.clone())
+                .size(text_size::SMALL)
+                .style(danger_text)
+                .into(),
+            RunState::Finished(finished) => finished_view(&finished.results),
+        });
+
+        scrollable(body)
+            .width(Length::Fill)
+            .height(Length::Fixed(BODY_HEIGHT))
+            .into()
+    }
+}
+
+fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
+    let gaps = format!(
+        "{} gaps ({} missing bars)",
+        results.gaps, results.missing_bars
+    );
+    let mut section = column![
+        small(format!(
+            "{}, {} · {} · {} bars · {} · source: {}",
+            results.pair,
+            results.timeframe,
+            results.period,
+            results.bars,
+            gaps,
+            source_name(&results.source),
+        )),
+        results_table(results),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    section = section.push(label("Why the picked strategy got its verdict"));
+    if results.reasons.is_empty() {
+        section = section.push(small("No reasons were recorded."));
+    }
+    for reason in &results.reasons {
+        section = section.push(small(format!("• {reason}")));
+    }
+
+    if !results.skipped.is_empty() {
+        section = section.push(label("Skipped files"));
+        for skipped in &results.skipped {
+            section = section.push(small(format!("{}: {}", skipped.file, skipped.reason)));
+        }
+    }
+
+    section
+        .push(small(
+            "Holdout results after costs. Past results do not predict future ones.",
+        ))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candle(symbol: &str, market: DataMarket, timeframe: Timeframe) -> CandleFile {
+        CandleFile {
+            path: PathBuf::from(format!("/data/{symbol}-{timeframe}.json")),
+            pair: format!("{symbol}/USDT"),
+            symbol: symbol.to_owned(),
+            timeframe,
+            market,
+            size_bytes: 1,
+            funding_path: None,
+        }
+    }
+
+    fn found(lab: &mut ResearchLab, files: Vec<CandleFile>) {
+        let generation = lab.scan_generation;
+        let _ = lab.update(Message::DataFound {
+            generation,
+            result: Ok(files),
+        });
+    }
+
+    fn result_row(
+        label: &str,
+        verdict: RowVerdict,
+        lookahead: Option<LookaheadStatus>,
+    ) -> ResultRow {
+        ResultRow {
+            label: label.to_owned(),
+            source: RowSource::BuiltIn,
+            lookahead,
+            trades: 42,
+            net_bps_per_trade: Some(3.25),
+            ci_lower_bps: None,
+            total_net_pnl: 120.5,
+            max_drawdown_pct: f64::NAN,
+            random_p: 0.04,
+            corrected_p: 0.12,
+            verdict,
+        }
+    }
+
+    fn finished_fixture() -> FinishedRun {
+        FinishedRun {
+            results: ResultsView {
+                pair: "BTCUSDT perp".to_owned(),
+                timeframe: "1h".to_owned(),
+                period: "2023-01-01 to 2024-12-31".to_owned(),
+                bars: 17_520,
+                gaps: 2,
+                missing_bars: 5,
+                source: "/data/user_data/BTCUSDT_USDT_USDT-1h-futures.json".to_owned(),
+                rows: vec![
+                    result_row(
+                        "ema_cross_fast",
+                        RowVerdict::Passed,
+                        Some(LookaheadStatus::Clean),
+                    ),
+                    result_row(
+                        "future_peek",
+                        RowVerdict::LooksAhead,
+                        Some(LookaheadStatus::Biased),
+                    ),
+                    result_row("rsi_reversion", RowVerdict::NoEdge, None),
+                ],
+                reasons: vec!["Corrected p is above the threshold.".to_owned()],
+                skipped: vec![SkippedFile {
+                    file: "broken_strategy.py".to_owned(),
+                    reason: "no signal columns".to_owned(),
+                }],
+            },
+            run: None,
+        }
+    }
+
+    #[test]
+    fn scan_result_fills_datasets_and_counts_them() {
+        let mut lab = ResearchLab {
+            folder: "/data/user_data".to_owned(),
+            ..Default::default()
+        };
+        let _ = lab.update(Message::FindData);
+        assert!(lab.scanning);
+        found(
+            &mut lab,
+            vec![
+                candle("ETHUSDT", DataMarket::LinearPerp, Timeframe::H1),
+                candle("BTCUSDT", DataMarket::Spot, Timeframe::H4),
+            ],
+        );
+        assert!(!lab.scanning);
+        assert_eq!(lab.datasets.len(), 2);
+        assert!(lab.scan_error.is_none());
+    }
+
+    #[test]
+    fn empty_scan_reports_plain_english_error() {
+        let mut lab = ResearchLab {
+            folder: "/data/empty".to_owned(),
+            ..Default::default()
+        };
+        let _ = lab.update(Message::FindData);
+        found(&mut lab, Vec::new());
+        assert_eq!(lab.scan_error.as_deref(), Some(NO_CANDLES_TEXT));
+        assert!(lab.selected.is_none());
+    }
+
+    #[test]
+    fn stale_scan_result_is_ignored() {
+        let mut lab = ResearchLab {
+            folder: "/data/one".to_owned(),
+            ..Default::default()
+        };
+        let _ = lab.update(Message::FindData);
+        let old = lab.scan_generation;
+        let _ = lab.update(Message::FindData);
+        let _ = lab.update(Message::DataFound {
+            generation: old,
+            result: Ok(vec![candle(
+                "BTCUSDT",
+                DataMarket::LinearPerp,
+                Timeframe::H1,
+            )]),
+        });
+        assert!(lab.datasets.is_empty());
+        assert!(lab.scanning);
+    }
+
+    #[test]
+    fn default_selection_prefers_btcusdt_perp_hourly() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![
+                candle("ETHUSDT", DataMarket::LinearPerp, Timeframe::H1),
+                candle("BTCUSDT", DataMarket::Spot, Timeframe::H1),
+                candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H4),
+                candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1),
+            ],
+        );
+        let selected = lab.selected.expect("default selection");
+        assert_eq!(selected.label(), "BTCUSDT perp, 1h");
+    }
+
+    #[test]
+    fn default_selection_falls_back_to_first_dataset() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("ETHUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let selected = lab.selected.expect("fallback selection");
+        assert_eq!(selected.label(), "ETHUSDT perp, 1h");
+    }
+
+    #[test]
+    fn invalid_costs_block_a_run() {
+        for bad in ["abc", "", "-1", "100.5", "NaN", "inf"] {
+            let mut lab = ResearchLab::default();
+            found(
+                &mut lab,
+                vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+            );
+            let _ = lab.update(Message::FeeChanged(bad.to_owned()));
+            assert!(lab.fee_error().is_some(), "fee {bad:?} should be rejected");
+            let generation_before = lab.run_generation;
+            let _ = lab.update(Message::RunPressed);
+            assert_eq!(lab.run_generation, generation_before, "fee {bad:?}");
+            assert!(matches!(lab.run, RunState::Idle), "fee {bad:?}");
+        }
+
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::SlippageChanged("250".to_owned()));
+        assert_eq!(lab.slippage_error().as_deref(), Some(COST_RANGE_TEXT));
+        let _ = lab.update(Message::RunPressed);
+        assert!(matches!(lab.run, RunState::Idle));
+    }
+
+    #[test]
+    fn valid_costs_start_a_run() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        assert!(lab.fee_error().is_none());
+        assert!(lab.slippage_error().is_none());
+        let _ = lab.update(Message::RunPressed);
+        assert!(matches!(lab.run, RunState::Running { .. }));
+        assert_eq!(lab.run_generation, 1);
+    }
+
+    #[test]
+    fn cancelled_run_discards_its_late_result() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::RunPressed);
+        let first = lab.run_generation;
+        let _ = lab.update(Message::CancelPressed);
+        assert!(matches!(lab.run, RunState::Cancelled));
+        let _ = lab.update(Message::RunFinished {
+            generation: first,
+            result: Err("late failure".to_owned()),
+        });
+        assert!(matches!(lab.run, RunState::Cancelled));
+    }
+
+    #[test]
+    fn newer_run_discards_the_superseded_result() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::RunPressed);
+        let old = lab.run_generation;
+        let _ = lab.update(Message::RunPressed);
+        let new = lab.run_generation;
+        assert_ne!(old, new);
+
+        let _ = lab.update(Message::RunFinished {
+            generation: old,
+            result: Err("superseded".to_owned()),
+        });
+        assert!(matches!(lab.run, RunState::Running { .. }));
+
+        let _ = lab.update(Message::RunFinished {
+            generation: new,
+            result: Err("current".to_owned()),
+        });
+        match &lab.run {
+            RunState::Failed(message) => assert_eq!(message, "current"),
+            other => panic!("expected the current failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn progress_from_a_stale_run_is_ignored() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::RunPressed);
+        let _ = lab.update(Message::RunProgress {
+            generation: 0,
+            step: "old step".to_owned(),
+        });
+        match &lab.run {
+            RunState::Running { step } => assert_eq!(step, "Starting"),
+            other => panic!("expected running, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_run_shows_its_error_and_keeps_inputs() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::RunPressed);
+        let generation = lab.run_generation;
+        let _ = lab.update(Message::RunFinished {
+            generation,
+            result: Err(run_error_text(&WorkbenchError::Data(
+                DatasetIoError::NoData("empty".to_owned()),
+            ))),
+        });
+        assert!(matches!(lab.run, RunState::Failed(_)));
+        assert!(lab.selected.is_some());
+        let _ = lab.view();
+    }
+
+    #[test]
+    fn view_renders_empty_running_finished_and_error_states() {
+        let mut lab = ResearchLab::default();
+        let _ = lab.view();
+
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        lab.run = RunState::Running {
+            step: "Judging built-in candidates".to_owned(),
+        };
+        let _ = lab.view();
+
+        lab.run = RunState::Finished(Box::new(finished_fixture()));
+        let _ = lab.view();
+
+        lab.run = RunState::Failed("The candle file could not be read.".to_owned());
+        let _ = lab.view();
+
+        lab.run = RunState::Cancelled;
+        let _ = lab.view();
+
+        lab.scan_error = Some(NO_CANDLES_TEXT.to_owned());
+        let _ = lab.view();
+    }
+
+    #[test]
+    fn results_view_rendering_handles_undefined_numbers() {
+        assert_eq!(fmt_num(None, 1), "n/a");
+        assert_eq!(fmt_num(Some(f64::NAN), 3), "n/a");
+        assert_eq!(fmt_num(Some(f64::INFINITY), 2), "n/a");
+        assert_eq!(fmt_num(Some(1.25), 1), "1.2");
+        let fixture = finished_fixture();
+        let _ = results_table(&fixture.results);
+    }
+
+    #[test]
+    fn cost_parsing_accepts_the_full_range_only() {
+        assert_eq!(parse_bps("0"), Ok(0.0));
+        assert_eq!(parse_bps(" 100 "), Ok(100.0));
+        assert!(parse_bps("100.01").is_err());
+        assert!(parse_bps("-0.5").is_err());
+        assert!(parse_bps("1e400").is_err());
+    }
+
+    #[test]
+    fn long_strategy_names_are_shortened_with_an_ellipsis() {
+        assert_eq!(ellipsize("short", 10), "short");
+        let shortened = ellipsize("a_very_long_strategy_name_indeed", 10);
+        assert_eq!(shortened.chars().count(), 10);
+        assert!(shortened.ends_with('…'));
+    }
+
+    #[test]
+    fn dataset_label_matches_the_drawer_copy() {
+        let choice = DatasetChoice(candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1));
+        assert_eq!(choice.to_string(), "BTCUSDT perp, 1h");
+    }
+}

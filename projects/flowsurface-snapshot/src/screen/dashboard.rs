@@ -3,6 +3,7 @@ pub mod orders;
 pub mod pane;
 pub mod preset;
 pub mod replay;
+pub mod research;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
@@ -99,6 +100,8 @@ pub enum Message {
     /// Cancel the in-flight bounded research run without blocking the UI
     /// thread (cooperative cancel flag; stale results are discarded).
     ResearchCancel,
+    /// Messages of the Research drawer's candle-file lab.
+    Research(research::Message),
     /// Start the simulated paper session (ledger-only; no broker).
     PaperStartSession,
     PaperQtyChanged(String),
@@ -566,6 +569,7 @@ pub struct Dashboard {
     drawer_open: Option<DrawerKind>,
     replay: replay::ReplaySession,
     research: ResearchSession,
+    research_lab: research::ResearchLab,
     paper: orders::PaperSession,
 }
 
@@ -723,24 +727,24 @@ impl Dashboard {
                 DrawerKind::Research if self.research.is_running() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research run active",
-                    detail: "Bounded research worker is evaluating the candidate grid; \
-                             use Cancel research below to stop without blocking charts.",
+                    availability: "Available — demo run active",
+                    detail: "A demo run on generated data is in progress; use Cancel demo \
+                             run below to stop it without blocking charts.",
                 },
                 DrawerKind::Research if self.research.ledger().is_some() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research ledger delivered",
-                    detail: "Completed deterministic fixture research run; start another \
-                             run or review the summary below.",
+                    availability: "Available — demo run finished",
+                    detail: "The demo run on generated data finished. Results on your own \
+                             candle files are shown above.",
                 },
                 DrawerKind::Research => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available (fixture runner) — no active research run; \
+                    availability: "Available — choose a folder of candle files; \
                                    live/broker feeds unavailable",
-                    detail: "Start a deterministic fixture research run from the controls \
-                             below; no live data or broker connection is wired.",
+                    detail: "Find your candle files, then run research on them. No live \
+                             data or broker connection is wired.",
                 },
             })
             .collect()
@@ -912,6 +916,7 @@ impl Dashboard {
             drawer_open: None,
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
+            research_lab: research::ResearchLab::default(),
             paper: orders::PaperSession::default(),
         }
     }
@@ -1442,6 +1447,12 @@ impl Dashboard {
                 // Non-blocking by construction: flag/generation only.
                 self.research.cancel();
             }
+            Message::Research(message) => {
+                return (
+                    self.research_lab.update(message).map(Message::Research),
+                    None,
+                );
+            }
             Message::PaperStartSession => {
                 if let Err(err) = self.start_paper_session() {
                     self.paper.set_error(err);
@@ -1932,15 +1943,15 @@ impl Dashboard {
         let running = self.research.is_running();
         let start_btn = button(
             text(if running {
-                "Restart fixture research"
+                "Restart demo run"
             } else {
-                "Start fixture research"
+                "Demo run on generated data"
             })
             .size(style::text_size::SMALL),
         )
         .on_press(Message::ResearchStartFixture);
 
-        let cancel_btn = button(text("Cancel research").size(style::text_size::SMALL))
+        let cancel_btn = button(text("Cancel demo run").size(style::text_size::SMALL))
             .on_press_maybe(running.then_some(Message::ResearchCancel));
 
         let mut controls = row![
@@ -1954,13 +1965,13 @@ impl Dashboard {
 
         if running && let Some(gen_id) = self.research.in_flight_generation() {
             controls = controls
-                .push(text(format!("In flight: gen {gen_id}")).size(style::text_size::SMALL));
+                .push(text(format!("Demo run {gen_id} working")).size(style::text_size::SMALL));
         } else if let (Some(report), Some(ledger)) =
             (self.research.report(), self.research.ledger())
         {
             controls = controls.push(
                 text(format!(
-                    "Delivered: {} candidates, {} ledger entries",
+                    "Demo finished: {} candidates checked, {} trade records",
                     report.candidates.len(),
                     ledger.entries.len(),
                 ))
@@ -1970,18 +1981,20 @@ impl Dashboard {
         if self.research.cancelled_jobs_count() > 0 {
             controls = controls.push(
                 text(format!(
-                    "Cancelled: {}",
+                    "Cancelled demo runs: {}",
                     self.research.cancelled_jobs_count()
                 ))
                 .size(style::text_size::SMALL),
             );
         }
 
-        let mut body = column![controls].spacing(4);
+        let mut demo = column![controls].spacing(4);
         if let Some(err) = self.research.last_error() {
-            body = body.push(text(err).size(style::text_size::SMALL));
+            demo = demo.push(text(err).size(style::text_size::SMALL));
         }
-        body.into()
+        column![self.research_lab.view().map(Message::Research), demo]
+            .spacing(8)
+            .into()
     }
 
     pub fn view_window<'a>(
