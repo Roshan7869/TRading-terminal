@@ -21,6 +21,7 @@ pub enum HeatmapIndicatorMessage {
     Enabled(data::chart::heatmap::indicators::HeatmapIndicator, bool),
     DistanceEdited(String),
     DistanceSubmitted,
+    OfiLevels(data::chart::heatmap::flow::OfiLevels),
 }
 
 #[derive(Debug, Clone)]

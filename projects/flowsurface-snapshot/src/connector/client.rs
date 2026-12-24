@@ -47,6 +47,12 @@ impl DataSources {
     }
 }
 
+/// The same kind of client the exchange adapters use, for REST calls made
+/// outside them (market scan and options).
+pub fn exchange_http_client(proxy: Option<&Proxy>) -> reqwest::Client {
+    http_client("market intel", proxy, |builder| builder)
+}
+
 /// Build a proxy-aware HTTP client with the timeouts shared by every transport.
 ///
 /// `name` labels the failure logs and the panic message.

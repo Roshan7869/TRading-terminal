@@ -519,10 +519,13 @@ mod tests {
         let mut dash = Dashboard::orderflow();
         dash.toggle_drawer(DrawerKind::Replay);
         let view = RecordingView::default();
-        let _ = dash.workspace_drawer(&view);
+        let main_window = crate::window::Id::unique();
+        let alerts_file = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        let intel = crate::market_intel::MarketIntel::new(reqwest::Client::new(), alerts_file);
+        let _ = dash.workspace_drawer(main_window, &intel, &view);
 
-        dash.load_demo_replay_fixture(crate::window::Id::unique())
+        dash.load_demo_replay_fixture(main_window)
             .expect("demo fixture");
-        let _ = dash.workspace_drawer(&view);
+        let _ = dash.workspace_drawer(main_window, &intel, &view);
     }
 }

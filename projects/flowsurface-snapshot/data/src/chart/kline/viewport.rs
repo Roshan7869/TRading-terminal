@@ -206,7 +206,7 @@ impl XAxis {
                     .max()?;
                 Some(Self::Time { timeframe, anchor })
             }
-            Basis::Tick(_) => series
+            Basis::Tick(_) | Basis::Bar(_) => series
                 .iter()
                 .any(|series| series.point_count() > 0)
                 .then_some(Self::Tick {

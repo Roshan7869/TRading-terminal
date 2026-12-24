@@ -69,7 +69,7 @@ impl ProfilePlan {
                 Basis::Time(timeframe) => {
                     profile_source_timeframe(timeframe, data.base_ticker().exchange())
                 }
-                Basis::Tick(_) => Timeframe::M1,
+                Basis::Tick(_) | Basis::Bar(_) => Timeframe::M1,
             }),
             kline_volume_profiles,
             tpo_study,

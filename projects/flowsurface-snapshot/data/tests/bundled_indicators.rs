@@ -19,6 +19,7 @@ struct Bar {
     high: f64,
     low: f64,
     close: f64,
+    volume: f64,
 }
 
 /// Uneven waves, so highs, lows, trends and reversals all occur.
@@ -34,6 +35,7 @@ fn wave(count: usize) -> Vec<Bar> {
                 high: open.max(close) + 0.4 + (index % 5) as f64 * 0.2,
                 low: open.min(close) - 0.3 - (index % 4) as f64 * 0.25,
                 close,
+                volume: 1.0,
             }
         })
         .collect()
@@ -50,6 +52,7 @@ fn flat(prices: &[f64]) -> Vec<Bar> {
             high: price,
             low: price,
             close: price,
+            volume: 1.0,
         })
         .collect()
 }
@@ -90,7 +93,7 @@ fn run_with_flow(
                         high: Some(bar.high),
                         low: Some(bar.low),
                         close: Some(bar.close),
-                        volume: Some(1.0),
+                        volume: Some(bar.volume),
                         directional_volume_available: flow.get(index).is_some_and(Option::is_some),
                         buy_qty: flow
                             .get(index)
@@ -613,4 +616,186 @@ fn delta_z_score_uses_a_full_window() {
         })
         .collect();
     assert_series(&series(&outputs, "value"), &expected, "z-score");
+}
+
+fn input(name: &str, value: InputValue) -> IndicatorConfig {
+    let mut config = IndicatorConfig::default();
+    config.values.insert(name.into(), value);
+    config
+}
+
+/// Waves with uneven volume at a large price, where rounding errors show.
+fn weighted_wave(count: usize) -> Vec<Bar> {
+    wave(count)
+        .into_iter()
+        .enumerate()
+        .map(|(index, bar)| Bar {
+            open: bar.open + 100_000.0,
+            high: bar.high + 100_000.0,
+            low: bar.low + 100_000.0,
+            close: bar.close + 100_000.0,
+            volume: 1.0 + (index % 7) as f64,
+            ..bar
+        })
+        .collect()
+}
+
+/// Volume-weighted mean and deviation of the typical price.
+fn weighted(bars: &[Bar]) -> (f64, f64) {
+    let price = |bar: &Bar| (bar.high + bar.low + bar.close) / 3.0;
+    let volume: f64 = bars.iter().map(|bar| bar.volume).sum();
+    let mean = bars.iter().map(|bar| price(bar) * bar.volume).sum::<f64>() / volume;
+    let squares: f64 = bars
+        .iter()
+        .map(|bar| (price(bar) - mean).powi(2) * bar.volume)
+        .sum();
+    (mean, (squares / volume).sqrt())
+}
+
+#[test]
+fn rolling_vwap_bands_are_volume_weighted() {
+    let bars = weighted_wave(60);
+    let outputs = run("rolling-vwap.ind", &bars, IndicatorConfig::default());
+    let expected = |multiple: f64| {
+        window(bars.len(), 20, |range| {
+            let (mean, deviation) = weighted(&bars[range]);
+            mean + multiple * deviation
+        })
+    };
+    for (id, multiple) in [
+        ("value", 0.0),
+        ("upper_1", 1.0),
+        ("lower_2", -2.0),
+        ("upper_3", 3.0),
+    ] {
+        assert_series(&series(&outputs, id), &expected(multiple), id);
+    }
+}
+
+#[test]
+fn anchored_vwap_bands_are_off_until_asked_for() {
+    let bars = weighted_wave(60);
+    let plain = run("anchored-vwap.ind", &bars, IndicatorConfig::default());
+    assert!(series(&plain, "upper").iter().all(Option::is_none));
+
+    let mut config = input("show_bands", InputValue::Bool(true));
+    config
+        .values
+        .insert("multiplier".into(), InputValue::Float(2.0));
+    let outputs = run("anchored-vwap.ind", &bars, config);
+    let expected: Vec<_> = (0..bars.len())
+        .map(|index| {
+            let (mean, deviation) = weighted(&bars[index / 24 * 24..=index]);
+            Some(mean - 2.0 * deviation)
+        })
+        .collect();
+    assert_series(&series(&outputs, "lower"), &expected, "lower band");
+}
+
+#[test]
+fn delta_acceleration_is_empty_around_bars_without_sides() {
+    let flow = flow(40, 30);
+    let outputs = run_with_flow(
+        "delta-acceleration.ind",
+        &wave(40),
+        &flow,
+        input("length", InputValue::Int(1)),
+    );
+    let delta = |index: usize| flow[index].map(|(buy, sell)| buy - sell);
+    let change = |index: usize| Some(delta(index)? - delta(index.checked_sub(1)?)?);
+    let speed: Vec<_> = (0..40).map(change).collect();
+    let accel: Vec<_> = (0..40)
+        .map(|index| Some(change(index)? - change(index.checked_sub(1)?)?))
+        .collect();
+    assert_series(&series(&outputs, "change"), &speed, "change");
+    assert_series(&series(&outputs, "value"), &accel, "acceleration");
+}
+
+#[test]
+fn delta_windows_need_every_bar_of_a_window() {
+    let flow = flow(80, 40);
+    let outputs = run_with_flow(
+        "delta-windows.ind",
+        &wave(80),
+        &flow,
+        IndicatorConfig::default(),
+    );
+    for (id, length) in [("value", 5), ("medium", 15), ("long", 60)] {
+        let expected: Vec<_> = (0..flow.len())
+            .map(|index| {
+                flow[(index + 1).checked_sub(length)?..=index]
+                    .iter()
+                    .map(|flow| flow.map(|(buy, sell)| buy - sell))
+                    .sum::<Option<f64>>()
+            })
+            .collect();
+        if length < 40 {
+            assert_series(&series(&outputs, id), &expected, id);
+        } else {
+            assert!(series(&outputs, id).iter().all(Option::is_none));
+        }
+    }
+}
+
+fn candle(index: usize, open: f64, high: f64, low: f64, close: f64) -> Bar {
+    Bar {
+        time: MONDAY_MS + index as i64 * HOUR_MS,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    }
+}
+
+/// Quiet candles, a down candle, then a large up body beyond the recent high.
+fn displacement(displacement_close: f64) -> Vec<Bar> {
+    let mut bars: Vec<Bar> = (0..20)
+        .map(|index| candle(index, 100.0, 101.0, 99.0, 100.0))
+        .collect();
+    bars.push(candle(20, 100.0, 100.5, 98.5, 99.0));
+    bars.push(candle(21, 99.0, 106.0, 99.0, displacement_close));
+    bars
+}
+
+fn blocks_found(outputs: &[FrameOutput], id: &str) -> Vec<usize> {
+    outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| {
+            output
+                .plots
+                .iter()
+                .any(|plot| plot.id == id && plot.value == Value::Bool(true))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[test]
+fn order_blocks_need_a_large_body_beyond_the_recent_extreme() {
+    let run_blocks = |bars: &[Bar]| run("order-blocks.ind", bars, IndicatorConfig::default());
+    let outputs = run_blocks(&displacement(105.0));
+    assert_eq!(blocks_found(&outputs, "bullish_block"), [21]);
+    assert!(blocks_found(&outputs, "bearish_block").is_empty());
+    assert_eq!(outputs[21].region_updates.len(), 1);
+
+    // Too small a body, then a large body that does not break out.
+    assert!(blocks_found(&run_blocks(&displacement(101.5)), "bullish_block").is_empty());
+    let mut high_before = displacement(105.0);
+    high_before[15].high = 120.0;
+    assert!(blocks_found(&run_blocks(&high_before), "bullish_block").is_empty());
+}
+
+#[test]
+fn order_block_box_is_updated_once_when_closed_through() {
+    let mut bars = displacement(105.0);
+    bars.push(candle(22, 105.0, 105.5, 98.6, 98.5));
+    bars.push(candle(23, 98.5, 99.0, 98.0, 98.2));
+    bars.push(candle(24, 98.2, 98.4, 97.0, 97.5));
+    let outputs = run("order-blocks.ind", &bars, IndicatorConfig::default());
+    // A close at the low of the block leaves it in place.
+    assert!(outputs[22].region_updates.is_empty());
+    assert_eq!(outputs[23].region_updates.len(), 1);
+    assert!(outputs[24].region_updates.is_empty());
 }

@@ -24,7 +24,7 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 
 const MAX_PENDING_DEPTH_EVENTS: usize = 512;
 
-fn binance_heartbeat_policy(market: MarketKind) -> HeartbeatPolicy {
+pub(super) fn binance_heartbeat_policy(market: MarketKind) -> HeartbeatPolicy {
     let silence_timeout = match market {
         MarketKind::Spot => Duration::from_secs(45),
         MarketKind::LinearPerps | MarketKind::InversePerps => Duration::from_secs(240),
@@ -42,7 +42,7 @@ fn ws_domain_from_market_type(market: MarketKind) -> &'static str {
 }
 
 #[derive(Clone, Copy)]
-enum WsTrafficKind {
+pub(super) enum WsTrafficKind {
     Public,
     Market,
 }
@@ -57,7 +57,7 @@ fn ws_stream_path(market: MarketKind, traffic_kind: WsTrafficKind) -> &'static s
     }
 }
 
-async fn connect_stream_socket(
+pub(super) async fn connect_stream_socket(
     market: MarketKind,
     traffic_kind: WsTrafficKind,
     stream: &str,

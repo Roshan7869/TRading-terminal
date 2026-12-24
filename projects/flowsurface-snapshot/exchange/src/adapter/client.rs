@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     OpenInterest, TickMultiplier, Ticker, TickerInfo, TickerStats, Timeframe, Trade, UnixMs,
+    derivatives::LiquidationEvent,
 };
 
 use futures::{StreamExt, stream, stream::BoxStream};
@@ -258,6 +259,15 @@ impl AdapterHandles {
         stream
             .map(move |event| event.with_generation(generation))
             .boxed()
+    }
+
+    /// All-market USD-M liquidation feed. Yields an empty stream when the
+    /// Binance adapter is not spawned.
+    pub fn liquidation_stream(&self) -> BoxStream<'static, LiquidationEvent> {
+        match self.binance.as_ref() {
+            Some(handle) => handle.liquidation_stream().boxed(),
+            None => stream::empty().boxed(),
+        }
     }
 
     /// Returns a map of tickers to their [`TickerInfo`].

@@ -1,0 +1,22 @@
+language(1)
+indicator("Delta Acceleration", id = "core.delta-acceleration", sourceable = true, max_bars_back = 2,
+    description = "Change of bar delta, and the change of that change, as a share of average volume.")
+display(attachment = "panel")
+format(precision = "fixed_step:0.01", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero", max_decimals = 2)
+length = input.int(20, "Average volume period", min = 1, max = 500)
+
+delta = select(chart.directional_volume_available, chart.buy_qty - chart.sell_qty, na)
+change = delta - delta[1]
+acceleration = change - change[1]
+average = ta.sma(chart.volume, length)
+speed = select(average > 0, change / average, na)
+accel = select(average > 0, acceleration / average, na)
+rising = coalesce(accel >= 0, false)
+
+plot(accel, id = "value", title = "Acceleration", precision = "decimals:2", style = "histogram", color_slot = "positive", style_by = "rising", true_color_slot = "positive", false_color_slot = "negative")
+plot(speed, id = "change", title = "Change", precision = "decimals:2", color_slot = "change", width = 1.2)
+plot(rising, id = "rising", title = "Acceleration above zero", display = "none", overlay = false, layer = false)
+
+style("positive", title = "Accelerating up", role = "success")
+style("negative", title = "Accelerating down", role = "danger")
+style("change", title = "Delta change", role = "primary")

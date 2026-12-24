@@ -1,16 +1,22 @@
 pub mod aggr;
+pub mod alerts;
 pub mod audio;
 pub mod chart;
 pub mod config;
+pub mod journal;
 pub mod layout;
 pub mod log;
+pub mod market_scan;
 pub mod metadata;
+pub mod options;
 pub mod panel;
 pub mod paper;
+pub mod perf;
 pub mod raw_frames;
 pub mod recorder;
 pub mod replay;
 pub mod research;
+pub mod risk;
 pub mod scanner;
 pub mod snapshot;
 pub mod stream;
@@ -45,6 +51,8 @@ pub use metadata::{MarketMetadata, MetadataSource};
 use crate::layout::pane::VisualConfig;
 
 pub const SAVED_STATE_PATH: &str = "saved-state.json";
+/// Copy of the last saved state that parsed at boot, used for rollback.
+pub const LAST_GOOD_STATE_PATH: &str = "saved-state.last-good.json";
 
 #[derive(Debug, Clone)]
 pub enum PaneSettingsSnapshot {
@@ -105,6 +113,29 @@ pub fn write_json_to_file(json: &str, file_name: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Copy the saved state, byte for byte, to [`LAST_GOOD_STATE_PATH`]. Call
+/// after it parsed at boot. A file that does not parse or has no layouts
+/// never replaces the previous copy. Failures are only logged.
+pub fn store_last_good_saved_state() {
+    if let Err(e) = try_store_last_good_saved_state() {
+        warn!("Could not store last good saved state: {e}");
+    }
+}
+
+fn try_store_last_good_saved_state() -> std::io::Result<()> {
+    let contents = std::fs::read_to_string(data_path(Some(SAVED_STATE_PATH)))?;
+    let state: State = serde_json::from_str(&contents)?;
+
+    if state.layout_manager.layouts.is_empty()
+        || std::fs::read(data_path(Some(LAST_GOOD_STATE_PATH)))
+            .is_ok_and(|existing| existing == contents.as_bytes())
+    {
+        return Ok(());
+    }
+
+    write_json_to_file(&contents, LAST_GOOD_STATE_PATH)
 }
 
 /// Non-destructive read: a parse failure leaves the file in place. Callers
@@ -345,12 +376,17 @@ pub fn load_boot_settings() -> BootSettings {
     // Non-destructive on purpose: reading boot settings happens before the
     // layout loader classifies the file, and a corrupt file must stay in
     // place for that classification (and its preserved backup copy).
-    let path = data_path(Some(SAVED_STATE_PATH));
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<State>(&contents).ok())
-        .map(|state| state.boot)
-        .unwrap_or_default()
+    match probe_saved_state() {
+        SavedStateProbe::Missing => BootSettings::default(),
+        SavedStateProbe::Present => {
+            read_from_file(SAVED_STATE_PATH).map_or_else(|_| BootSettings::default(), |s| s.boot)
+        }
+        // The layout loader rolls back to the same copy.
+        SavedStateProbe::Corrupt(_) | SavedStateProbe::Unreadable(_) => {
+            read_from_file(LAST_GOOD_STATE_PATH)
+                .map_or_else(|_| BootSettings::default(), |s| s.boot)
+        }
+    }
 }
 
 /// Name of a Binance futures daily aggTrades zip, `{name}-{YYYY-MM-DD}.zip`.

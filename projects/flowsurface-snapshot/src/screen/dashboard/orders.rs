@@ -16,6 +16,7 @@
 use super::{
     Dashboard, DrawerKind, Message, pane,
     pane::{ZoneHighlight, ZoneSelection},
+    paper_desk,
 };
 use crate::{style, window};
 use data::layout::pane::LinkGroup;
@@ -23,11 +24,12 @@ use data::paper::{
     PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker, PaperConfig,
     PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLabel,
     PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
-    PaperOrderRequest, PaperOrderSide, PaperPersistedJournal, PaperPosition, PaperTicket,
-    PaperTransportMode, PaperWorkingOrder,
+    PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
+    PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
 use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
 use data::scanner::OrderBlockState;
+use exchange::depth::Depth;
 use exchange::{
     InstrumentId, Kline, TickerInfo, Timeframe, UnixMs,
     unit::{Price, Qty},
@@ -36,7 +38,10 @@ use iced::{
     Alignment, Element, Length,
     widget::{button, column, container, row, rule, scrollable, text, text_input},
 };
+use paper_desk::{DeskState, RenderedRows, RowsKey};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Order type chosen on the paper ticket form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -457,8 +462,90 @@ pub struct PaperSession {
     error: Option<String>,
     selected_fill: Option<FillSelection>,
     fill_links: Vec<FillLink>,
+    /// Ledger entries already checked for new fills (the ledger only grows).
+    links_scanned: usize,
     last_export: Option<String>,
+    live: LiveFeed,
+    autosave: Autosave,
+    /// Paper risk desk and journal state (see `paper_desk`).
+    pub(super) desk: DeskState,
 }
+
+/// A live kline stream's last seen bar, used to tell new price action from
+/// the part of the bar that was already there.
+#[derive(Debug, Clone, Copy)]
+struct SeenBar {
+    bar_time: UnixMs,
+    high: Price,
+    low: Price,
+    seen_at: UnixMs,
+}
+
+/// Best bid and ask with their displayed quantities.
+#[derive(Debug, Clone, Copy)]
+struct BookTop {
+    received_at: UnixMs,
+    bid: (Price, Qty),
+    ask: (Price, Qty),
+}
+
+/// Tallest the paper drawer may grow before it scrolls.
+const DRAWER_MAX_HEIGHT: f32 = 340.0;
+
+/// Fill rows drawn in the journal; the export has all of them.
+const MAX_FILL_ROWS: usize = 200;
+
+/// How long a book update stays usable as the live execution quote.
+const BOOK_FRESH_MS: u64 = 3_000;
+/// Minimum spacing of book quotes sent to the engine.
+const BOOK_QUOTE_INTERVAL_MS: u64 = 250;
+
+#[derive(Debug, Default)]
+struct LiveFeed {
+    /// Orders outside replay are stamped with the wall clock.
+    wall_clock: bool,
+    bars: BTreeMap<(InstrumentId, Timeframe), SeenBar>,
+    books: BTreeMap<InstrumentId, BookTop>,
+    /// Receive time of the last book quote given to the engine.
+    last_book_quote: BTreeMap<InstrumentId, UnixMs>,
+}
+
+/// Without a price for this long, an instrument is treated as not streaming.
+const STALE_PRICE_MS: u64 = 60_000;
+
+/// Where the prices in the workspace come from. Only live prices may touch the
+/// live account; replay and demo data trade a separate practice account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PriceSource {
+    #[default]
+    Live,
+    Replay,
+    Demo,
+}
+
+/// The live account while practice data is on screen.
+#[derive(Default)]
+pub(super) struct PaperAccounts {
+    parked_live: Option<Box<PaperSession>>,
+    practice_source: PriceSource,
+}
+
+#[derive(Debug, Default)]
+struct Autosave {
+    /// Where the journal is kept; `None` disables saving.
+    path: Option<std::path::PathBuf>,
+    saved: Option<(usize, u64, usize)>,
+    /// A save running on its own thread, so the UI never waits for the disk.
+    running: Option<std::thread::JoinHandle<Result<(), String>>>,
+    error: Option<String>,
+    /// Bumped by edits that do not add a ledger entry (limits, locks, notes).
+    edits: u64,
+    last_attempt: Option<std::time::Instant>,
+}
+
+const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Equity high-water marks move without ledger entries; keep them recent too.
+const AUTOSAVE_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Default for PaperSession {
     fn default() -> Self {
@@ -472,8 +559,21 @@ impl Default for PaperSession {
             error: None,
             selected_fill: None,
             fill_links: Vec::new(),
+            links_scanned: 0,
             last_export: None,
+            live: LiveFeed::default(),
+            autosave: Autosave::default(),
+            desk: DeskState::default(),
         }
+    }
+}
+
+impl LiveFeed {
+    fn fresh_book(&self, instrument: InstrumentId, as_of: UnixMs) -> Option<BookTop> {
+        self.books
+            .get(&instrument)
+            .copied()
+            .filter(|top| as_of.saturating_diff(top.received_at) <= BOOK_FRESH_MS)
     }
 }
 
@@ -496,6 +596,10 @@ impl PaperSession {
 
     pub(crate) fn set_error(&mut self, error: String) {
         self.error = Some(error);
+    }
+
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
     }
 
     pub fn ticket_ticker(&self) -> Option<TickerInfo> {
@@ -546,7 +650,48 @@ impl PaperSession {
         self.last_export.as_deref()
     }
 
-    fn engine_mut(&mut self) -> Result<&mut PaperEngine, String> {
+    /// Cached account summary (no ledger refold); see `PaperEngine::live_summary`.
+    pub fn live_summary(&self) -> Option<&PaperAccountSummary> {
+        self.engine.as_ref().map(|engine| engine.live_summary())
+    }
+
+    /// Cached positions (no ledger refold).
+    pub fn live_positions(&self) -> &[PaperPosition] {
+        self.engine
+            .as_ref()
+            .map_or(&[], |engine| engine.live_positions())
+    }
+
+    /// Cached working orders (no ledger refold).
+    pub fn live_working_orders(&self) -> &[PaperWorkingOrder] {
+        self.engine
+            .as_ref()
+            .map_or(&[], |engine| engine.live_working_orders())
+    }
+
+    /// Why the engine rejected `order_id`, if it did. Rejections are recorded
+    /// in the ledger, so submit calls return `Ok` for them.
+    pub(super) fn rejection_reason(&self, order_id: u64) -> Option<String> {
+        let ticket = self.engine.as_ref()?.ticket(order_id).ok()??;
+        (ticket.status == PaperTicketStatus::Rejected).then(|| {
+            ticket
+                .rejection_reason
+                .unwrap_or_else(|| "order rejected by the paper engine".to_owned())
+        })
+    }
+
+    /// Key of the cached journal rows: ledger entry count, checksum and linked fills.
+    fn render_key(&self) -> RowsKey {
+        self.engine.as_ref().map_or((0, 0, 0), |engine| {
+            (
+                engine.ledger().entries.len(),
+                engine.ledger().ledger_checksum,
+                self.fill_links.len(),
+            )
+        })
+    }
+
+    pub(super) fn engine_mut(&mut self) -> Result<&mut PaperEngine, String> {
         self.engine
             .as_mut()
             .ok_or_else(|| "paper session not started".to_string())
@@ -569,6 +714,7 @@ impl PaperSession {
         self.error = None;
         self.selected_fill = None;
         self.fill_links.clear();
+        self.links_scanned = 0;
         self.last_export = None;
         Ok(())
     }
@@ -786,6 +932,21 @@ impl PaperSession {
                 parse_positive_price(&self.price_input)?,
             ),
         };
+        let request = match self.desk.setup_tag() {
+            Some(tag) => request.with_client_tag(tag),
+            None => request,
+        };
+        let (stop, target) = self.desk.bracket_levels()?;
+        if stop.is_some() || target.is_some() {
+            return self.submit_bracket_with_replay_position(
+                request,
+                stop,
+                target,
+                as_of,
+                scanner,
+                replay_position,
+            );
+        }
         self.submit_order_with_replay_position(request, as_of, scanner, replay_position)
     }
 
@@ -817,10 +978,41 @@ impl PaperSession {
             .engine_mut()?
             .submit_order(request, as_of)
             .map_err(|e| e.to_string());
+        self.record_submit(result, scanner, replay_position)
+    }
+
+    /// Submits an entry with a stop and/or target (one OCO child pair per fill).
+    pub fn submit_bracket_with_replay_position(
+        &mut self,
+        entry: PaperOrderRequest,
+        stop: Option<Price>,
+        target: Option<Price>,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<u64, String> {
+        let result = self
+            .engine_mut()?
+            .submit_bracket(entry, stop, target, as_of)
+            .map_err(|e| e.to_string());
+        self.record_submit(result, scanner, replay_position)
+    }
+
+    /// Shared tail of every submit: clears or sets the error line, links the
+    /// fills the submit created, and reports an engine rejection as the error.
+    fn record_submit(
+        &mut self,
+        result: Result<u64, String>,
+        scanner: Option<&ScannerSnapshot>,
+        replay_position: Option<ReplayPosition>,
+    ) -> Result<u64, String> {
         match result {
             Ok(order_id) => {
                 self.error = None;
                 self.observe_new_fills_with_position(scanner, replay_position);
+                if let Some(reason) = self.rejection_reason(order_id) {
+                    self.error = Some(reason);
+                }
                 Ok(order_id)
             }
             Err(err) => {
@@ -828,6 +1020,227 @@ impl PaperSession {
                 Err(err)
             }
         }
+    }
+
+    /// Records that persisted state changed without a new ledger entry.
+    pub(super) fn mark_edited(&mut self) {
+        self.autosave.edits = self.autosave.edits.wrapping_add(1);
+    }
+
+    /// Saves the journal when it changed, at most once per second, so a crash
+    /// loses no more than the last moment of trading.
+    pub(super) fn autosave(&mut self, now: std::time::Instant) {
+        if self
+            .autosave
+            .running
+            .as_ref()
+            .is_some_and(|save| !save.is_finished())
+        {
+            return;
+        }
+        self.finish_autosave();
+        let (Some(path), Some(engine)) = (self.autosave.path.clone(), self.engine.as_ref()) else {
+            return;
+        };
+        let revision = (
+            engine.ledger().entries.len(),
+            self.autosave.edits,
+            engine.companion().risk.locks.len(),
+        );
+        let interval = if self.autosave.saved == Some(revision) {
+            AUTOSAVE_IDLE_INTERVAL
+        } else {
+            AUTOSAVE_INTERVAL
+        };
+        if self
+            .autosave
+            .last_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return;
+        }
+        let copy = Self {
+            engine: Some(engine.clone()),
+            fill_links: self.fill_links.clone(),
+            ..Self::default()
+        };
+        self.autosave.last_attempt = Some(now);
+        self.autosave.saved = Some(revision);
+        self.autosave.running = Some(std::thread::spawn(move || copy.save_journal_to_path(&path)));
+    }
+
+    /// Waits for a running save and records how it ended.
+    fn finish_autosave(&mut self) {
+        let Some(save) = self.autosave.running.take() else {
+            return;
+        };
+        let result = save
+            .join()
+            .unwrap_or_else(|_| Err("the save thread stopped".to_owned()));
+        self.autosave.error = result.err().map(|err| {
+            log::error!("Paper journal save failed: {err}");
+            self.autosave.saved = None;
+            format!("PAPER journal not saved: {err}")
+        });
+    }
+
+    /// Saves now, on this thread. Does nothing without a session and a file.
+    pub(super) fn flush(&mut self) -> Result<(), String> {
+        self.finish_autosave();
+        match (self.autosave.path.clone(), self.engine.is_some()) {
+            (Some(path), true) => self.save_journal_to_path(&path),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn save_error(&self) -> Option<&str> {
+        self.autosave.error.as_deref()
+    }
+
+    /// Whether this is the live account, as opposed to a practice one.
+    pub(super) fn is_live_account(&self) -> bool {
+        self.live.wall_clock
+    }
+
+    /// Why orders in `instrument` cannot be priced now, if they cannot. A
+    /// practice account's clock moves only with its data, so it never is.
+    pub(super) fn stale_price(&self, instrument: InstrumentId, now: UnixMs) -> Option<String> {
+        if !self.live.wall_clock {
+            return None;
+        }
+        let mark = self.engine.as_ref()?.market_marks().get(&instrument);
+        match mark.map(|quote| now.saturating_diff(quote.as_of)) {
+            Some(age) if age <= STALE_PRICE_MS => None,
+            Some(age) => Some(format!(
+                "no price for {instrument} for {} min",
+                age / 60_000
+            )),
+            None => Some(format!("no price for {instrument} yet")),
+        }
+    }
+
+    /// Instruments with a position or a working order that get no prices.
+    pub(super) fn unwatched_instruments(&self, now: UnixMs) -> Vec<String> {
+        let held = self
+            .live_positions()
+            .iter()
+            .filter(|p| p.signed_qty_units != 0)
+            .map(|p| p.instrument);
+        let ordered = self.live_working_orders().iter().map(|o| o.instrument);
+        held.chain(ordered)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|instrument| self.stale_price(instrument, now))
+            .collect()
+    }
+
+    /// Feeds a live kline update. Only price action that is new since the
+    /// previous update of this stream may fill an order: the bar's running
+    /// high and low can predate the order.
+    fn on_live_kline(
+        &mut self,
+        instrument: InstrumentId,
+        timeframe: Timeframe,
+        kline: Kline,
+        received_at: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(0);
+        };
+        let as_of = received_at.max(engine.clock());
+        let seen = self.live.bars.insert(
+            (instrument, timeframe),
+            SeenBar {
+                bar_time: kline.time,
+                high: kline.high,
+                low: kline.low,
+                seen_at: as_of,
+            },
+        );
+        if let Some(seen) = seen
+            && kline.time < seen.bar_time
+        {
+            // A late correction of an older bar is not a current price.
+            self.live.bars.insert((instrument, timeframe), seen);
+            return Ok(0);
+        }
+        if self
+            .live
+            .last_book_quote
+            .get(&instrument)
+            .is_some_and(|quoted| as_of.saturating_diff(*quoted) <= BOOK_FRESH_MS)
+        {
+            return Ok(0);
+        }
+
+        // Start of the period covered by extremes that count as new. The engine
+        // hides them from any order placed after it.
+        let (since, high, low) = match seen {
+            Some(seen) if seen.bar_time == kline.time => (
+                seen.seen_at,
+                (kline.high > seen.high).then_some(kline.high),
+                (kline.low < seen.low).then_some(kline.low),
+            ),
+            _ => (kline.time, Some(kline.high), Some(kline.low)),
+        };
+        let mut update = kline;
+        update.time = since;
+        update.open = kline.close;
+        update.high = high.unwrap_or(kline.close);
+        update.low = low.unwrap_or(kline.close);
+        self.on_bar(instrument, update, as_of, scanner, None)
+    }
+
+    /// Records the live top of book and, when the account has something at
+    /// stake in the instrument, quotes the engine with it.
+    fn on_live_book(
+        &mut self,
+        instrument: InstrumentId,
+        top: BookTop,
+        scanner: impl FnOnce() -> Option<ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        self.live.books.insert(instrument, top);
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(0);
+        };
+        let at_stake = engine
+            .live_working_orders()
+            .iter()
+            .any(|order| order.instrument == instrument)
+            || engine
+                .live_positions()
+                .iter()
+                .any(|p| p.instrument == instrument && p.signed_qty_units != 0);
+        let throttled = self
+            .live
+            .last_book_quote
+            .get(&instrument)
+            .is_some_and(|last| {
+                // A clock that stepped back must not silence the book.
+                *last <= top.received_at
+                    && top.received_at.saturating_diff(*last) < BOOK_QUOTE_INTERVAL_MS
+            });
+        if !at_stake || throttled {
+            return Ok(0);
+        }
+        self.quote_from_book(instrument, top, top.received_at, scanner().as_ref())
+    }
+
+    fn quote_from_book(
+        &mut self,
+        instrument: InstrumentId,
+        top: BookTop,
+        as_of: UnixMs,
+        scanner: Option<&ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        self.live
+            .last_book_quote
+            .insert(instrument, top.received_at);
+        let as_of = as_of.max(self.engine_ref()?.clock());
+        let quote = PaperMarketQuote::mid_or_mark(instrument, as_of, top.bid.0, top.ask.0)
+            .with_available_liquidity(Some(top.bid.1), Some(top.ask.1));
+        self.on_market_quote_with_position(quote, scanner, None)
     }
 
     pub fn cancel_order(&mut self, order_id: u64, as_of: UnixMs) -> Result<(), String> {
@@ -867,7 +1280,10 @@ impl PaperSession {
             return 0;
         };
         let mut created = 0usize;
-        for entry in &engine.ledger().entries {
+        let entries = &engine.ledger().entries;
+        let unscanned = entries.get(self.links_scanned..).unwrap_or_default();
+        self.links_scanned = entries.len();
+        for entry in unscanned {
             let PaperLedgerEventKind::OrderFilled {
                 order_id,
                 fill_id,
@@ -1438,6 +1854,7 @@ impl PaperSession {
         {
             link.scanner = scanner;
         }
+        self.desk.invalidate_rows();
     }
 
     /// Select a journal fill by exact ledger identity. A selection that
@@ -1763,8 +2180,13 @@ impl Dashboard {
         self.paper.save_journal_to_path(path)
     }
 
-    pub fn save_paper_journal(&self) -> Result<(), String> {
-        self.save_paper_journal_to_path(&Self::default_paper_journal_path())
+    /// Saves every account of this dashboard; used at exit.
+    pub fn save_paper_journal(&mut self) -> Result<(), String> {
+        let live = match self.paper_accounts.parked_live.as_mut() {
+            Some(live) => live.flush(),
+            None => Ok(()),
+        };
+        self.paper.flush().and(live)
     }
 
     pub fn load_paper_journal_from_path(&mut self, path: &std::path::Path) -> Result<(), String> {
@@ -1774,13 +2196,161 @@ impl Dashboard {
         Ok(())
     }
 
+    /// Loads the saved journal, if any, and keeps it saved from then on.
     pub fn load_paper_journal_if_present(&mut self) -> Result<bool, String> {
-        let path = Self::default_paper_journal_path();
-        if !path.exists() {
-            return Ok(false);
+        self.attach_paper_journal(Self::default_paper_journal_path())
+    }
+
+    /// A journal that cannot be read is moved aside, never overwritten.
+    fn attach_paper_journal(&mut self, path: std::path::PathBuf) -> Result<bool, String> {
+        let mut loaded = false;
+        let mut problem = None;
+        if path.exists() {
+            match self.load_paper_journal_from_path(&path) {
+                Ok(()) => loaded = true,
+                Err(err) => {
+                    let kept =
+                        path.with_extension(format!("unreadable-{}.json", UnixMs::now().as_u64()));
+                    if let Err(e) = std::fs::rename(&path, &kept) {
+                        // Without a safe copy, saving would destroy the file.
+                        return Err(format!(
+                            "{err}; could not move it aside ({e}), so this session will not be saved"
+                        ));
+                    }
+                    problem = Some(format!("{err}; the file was kept as {}", kept.display()));
+                }
+            }
         }
-        self.load_paper_journal_from_path(&path)?;
-        Ok(true)
+        self.paper.autosave.path = Some(path);
+        self.paper.live.wall_clock = true;
+        problem.map_or(Ok(loaded), Err)
+    }
+
+    pub fn holds_paper_account(&self) -> bool {
+        self.paper.is_live_account() || self.paper_accounts.parked_live.is_some()
+    }
+
+    /// Hands the paper account to another layout's dashboard. There is one
+    /// account and one journal file, whichever layout is active.
+    pub fn take_paper_session(&mut self) -> PaperSession {
+        match self.paper_accounts.parked_live.take() {
+            Some(live) => *live,
+            None => std::mem::take(&mut self.paper),
+        }
+    }
+
+    pub fn adopt_paper_session(&mut self, session: PaperSession) {
+        if self.paper_price_source() != PriceSource::Live && self.paper.is_initialized() {
+            // A practice account is in use here; the live one waits.
+            self.paper_accounts.parked_live = Some(Box::new(session));
+            return;
+        }
+        self.paper = session;
+        self.push_paper_markers_to_charts();
+    }
+
+    fn paper_price_source(&self) -> PriceSource {
+        if self.replay_session().is_active() {
+            PriceSource::Replay
+        } else if self.is_demo_active() {
+            PriceSource::Demo
+        } else {
+            PriceSource::Live
+        }
+    }
+
+    /// Puts the account that belongs to the prices on screen in use: the live
+    /// one for live data, a fresh practice one for each replay or demo.
+    pub(super) fn sync_paper_account(&mut self) {
+        let source = self.paper_price_source();
+        if source == PriceSource::Live {
+            if let Some(live) = self.paper_accounts.parked_live.take() {
+                if let Err(err) = self.paper.flush() {
+                    log::error!("Practice journal not saved: {err}");
+                }
+                self.paper = *live;
+                self.push_paper_markers_to_charts();
+            }
+            return;
+        }
+        if self.paper.is_live_account() {
+            if let Err(err) = self.paper.flush() {
+                log::error!("Paper journal not saved: {err}");
+            }
+            let practice = self.new_practice_account(self.paper.autosave.path.as_deref());
+            let live = std::mem::replace(&mut self.paper, practice);
+            self.paper_accounts.parked_live = Some(Box::new(live));
+            self.paper_accounts.practice_source = source;
+            self.push_paper_markers_to_charts();
+        } else if self.paper_accounts.parked_live.is_some()
+            && self.paper_accounts.practice_source != source
+        {
+            self.restart_practice_account();
+        }
+    }
+
+    /// Practice accounts keep their own file beside the live journal.
+    fn new_practice_account(&self, live_path: Option<&std::path::Path>) -> PaperSession {
+        let mut session = PaperSession::default();
+        session.autosave.path = live_path.map(|path| {
+            path.with_file_name(format!("paper-practice-{}.json", UnixMs::now().as_u64()))
+        });
+        session
+    }
+
+    /// Ends the practice account, keeping its file, and offers a new one.
+    pub(super) fn restart_practice_account(&mut self) {
+        let Some(live) = self.paper_accounts.parked_live.as_ref() else {
+            return;
+        };
+        let practice = self.new_practice_account(live.autosave.path.as_deref());
+        if let Err(err) = self.paper.flush() {
+            log::error!("Practice journal not saved: {err}");
+        }
+        self.paper = practice;
+        self.paper_accounts.practice_source = self.paper_price_source();
+        self.push_paper_markers_to_charts();
+    }
+
+    /// Notices about the account itself, shown above everything else.
+    pub(super) fn paper_account_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if self.paper_accounts.parked_live.is_some() {
+            notices.push(
+                "PRACTICE account for replay or demo data. Your live-data account is untouched."
+                    .to_owned(),
+            );
+        }
+        if let Some(err) = self.paper.save_error() {
+            notices.push(err.to_owned());
+        }
+        for missing in self.paper.unwatched_instruments(self.paper_action_time()) {
+            notices.push(format!(
+                "Warning: {missing}. Its stop, target and orders are not checked until a chart or ladder for it is open."
+            ));
+        }
+        notices
+    }
+
+    pub(super) fn autosave_paper_journal(&mut self, now: std::time::Instant) {
+        self.sync_paper_account();
+        self.paper.autosave(now);
+    }
+
+    /// Time for a paper action: the replay clock in replay, otherwise the wall
+    /// clock, never behind the ledger.
+    pub(super) fn paper_action_time(&self) -> UnixMs {
+        let clock = self.paper.engine().map(|engine| engine.clock());
+        if self.replay_session().is_active()
+            && let Some(replay) = self.replay_session().clock()
+        {
+            return replay;
+        }
+        match clock {
+            Some(clock) if self.paper.live.wall_clock => UnixMs::now().max(clock),
+            Some(clock) => clock,
+            None => UnixMs::now(),
+        }
     }
 
     /// Start (or refuse to restart) the simulated paper session at a
@@ -1797,8 +2367,14 @@ impl Dashboard {
     /// Start the default simulated session at the replay clock when
     /// replay is driving the workspace, otherwise at wall-clock now.
     pub fn start_paper_session(&mut self) -> Result<(), String> {
-        let started_at = self.replay_session().clock().unwrap_or_else(UnixMs::now);
+        self.sync_paper_account();
+        let source = self.paper_price_source();
+        let started_at = match source {
+            PriceSource::Demo => UnixMs::from_millis(self.demo.anchor_ms()),
+            _ => self.replay_session().clock().unwrap_or_else(UnixMs::now),
+        };
         self.paper.start_default(started_at)?;
+        self.paper.live.wall_clock = source == PriceSource::Live;
         if let Some(snapshot) = self
             .replay_session()
             .player()
@@ -1964,7 +2540,7 @@ impl Dashboard {
     /// by this quote records its originating scanner zone. Skipped when
     /// the chart's latest time is behind the paper clock (the ledger
     /// never rewinds). Returns how many new fills were created.
-    fn seed_paper_quote_from_charts(
+    pub(super) fn seed_paper_quote_from_charts(
         &mut self,
         ticker: TickerInfo,
         scanner: Option<&ScannerSnapshot>,
@@ -1974,6 +2550,13 @@ impl Dashboard {
         let Some(clock) = self.paper.engine().map(|engine| engine.clock()) else {
             return 0;
         };
+        let now = self.paper_action_time();
+        if let Some(top) = self.paper.live.fresh_book(instrument, now) {
+            return self
+                .paper
+                .quote_from_book(instrument, top, top.received_at, scanner)
+                .unwrap_or(0);
+        }
         let mut quote = None;
         for state in self.iter_all_pane_states() {
             let pane::Content::Kline {
@@ -2000,25 +2583,72 @@ impl Dashboard {
         }
     }
 
-    /// Forward a completed/live kline into the simulated paper session
-    /// when paper trading is initialized outside replay, linking any fill
-    /// to the current scanner snapshot for that instrument.
-    pub(super) fn on_paper_live_kline(&mut self, ticker: TickerInfo, kline: Kline) {
-        if !self.paper.is_initialized() || self.replay_session().is_active() {
-            return;
-        }
-        let Some(clock) = self.paper.engine().map(|engine| engine.clock()) else {
-            return;
-        };
-        if kline.time < clock {
+    /// Forward a live kline update into the simulated paper session when paper
+    /// trading is initialized outside replay, linking any fill to the current
+    /// scanner snapshot for that instrument.
+    pub(super) fn on_paper_live_kline(
+        &mut self,
+        ticker: TickerInfo,
+        timeframe: Timeframe,
+        kline: Kline,
+        received_at: UnixMs,
+    ) {
+        if !self.paper.is_initialized() || !self.accepts_paper_prices() {
             return;
         }
         let instrument = ticker.instrument_id();
         let scanner = self.paper_scanner_snapshot(instrument);
-        match self
-            .paper
-            .on_bar(instrument, kline, kline.time, scanner.as_ref(), None)
-        {
+        let result =
+            self.paper
+                .on_live_kline(instrument, timeframe, kline, received_at, scanner.as_ref());
+        self.finish_live_paper_update(result);
+    }
+
+    /// Forward the live top of book into the simulated paper session.
+    pub(super) fn on_paper_live_depth(
+        &mut self,
+        ticker: TickerInfo,
+        depth: &Depth,
+        received_at: UnixMs,
+    ) {
+        if !self.paper.is_initialized() || !self.accepts_paper_prices() {
+            return;
+        }
+        let (Some((&bid, &bid_qty)), Some((&ask, &ask_qty))) =
+            (depth.bids.last_key_value(), depth.asks.first_key_value())
+        else {
+            return;
+        };
+        if bid.units <= 0 || ask <= bid {
+            return;
+        }
+        let instrument = ticker.instrument_id();
+        let top = BookTop {
+            received_at,
+            bid: (bid, bid_qty),
+            ask: (ask, ask_qty),
+        };
+        let mut paper = std::mem::take(&mut self.paper);
+        let result =
+            paper.on_live_book(instrument, top, || self.paper_scanner_snapshot(instrument));
+        self.paper = paper;
+        self.finish_live_paper_update(result);
+    }
+
+    /// Demo prices reach only a practice account and live prices only the live
+    /// one, even when a workspace mixes demo and live panes.
+    fn accepts_paper_prices(&mut self) -> bool {
+        self.sync_paper_account();
+        let demo_data = self.active_dispatch_source == Some(super::demo::FeedSource::Demo);
+        match self.paper_price_source() {
+            PriceSource::Replay => false,
+            PriceSource::Demo => demo_data,
+            PriceSource::Live => !demo_data,
+        }
+    }
+
+    fn finish_live_paper_update(&mut self, result: Result<usize, String>) {
+        match result {
             Ok(fills) if fills > 0 => self.push_paper_markers_to_charts(),
             Ok(_) => {}
             Err(err) => self.paper.set_error(err),
@@ -2048,6 +2678,7 @@ impl Dashboard {
     /// skipped when the replay clock has rewound behind the paper
     /// clock (inspecting an older fill must not rewrite the ledger).
     pub(super) fn sync_paper_from_replay_snapshot(&mut self, snapshot: &ReplayPlayerSnapshot) {
+        self.sync_paper_account();
         if !self.paper.is_initialized() {
             return;
         }
@@ -2078,13 +2709,7 @@ impl Dashboard {
         let as_of = live_snapshot
             .as_ref()
             .map(|snap| snap.as_of)
-            .or_else(|| self.replay_session().clock().filter(|_| replay_active))
-            .unwrap_or_else(|| {
-                self.paper
-                    .engine()
-                    .map(|engine| engine.clock())
-                    .unwrap_or_else(UnixMs::now)
-            });
+            .unwrap_or_else(|| self.paper_action_time());
         let replay_position = if replay_active {
             match live_snapshot.as_ref() {
                 Some(snap) if snap.as_of == as_of => Some(ReplayPosition::from_snapshot(snap)),
@@ -2099,6 +2724,26 @@ impl Dashboard {
         } else {
             0
         };
+        // Seeding a quote can move the ledger clock past the time read above.
+        let as_of = match self.paper.engine() {
+            Some(engine) if !replay_active => as_of.max(engine.clock()),
+            _ => as_of,
+        };
+        if self.paper.kind() == TicketOrderKind::Market
+            && let Some(reason) = self.paper.stale_price(ticker.instrument_id(), as_of)
+        {
+            return Err(format!("{reason}; open a chart for it first"));
+        }
+        if self
+            .paper
+            .engine()
+            .is_some_and(|engine| replay_active && as_of < engine.clock())
+        {
+            return Err(
+                "the replay is earlier than this practice account; press \"New practice account\""
+                    .to_owned(),
+            );
+        }
         let result =
             self.paper
                 .submit_ticket_with_replay_position(as_of, scanner.as_ref(), replay_position);
@@ -2109,16 +2754,7 @@ impl Dashboard {
     }
 
     pub(super) fn cancel_paper_order(&mut self, order_id: u64) -> Result<(), String> {
-        let as_of = self
-            .replay_session()
-            .clock()
-            .filter(|_| self.replay_session().is_active())
-            .unwrap_or_else(|| {
-                self.paper
-                    .engine()
-                    .map(|engine| engine.clock())
-                    .unwrap_or_else(UnixMs::now)
-            });
+        let as_of = self.paper_action_time();
         self.paper.cancel_order(order_id, as_of)?;
         self.push_paper_markers_to_charts();
         Ok(())
@@ -2201,15 +2837,15 @@ impl Dashboard {
     }
 
     fn paper_summary_line(&self) -> Option<String> {
-        let summary = self.paper.summary().ok()?;
+        let summary = self.paper.live_summary()?;
         Some(format!(
-            "{} [{}] · account {} · cash {}c · equity {}c · fees {}c · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
+            "{} [{}] · account {} · cash {} · equity {} · fees {} · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
             summary.paper_label,
             summary.transport.label(),
             summary.account_id,
-            summary.cash_balance_cents,
-            summary.equity_cents,
-            summary.total_fees_cents,
+            paper_desk::format_dollars(summary.cash_balance_cents),
+            paper_desk::format_dollars(summary.equity_cents),
+            paper_desk::format_dollars(summary.total_fees_cents),
             summary.working_order_count,
             summary.fill_count,
             summary.ledger_event_count,
@@ -2218,69 +2854,89 @@ impl Dashboard {
         ))
     }
 
-    fn paper_working_order_items(&self) -> Result<Vec<(u64, String)>, String> {
-        self.paper.working_orders().map(|orders| {
-            orders
-                .into_iter()
-                .map(|order| {
-                    let line = format!(
-                        "[{}] #{} {} {:?} {:?} qty {:.8} remaining {:.8} @ {}",
-                        order.paper_label,
-                        order.order_id,
-                        order.instrument,
-                        order.side,
-                        order.order_type,
-                        order.submitted_qty.to_f64(),
-                        order.remaining_qty.to_f64(),
-                        order.trigger_or_limit_price.map_or_else(
-                            || "market".to_string(),
-                            |price| price.to_f64().to_string()
-                        ),
-                    );
-                    (order.order_id, line)
-                })
-                .collect()
-        })
+    fn paper_working_order_items(&self) -> Vec<(u64, String)> {
+        self.paper
+            .live_working_orders()
+            .iter()
+            .map(|order| {
+                let kind = match order.order_type {
+                    PaperOrderType::Market => "Market",
+                    PaperOrderType::Limit { .. } => "Limit",
+                    PaperOrderType::StopMarket { .. } => "Stop",
+                };
+                let line = format!(
+                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}",
+                    order.paper_label,
+                    order.order_id,
+                    order.instrument,
+                    order.side,
+                    order.remaining_qty.to_f64(),
+                    order.submitted_qty.to_f64(),
+                    order
+                        .trigger_or_limit_price
+                        .map_or_else(|| "market".to_string(), |price| price.to_f64().to_string()),
+                    if order.reduce_only {
+                        " · closes only"
+                    } else {
+                        ""
+                    },
+                );
+                (order.order_id, line)
+            })
+            .collect()
     }
 
-    fn paper_position_lines(&self) -> Result<Vec<String>, String> {
-        self.paper.positions().map(|positions| {
-            positions
-                .into_iter()
-                .map(|position| {
-                    format!(
-                        "[{}] {} {:?} qty {:.8} (signed {} units) avg {:.8} unrealized {}c total {}c",
+    fn paper_position_lines(&self) -> Vec<String> {
+        self.paper
+            .live_positions()
+            .iter()
+            .map(|position| {
+                let Some(entry) = position
+                    .avg_entry_price
+                    .filter(|_| position.signed_qty_units != 0)
+                else {
+                    return format!(
+                        "[{}] {} flat · realized {}",
                         position.paper_label,
                         position.instrument,
-                        position.side,
-                        position.abs_qty.to_f64(),
-                        position.signed_qty_units,
-                        position.avg_entry_price.map_or(0.0, |price| price.to_f64()),
-                        position.unrealized_pnl_cents,
-                        position.total_pnl_cents,
-                    )
-                })
-                .collect()
-        })
+                        paper_desk::format_dollars(position.net_realized_pnl_cents),
+                    );
+                };
+                format!(
+                    "[{}] {} {:?} {} @ {} · unrealized {} · total {}",
+                    position.paper_label,
+                    position.instrument,
+                    position.side,
+                    position.abs_qty.to_f64(),
+                    entry.to_f64(),
+                    paper_desk::format_dollars(position.unrealized_pnl_cents),
+                    paper_desk::format_dollars(position.total_pnl_cents),
+                )
+            })
+            .collect()
     }
 
-    fn paper_journal_render_data(&self) -> (String, Result<Vec<(FillSelection, String)>, String>) {
-        let review_line = match self.paper.validate_journal_review() {
-            Ok(rows) => format!("PAPER REVIEW: OK ({} verified fills)", rows.len()),
-            Err(err) => format!("PAPER REVIEW_FAIL: {err}"),
-        };
-        let row_items = self.paper.journal_rows().map(|rows| {
-            rows.into_iter()
-                .map(|row| {
-                    let mut label = row.line();
-                    if let Err(err) = row.validate_review() {
-                        label.push_str(&format!(" · REVIEW_WARN={err}"));
-                    }
-                    (row.selection, label)
-                })
-                .collect()
-        });
-        (review_line, row_items)
+    /// Review line and fill rows of the journal list. Cached by ledger
+    /// identity: the ledger is folded again only when it changes.
+    fn paper_journal_render_data(&self) -> Arc<RenderedRows> {
+        self.paper.desk.cached_rows(self.paper.render_key(), || {
+            let review_line = match self.paper.validate_journal_review() {
+                Ok(rows) => format!("PAPER REVIEW: OK ({} verified fills)", rows.len()),
+                Err(err) => format!("PAPER REVIEW_FAIL: {err}"),
+            };
+            let rows = self.paper.journal_rows().map(|rows| {
+                rows.into_iter()
+                    .map(|row| {
+                        let mut label = row.line();
+                        if let Err(err) = row.validate_review() {
+                            label.push_str(&format!(" · REVIEW_WARN={err}"));
+                        }
+                        (row.selection, label)
+                    })
+                    .collect()
+            });
+            RenderedRows { review_line, rows }
+        })
     }
 
     /// Plain-text lines rendered by `orders_drawer_content` for `kind`,
@@ -2307,18 +2963,20 @@ impl Dashboard {
             );
             lines.push(format!("PAPER ticket · {instrument}"));
             lines.push("Working orders (PAPER)".to_string());
-            match self.paper_working_order_items() {
-                Ok(items) if items.is_empty() => lines.push("No working orders".to_string()),
-                Ok(items) => lines.extend(items.into_iter().map(|(_, line)| line)),
-                Err(err) => lines.push(err),
+            let items = self.paper_working_order_items();
+            if items.is_empty() {
+                lines.push("No working orders".to_string());
+            } else {
+                lines.extend(items.into_iter().map(|(_, line)| line));
             }
         }
         if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
             lines.push("Positions (PAPER)".to_string());
-            match self.paper_position_lines() {
-                Ok(pos_lines) if pos_lines.is_empty() => lines.push("No positions".to_string()),
-                Ok(pos_lines) => lines.extend(pos_lines),
-                Err(err) => lines.push(err),
+            let pos_lines = self.paper_position_lines();
+            if pos_lines.is_empty() {
+                lines.push("No positions".to_string());
+            } else {
+                lines.extend(pos_lines);
             }
         }
         if kind == DrawerKind::Journal {
@@ -2326,12 +2984,12 @@ impl Dashboard {
                 "Journal (PAPER · simulated ledger, distinct from REPLAY) — click a fill to trace its scanner snapshot, replay position, fee line, and tie-break"
                     .to_string(),
             );
-            let (review_line, row_items) = self.paper_journal_render_data();
-            lines.push(review_line);
-            match row_items {
+            let rendered = self.paper_journal_render_data();
+            lines.push(rendered.review_line.clone());
+            match &rendered.rows {
                 Ok(items) if items.is_empty() => lines.push("No fills yet".to_string()),
-                Ok(items) => lines.extend(items.into_iter().map(|(_, line)| line)),
-                Err(err) => lines.push(err),
+                Ok(items) => lines.extend(items.iter().map(|(_, line)| line.clone())),
+                Err(err) => lines.push(err.clone()),
             }
             if let Some(export) = self.paper.last_export() {
                 lines.push(export.to_string());
@@ -2343,6 +3001,22 @@ impl Dashboard {
         lines
     }
 
+    /// The drawer content in a bounded, scrollable area, so a long journal or
+    /// the limits form never pushes the charts off a small screen.
+    pub(super) fn orders_drawer_content<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
+        container(
+            scrollable(
+                container(self.orders_drawer_body(kind)).padding(iced::Padding {
+                    right: 14.0,
+                    ..iced::Padding::ZERO
+                }),
+            )
+            .width(Length::Fill),
+        )
+        .max_height(DRAWER_MAX_HEIGHT)
+        .into()
+    }
+
     /// Bottom-drawer content for the Paper orders / Positions / Journal
     /// tabs, rendered from `orders_drawer_render_lines`: the summary,
     /// uninitialized notice, journal header/review status and export
@@ -2351,10 +3025,15 @@ impl Dashboard {
     /// the same ledger-fold helpers that produce the lines
     /// (`paper_working_order_items`, `paper_journal_render_data`), so
     /// the widget tree and the plain-text lines cannot diverge.
-    pub(super) fn orders_drawer_content<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
+    fn orders_drawer_body<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
         let lines = self.orders_drawer_render_lines(kind);
         if !self.paper.is_initialized() {
+            let mut notices = column![].spacing(4);
+            for notice in self.paper_account_notices() {
+                notices = notices.push(text(notice).size(style::text_size::SMALL));
+            }
             let mut body = column![
+                notices,
                 text(lines.first().cloned().unwrap_or_else(|| {
                     "PAPER (simulated) — start a paper session to enter simulated orders. \
                              Nothing is sent to a broker."
@@ -2372,14 +3051,21 @@ impl Dashboard {
         }
 
         let mut body = column![].spacing(4);
+        for notice in self.paper_account_notices() {
+            body = body.push(text(notice).size(style::text_size::SMALL));
+        }
         if self.paper_summary_line().is_some()
             && let Some(summary_line) = lines.first()
         {
             body = body.push(text(summary_line.clone()).size(style::text_size::SMALL));
         }
+        if kind != DrawerKind::Journal {
+            body = body.push(self.paper_desk_risk_view());
+        }
 
         if kind == DrawerKind::PaperOrders {
             body = body.push(self.paper_ticket_row());
+            body = body.push(self.paper_desk_ticket_inputs());
             body = body.push(self.paper_working_orders());
         }
         if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
@@ -2443,26 +3129,20 @@ impl Dashboard {
     fn paper_working_orders<'a>(&'a self) -> Element<'a, Message> {
         let mut section =
             column![text("Working orders (PAPER)").size(style::text_size::SMALL)].spacing(2);
-        match self.paper_working_order_items() {
-            Ok(orders) if orders.is_empty() => {
-                section = section.push(text("No working orders").size(style::text_size::SMALL));
-            }
-            Ok(orders) => {
-                for (order_id, line) in orders {
-                    section = section.push(
-                        row![
-                            text(line).size(style::text_size::SMALL),
-                            button(text("Cancel").size(style::text_size::TINY))
-                                .on_press(Message::PaperCancelOrder(order_id)),
-                        ]
-                        .align_y(Alignment::Center)
-                        .spacing(6),
-                    );
-                }
-            }
-            Err(err) => {
-                section = section.push(text(err).size(style::text_size::SMALL));
-            }
+        let orders = self.paper_working_order_items();
+        if orders.is_empty() {
+            section = section.push(text("No working orders").size(style::text_size::SMALL));
+        }
+        for (order_id, line) in orders {
+            section = section.push(
+                row![
+                    text(line).size(style::text_size::SMALL),
+                    button(text("Cancel").size(style::text_size::TINY))
+                        .on_press(Message::PaperCancelOrder(order_id)),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(6),
+            );
         }
         section.into()
     }
@@ -2470,24 +3150,28 @@ impl Dashboard {
     fn paper_positions_section<'a>(&'a self) -> Element<'a, Message> {
         let mut section =
             column![text("Positions (PAPER)").size(style::text_size::SMALL)].spacing(2);
-        match self.paper_position_lines() {
-            Ok(positions) if positions.is_empty() => {
-                section = section.push(text("No positions").size(style::text_size::SMALL));
-            }
-            Ok(positions) => {
-                for line in positions {
-                    section = section.push(text(line).size(style::text_size::SMALL));
-                }
-            }
-            Err(err) => {
-                section = section.push(text(err).size(style::text_size::SMALL));
-            }
+        let positions = self.paper.live_positions();
+        if positions.is_empty() {
+            section = section.push(text("No positions").size(style::text_size::SMALL));
+        }
+        for (position, line) in positions.iter().zip(self.paper_position_lines()) {
+            let close = (position.signed_qty_units != 0).then(|| {
+                button(text("Close").size(style::text_size::TINY)).on_press(Message::PaperDesk(
+                    paper_desk::Message::ClosePosition(position.instrument),
+                ))
+            });
+            section = section.push(
+                row![text(line).size(style::text_size::SMALL)]
+                    .push(close)
+                    .align_y(Alignment::Center)
+                    .spacing(6),
+            );
         }
         section.into()
     }
 
     fn paper_journal_section<'a>(&'a self, lines: &[String]) -> Element<'a, Message> {
-        let (computed_review_line, row_items) = self.paper_journal_render_data();
+        let rendered = self.paper_journal_render_data();
         let header_line = lines
             .iter()
             .find(|line| line.starts_with("Journal (PAPER"))
@@ -2500,7 +3184,7 @@ impl Dashboard {
             .iter()
             .find(|line| line.starts_with("PAPER REVIEW"))
             .cloned()
-            .unwrap_or(computed_review_line);
+            .unwrap_or_else(|| rendered.review_line.clone());
         let mut section = column![
             row![
                 text(header_line).size(style::text_size::SMALL),
@@ -2511,18 +3195,30 @@ impl Dashboard {
             .spacing(8),
             text(review_line).size(style::text_size::SMALL),
             rule::horizontal(1.0),
+            self.paper_desk_journal_view(),
         ]
         .spacing(4);
-        match row_items {
+        match &rendered.rows {
             Ok(rows) if rows.is_empty() => {
                 section = section.push(text("No fills yet").size(style::text_size::SMALL));
             }
             Ok(rows) => {
                 let selected = self.paper.selected_fill();
-                for (selection, label) in rows {
-                    let is_selected = selected == Some(selection);
+                let hidden = rows.len().saturating_sub(MAX_FILL_ROWS);
+                if hidden > 0 {
                     section = section.push(
-                        button(text(label).size(style::text_size::SMALL))
+                        text(format!(
+                            "Showing the latest {MAX_FILL_ROWS} of {} fills",
+                            rows.len()
+                        ))
+                        .size(style::text_size::SMALL),
+                    );
+                }
+                for (selection, label) in rows.iter().skip(hidden) {
+                    let is_selected = selected == Some(*selection);
+                    let selection = *selection;
+                    section = section.push(
+                        button(text(label.clone()).size(style::text_size::SMALL))
                             .style(move |theme, status| {
                                 style::button::menu_body(theme, status, is_selected)
                             })
@@ -2531,7 +3227,7 @@ impl Dashboard {
                 }
             }
             Err(err) => {
-                section = section.push(text(err).size(style::text_size::SMALL));
+                section = section.push(text(err.clone()).size(style::text_size::SMALL));
             }
         }
         let export_line = lines
@@ -4104,5 +4800,287 @@ mod tests {
             PaperSession::from_journal_json(&live_json).expect("live journal reloads");
         assert!(live_reloaded.validate_journal_structure().is_ok());
         assert!(live_reloaded.validate_journal_review().is_err());
+    }
+
+    fn live_bar(time: u64, high: f64, low: f64, close: f64) -> Kline {
+        Kline::new(
+            UnixMs::new(time),
+            close,
+            high,
+            low,
+            close,
+            exchange::Volume::TotalOnly(Qty::from_f64(1.0)),
+            btc().min_ticksize,
+        )
+    }
+
+    fn feed(session: &mut PaperSession, bar: Kline, at: u64) -> usize {
+        session
+            .on_live_kline(
+                btc().instrument_id(),
+                Timeframe::M5,
+                bar,
+                UnixMs::new(at),
+                None,
+            )
+            .expect("live kline")
+    }
+
+    fn resting_buy(session: &mut PaperSession, limit: f64, at: u64) {
+        let request = PaperOrderRequest::limit(
+            btc().instrument_id(),
+            PaperOrderSide::Buy,
+            Qty::from_f64(0.5),
+            Price::from_f64(limit),
+        );
+        session
+            .submit_order(request, UnixMs::new(at), None, None)
+            .expect("limit");
+    }
+
+    #[test]
+    fn live_bar_range_from_before_an_order_cannot_fill_it() {
+        let t0 = 1_700_000_100_000;
+        let mut session = started_session(btc(), t0);
+        // The bar already dipped to 63,000 before the order existed.
+        assert_eq!(
+            feed(
+                &mut session,
+                live_bar(t0, 64_100.0, 63_000.0, 64_000.0),
+                t0 + 1_000
+            ),
+            0
+        );
+        resting_buy(&mut session, 63_500.0, t0 + 2_000);
+        assert_eq!(
+            feed(
+                &mut session,
+                live_bar(t0, 64_100.0, 63_000.0, 64_050.0),
+                t0 + 3_000
+            ),
+            0
+        );
+        // A new low that predates nothing: trades through the limit now.
+        assert_eq!(
+            feed(
+                &mut session,
+                live_bar(t0, 64_100.0, 62_900.0, 63_800.0),
+                t0 + 4_000
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn live_book_prices_fills_and_takes_over_from_bars() {
+        let t0 = 1_700_000_100_000;
+        let mut session = started_session(btc(), t0);
+        let instrument = btc().instrument_id();
+        let top = |at: u64, bid: f64, ask: f64| BookTop {
+            received_at: UnixMs::new(at),
+            bid: (Price::from_f64(bid), Qty::from_f64(2.0)),
+            ask: (Price::from_f64(ask), Qty::from_f64(0.2)),
+        };
+        let book = |session: &mut PaperSession, at: u64, bid: f64, ask: f64| {
+            session
+                .on_live_book(instrument, top(at, bid, ask), || None)
+                .expect("book")
+        };
+        resting_buy(&mut session, 63_500.0, t0);
+        assert_eq!(book(&mut session, t0 + 100, 63_999.0, 64_001.0), 0);
+        // While the book is fresh a bar update does not price anything.
+        assert_eq!(
+            feed(
+                &mut session,
+                live_bar(t0, 64_000.0, 63_000.0, 63_000.0),
+                t0 + 200
+            ),
+            0
+        );
+        // Only the displayed 0.2 fills at first.
+        assert_eq!(book(&mut session, t0 + 400, 63_398.0, 63_400.0), 1);
+        let positions = session.positions().expect("positions");
+        assert_eq!(positions[0].abs_qty, Qty::from_f64(0.2));
+    }
+
+    #[test]
+    fn journal_autosaves_and_an_unreadable_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("paper-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("paper-journal.json");
+        std::fs::write(&path, "not a journal").expect("write");
+
+        let mut dash = Dashboard::blank();
+        assert!(dash.attach_paper_journal(path.clone()).is_err());
+        assert!(!path.exists());
+        let kept: Vec<_> = std::fs::read_dir(&dir).expect("list").flatten().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(kept[0].path()).expect("kept"),
+            "not a journal"
+        );
+
+        let t0 = 1_700_000_100_000;
+        dash.init_paper_session(
+            PaperConfig::new(10_000_000, 5).expect("cfg"),
+            UnixMs::new(t0),
+        )
+        .expect("init");
+        let now = std::time::Instant::now();
+        dash.autosave_paper_journal(now);
+        dash.paper.finish_autosave();
+        resting_buy(&mut dash.paper, 63_500.0, t0);
+        dash.autosave_paper_journal(now + AUTOSAVE_INTERVAL);
+
+        dash.paper.finish_autosave();
+        assert_eq!(dash.paper.save_error(), None);
+
+        // Moving to another layout keeps the account and its file.
+        let mut other = Dashboard::blank();
+        other.adopt_paper_session(dash.take_paper_session());
+        assert!(other.holds_paper_account() && !dash.holds_paper_account());
+
+        let mut reloaded = Dashboard::blank();
+        assert_eq!(reloaded.attach_paper_journal(path), Ok(true));
+        assert_eq!(reloaded.paper.working_orders().expect("orders").len(), 1);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn interleaved_timeframes_still_trigger_an_older_stop_on_a_wick() {
+        let t0 = 1_700_000_100_000;
+        let mut session = started_session(btc(), t0);
+        let instrument = btc().instrument_id();
+        let feed_tf = |session: &mut PaperSession, tf, bar, at: u64| {
+            session
+                .on_live_kline(instrument, tf, bar, UnixMs::new(at), None)
+                .expect("live kline")
+        };
+        feed_tf(
+            &mut session,
+            Timeframe::M1,
+            live_bar(t0, 64_000.0, 64_000.0, 64_000.0),
+            t0 + 100,
+        );
+        let entry = PaperOrderRequest::market(instrument, PaperOrderSide::Buy, Qty::from_f64(0.5));
+        session
+            .submit_bracket_with_replay_position(
+                entry,
+                Some(Price::from_f64(63_500.0)),
+                None,
+                UnixMs::new(t0 + 200),
+                None,
+                None,
+            )
+            .expect("entry with stop");
+        for (tf, at) in [(Timeframe::M1, 300), (Timeframe::M5, 400)] {
+            feed_tf(
+                &mut session,
+                tf,
+                live_bar(t0, 64_000.0, 64_000.0, 64_000.0),
+                t0 + at,
+            );
+        }
+        // A newer unrelated order must not hide the wick from the stop.
+        resting_buy(&mut session, 60_000.0, t0 + 450);
+        let fills = feed_tf(
+            &mut session,
+            Timeframe::M1,
+            live_bar(t0, 64_000.0, 63_400.0, 64_000.0),
+            t0 + 500,
+        );
+        assert_eq!(fills, 1);
+        assert!(
+            session
+                .positions()
+                .expect("positions")
+                .iter()
+                .all(|p| p.signed_qty_units == 0)
+        );
+    }
+
+    #[test]
+    fn practice_data_never_touches_the_live_account() {
+        let dir = std::env::temp_dir().join(format!("paper-accounts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut dash = Dashboard::blank();
+        dash.attach_paper_journal(dir.join("paper-journal.json"))
+            .expect("attach");
+        dash.start_paper_session().expect("start");
+        assert!(dash.paper.is_live_account());
+        let started = dash.paper.engine().expect("engine").clock();
+        resting_buy(&mut dash.paper, 63_500.0, started.as_u64());
+
+        // Replay or demo on screen: a separate, empty account.
+        let practice = dash.new_practice_account(None);
+        let live = std::mem::replace(&mut dash.paper, practice);
+        dash.paper_accounts.parked_live = Some(Box::new(live));
+        dash.paper_accounts.practice_source = PriceSource::Replay;
+        assert!(!dash.paper.is_initialized() && dash.holds_paper_account());
+        assert!(dash.paper_account_notices()[0].starts_with("PRACTICE"));
+
+        // Moving layouts takes the live account, not the practice one.
+        let mut other = Dashboard::blank();
+        other.adopt_paper_session(dash.take_paper_session());
+        assert_eq!(other.paper.working_orders().expect("orders").len(), 1);
+        dash.paper_accounts.parked_live = Some(Box::new(other.take_paper_session()));
+
+        // Back on live prices the live account returns, orders intact.
+        dash.sync_paper_account();
+        assert!(dash.paper.is_live_account());
+        assert_eq!(dash.paper.working_orders().expect("orders").len(), 1);
+        dash.active_dispatch_source = Some(crate::screen::dashboard::demo::FeedSource::Demo);
+        assert!(!dash.accepts_paper_prices());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn market_orders_and_closes_refuse_an_old_price_and_the_drawer_warns() {
+        let now = UnixMs::now().as_u64();
+        let mut dash = Dashboard::blank();
+        dash.paper = started_session(btc(), now - 600_000);
+        dash.paper.live.wall_clock = true;
+        dash.paper
+            .on_market_quote(quote(btc(), now - 300_000, 63_999.0, 64_001.0), None, None)
+            .expect("old quote");
+        dash.paper.set_ticket_ticker(Some(btc()));
+        dash.paper.set_qty_input("0.5".to_string());
+        dash.paper.set_kind(TicketOrderKind::Market);
+        let err = dash.submit_paper_ticket().expect_err("old price");
+        assert!(err.contains("no price for"), "{err}");
+        assert_eq!(
+            dash.paper
+                .engine()
+                .expect("engine")
+                .live_summary()
+                .ticket_count,
+            0
+        );
+
+        resting_buy(&mut dash.paper, 63_500.0, now);
+        assert!(dash.paper_account_notices()[0].contains("not checked"));
+        dash.paper
+            .on_market_quote(
+                quote(btc(), UnixMs::now().as_u64(), 63_999.0, 64_001.0),
+                None,
+                None,
+            )
+            .expect("fresh quote");
+        assert!(dash.paper_account_notices().is_empty());
+        dash.submit_paper_ticket()
+            .expect("fills on a current price");
+
+        // A book newer than the order's own time must not reject the order.
+        let ahead = UnixMs::new(UnixMs::now().as_u64() + 1_000);
+        let level = |price: f64| (Price::from_f64(price), Qty::from_f64(5.0));
+        dash.paper.live.books.insert(
+            btc().instrument_id(),
+            BookTop {
+                received_at: ahead,
+                bid: level(63_999.0),
+                ask: level(64_001.0),
+            },
+        );
+        dash.submit_paper_ticket().expect("fills on the book");
     }
 }
