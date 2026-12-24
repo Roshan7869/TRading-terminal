@@ -791,6 +791,18 @@ impl ReplayRecorder {
         self.next_sequence
     }
 
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn last_availability_time(&self) -> Option<UnixMs> {
+        self.last_availability_time
+    }
+
     pub fn record(&mut self, event: NormalizedEvent) -> Result<&RecordedEvent, ReplayError> {
         event.validate(Some(self.header.instrument))?;
         ensure_event_compatible_with_history(self.header.history_kind, &event.payload)?;
@@ -841,32 +853,107 @@ impl ReplayRecorder {
     }
 
     pub fn finish_segment(self) -> ReplaySegment {
-        let segment_id = self.header.segment_id;
-        let event_count = self.events.len() as u64;
-        let first_sequence = self.events.first().map(|e| e.sequence);
-        let last_sequence = self.events.last().map(|e| e.sequence);
-        let min_availability_time = self.events.first().map(|e| e.event.availability_time);
-        let max_availability_time = self.events.last().map(|e| e.event.availability_time);
-        let segment_checksum = compute_segment_checksum(&self.header, &self.events);
+        ReplaySegment::seal(self.header, self.events)
+    }
+}
 
-        ReplaySegment {
-            header: self.header,
-            events: self.events,
-            footer: SegmentFooter {
-                schema_version: REPLAY_SCHEMA_VERSION,
-                segment_id,
-                event_count,
-                first_sequence,
-                last_sequence,
-                min_availability_time,
-                max_availability_time,
-                segment_checksum,
-            },
-        }
+impl SegmentHeader {
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Header(self.clone()))?;
+        Ok(buf)
+    }
+}
+
+impl RecordedEvent {
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Event(Box::new(self.clone())))?;
+        Ok(buf)
+    }
+}
+
+impl SegmentFooter {
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Footer(self.clone()))?;
+        Ok(buf)
     }
 }
 
 impl ReplaySegment {
+    /// Seal a header and an already-verified event list into a segment,
+    /// computing the footer. Used by crash recovery of unsealed segments.
+    pub fn seal(header: SegmentHeader, events: Vec<RecordedEvent>) -> Self {
+        let footer = SegmentFooter {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id: header.segment_id,
+            event_count: events.len() as u64,
+            first_sequence: events.first().map(|e| e.sequence),
+            last_sequence: events.last().map(|e| e.sequence),
+            min_availability_time: events.first().map(|e| e.event.availability_time),
+            max_availability_time: events.last().map(|e| e.event.availability_time),
+            segment_checksum: compute_segment_checksum(&header, &events),
+        };
+        Self {
+            header,
+            events,
+            footer,
+        }
+    }
+
+    /// Recover a segment left unsealed by a crash or power loss.
+    ///
+    /// Events are kept up to the first corrupt, out-of-order or truncated
+    /// record. When anything was lost, an explicit gap event is appended so
+    /// replay shows the hole instead of hiding it. Returns `Ok(None)` when no
+    /// valid event survived. A fully valid, already sealed segment is
+    /// returned unchanged.
+    pub fn recover_unsealed(input: &str) -> Result<Option<Self>, ReplayError> {
+        let err = match Self::from_jsonl_checked(input) {
+            Ok(segment) => return Ok(Some(segment)),
+            Err(err) => err,
+        };
+        let first = input.lines().next().unwrap_or_default();
+        let header = match serde_json::from_str::<JsonlRecord>(first) {
+            Ok(JsonlRecord::Header(h)) if h.schema_version == REPLAY_SCHEMA_VERSION => h,
+            _ => return Ok(None),
+        };
+        let mut events = err.valid_prefix;
+        let Some(last) = events.last().cloned() else {
+            return Ok(None);
+        };
+        let marker = GapMarker {
+            segment_id: header.segment_id,
+            instrument: header.instrument,
+            from_sequence: Some(last.sequence.saturating_add(1)),
+            to_sequence: None,
+            from_availability_time: Some(last.event.availability_time),
+            to_availability_time: None,
+            reason: err.primary_gap.reason.clone(),
+        };
+        let sequence = last.sequence.saturating_add(1);
+        let event = NormalizedEvent::gap(
+            marker,
+            last.event.units,
+            last.event.exchange_time,
+            last.event.availability_time,
+        );
+        let checksum =
+            compute_event_checksum(header.schema_version, header.segment_id, sequence, &event);
+        events.push(RecordedEvent {
+            schema_version: header.schema_version,
+            segment_id: header.segment_id,
+            sequence,
+            event,
+            checksum,
+        });
+        Ok(Some(Self::seal(header, events)))
+    }
+
     /// Encode this segment into deterministic newline-delimited JSON records.
     pub fn to_jsonl(&self) -> Result<String, ReplayError> {
         let mut buf = Vec::new();
