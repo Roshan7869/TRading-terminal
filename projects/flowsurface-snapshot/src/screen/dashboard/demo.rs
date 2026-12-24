@@ -5,7 +5,10 @@ use exchange::{
     Volume,
     adapter::{Exchange, StreamKind, StreamTicksize},
     depth::Depth,
-    unit::{Price, Qty},
+    unit::{
+        Price, Qty,
+        qty::{SizeUnit, volume_size_unit},
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -657,6 +660,15 @@ fn resolve_stream_for_fetch(ready_streams: &[StreamKind], req: &FetchSpec) -> Op
     }
 }
 
+/// A demo quantity given in base units, expressed in the unit the app reads
+/// volume in: base as is, or its quote value at `price`.
+fn demo_qty(base: f64, price: f64) -> Qty {
+    match volume_size_unit() {
+        SizeUnit::Base => Qty::from_f64(base),
+        SizeUnit::Quote => Qty::from_f64(base * price),
+    }
+}
+
 fn tick_step(ticker: TickerInfo) -> f64 {
     ticker.min_ticksize.as_f64().max(0.01)
 }
@@ -683,8 +695,8 @@ fn deterministic_kline_at(step: u64, bar_time: UnixMs, ticker: TickerInfo) -> Kl
     let close = Price::from_f64(mid);
     let high = Price::from_f64(DEMO_BASE_PRICE + 6.0 * tick);
     let low = Price::from_f64(DEMO_BASE_PRICE - 5.0 * tick);
-    let buy = Qty::from_f64(12.5 + ((step % 5) as f64) * 1.5);
-    let sell = Qty::from_f64(10.0 + ((step % 4) as f64) * 1.25);
+    let buy = demo_qty(12.5 + ((step % 5) as f64) * 1.5, mid);
+    let sell = demo_qty(10.0 + ((step % 4) as f64) * 1.25, mid);
 
     Kline {
         time: bar_time,
@@ -730,11 +742,11 @@ fn deterministic_depth(step: u64, ticker: TickerInfo) -> Depth {
         let ask_wall = wall && level == DEMO_ASK_WALL_LEVEL;
         bids.insert(
             bid_price,
-            Qty::from_f64(demo_book_qty(level, step, 0, bid_wall)),
+            demo_qty(demo_book_qty(level, step, 0, bid_wall), bid_price.to_f64()),
         );
         asks.insert(
             ask_price,
-            Qty::from_f64(demo_book_qty(level, step, 3, ask_wall)),
+            demo_qty(demo_book_qty(level, step, 3, ask_wall), ask_price.to_f64()),
         );
     }
 
@@ -751,25 +763,25 @@ fn deterministic_trades(step: u64, ticker: TickerInfo, base_time: UnixMs) -> Vec
             UnixMs::from_millis(t0),
             false,
             Price::from_f64(mid + tick),
-            Qty::from_f64(1.25 + ((step % 3) as f64) * 0.25),
+            demo_qty(1.25 + ((step % 3) as f64) * 0.25, mid + tick),
         ),
         Trade::native(
             UnixMs::from_millis(t0.saturating_add(40)),
             true,
             Price::from_f64(mid - tick),
-            Qty::from_f64(0.90 + ((step % 4) as f64) * 0.20),
+            demo_qty(0.90 + ((step % 4) as f64) * 0.20, mid - tick),
         ),
         Trade::native(
             UnixMs::from_millis(t0.saturating_add(80)),
             false,
             Price::from_f64(mid + 2.0 * tick),
-            Qty::from_f64(1.60 + ((step % 2) as f64) * 0.30),
+            demo_qty(1.60 + ((step % 2) as f64) * 0.30, mid + 2.0 * tick),
         ),
         Trade::native(
             UnixMs::from_millis(t0.saturating_add(120)),
             true,
             Price::from_f64(mid),
-            Qty::from_f64(1.10 + ((step % 5) as f64) * 0.15),
+            demo_qty(1.10 + ((step % 5) as f64) * 0.15, mid),
         ),
     ]
 }
@@ -793,16 +805,16 @@ fn demo_stacked_zone_bar_ms(anchor_ms: u64, timeframe: Timeframe) -> u64 {
 /// exactly the first/last extremes of this sequence.
 fn demo_stacked_zone_trades(bar_ms: u64, tick: f64) -> Vec<Trade> {
     let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
-    let buy = Qty::from_f64(DEMO_STACKED_ZONE_BUY_QTY);
-    let sell = Qty::from_f64(DEMO_STACKED_ZONE_SELL_QTY);
-    let at = |offset_ms: u64, is_sell: bool, ticks: f64, qty: Qty| {
+    let at = |offset_ms: u64, is_sell: bool, ticks: f64, base: f64| {
+        let trade_price = price(ticks);
         Trade::native(
             UnixMs::from_millis(bar_ms.saturating_add(offset_ms)),
             is_sell,
-            price(ticks),
-            qty,
+            trade_price,
+            demo_qty(base, trade_price.to_f64()),
         )
     };
+    let (buy, sell) = (DEMO_STACKED_ZONE_BUY_QTY, DEMO_STACKED_ZONE_SELL_QTY);
     vec![
         at(0, true, -9.0, sell),
         at(1_000, false, -8.0, buy),
@@ -819,16 +831,23 @@ fn demo_stacked_zone_trades(bar_ms: u64, tick: f64) -> Vec<Trade> {
 /// buy/sell volume 10.5 / 2.0 summed from those trades.
 fn demo_stacked_zone_kline(bar_ms: u64, tick: f64) -> Kline {
     let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
+    // Summed from the seven trades, so the bar volume matches them exactly
+    // in whichever unit volume is reported.
+    let (mut buy, mut sell) = (Qty::ZERO, Qty::ZERO);
+    for trade in demo_stacked_zone_trades(bar_ms, tick) {
+        if trade.is_sell {
+            sell += trade.qty;
+        } else {
+            buy += trade.qty;
+        }
+    }
     Kline {
         time: UnixMs::from_millis(bar_ms),
         open: price(-9.0),
         high: price(-6.0),
         low: price(-9.0),
         close: price(-6.0),
-        volume: Volume::BuySell(
-            Qty::from_f64(DEMO_STACKED_ZONE_BUY_QTY * 3.0),
-            Qty::from_f64(DEMO_STACKED_ZONE_SELL_QTY * 4.0),
-        ),
+        volume: Volume::BuySell(buy, sell),
     }
 }
 
@@ -894,8 +913,8 @@ fn deterministic_historical_klines(
             demo_scanner_displacement_ticks(cur, stacked_zone_ms, dt)
         {
             let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
-            let buy = Qty::from_f64(8.0 + ((idx % 6) as f64) * 1.1);
-            let sell = Qty::from_f64(7.5 + ((idx % 5) as f64) * 1.1);
+            let buy = demo_qty(8.0 + ((idx % 6) as f64) * 1.1, price(close_t).to_f64());
+            let sell = demo_qty(7.5 + ((idx % 5) as f64) * 1.1, price(close_t).to_f64());
             Kline {
                 time: UnixMs::from_millis(cur),
                 open: price(open_t),
@@ -909,8 +928,8 @@ fn deterministic_historical_klines(
             let close_px = deterministic_mid(idx + 1, ticker);
             let high_px = open_px.max(close_px) + 4.0 * tick;
             let low_px = open_px.min(close_px) - 4.0 * tick;
-            let buy = Qty::from_f64(8.0 + ((idx % 6) as f64) * 1.1);
-            let sell = Qty::from_f64(7.5 + ((idx % 5) as f64) * 1.1);
+            let buy = demo_qty(8.0 + ((idx % 6) as f64) * 1.1, close_px);
+            let sell = demo_qty(7.5 + ((idx % 5) as f64) * 1.1, close_px);
             Kline {
                 time: UnixMs::from_millis(cur),
                 open: Price::from_f64(open_px),
@@ -953,7 +972,7 @@ fn deterministic_historical_trades(
             continue;
         }
         let price = deterministic_mid(idx, ticker) + if idx % 2 == 0 { tick } else { -tick };
-        let qty = Qty::from_f64(0.5 + ((idx % 5) as f64) * 0.25);
+        let qty = demo_qty(0.5 + ((idx % 5) as f64) * 0.25, price);
         trades.push(Trade::native(
             UnixMs::from_millis(time),
             idx % 2 == 1,
@@ -1102,16 +1121,37 @@ mod tests {
             assert_eq!(point.kline.high, Price::from_f64(63_999.4));
             assert_eq!(point.kline.low, Price::from_f64(63_999.1));
             assert_eq!(point.kline.close, Price::from_f64(63_999.4));
+            let zone_trades =
+                demo_stacked_zone_trades(point.kline.time.as_u64(), tick_step(demo_ticker()));
+            let (buy, sell) =
+                zone_trades
+                    .iter()
+                    .fold((Qty::ZERO, Qty::ZERO), |(buy, sell), trade| {
+                        if trade.is_sell {
+                            (buy, sell + trade.qty)
+                        } else {
+                            (buy + trade.qty, sell)
+                        }
+                    });
             assert_eq!(
                 point.kline.volume,
-                Volume::BuySell(Qty::from_f64(10.5), Qty::from_f64(2.0))
+                Volume::BuySell(buy, sell),
+                "zone kline volume is the sum of its seven trades"
             );
+            // Quantities in the reported unit: one base unit at a level's
+            // price is `demo_qty(1.0, price)`, so these hold in base and in
+            // quote value alike.
+            let tick = tick_step(demo_ticker());
+            let at = |base: f64, ticks: f64| demo_qty(base, DEMO_BASE_PRICE + ticks * tick);
+            let zone_buy = at(3.5, -8.0) + at(3.5, -7.0) + at(3.5, -6.0);
+            let zone_sell = at(0.5, -8.0) + at(0.5, -7.0) + at(0.5, -6.0);
+            let sell_total = zone_sell + at(0.5, -9.0);
             let summary = point.bar_delta_summary();
             assert_eq!(summary.event_count, 7);
-            assert_eq!(summary.total_qty, Qty::from_f64(12.5));
-            assert_eq!(summary.buy_qty, Qty::from_f64(10.5));
-            assert_eq!(summary.sell_qty, Qty::from_f64(2.0));
-            assert_eq!(summary.delta, Qty::from_f64(8.5));
+            assert_eq!(summary.total_qty, zone_buy + sell_total);
+            assert_eq!(summary.buy_qty, zone_buy);
+            assert_eq!(summary.sell_qty, sell_total);
+            assert_eq!(summary.delta, zone_buy - sell_total);
             assert_eq!(summary.buy_count, 3);
             assert_eq!(summary.sell_count, 4);
             assert!(!summary.incomplete);
@@ -1138,8 +1178,17 @@ mod tests {
                 ]
             );
             for level in &zone.levels {
-                assert_eq!(level.side_qty, Qty::from_f64(3.5));
-                assert_eq!(level.opposite_qty, Qty::from_f64(0.5));
+                assert_eq!(
+                    level.side_qty,
+                    demo_qty(3.5, level.price.to_f64()),
+                    "buy level {:?}",
+                    level.price
+                );
+                // The opposing sell is the diagonal one tick below the level.
+                assert_eq!(
+                    level.opposite_qty,
+                    demo_qty(0.5, level.price.to_f64() - tick)
+                );
                 assert!(
                     level.side_qty.to_f64()
                         > level.opposite_qty.to_f64() * stacked_config.min_ratio,
@@ -1150,8 +1199,8 @@ mod tests {
             assert_eq!(
                 zone.side_breakdown,
                 TradeSideBreakdown {
-                    native_buy: Qty::from_f64(10.5),
-                    native_sell: Qty::from_f64(1.5),
+                    native_buy: zone_buy,
+                    native_sell: zone_sell,
                     inferred_buy: Qty::ZERO,
                     inferred_sell: Qty::ZERO,
                     unknown: Qty::ZERO,
@@ -1163,8 +1212,9 @@ mod tests {
                 + zone.side_breakdown.inferred_sell.to_f64();
             let volume = buy_qty + sell_qty + zone.side_breakdown.unknown.to_f64();
             let delta = buy_qty - sell_qty;
-            assert_eq!((volume, delta), (12.0, 9.0));
-            assert_eq!(delta / volume * 100.0, 75.0);
+            assert!((volume - (zone_buy + zone_sell).to_f64()).abs() < 1e-6);
+            assert!((delta - (zone_buy - zone_sell).to_f64()).abs() < 1e-6);
+            assert!((delta / volume * 100.0 - 75.0).abs() < 1e-9);
 
             // Open zone: every later bar holds at or above the zone low, so
             // none mitigates a buy zone (strictly below the low) immediately.
@@ -1217,7 +1267,11 @@ mod tests {
             .find(|point| {
                 point.kline.open == Price::from_f64(63_999.1)
                     && point.kline.volume
-                        == Volume::BuySell(Qty::from_f64(10.5), Qty::from_f64(2.0))
+                        == demo_stacked_zone_kline(
+                            point.kline.time.as_u64(),
+                            tick_step(demo_ticker()),
+                        )
+                        .volume
             })
             .map(|point| point.index)
             .expect("zone origin bar on actual DEMO startup");
