@@ -115,13 +115,10 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
-<<<<<< claude/project-thread-izidag
     /// Input from a market intelligence drawer, handled by the app.
     Intel(market_intel::Message),
-===
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
->>>>>> main
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the

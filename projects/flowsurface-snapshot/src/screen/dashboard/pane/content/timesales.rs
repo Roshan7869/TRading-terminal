@@ -1316,51 +1316,15 @@ fn trade_column_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<< claude/project-thread-g2jxet
-    use exchange::{Ticker, adapter::Exchange, unit::Price};
-
-    #[test]
-    fn snapshot_keeps_the_newest_rows_and_full_totals() {
-        let ticker = TickerInfo::new(
-=======
     use data::panel::tape_flow::GroupWindow;
     use exchange::{Ticker, adapter::Exchange, unit::Price};
 
     fn info() -> TickerInfo {
         TickerInfo::new(
->>>>>> main
             Ticker::new("BTCUSDT", Exchange::BinanceLinear),
             0.1,
             0.001,
             None,
-<<<<<< claude/project-thread-g2jxet
-        );
-        let count = TAPE_SNAPSHOT_ROWS + 88;
-        let now = UnixMs::now().as_u64();
-        let trades: Vec<Trade> = (0..count)
-            .map(|n| {
-                Trade::native(
-                    UnixMs::new(now + n as u64),
-                    false,
-                    Price::from_f64(64_000.0),
-                    Qty::from_f64(1.0),
-                )
-            })
-            .collect();
-
-        let mut tape = TimeAndSales::new(None, &[ticker]);
-        tape.insert_buffer(ticker, &trades);
-        let snapshot = tape.snapshot();
-
-        assert_eq!(snapshot.rows.len(), TAPE_SNAPSHOT_ROWS);
-        assert_eq!(snapshot.rows[0].time, trades[88].time);
-        assert_eq!(
-            snapshot.rows.last().unwrap().time,
-            trades.last().unwrap().time
-        );
-        assert_eq!(snapshot.native_buy_count, count as u64);
-        assert_eq!(tape.recent_trades.len(), count);
-=======
         )
     }
 
@@ -1442,6 +1406,35 @@ mod tests {
             })
         );
         assert_eq!(panel.update(Message::RowClicked(1)), None);
->>>>>> main
+    }
+
+    #[test]
+    fn snapshot_keeps_the_newest_rows_and_full_totals() {
+        let ticker = info();
+        let count = TAPE_SNAPSHOT_ROWS + 88;
+        let now = UnixMs::now().as_u64();
+        let trades: Vec<Trade> = (0..count)
+            .map(|n| {
+                Trade::native(
+                    UnixMs::new(now + n as u64),
+                    false,
+                    Price::from_f64(64_000.0),
+                    Qty::from_f64(1.0),
+                )
+            })
+            .collect();
+
+        let mut tape = TimeAndSales::new(None, &[ticker]);
+        tape.insert_buffer(ticker, &trades);
+        let snapshot = tape.snapshot();
+
+        assert_eq!(snapshot.rows.len(), TAPE_SNAPSHOT_ROWS);
+        assert_eq!(snapshot.rows[0].time, trades[88].time);
+        assert_eq!(
+            snapshot.rows.last().unwrap().time,
+            trades.last().unwrap().time
+        );
+        assert_eq!(snapshot.native_buy_count, count as u64);
+        assert_eq!(tape.recent_trades.len(), count);
     }
 }

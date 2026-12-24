@@ -356,19 +356,16 @@ impl Flowsurface {
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
                 let task = self.map_dashboard_task(task, None);
-<<<<<< claude/project-thread-g2jxet
+                let mut tasks = vec![task, self.tick_intel()];
                 if !self.inhibit_saves && !self.perf.is_soak() && self.autosave.is_due(now) {
-                    return Task::batch([task, self.collect_specs(Message::AutosaveRequested)]);
+                    tasks.push(self.collect_specs(Message::AutosaveRequested));
                 }
-                return task;
-=======
-                return Task::batch([task, self.tick_intel()]);
+                return Task::batch(tasks);
             }
             Message::IntelTick => {
                 if self.layout_manager.active_layout_id().is_some() {
                     return self.tick_intel();
                 }
->>>>>> main
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -1389,16 +1386,13 @@ impl Flowsurface {
     }
 
     fn save_state_to_disk(&mut self, windows: &HashMap<window::Id, WindowSpec>) {
-<<<<<< claude/project-thread-g2jxet
         if self.perf.is_soak() {
             // The demo workspace of a soak run must not replace the user's own.
             return;
         }
-=======
         // Alerts have their own file and their own write protection.
         self.intel.flush();
 
->>>>>> main
         if self.inhibit_saves {
             // Recovery without a verified backup: never overwrite the
             // original corrupt file (or a prior backup) with the blank
@@ -1428,8 +1422,7 @@ impl Flowsurface {
         }
 
         if self.layout_manager.active_layout_id().is_some()
-            && self.active_dashboard().paper_session().is_initialized()
-            && let Err(err) = self.active_dashboard().save_paper_journal()
+            && let Err(err) = self.active_dashboard_mut().save_paper_journal()
         {
             log::warn!("Paper journal save skipped: {err}");
         }
@@ -1476,28 +1469,6 @@ impl Flowsurface {
             *self.settings.boot.wanted(),
         );
 
-<<<<<< claude/project-thread-g2jxet
         serde_json::to_string(&state)
-=======
-        match serde_json::to_string(&state) {
-            Ok(layout_str) => {
-                let file_name = data::SAVED_STATE_PATH;
-                if let Err(e) = data::write_json_to_file(&layout_str, file_name) {
-                    log::error!("Failed to write layout state to file: {}", e);
-                } else {
-                    log::info!("Persisted state to {file_name}");
-                }
-            }
-            Err(e) => log::error!("Failed to serialize layout: {}", e),
-        }
-
-        if self.layout_manager.active_layout_id().is_some()
-            && let Err(err) = self.active_dashboard_mut().save_paper_journal()
-        {
-            log::warn!("Paper journal save skipped: {err}");
-        }
-
-        self.sidebar.persist_metadata_cache();
->>>>>> main
     }
 }
