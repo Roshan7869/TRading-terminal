@@ -765,6 +765,9 @@ impl Dashboard {
         if self.drawer_open == Some(DrawerKind::Replay) && next != Some(DrawerKind::Replay) {
             self.exit_replay_session();
         }
+        if next == Some(DrawerKind::Research) {
+            self.research_lab.restore_folders();
+        }
         self.drawer_open = next;
     }
 

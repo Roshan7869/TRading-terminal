@@ -198,7 +198,7 @@ fn print_run(run: &LabRun) {
         };
         println!(
             "{star} {:<46} {:<8} {:>6} {:>9} {:>9} {:>11.2} {:>6.1}% {:>8.4} {:>10.4}  {}",
-            row.label,
+            row.title(),
             source,
             row.trades,
             num(row.net_bps_per_trade, 2),

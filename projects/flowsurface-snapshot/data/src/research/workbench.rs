@@ -81,6 +81,9 @@ impl RowVerdict {
 #[derive(Debug, Clone, Serialize)]
 pub struct ResultRow {
     pub label: String,
+    /// Other strategies that made exactly the same trades. They are one idea,
+    /// so they share this row and count as one test.
+    pub same_trades: Vec<String>,
     pub source: RowSource,
     pub lookahead: Option<LookaheadStatus>,
     pub trades: usize,
@@ -131,9 +134,10 @@ pub struct LabRun {
 
 /// Significance level for the corrected p-value.
 const ALPHA: f64 = 0.05;
-/// Python strategies get at least this many matched random baselines, so the
-/// smallest reachable p-value survives Holm correction over a few dozen rows.
-const MIN_PYTHON_BASELINE_TRIALS: usize = 1_000;
+/// Random baselines per tested strategy. The smallest reachable p-value is
+/// `1 / (trials + 1)`, so trials must grow with the number of strategies or
+/// nothing could survive the correction, however strong.
+const BASELINE_TRIALS_PER_STRATEGY: usize = 40;
 /// Signal files read per run; more are listed as skipped.
 const MAX_SIGNAL_FILES: usize = 200;
 /// Above this many bars walk-forward is skipped (for example 5m data of two years).
@@ -178,24 +182,12 @@ pub fn run_lab(
 
     let mut config = default_run_config(dataset, job.seed);
     config.costs = job.costs;
-    progress(&format!(
-        "Testing {} built-in strategies",
-        config.candidate_grid.len()
-    ));
-    let report = run_research_interruptible(dataset, &config, &mut should_cancel)?.report;
-    let picked_candidate = report.selected_candidate().ok_or_else(|| {
-        ResearchError::ReportIntegrityViolation("no in-sample selected candidate".to_owned())
-    })?;
-    let picked_index = report.selected_candidate_index;
-    let notional = config.position_notional;
-
-    let mut python: Vec<(String, SignalHoldoutReport)> = Vec::new();
+    let mut sets = Vec::new();
     if let Some(dir) = &job.signals_dir {
         progress("Reading signal files");
         let (paths, listing) = list_signal_files(dir)?;
         skipped.extend(listing);
         let mut other = 0usize;
-        let mut sets = Vec::new();
         for path in paths {
             checkpoint(&mut should_cancel)?;
             let file = file_label(&path);
@@ -219,40 +211,74 @@ pub fn run_lab(
                 ),
             });
         }
+    }
 
-        let trials = if sets.is_empty() {
-            config.random_baseline_trials
-        } else {
-            config
-                .random_baseline_trials
-                .max(MIN_PYTHON_BASELINE_TRIALS)
-        };
-        for (file, set) in sets {
-            checkpoint(&mut should_cancel)?;
-            progress(&format!("Replaying {}", set.header().strategy));
-            let result = evaluate_signals_holdout(
-                dataset,
-                &set,
-                config.costs,
-                config.initial_capital,
-                config.position_notional,
-                &config.holdout,
-                &config.calendar,
-                ExitModel::StrategyRules,
-                job.seed,
-                trials,
-                &mut should_cancel,
-            );
-            match result {
-                Ok(holdout) => python.push((file, holdout)),
-                Err(SignalError::Research(ResearchError::Cancelled)) => {
-                    return Err(ResearchError::Cancelled.into());
+    config.random_baseline_trials = config
+        .random_baseline_trials
+        .max(BASELINE_TRIALS_PER_STRATEGY * (config.candidate_grid.len() + sets.len()));
+
+    progress(&format!(
+        "Testing {} built-in strategies",
+        config.candidate_grid.len()
+    ));
+    let report = run_research_interruptible(dataset, &config, &mut should_cancel)?.report;
+    let picked_candidate = report.selected_candidate().ok_or_else(|| {
+        ResearchError::ReportIntegrityViolation("no in-sample selected candidate".to_owned())
+    })?;
+    let picked_index = report.selected_candidate_index;
+    let notional = config.position_notional;
+
+    let names: Vec<String> = sets
+        .iter()
+        .map(|(_, set)| set.header().strategy.clone())
+        .collect();
+    let mut python: Vec<Replayed> = Vec::new();
+    for (file, set) in sets {
+        checkpoint(&mut should_cancel)?;
+        progress(&format!("Replaying {}", set.header().strategy));
+        let result = evaluate_signals_holdout(
+            dataset,
+            &set,
+            config.costs,
+            config.initial_capital,
+            config.position_notional,
+            &config.holdout,
+            &config.calendar,
+            ExitModel::StrategyRules,
+            job.seed,
+            config.random_baseline_trials,
+            &mut should_cancel,
+        );
+        match result {
+            Ok(holdout) => {
+                // The file name is only needed when two files hold one strategy.
+                let label = if names.iter().filter(|n| **n == holdout.strategy).count() > 1 {
+                    format!("{} ({file})", holdout.strategy)
+                } else {
+                    holdout.strategy.clone()
+                };
+                let twin = python.iter_mut().find(|run| {
+                    !holdout.holdout.trades.is_empty()
+                        && run.holdout.lookahead == holdout.lookahead
+                        && run.holdout.holdout.trades == holdout.holdout.trades
+                });
+                match twin {
+                    Some(run) => run.same_trades.push(label),
+                    None => python.push(Replayed {
+                        label,
+                        file,
+                        holdout,
+                        same_trades: Vec::new(),
+                    }),
                 }
-                Err(error) => skipped.push(SkippedFile {
-                    file,
-                    reason: error.to_string(),
-                }),
             }
+            Err(SignalError::Research(ResearchError::Cancelled)) => {
+                return Err(ResearchError::Cancelled.into());
+            }
+            Err(error) => skipped.push(SkippedFile {
+                file,
+                reason: error.to_string(),
+            }),
         }
     }
 
@@ -264,14 +290,18 @@ pub fn run_lab(
         .map(|c| c.holdout_metrics.trades.clone())
         .collect();
     let mut trials = builtin_trades.clone();
-    trials.extend(python.iter().map(|(_, h)| h.holdout.trades.clone()));
+    trials.extend(python.iter().map(|run| run.holdout.holdout.trades.clone()));
 
     // Holm over the raw random-entry p-values of every row.
     let raw: Vec<f64> = report
         .candidates
         .iter()
         .map(|c| c.random_entry_baseline.empirical_p_value)
-        .chain(python.iter().map(|(_, h)| h.baseline.empirical_p_value))
+        .chain(
+            python
+                .iter()
+                .map(|run| run.holdout.baseline.empirical_p_value),
+        )
         .collect();
     let corrected =
         apply_multiple_test_correction(&raw, MultipleTestCorrectionMethod::HolmBonferroni);
@@ -356,6 +386,7 @@ pub fn run_lab(
         };
         rows.push(ResultRow {
             label,
+            same_trades: Vec::new(),
             source: RowSource::BuiltIn,
             lookahead: None,
             trades: metrics.trade_count,
@@ -371,7 +402,13 @@ pub fn run_lab(
     }
 
     let mut python_runs = Vec::with_capacity(python.len());
-    for (offset, (file, holdout)) in python.into_iter().enumerate() {
+    for (offset, run) in python.into_iter().enumerate() {
+        let Replayed {
+            label,
+            file,
+            holdout,
+            same_trades,
+        } = run;
         checkpoint(&mut should_cancel)?;
         progress(&format!("Judging {}", holdout.strategy));
         let lab = judge.run(&holdout.holdout.trades, &mut should_cancel)?;
@@ -390,7 +427,8 @@ pub fn run_lab(
             LookaheadStatus::Clean => RowVerdict::NoEdge,
         };
         rows.push(ResultRow {
-            label: format!("{} ({file})", holdout.strategy),
+            label,
+            same_trades,
             source: RowSource::Python,
             lookahead: Some(holdout.lookahead),
             trades: metrics.trade_count,
@@ -429,6 +467,24 @@ pub fn run_lab(
         python: python_runs,
         skipped,
     })
+}
+
+/// One Python strategy after its holdout replay.
+struct Replayed {
+    label: String,
+    file: String,
+    holdout: SignalHoldoutReport,
+    same_trades: Vec<String>,
+}
+
+impl ResultRow {
+    /// Name for tables, with the number of strategies that share its trades.
+    pub fn title(&self) -> String {
+        match self.same_trades.len() {
+            0 => self.label.clone(),
+            n => format!("{} +{n} same", self.label),
+        }
+    }
 }
 
 /// Shared settings for every full [`LabReport`] of one run.
@@ -767,7 +823,7 @@ pub fn render_markdown(run: &LabRun) -> String {
         };
         line!(
             "| {}{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            cell(&row.label),
+            cell(&row.title()),
             mark,
             source,
             row.trades,
@@ -786,7 +842,7 @@ pub fn render_markdown(run: &LabRun) -> String {
     line!("Chosen on in-sample data by the built-in search, then judged on the holdout.");
     line!();
     if let Some(row) = picked_row {
-        line!("- Strategy: {}", cell(&row.label));
+        line!("- Strategy: {}", cell(&row.title()));
         line!("- Verdict: {}", row.verdict.label());
         line!("- Holdout trades: {}", row.trades);
     } else {
@@ -804,6 +860,12 @@ pub fn render_markdown(run: &LabRun) -> String {
         let holdout = &signal.holdout;
         line!();
         line!("### {} ({})", cell(&holdout.strategy), cell(&signal.file));
+        if !row.same_trades.is_empty() {
+            line!(
+                "- Same trades as: {}. They count as one test.",
+                cell(&row.same_trades.join(", "))
+            );
+        }
         line!("- Verdict: {}", row.verdict.label());
         line!(
             "- Look-ahead check: {}",
@@ -1185,6 +1247,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            signals.join("clean_copy.jsonl"),
+            planted_signals("PlantedCopy", "BTC/USDT:USDT", "clean"),
+        )
+        .unwrap();
+        std::fs::write(
             signals.join("biased.jsonl"),
             planted_signals("PlantedLeaky", "BTC/USDT:USDT", "biased"),
         )
@@ -1229,6 +1296,17 @@ mod tests {
             .iter()
             .find(|r| r.label.contains(needle))
             .unwrap_or_else(|| panic!("no row containing {needle}"))
+    }
+
+    #[test]
+    fn strategies_with_the_same_trades_share_one_row_and_one_test() {
+        let (run, _) = shared();
+        let planted = row(run, "Planted|Edge");
+        assert_eq!(planted.same_trades, ["PlantedCopy"]);
+        assert_eq!(planted.title(), "Planted|Edge +1 same");
+        // The biased twin has the same trades but must keep its own verdict.
+        assert_eq!(row(run, "PlantedLeaky").verdict, RowVerdict::LooksAhead);
+        assert!(run.rows.iter().all(|r| r.label != "PlantedCopy"));
     }
 
     #[test]

@@ -36,6 +36,9 @@ const MAX_COST_BPS: f64 = 100.0;
 const BODY_HEIGHT: f32 = 340.0;
 const NO_CANDLES_TEXT: &str =
     "No candle files found in this folder. Choose the folder that contains user_data.";
+const FOLDERS_FILE: &str = "research/folders.json";
+/// Same funding assumption as the standard research run.
+const FUNDING_BPS_PER_DAY: f64 = 1.0;
 const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
 const REPORT_DIR: &str = "research";
 
@@ -417,7 +420,7 @@ fn results_table<'a>(results: &ResultsView) -> Element<'a, Message> {
             RowSource::Python => "Python",
         };
         let values = [
-            ellipsize(&row_data.label, 26),
+            ellipsize(&row_data.title(), 30),
             source.to_owned(),
             row_data.trades.to_string(),
             fmt_num(row_data.net_bps_per_trade, 1),
@@ -471,7 +474,12 @@ impl ResearchLab {
                 self.selected = Some(choice);
                 Task::none()
             }
-            Message::RunPressed => self.start_run(),
+            Message::RunPressed => {
+                if !cfg!(test) {
+                    self.remember_folders();
+                }
+                self.start_run()
+            }
             Message::CancelPressed => {
                 self.cancel_run();
                 Task::none()
@@ -494,6 +502,37 @@ impl ResearchLab {
                 self.save_status = Some(result);
                 Task::none()
             }
+        }
+    }
+
+    /// Fill empty folder fields with the ones used last time.
+    pub fn restore_folders(&mut self) {
+        if !self.folder.is_empty() || !self.signals_folder.is_empty() {
+            return;
+        }
+        let saved = std::fs::read(data::data_path(Some(FOLDERS_FILE)))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<[String; 2]>(&bytes).ok());
+        if let Some([folder, signals_folder]) = saved {
+            self.folder = folder;
+            self.signals_folder = signals_folder;
+        }
+    }
+
+    /// Losing this file only means typing the folders again.
+    fn remember_folders(&self) {
+        let path = data::data_path(Some(FOLDERS_FILE));
+        let folders = [self.folder.trim(), self.signals_folder.trim()];
+        let written = serde_json::to_vec(&folders)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, bytes)
+            });
+        if let Err(error) = written {
+            log::warn!("Could not remember the research folders: {error}");
         }
     }
 
@@ -538,7 +577,8 @@ impl ResearchLab {
     fn cost_model(&self) -> Result<CostModel, String> {
         let fee = parse_bps(&self.fee)?;
         let slippage = parse_bps(&self.slippage)?;
-        CostModel::new(fee, slippage, 0.0, 0.0).map_err(|_| COST_RANGE_TEXT.to_owned())
+        CostModel::new(fee, slippage, FUNDING_BPS_PER_DAY, 0.0)
+            .map_err(|_| COST_RANGE_TEXT.to_owned())
     }
 
     fn signals_path(&self) -> Result<Option<PathBuf>, String> {
