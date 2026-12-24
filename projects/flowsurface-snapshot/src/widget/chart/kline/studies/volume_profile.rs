@@ -2,6 +2,7 @@ use super::super::interaction::LayerContext;
 use super::super::painting::PaintInputs;
 use super::LayerPaintPhase;
 use super::developing::{current_period_developing, paint_developing_lines};
+use super::nodes::paint_volume_nodes;
 use crate::widget::chart::kline::footprint::{self, PixelRows};
 use crate::widget::chart::kline::painting::PixelGeometry;
 use crate::widget::chart::kline::scene::Scene;
@@ -296,6 +297,18 @@ impl<'a> VolumeProfileObject<'a> {
                 }
             }
         }
+
+        paint_volume_nodes(
+            frame,
+            scene,
+            pixels,
+            distribution,
+            colors,
+            palette,
+            generated_accents,
+            body_left,
+            profile_width,
+        );
 
         let Some(poc) = distribution.poc else {
             return;

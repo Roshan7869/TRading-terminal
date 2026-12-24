@@ -1101,3 +1101,52 @@ fn value_area_indexes(
     }
     (Some(poc), Some(high), Some(low))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(counts: &[usize]) -> Vec<TpoRow> {
+        counts
+            .iter()
+            .enumerate()
+            .map(|(index, &count)| TpoRow {
+                price: Price::from_f64((100 + index) as f64),
+                periods: (0..count as u16).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn equal_tpo_rows_give_the_poc_to_the_higher_price() {
+        assert_eq!(
+            value_area_indexes(&rows(&[2, 5, 5, 1]), 70),
+            (Some(2), Some(2), Some(1))
+        );
+        assert_eq!(
+            value_area_indexes(&rows(&[5, 1, 5]), 50),
+            (Some(2), Some(2), Some(2))
+        );
+    }
+
+    #[test]
+    fn value_area_grows_one_contiguous_run_from_the_poc() {
+        // Total 14, target 10 at 70 percent. The POC row is index 3 and the value
+        // area grows down past the heavier neighbour until it covers the target.
+        let (poc, high, low) = value_area_indexes(&rows(&[1, 5, 2, 5, 1]), 70);
+        assert_eq!(poc, Some(3));
+        assert_eq!((low, high), (Some(1), Some(3)));
+    }
+
+    #[test]
+    fn value_area_stops_at_the_profile_edges() {
+        let (poc, high, low) = value_area_indexes(&rows(&[4, 1]), 100);
+        assert_eq!((poc, high, low), (Some(0), Some(1), Some(0)));
+    }
+
+    #[test]
+    fn an_empty_profile_has_no_value_area() {
+        assert_eq!(value_area_indexes(&rows(&[0, 0]), 70), (None, None, None));
+        assert_eq!(value_area_indexes(&[], 70), (None, None, None));
+    }
+}

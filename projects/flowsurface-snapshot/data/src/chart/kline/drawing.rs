@@ -1784,6 +1784,47 @@ mod tests {
     }
 
     #[test]
+    fn only_one_selected_unlocked_note_counts_as_editing_text() {
+        let note = |id, locked, visible| DrawingEntity {
+            id: DrawingId(id),
+            object: DrawingObject::Text {
+                anchor: at(1, 2),
+                text: String::new(),
+                size: NoteSize::Medium,
+            },
+            style: DrawingTool::TextNote.default_style(),
+            locked,
+            visible,
+        };
+        let line = DrawingEntity {
+            id: DrawingId(9),
+            object: DrawingObject::HorizontalLine {
+                panel_id: PanelId::Main,
+                y_unit: YUnit(2),
+                x: DrawingX::Time(UnixMs::new(1)),
+                ray: false,
+            },
+            style: DrawingTool::HorizontalLine.default_style(),
+            locked: false,
+            visible: true,
+        };
+        let editing = |entities: &[DrawingEntity], selected: &[DrawingId]| {
+            DrawingSnapshot::new(DrawingTool::Cursor, false, entities, selected, None, None)
+                .is_editing_note()
+        };
+
+        assert!(editing(&[note(1, false, true)], &[DrawingId(1)]));
+        assert!(!editing(&[note(1, true, true)], &[DrawingId(1)]));
+        assert!(!editing(&[note(1, false, false)], &[DrawingId(1)]));
+        assert!(!editing(&[note(1, false, true)], &[]));
+        assert!(!editing(
+            &[note(1, false, true), line.clone()],
+            &[DrawingId(1), DrawingId(9)]
+        ));
+        assert!(!editing(&[line], &[DrawingId(9)]));
+    }
+
+    #[test]
     fn range_profile_needs_two_times_and_its_handles_move_one_end() {
         let mut draft = DrawingDraft::begin(
             DrawingTool::RangeProfile,
