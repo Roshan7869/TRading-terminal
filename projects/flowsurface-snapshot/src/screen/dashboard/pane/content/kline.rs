@@ -4,6 +4,7 @@ mod history;
 mod indicator_browser;
 mod layout;
 mod presentation;
+mod print_jump;
 mod profile;
 mod rebuild;
 mod settings;
@@ -84,6 +85,11 @@ pub enum Action {
     OpenNetworkSettings,
     FocusWidget(iced::widget::Id),
     SharedChartResources(Box<ChartResourcesMessage>),
+    /// A big-trade bubble was clicked: bring its time up on linked tapes.
+    ShowOnTape {
+        instrument: InstrumentId,
+        time: UnixMs,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +138,8 @@ pub struct KlineChart {
     paper_fill_highlight: Option<PaperFillHighlight>,
     replay_worker_scan: Option<data::replay::ReplayWorkerScan>,
     snapshot: Arc<ChartSnapshot>,
+    /// Print picked on a linked tape, marked for a moment.
+    print_mark: Option<print_jump::PrintMark>,
 }
 
 /// Canvas band marking the selected scanner zone at its exact
@@ -458,6 +466,7 @@ impl KlineChart {
             paper_markers: Vec::new(),
             paper_fill_highlight: None,
             replay_worker_scan: None,
+            print_mark: None,
             snapshot: Arc::new(ChartSnapshot {
                 base_instrument: base_ticker.instrument_id(),
                 series_instruments: Vec::new(),
@@ -1064,6 +1073,7 @@ impl KlineChart {
     }
 
     pub fn clear_state(&mut self) {
+        self.print_mark = None;
         let base_ticker = self.data.base_ticker();
         let multiplier = self.data.tick_multiplier();
         self.data = KlineData::new(base_ticker, multiplier);
@@ -1179,6 +1189,12 @@ impl KlineChart {
                             .drawings
                             .handle_widget_drawing_event(event, &chart_settings.drawing);
                         self.apply_drawing_update(update);
+                    }
+                    KlineWidgetEvent::Study(StudyObjectEvent::BigTradeClicked(time)) => {
+                        return Some(Action::ShowOnTape {
+                            instrument: self.data.base_ticker().instrument_id(),
+                            time,
+                        });
                     }
                     KlineWidgetEvent::Study(event) => {
                         let _ = self.apply_command(ChartCommand::StudyInteraction(event));
@@ -1497,6 +1513,11 @@ impl KlineChart {
                 chart_stack
             };
 
+            let chart_stack = match self.print_mark_overlay() {
+                Some(mark) => chart_stack.push(mark),
+                None => chart_stack,
+            };
+
             // Ledger-driven paper markers drawn at their exact fill
             // prices (most recent ones, bounded), with the selected
             // journal fill's marker emphasized.
@@ -1622,6 +1643,8 @@ impl KlineChart {
     }
 
     pub fn invalidate(&mut self, now: Option<Instant>) -> Option<ChartAction> {
+        self.expire_print_mark();
+
         if let Some(ts) = now {
             self.last_maintenance_at = ts;
 

@@ -7,6 +7,7 @@ use crate::widget::chart::kline::studies::{
 };
 use crate::widget::chart::kline::{KlineWidget, StudiesLegend, StudyLegendRow};
 use data::chart::Basis;
+use data::chart::kline::ClusterSettings;
 use data::chart::kline::{
     FetchBatch, FetchRange, KlineData, SettingsSnapshot, TpoBoundaryEdits, TpoProfileStatus,
 };
@@ -65,11 +66,11 @@ impl Default for StudyState {
 }
 
 impl StudyState {
-    fn active_big_trades_threshold(&self) -> Option<u64> {
+    fn active_big_trades(&self) -> Option<(u64, ClusterSettings)> {
         self.active()
             .filter(|study| study.visible())
             .find_map(|study| study.big_trades())
-            .map(|config| config.threshold)
+            .map(|config| (config.threshold, config.cluster))
     }
 
     pub(super) fn configure_caches(
@@ -86,8 +87,7 @@ impl StudyState {
         self.profiles
             .configure_recurring_profiles(&plan, basis, data);
         data.configure_recurring_profile_intervals(&plan.recurring_trade_profiles);
-        let big_trades_threshold = self.active_big_trades_threshold();
-        data.configure_big_trades_threshold(big_trades_threshold);
+        data.configure_big_trades(self.active_big_trades());
         if plan.tpo_study.is_none() {
             self.profiles.clear_tpo_source();
         }
@@ -430,6 +430,8 @@ impl StudyState {
                 }
                 TpoInteraction::Reset { start, end } => TpoEditCommand::Reset { start, end },
             },
+            // Handled by the chart, which tells linked tapes.
+            StudyObjectEvent::BigTradeClicked(_) => return,
         };
         let anchor = self
             .profile_plan(basis, data)

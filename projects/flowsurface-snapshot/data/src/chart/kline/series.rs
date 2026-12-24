@@ -11,7 +11,7 @@ use crate::chart::kline::footprint::{
 use crate::chart::kline::indicators::OpenInterestSeries;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
-use crate::chart::kline::studies::big_trades::BigTradesCache;
+use crate::chart::kline::studies::big_trades::{BigTradesCache, ClusterSettings};
 use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
     ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
@@ -1698,20 +1698,21 @@ impl KlineSeries {
 
     /// Rebuilds the big-trade cache for `threshold`, or drops it when no study needs it.
     /// Linear in `raw_trades`, which is the cost the caller opts into off the live path.
-    pub fn configure_big_trades_threshold(&mut self, threshold: Option<u64>) {
-        let Some(threshold) = threshold else {
+    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
+        let Some((threshold, cluster)) = settings else {
             self.big_trades_cache = None;
             return;
         };
         if self
             .big_trades_cache
             .as_ref()
-            .is_some_and(|cache| cache.threshold() == threshold)
+            .is_some_and(|cache| cache.matches(threshold, cluster))
         {
             return;
         }
         self.big_trades_cache = Some(BigTradesCache::new(
             threshold,
+            cluster,
             &self.raw_trades,
             &self.ticker_info,
             self.basis(),

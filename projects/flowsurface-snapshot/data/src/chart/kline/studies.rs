@@ -3,9 +3,9 @@ pub mod tpo;
 pub mod volume_profile;
 
 pub use big_trades::{
-    BigTradesConfig, DEFAULT_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD,
-    MIN_BIG_TRADES_THRESHOLD, big_trades_step_count, big_trades_step_for_threshold,
-    big_trades_threshold_at_step, big_trades_threshold_label,
+    BigTradesConfig, ClusterSettings, DEFAULT_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD,
+    MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS, MIN_BIG_TRADES_THRESHOLD, big_trades_step_count,
+    big_trades_step_for_threshold, big_trades_threshold_at_step, big_trades_threshold_label,
 };
 pub use tpo::{
     DEFAULT_TPO_LETTER_PERIOD, DEFAULT_TPO_VALUE_AREA_PERCENT, MAX_TPO_VALUE_AREA_PERCENT,
@@ -113,6 +113,8 @@ enum PersistedKlineStudy {
         sell_color: ThemeColor,
         #[serde(default = "default_study_visible")]
         visible: bool,
+        #[serde(default)]
+        cluster: ClusterSettings,
     },
 }
 
@@ -153,6 +155,8 @@ pub enum KlineStudy {
         sell_color: ThemeColor,
         #[serde(default = "default_study_visible")]
         visible: bool,
+        #[serde(default)]
+        cluster: ClusterSettings,
     },
 }
 
@@ -200,12 +204,14 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 buy_color,
                 sell_color,
                 visible,
+                cluster,
             } => Ok(Self::BigTrades {
                 threshold: threshold.clamp(MIN_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD),
                 radius_scale: radius_scale.map(|scale| scale.clamp(10, 200)),
                 buy_color,
                 sell_color,
                 visible,
+                cluster: cluster.clamped(),
             }),
         }
     }
@@ -279,6 +285,7 @@ impl KlineStudy {
             buy_color: default_big_trades_buy_color(),
             sell_color: default_big_trades_sell_color(),
             visible: true,
+            cluster: ClusterSettings::defaults(),
         },
     ];
 
@@ -396,6 +403,7 @@ impl KlineStudy {
                 radius_scale,
                 buy_color,
                 sell_color,
+                cluster,
                 ..
             } => Self::BigTrades {
                 threshold,
@@ -403,6 +411,7 @@ impl KlineStudy {
                 buy_color,
                 sell_color,
                 visible,
+                cluster,
             },
         }
     }
@@ -481,6 +490,7 @@ impl KlineStudy {
                     buy_color: _,
                     sell_color: _,
                     visible,
+                    cluster,
                 },
                 Self::BigTrades {
                     threshold: previous_threshold,
@@ -488,8 +498,12 @@ impl KlineStudy {
                     buy_color: _,
                     sell_color: _,
                     visible: previous_visible,
+                    cluster: previous_cluster,
                 },
-            ) => (threshold, visible) != (previous_threshold, previous_visible),
+            ) => {
+                (threshold, visible, cluster)
+                    != (previous_threshold, previous_visible, previous_cluster)
+            }
             _ => true,
         }
     }
@@ -653,8 +667,10 @@ impl KlineStudy {
                 radius_scale,
                 buy_color,
                 sell_color,
+                cluster,
                 ..
             } => Some(BigTradesConfig {
+                cluster,
                 threshold,
                 radius_scale,
                 buy_color,

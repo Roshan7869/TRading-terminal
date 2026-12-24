@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use data::layout::pane::VisualConfig;
+use data::panel::tape_flow::GroupWindow;
 use data::panel::timesales::{self, StackedBar, StackedBarRatio, TickerDisplay, TimeFormat};
 use data::util::format_with_commas;
 use iced::{
@@ -43,6 +44,26 @@ pub fn timesales_cfg_view<'a>(cfg: timesales::Config) -> InspectorContent<'a, Me
         .spacing(4),
     ]
     .spacing(12);
+
+    let group_window = pick_list(
+        GroupWindow::ALL,
+        Some(cfg.group_window),
+        move |group_window| Message::VisualConfigChanged {
+            config: VisualConfig::TimeAndSales(timesales::Config {
+                group_window,
+                ..cfg
+            }),
+            sync_all: false,
+        },
+    );
+
+    let show_speed =
+        checkbox(cfg.show_speed)
+            .label("Show tape speed")
+            .on_toggle(move |show_speed| Message::VisualConfigChanged {
+                config: VisualConfig::TimeAndSales(timesales::Config { show_speed, ..cfg }),
+                sync_all: false,
+            });
 
     let time_format = pick_list(TimeFormat::ALL, Some(cfg.time_format), move |time_format| {
         Message::VisualConfigChanged {
@@ -178,6 +199,8 @@ pub fn timesales_cfg_view<'a>(cfg: timesales::Config) -> InspectorContent<'a, Me
         InspectorSection::titled("Ticker display", ticker_display).with_modal_container(),
         InspectorSection::titled("Time format", time_format).with_modal_container(),
         InspectorSection::titled("Size filter", trade_size_slider).with_modal_container(),
+        InspectorSection::titled("Group prints", group_window).with_modal_container(),
+        InspectorSection::titled("Speed", show_speed).with_modal_container(),
         InspectorSection::new(history_title, retention_slider).with_modal_container(),
     ]);
     content.set_footer(row![
