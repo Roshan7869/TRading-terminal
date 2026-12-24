@@ -8,6 +8,7 @@
 pub mod dataset_io;
 pub mod lab;
 pub mod signals;
+pub mod similar;
 pub mod stats;
 pub mod workbench;
 
