@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use data::research::CostModel;
 use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
+use data::research::grid::{self, Field, GridSpec};
 use data::research::lab::{Combination, FactorAnalysis, FamilyStability};
 use data::research::signals::LookaheadStatus;
 use data::research::workbench::{
@@ -23,8 +24,11 @@ use data::research::workbench::{
 use exchange::Timeframe;
 use iced::task::{Handle, Straw, sipper};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+};
 use iced::{Element, Length, Task, Theme};
+use serde::{Deserialize, Serialize};
 
 use crate::style::text_size;
 
@@ -41,6 +45,8 @@ const FOLDERS_FILE: &str = "research/folders.json";
 /// Same funding assumption as the standard research run.
 const FUNDING_BPS_PER_DAY: f64 = 1.0;
 const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
+const GRID_CORRECTION_TEXT: &str =
+    "More settings make a lucky result more likely, so the correction gets stricter.";
 pub(super) const REPORT_DIR: &str = "research";
 
 /// A candle file as shown in the dataset pick list, for example
@@ -94,6 +100,157 @@ pub enum Message {
     },
     SaveReport,
     ReportSaved(Result<(PathBuf, PathBuf), String>),
+    SettingsToggled,
+    GridModePicked(GridMode),
+    GridFamilyToggled(GridFamily, bool),
+    GridFieldChanged(GridField, String),
+}
+
+/// Built-in settings, or the family lists the user typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridMode {
+    Default,
+    Own,
+}
+
+impl fmt::Display for GridMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Default => "Default settings",
+            Self::Own => "My own settings",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridFamily {
+    Crossover,
+    Momentum,
+    Reversion,
+    OrderBlock,
+}
+
+impl GridFamily {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Crossover => "Average crossover",
+            Self::Momentum => "Momentum breakout",
+            Self::Reversion => "Mean reversion",
+            Self::OrderBlock => "Order block",
+        }
+    }
+
+    fn enabled(self, spec: &GridSpec) -> bool {
+        match self {
+            Self::Crossover => spec.average_crossover.enabled,
+            Self::Momentum => spec.momentum_breakout.enabled,
+            Self::Reversion => spec.mean_reversion.enabled,
+            Self::OrderBlock => spec.order_block.enabled,
+        }
+    }
+
+    fn set_enabled(self, spec: &mut GridSpec, on: bool) {
+        match self {
+            Self::Crossover => spec.average_crossover.enabled = on,
+            Self::Momentum => spec.momentum_breakout.enabled = on,
+            Self::Reversion => spec.mean_reversion.enabled = on,
+            Self::OrderBlock => spec.order_block.enabled = on,
+        }
+    }
+}
+
+/// Every parameter list the drawer shows as a text field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridField {
+    CrossoverFast,
+    CrossoverSlow,
+    CrossoverHold,
+    MomentumLookback,
+    MomentumThreshold,
+    MomentumHold,
+    ReversionLookback,
+    ReversionEntryZ,
+    ReversionHold,
+    OrderBlockHold,
+}
+
+impl GridField {
+    const ALL: [Self; 10] = [
+        Self::CrossoverFast,
+        Self::CrossoverSlow,
+        Self::CrossoverHold,
+        Self::MomentumLookback,
+        Self::MomentumThreshold,
+        Self::MomentumHold,
+        Self::ReversionLookback,
+        Self::ReversionEntryZ,
+        Self::ReversionHold,
+        Self::OrderBlockHold,
+    ];
+
+    fn family(self) -> GridFamily {
+        match self {
+            Self::CrossoverFast | Self::CrossoverSlow | Self::CrossoverHold => {
+                GridFamily::Crossover
+            }
+            Self::MomentumLookback | Self::MomentumThreshold | Self::MomentumHold => {
+                GridFamily::Momentum
+            }
+            Self::ReversionLookback | Self::ReversionEntryZ | Self::ReversionHold => {
+                GridFamily::Reversion
+            }
+            Self::OrderBlockHold => GridFamily::OrderBlock,
+        }
+    }
+
+    fn rules(self) -> Field {
+        match self {
+            Self::CrossoverFast => grid::CROSSOVER_FAST,
+            Self::CrossoverSlow => grid::CROSSOVER_SLOW,
+            Self::CrossoverHold => grid::CROSSOVER_HOLD,
+            Self::MomentumLookback => grid::MOMENTUM_LOOKBACK,
+            Self::MomentumThreshold => grid::MOMENTUM_THRESHOLD,
+            Self::MomentumHold => grid::MOMENTUM_HOLD,
+            Self::ReversionLookback => grid::REVERSION_LOOKBACK,
+            Self::ReversionEntryZ => grid::REVERSION_ENTRY_Z,
+            Self::ReversionHold => grid::REVERSION_HOLD,
+            Self::OrderBlockHold => grid::ORDER_BLOCK_HOLD,
+        }
+    }
+
+    fn values(self, spec: &GridSpec) -> &[f64] {
+        match self {
+            Self::CrossoverFast => &spec.average_crossover.fast,
+            Self::CrossoverSlow => &spec.average_crossover.slow,
+            Self::CrossoverHold => &spec.average_crossover.hold,
+            Self::MomentumLookback => &spec.momentum_breakout.lookback,
+            Self::MomentumThreshold => &spec.momentum_breakout.threshold_bps,
+            Self::MomentumHold => &spec.momentum_breakout.hold,
+            Self::ReversionLookback => &spec.mean_reversion.lookback,
+            Self::ReversionEntryZ => &spec.mean_reversion.entry_z,
+            Self::ReversionHold => &spec.mean_reversion.hold,
+            Self::OrderBlockHold => &spec.order_block.hold,
+        }
+    }
+
+    fn set_values(self, spec: &mut GridSpec, values: Vec<f64>) {
+        match self {
+            Self::CrossoverFast => spec.average_crossover.fast = values,
+            Self::CrossoverSlow => spec.average_crossover.slow = values,
+            Self::CrossoverHold => spec.average_crossover.hold = values,
+            Self::MomentumLookback => spec.momentum_breakout.lookback = values,
+            Self::MomentumThreshold => spec.momentum_breakout.threshold_bps = values,
+            Self::MomentumHold => spec.momentum_breakout.hold = values,
+            Self::ReversionLookback => spec.mean_reversion.lookback = values,
+            Self::ReversionEntryZ => spec.mean_reversion.entry_z = values,
+            Self::ReversionHold => spec.mean_reversion.hold = values,
+            Self::OrderBlockHold => spec.order_block.hold = values,
+        }
+    }
+}
+
+fn texts_for(spec: &GridSpec) -> [String; 10] {
+    GridField::ALL.map(|field| grid::format_list(field.values(spec)))
 }
 
 /// The part of a finished run that the drawer shows. Built once from the
@@ -118,6 +275,17 @@ pub struct ResultsView {
     pub combination_summary: Vec<String>,
     pub factor_lines: Vec<String>,
     pub stability_lines: Vec<String>,
+    /// The settings tested and how the grid was set.
+    pub settings_lines: Vec<String>,
+    /// In-sample best settings per family that varies two or more parameters.
+    pub rankings: Vec<RankingView>,
+}
+
+/// One family's best in-sample settings, shown as text rows.
+#[derive(Debug, Clone)]
+pub struct RankingView {
+    pub heading: String,
+    pub rows: Vec<String>,
 }
 
 impl ResultsView {
@@ -166,6 +334,40 @@ impl ResultsView {
                 )
                 .collect(),
             stability_lines: run.parameter_stability.iter().map(stability_line).collect(),
+            settings_lines: std::iter::once(format!(
+                "{} settings were tested.",
+                run.settings_tested
+            ))
+            .chain(run.grid.describe())
+            .collect(),
+            rankings: run
+                .rankings
+                .iter()
+                .map(|ranking| RankingView {
+                    heading: format!(
+                        "{} · {} · {} parameters vary",
+                        ranking.family,
+                        run.parameter_stability
+                            .iter()
+                            .find(|f| f.family == ranking.family)
+                            .map_or("n/a", |f| f.verdict.label()),
+                        ranking.varying_parameters
+                    ),
+                    rows: ranking
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            format!(
+                                "{}. {} · {} bps per trade in sample",
+                                index + 1,
+                                row.label,
+                                fmt_num(Some(row.in_sample_bps), 2)
+                            )
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -244,11 +446,46 @@ pub struct ResearchLab {
     run_handle: Option<Handle>,
     saving: bool,
     save_status: Option<Result<(PathBuf, PathBuf), String>>,
+    settings_open: bool,
+    grid: GridSpec,
+    /// What the user typed per list, kept even while it does not parse.
+    grid_text: [String; 10],
+    /// Saved settings are read once per session, so unsaved edits survive.
+    restored: bool,
+}
+
+/// Folders and strategy settings as remembered on disk. An older file holds
+/// only the two folders, as a list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedSettings {
+    folder: String,
+    signals_folder: String,
+    grid: GridSpec,
+}
+
+fn parse_saved(bytes: &[u8]) -> Option<SavedSettings> {
+    serde_json::from_slice::<SavedSettings>(bytes)
+        .ok()
+        .or_else(|| {
+            serde_json::from_slice::<[String; 2]>(bytes)
+                .ok()
+                .map(|[folder, signals_folder]| SavedSettings {
+                    folder,
+                    signals_folder,
+                    grid: GridSpec::default(),
+                })
+        })
 }
 
 impl Default for ResearchLab {
     fn default() -> Self {
+        let grid = GridSpec::default();
         Self {
+            settings_open: false,
+            grid_text: texts_for(&grid),
+            grid,
+            restored: false,
             run: RunState::Idle,
             folder: String::new(),
             signals_folder: String::new(),
@@ -309,6 +546,7 @@ fn run_error_text(err: &WorkbenchError) -> String {
             "The candle file could not be read. Check that it is complete, or choose another dataset."
                 .to_owned()
         }
+        WorkbenchError::Grid(error) => error.to_string(),
         WorkbenchError::Signals(_) => {
             "The exported strategy signals could not be read. Check that the signals folder holds the files from export_signals.py, or leave it empty."
                 .to_owned()
@@ -577,28 +815,60 @@ impl ResearchLab {
                 self.save_status = Some(result);
                 Task::none()
             }
+            Message::SettingsToggled => {
+                self.settings_open = !self.settings_open;
+                Task::none()
+            }
+            Message::GridModePicked(mode) => {
+                self.grid.use_default_settings = mode == GridMode::Default;
+                Task::none()
+            }
+            Message::GridFamilyToggled(family, on) => {
+                family.set_enabled(&mut self.grid, on);
+                Task::none()
+            }
+            Message::GridFieldChanged(field, text) => {
+                // Text that does not parse stays in the box with its error; the
+                // last valid lists stay in the grid.
+                if let Ok(values) = grid::parse_list(field.rules(), &text) {
+                    field.set_values(&mut self.grid, values);
+                }
+                self.grid_text[field as usize] = text;
+                Task::none()
+            }
         }
     }
 
-    /// Fill empty folder fields with the ones used last time.
+    /// Fill empty folder fields and the strategy settings with the ones used
+    /// last time. Runs once per session.
     pub fn restore_folders(&mut self) {
-        if !self.folder.is_empty() || !self.signals_folder.is_empty() {
+        if self.restored {
             return;
         }
+        self.restored = true;
         let saved = std::fs::read(data::data_path(Some(FOLDERS_FILE)))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<[String; 2]>(&bytes).ok());
-        if let Some([folder, signals_folder]) = saved {
-            self.folder = folder;
-            self.signals_folder = signals_folder;
+            .and_then(|bytes| parse_saved(&bytes));
+        let Some(saved) = saved else {
+            return;
+        };
+        if self.folder.is_empty() && self.signals_folder.is_empty() {
+            self.folder = saved.folder;
+            self.signals_folder = saved.signals_folder;
         }
+        self.grid_text = texts_for(&saved.grid);
+        self.grid = saved.grid;
     }
 
-    /// Losing this file only means typing the folders again.
+    /// Losing this file only means typing the folders and settings again.
     fn remember_folders(&self) {
         let path = data::data_path(Some(FOLDERS_FILE));
-        let folders = [self.folder.trim(), self.signals_folder.trim()];
-        let written = serde_json::to_vec(&folders)
+        let saved = SavedSettings {
+            folder: self.folder.trim().to_owned(),
+            signals_folder: self.signals_folder.trim().to_owned(),
+            grid: self.grid.clone(),
+        };
+        let written = serde_json::to_vec(&saved)
             .map_err(std::io::Error::from)
             .and_then(|bytes| {
                 if let Some(parent) = path.parent() {
@@ -680,6 +950,10 @@ impl ResearchLab {
         let Ok(costs) = self.cost_model() else {
             return Task::none();
         };
+        // Likewise an invalid settings field blocks the run.
+        if self.grid_error().is_some() {
+            return Task::none();
+        }
         let signals_dir = match self.signals_path() {
             Ok(dir) => dir,
             Err(message) => {
@@ -702,6 +976,7 @@ impl ResearchLab {
             signals_dir,
             costs,
             seed: RUN_SEED,
+            grid: self.grid.clone(),
         };
         let (task, handle) = Task::sip(
             run_sipper(job, cancel),
@@ -788,6 +1063,25 @@ impl ResearchLab {
         parse_bps(&self.slippage).err()
     }
 
+    /// The text of the first list that does not parse, among the families
+    /// that are on. In default settings no list is read.
+    fn grid_field_error(&self, field: GridField) -> Option<String> {
+        if self.grid.use_default_settings || !field.family().enabled(&self.grid) {
+            return None;
+        }
+        grid::parse_list(field.rules(), &self.grid_text[field as usize])
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    /// Why the settings cannot run, if they cannot.
+    fn grid_error(&self) -> Option<String> {
+        GridField::ALL
+            .iter()
+            .find_map(|&field| self.grid_field_error(field))
+            .or_else(|| self.grid.count().err().map(|error| error.to_string()))
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let running = matches!(self.run, RunState::Running { .. });
 
@@ -864,8 +1158,9 @@ impl ResearchLab {
         ]
         .spacing(4);
 
+        let run_ready = self.selected.is_some() && self.grid_error().is_none();
         let run_button = button(text("Run research").size(text_size::SMALL))
-            .on_press_maybe(self.selected.is_some().then_some(Message::RunPressed));
+            .on_press_maybe(run_ready.then_some(Message::RunPressed));
         let cancel_button = button(text("Cancel").size(text_size::SMALL))
             .on_press_maybe(running.then_some(Message::CancelPressed));
         let can_save =
@@ -873,6 +1168,7 @@ impl ResearchLab {
         let save_button = button(text("Save report").size(text_size::SMALL))
             .on_press_maybe(can_save.then_some(Message::SaveReport));
         let actions = row![run_button, cancel_button, save_button].spacing(8);
+        let settings = self.settings_view();
 
         let mut body = column![
             small(
@@ -886,6 +1182,7 @@ impl ResearchLab {
             label("Dataset"),
             dataset_pick,
             costs,
+            settings,
             actions,
         ]
         .spacing(6)
@@ -921,6 +1218,103 @@ impl ResearchLab {
             .width(Length::Fill)
             .height(Length::Fixed(BODY_HEIGHT))
             .into()
+    }
+}
+
+impl ResearchLab {
+    /// Collapsed by default. Opened, it shows the mode, the family switches,
+    /// the lists and the count.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let toggle = button(
+            text(if self.settings_open {
+                "Strategy settings: hide"
+            } else {
+                "Strategy settings: show"
+            })
+            .size(text_size::SMALL),
+        )
+        .on_press(Message::SettingsToggled);
+        let mut section = column![toggle].spacing(6).width(Length::Fill);
+        if !self.settings_open {
+            return section.into();
+        }
+
+        let mode = self.grid.use_default_settings;
+        section = section.push(
+            pick_list(
+                vec![GridMode::Default, GridMode::Own],
+                Some(if mode {
+                    GridMode::Default
+                } else {
+                    GridMode::Own
+                }),
+                Message::GridModePicked,
+            )
+            .text_size(text_size::SMALL)
+            .width(Length::Fill),
+        );
+
+        if !mode {
+            for family in [
+                GridFamily::Crossover,
+                GridFamily::Momentum,
+                GridFamily::Reversion,
+                GridFamily::OrderBlock,
+            ] {
+                section = section.push(
+                    checkbox(family.enabled(&self.grid))
+                        .label(family.name())
+                        .on_toggle(move |on| Message::GridFamilyToggled(family, on))
+                        .size(text_size::SMALL),
+                );
+                for field in GridField::ALL.into_iter().filter(|f| f.family() == family) {
+                    if !family.enabled(&self.grid) {
+                        continue;
+                    }
+                    let mut field_row = row![
+                        container(label(field.rules().name)).width(Length::Fixed(200.0)),
+                        text_input("12, 24, 48", &self.grid_text[field as usize])
+                            .on_input(move |text| Message::GridFieldChanged(field, text))
+                            .size(text_size::SMALL)
+                            .width(Length::Fixed(150.0)),
+                    ]
+                    .spacing(8);
+                    if let Some(message) = self.grid_field_error(field) {
+                        field_row =
+                            field_row.push(text(message).size(text_size::SMALL).style(danger_text));
+                    }
+                    section = section.push(field_row);
+                }
+            }
+        }
+
+        let count_line: Element<'_, Message> = if self.grid_field_error_any() {
+            text("Fix the field marked in red before running.")
+                .size(text_size::SMALL)
+                .style(danger_text)
+                .into()
+        } else {
+            match self.grid.count() {
+                Ok(count) => small(format!(
+                    "{count} {} will be tested",
+                    if count == 1 { "setting" } else { "settings" }
+                )),
+                Err(error) => text(error.to_string())
+                    .size(text_size::SMALL)
+                    .style(danger_text)
+                    .into(),
+            }
+        };
+        section
+            .push(count_line)
+            .push(small(GRID_CORRECTION_TEXT))
+            .into()
+    }
+
+    fn grid_field_error_any(&self) -> bool {
+        GridField::ALL
+            .iter()
+            .any(|&field| self.grid_field_error(field).is_some())
     }
 }
 
@@ -971,6 +1365,27 @@ fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
     }
     section = section.push(small(
         "A plateau means nearby settings work too, so the result does not hinge on one lucky setting. An isolated peak suggests it does.",
+    ));
+
+    section = section.push(label("Strategy settings tested"));
+    for line in &results.settings_lines {
+        section = section.push(small(line.clone()));
+    }
+
+    section = section.push(label("Best settings by family (in sample only)"));
+    if results.rankings.is_empty() {
+        section = section.push(small(
+            "No family varies two or more parameters, so there is no ranking.",
+        ));
+    }
+    for ranking in &results.rankings {
+        section = section.push(small(ranking.heading.clone()));
+        for row in &ranking.rows {
+            section = section.push(small(format!("   {row}")));
+        }
+    }
+    section = section.push(small(
+        "These are in-sample results only. Holdout numbers are not shown here.",
     ));
 
     section = section.push(label("Why the picked strategy got its verdict"));
@@ -1073,6 +1488,8 @@ mod tests {
                 combination_summary: vec!["Highest correlation: n/a".to_owned()],
                 factor_lines: vec!["Picked strategy · alpha n/a bps a day (t n/a) · market beta n/a · R² n/a · 0 days".to_owned()],
                 stability_lines: vec!["Average crossover · plateau · best ema_cross_fast at 12.00 bps · median 4.00 bps · 67% of settings positive".to_owned()],
+                settings_lines: vec!["12 settings were tested.".to_owned()],
+                rankings: Vec::new(),
             },
             run: None,
         }
@@ -1181,6 +1598,82 @@ mod tests {
         );
         let _ = lab.update(Message::SlippageChanged("250".to_owned()));
         assert_eq!(lab.slippage_error().as_deref(), Some(COST_RANGE_TEXT));
+        let _ = lab.update(Message::RunPressed);
+        assert!(matches!(lab.run, RunState::Idle));
+    }
+
+    #[test]
+    fn old_folders_file_still_loads() {
+        let saved = parse_saved(br#"["/data/user_data", "/data/signals"]"#).unwrap();
+        assert_eq!(saved.folder, "/data/user_data");
+        assert_eq!(saved.signals_folder, "/data/signals");
+        assert_eq!(saved.grid, GridSpec::default());
+    }
+
+    #[test]
+    fn saved_settings_round_trip_with_the_grid() {
+        let mut grid = GridSpec {
+            use_default_settings: false,
+            ..GridSpec::default()
+        };
+        grid.momentum_breakout.enabled = false;
+        grid.order_block.hold = vec![6.0, 9.0];
+        let saved = SavedSettings {
+            folder: "/data".to_owned(),
+            signals_folder: String::new(),
+            grid: grid.clone(),
+        };
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let loaded = parse_saved(&bytes).unwrap();
+        assert_eq!(loaded.grid, grid);
+        assert_eq!(loaded.folder, "/data");
+    }
+
+    #[test]
+    fn invalid_settings_field_blocks_the_run() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::GridModePicked(GridMode::Own));
+        let _ = lab.update(Message::GridFieldChanged(
+            GridField::CrossoverFast,
+            "12, abc".to_owned(),
+        ));
+        assert!(lab.grid_field_error(GridField::CrossoverFast).is_some());
+        assert!(lab.grid_error().is_some());
+        let generation_before = lab.run_generation;
+        let _ = lab.update(Message::RunPressed);
+        assert_eq!(lab.run_generation, generation_before);
+        assert!(matches!(lab.run, RunState::Idle));
+
+        let _ = lab.update(Message::GridFieldChanged(
+            GridField::CrossoverFast,
+            "12, 24".to_owned(),
+        ));
+        assert!(lab.grid_error().is_none());
+        let _ = lab.update(Message::RunPressed);
+        assert!(matches!(lab.run, RunState::Running { .. }));
+    }
+
+    #[test]
+    fn grid_over_the_cap_blocks_the_run() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        let _ = lab.update(Message::GridModePicked(GridMode::Own));
+        let _ = lab.update(Message::GridFamilyToggled(GridFamily::Crossover, false));
+        let _ = lab.update(Message::GridFamilyToggled(GridFamily::Momentum, false));
+        let _ = lab.update(Message::GridFamilyToggled(GridFamily::Reversion, false));
+        let _ = lab.update(Message::GridFieldChanged(
+            GridField::OrderBlockHold,
+            "1-201".to_owned(),
+        ));
+        let error = lab.grid_error().unwrap();
+        assert!(error.contains("200"), "{error}");
         let _ = lab.update(Message::RunPressed);
         assert!(matches!(lab.run, RunState::Idle));
     }

@@ -1,18 +1,19 @@
 //! Run the offline research lab on one candle file and print the common table.
 //!
 //! `research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N]
-//!   [--signals DIR] [--report-dir DIR] [--out run.json]`
+//!   [--signals DIR] [--grid file.json] [--report-dir DIR] [--out run.json]`
 //!
 //! Progress steps go to stderr; the table and verdicts go to stdout.
 
 use flowsurface_data::research::CostModel;
 use flowsurface_data::research::dataset_io::{CandleFile, DataMarket, scan_candle_dir};
+use flowsurface_data::research::grid::GridSpec;
 use flowsurface_data::research::workbench::{LabJob, LabRun, RowSource, run_lab, save_run};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--signals DIR] [--report-dir DIR] [--out run.json]";
+const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--signals DIR] [--grid file.json] [--report-dir DIR] [--out run.json]";
 
 struct Args {
     path: PathBuf,
@@ -20,6 +21,7 @@ struct Args {
     timeframe: String,
     seed: u64,
     signals: Option<PathBuf>,
+    grid: Option<PathBuf>,
     report_dir: Option<PathBuf>,
     out: Option<PathBuf>,
 }
@@ -31,6 +33,7 @@ fn parse_args() -> Result<Args, String> {
     let mut timeframe = "1h".to_owned();
     let mut seed = 42;
     let mut signals = None;
+    let mut grid = None;
     let mut report_dir = None;
     let mut out = None;
     while let Some(arg) = args.next() {
@@ -40,6 +43,7 @@ fn parse_args() -> Result<Args, String> {
             "--tf" => timeframe = value()?.to_ascii_lowercase(),
             "--seed" => seed = value()?.parse().map_err(|_| "--seed needs a number")?,
             "--signals" => signals = Some(PathBuf::from(value()?)),
+            "--grid" => grid = Some(PathBuf::from(value()?)),
             "--report-dir" => report_dir = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             _ if path.is_none() && !arg.starts_with("--") => path = Some(PathBuf::from(&arg)),
@@ -52,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
         timeframe,
         seed,
         signals,
+        grid,
         report_dir,
         out,
     })
@@ -248,12 +253,22 @@ fn print_run(run: &LabRun) {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let candles = resolve(&args)?;
+    let grid = match &args.grid {
+        None => GridSpec::default(),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            serde_json::from_str(&text)
+                .map_err(|e| format!("{} is not a valid grid: {e}", path.display()))?
+        }
+    };
     let job = LabJob {
         candles,
         signals_dir: args.signals.clone(),
         // Same fee, slippage and funding placeholder as the default research run.
         costs: CostModel::new(5.0, 5.0, 1.0, 0.0).map_err(|e| e.to_string())?,
         seed: args.seed,
+        grid,
     };
     let started = Instant::now();
     let run = run_lab(&job, |step| eprintln!("  {step}"), || false).map_err(|e| e.to_string())?;

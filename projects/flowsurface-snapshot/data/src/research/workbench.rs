@@ -4,8 +4,9 @@
 
 use super::dataset_io::{
     CandleFile, DataMarket, DataQuality, DatasetIoError, FundingPoint, default_run_config,
-    expectancy_bps, load_candles, load_funding, strategy_label,
+    expectancy_bps, load_candles, load_funding, scanner_price_step, strategy_label,
 };
+use super::grid::{GridError, GridSpec};
 use super::lab::{
     Combination, CombinationCandidate, FactorAnalysis, FamilyStability, LabConfig, LabInput,
     LabReport, MAX_MEMBERS, TableRow, Verdict, WalkForwardReport, WalkForwardSpec,
@@ -35,12 +36,16 @@ pub struct LabJob {
     pub signals_dir: Option<PathBuf>,
     pub costs: CostModel,
     pub seed: u64,
+    /// Which strategy settings to test.
+    pub grid: GridSpec,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkbenchError {
     #[error(transparent)]
     Data(#[from] DatasetIoError),
+    #[error(transparent)]
+    Grid(#[from] GridError),
     #[error(transparent)]
     Research(#[from] ResearchError),
     #[error(transparent)]
@@ -139,9 +144,18 @@ pub struct LabRun {
     pub picked_factors: FactorAnalysis,
     /// One entry per built-in strategy family, in-sample only.
     pub parameter_stability: Vec<FamilyStability>,
+    /// Best in-sample settings per family that varies two or more parameters.
+    pub rankings: Vec<FamilyRanking>,
+    /// The grid the run was asked to test.
+    pub grid: GridSpec,
+    /// Settings actually tested, after drops and duplicates removed.
+    pub settings_tested: usize,
     pub python: Vec<SignalRun>,
     pub skipped: Vec<SkippedFile>,
 }
+
+/// Most rows shown per family in the in-sample ranking.
+const RANKING_ROWS: usize = 10;
 
 /// Significance level for the corrected p-value.
 const ALPHA: f64 = 0.05;
@@ -193,6 +207,8 @@ pub fn run_lab(
 
     let mut config = default_run_config(dataset, job.seed);
     config.costs = job.costs;
+    config.candidate_grid = job.grid.settings(scanner_price_step(dataset))?;
+    let settings_tested = config.candidate_grid.len();
     let mut sets = Vec::new();
     if let Some(dir) = &job.signals_dir {
         progress("Reading signal files");
@@ -583,6 +599,12 @@ pub fn run_lab(
         notional,
         min_trades,
     );
+    let rankings = rankings_by_family(
+        &report.candidates,
+        &pool[..report.candidates.len()],
+        notional,
+        min_trades,
+    );
 
     let first_bar = bars[0].time;
     let last_bar = bars[bars.len() - 1].time;
@@ -603,6 +625,9 @@ pub fn run_lab(
         combination_note,
         picked_factors,
         parameter_stability,
+        rankings,
+        grid: job.grid.clone(),
+        settings_tested,
         python: python_runs,
         skipped,
     })
@@ -621,6 +646,14 @@ fn family_name(params: &StrategyParams) -> &'static str {
 /// Each setting's label and in-sample net bps per trade.
 type FamilySettings = Vec<(String, Option<f64>)>;
 
+/// In-sample net bps per trade of one setting. Fewer than `min_trades`
+/// in-sample trades count as no value.
+fn in_sample_bps(entry: &CombinationCandidate, notional: f64, min_trades: usize) -> Option<f64> {
+    (entry.in_sample.len() >= min_trades)
+        .then(|| net_bps_per_trade(&entry.in_sample, notional))
+        .flatten()
+}
+
 /// Groups the built-in grid by family, keeping the order of first appearance.
 /// Settings with fewer than `min_trades` in-sample trades count as not positive.
 fn stability_by_family(
@@ -634,9 +667,7 @@ fn stability_by_family(
         let family = family_name(&candidate.params);
         let setting = (
             entry.label.clone(),
-            (entry.in_sample.len() >= min_trades)
-                .then(|| net_bps_per_trade(&entry.in_sample, notional))
-                .flatten(),
+            in_sample_bps(entry, notional, min_trades),
         );
         match families.iter_mut().find(|(name, _)| *name == family) {
             Some((_, settings)) => settings.push(setting),
@@ -646,6 +677,84 @@ fn stability_by_family(
     families
         .iter()
         .map(|(family, settings)| family_stability(family, settings))
+        .collect()
+}
+
+/// Numbers that define a setting, for counting how many a family varies.
+fn parameter_values(params: &StrategyParams) -> Vec<f64> {
+    match *params {
+        StrategyParams::MovingAverageCrossover {
+            fast_period,
+            slow_period,
+            hold_bars,
+        } => vec![fast_period as f64, slow_period as f64, hold_bars as f64],
+        StrategyParams::MomentumBreakout {
+            lookback,
+            threshold_bps,
+            hold_bars,
+        } => vec![lookback as f64, threshold_bps, hold_bars as f64],
+        StrategyParams::MeanReversionZScore {
+            lookback,
+            entry_z,
+            hold_bars,
+        } => vec![lookback as f64, entry_z, hold_bars as f64],
+        StrategyParams::OrderBlockSignal {
+            config, hold_bars, ..
+        } => vec![config.prior_range_bars as f64, hold_bars as f64],
+    }
+}
+
+/// Best in-sample settings of each family that varies two or more parameters,
+/// best first, at most `RANKING_ROWS` each. In sample only.
+fn rankings_by_family(
+    candidates: &[CandidateReport],
+    pool: &[CombinationCandidate],
+    notional: f64,
+    min_trades: usize,
+) -> Vec<FamilyRanking> {
+    let mut families: Vec<(&'static str, Vec<(&CandidateReport, &CombinationCandidate)>)> =
+        Vec::new();
+    for (candidate, entry) in candidates.iter().zip(pool) {
+        let family = family_name(&candidate.params);
+        match families.iter_mut().find(|(name, _)| *name == family) {
+            Some((_, members)) => members.push((candidate, entry)),
+            None => families.push((family, vec![(candidate, entry)])),
+        }
+    }
+    families
+        .iter()
+        .filter_map(|(family, members)| {
+            let values: Vec<Vec<f64>> = members
+                .iter()
+                .map(|(candidate, _)| parameter_values(&candidate.params))
+                .collect();
+            let width = values.first().map_or(0, Vec::len);
+            let varying = (0..width)
+                .filter(|&column| {
+                    let first = values[0][column];
+                    values.iter().any(|row| row[column] != first)
+                })
+                .count();
+            if varying < 2 {
+                return None;
+            }
+            let mut rows: Vec<RankedSetting> = members
+                .iter()
+                .filter_map(|(_, entry)| {
+                    in_sample_bps(entry, notional, min_trades).map(|bps| RankedSetting {
+                        label: entry.label.clone(),
+                        in_sample_bps: bps,
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| b.in_sample_bps.total_cmp(&a.in_sample_bps));
+            rows.truncate(RANKING_ROWS);
+            Some(FamilyRanking {
+                family: (*family).to_owned(),
+                varying_parameters: varying,
+                rows,
+            })
+        })
         .collect()
 }
 
@@ -665,6 +774,21 @@ impl ResultRow {
             n => format!("{} +{n} same", self.label),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RankedSetting {
+    pub label: String,
+    pub in_sample_bps: f64,
+}
+
+/// In-sample ranking of one family's best settings.
+#[derive(Debug, Clone, Serialize)]
+pub struct FamilyRanking {
+    pub family: String,
+    /// How many parameters differ between the family's settings.
+    pub varying_parameters: usize,
+    pub rows: Vec<RankedSetting>,
 }
 
 /// Shared settings for every full [`LabReport`] of one run.
@@ -1279,6 +1403,17 @@ pub fn render_markdown(run: &LabRun) -> String {
     }
     line!();
 
+    line!("## Settings tested");
+    line!(
+        "{} settings were tested. Every one counts in the multiple-testing correction.",
+        run.settings_tested
+    );
+    line!();
+    for text in run.grid.describe() {
+        line!("- {}", cell(&text));
+    }
+    line!();
+
     line!("## Parameter stability (built-in grid, in-sample)");
     line!(
         "A plateau means the family's median setting is positive and at least 60% of its settings are positive. An isolated peak means one setting is positive without that. No positive settings means none is. Judged in sample only."
@@ -1604,6 +1739,7 @@ mod tests {
             signals_dir: Some(signals),
             costs: CostModel::new(5.0, 5.0, 1.0, 0.0).unwrap(),
             seed: 42,
+            grid: GridSpec::default(),
         }
     }
 
@@ -1636,6 +1772,42 @@ mod tests {
         // The biased twin has the same trades but must keep its own verdict.
         assert_eq!(row(run, "PlantedLeaky").verdict, RowVerdict::LooksAhead);
         assert!(run.rows.iter().all(|r| r.label != "PlantedCopy"));
+    }
+
+    #[test]
+    fn grid_sets_the_settings_tested_and_the_correction() {
+        use super::super::grid::{CrossoverGrid, MomentumGrid, OrderBlockGrid, ReversionGrid};
+        let mut job = fixture("grid-count");
+        job.grid = GridSpec {
+            use_default_settings: false,
+            average_crossover: CrossoverGrid {
+                enabled: false,
+                ..CrossoverGrid::default()
+            },
+            momentum_breakout: MomentumGrid {
+                enabled: false,
+                ..MomentumGrid::default()
+            },
+            mean_reversion: ReversionGrid {
+                enabled: false,
+                ..ReversionGrid::default()
+            },
+            order_block: OrderBlockGrid {
+                enabled: true,
+                hold: vec![12.0, 24.0],
+            },
+        };
+        let run = run_once(&job);
+        assert_eq!(run.settings_tested, 2);
+        assert_eq!(run.report.candidates.len(), 2);
+        assert_eq!(run.report.run_config.candidate_grid.len(), 2);
+        for candidate in &run.report.candidates {
+            assert_eq!(candidate.multiple_test.num_hypotheses, 2);
+        }
+        assert!(render_markdown(&run).contains("2 settings were tested"));
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["settings_tested"], 2);
+        assert_eq!(json["grid"]["use_default_settings"], false);
     }
 
     #[test]
