@@ -94,6 +94,7 @@ fn run_with_flow(
                         low: Some(bar.low),
                         close: Some(bar.close),
                         volume: Some(bar.volume),
+                        base_volume: Some(bar.volume),
                         directional_volume_available: flow.get(index).is_some_and(Option::is_some),
                         buy_qty: flow
                             .get(index)
@@ -670,6 +671,35 @@ fn rolling_vwap_bands_are_volume_weighted() {
     ] {
         assert_series(&series(&outputs, id), &expected(multiple), id);
     }
+}
+
+#[test]
+fn rolling_vwap_window_matches_hand_computed_base_volume() {
+    let mut bars = flat(&[10.0, 20.0, 30.0]);
+    for (bar, volume) in bars.iter_mut().zip([1.0, 3.0, 2.0]) {
+        bar.volume = volume;
+    }
+    let outputs = run(
+        "rolling-vwap.ind",
+        &bars,
+        input("length", InputValue::Int(2)),
+    );
+    // Bar 1 window: (10 x 1, 20 x 3) gives mean 17.5 and variance 75 / 4.
+    // Bar 2 window: (20 x 3, 30 x 2) gives mean 24 and variance 24.
+    assert_series(
+        &series(&outputs, "value"),
+        &[None, Some(17.5), Some(24.0)],
+        "value",
+    );
+    assert_series(
+        &series(&outputs, "upper_1"),
+        &[
+            None,
+            Some(17.5 + 18.75_f64.sqrt()),
+            Some(24.0 + 24_f64.sqrt()),
+        ],
+        "upper_1",
+    );
 }
 
 #[test]

@@ -1,8 +1,8 @@
 language(1)
-indicator("Rolling VWAP", id = "core.rolling-vwap", sourceable = true, max_bars_back = 500,
+indicator("Rolling VWAP", id = "core.rolling-vwap", sourceable = true, max_bars_back = 200,
     description = "Volume-weighted average price of the last N bars, with volume-weighted standard deviation bands.")
 display(view = "primary_overlay", layer_name = "Rolling VWAP")
-length = input.int(20, "Period", min = 2, max = 500)
+length = input.int(20, "Period", min = 2, max = 200)
 source_name = input.string("Hlc3", "Price source", options = ["Open", "High", "Low", "Close", "Hlc3", "Ohlc4"])
 show_first = input.bool(true, "1 standard deviation bands", group = "bands")
 show_second = input.bool(true, "2 standard deviation bands", group = "bands")
@@ -16,16 +16,17 @@ price = switch source_name {
     default => chart.ohlc4
 }
 
-volume = ta.sma(chart.volume, length)
-turnover = ta.sma(price * chart.volume, length)
+volume = ta.sma(chart.base_volume, length)
+turnover = ta.sma(price * chart.base_volume, length)
 value = select(volume > 0, turnover / volume, na)
 
 // The deviation is summed from the window itself: subtracting squared averages loses precision at large prices.
+// The window is re-summed on every bar, so the period is capped to keep the per-bar cost bounded.
 squares = 0.0
 weight = 0.0
 for back = 0 to length - 1 {
     past_price = price[back]
-    past_volume = chart.volume[back]
+    past_volume = chart.base_volume[back]
     distance = past_price - value
     squares := squares + past_volume * distance * distance
     weight := weight + past_volume

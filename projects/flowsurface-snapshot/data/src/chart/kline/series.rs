@@ -12,6 +12,7 @@ use crate::chart::kline::footprint::{
 use crate::chart::kline::indicators::OpenInterestSeries;
 use crate::chart::kline::orderflow::ValueAreaCache;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
+use crate::chart::kline::studies::analysis::base_amount;
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::{BigTradesCache, ClusterSettings};
 use crate::chart::kline::studies::volume_profile::{
@@ -654,7 +655,7 @@ impl KlineSeries {
         tick_size: PriceStep,
     ) -> Self {
         let data = empty_plot_data_with_trades(basis, tick_size, ticker_info, &[]);
-        let vwap_moments = VwapMomentsCache::for_data(&data, &[]);
+        let vwap_moments = VwapMomentsCache::for_data(&data, &[], reported_qty_unit(ticker_info));
         Self {
             ticker_info,
             data,
@@ -882,7 +883,11 @@ impl KlineSeries {
         };
         self.data =
             empty_plot_data_with_trades(basis, self.tick_size(), self.ticker_info, &raw_trades);
-        self.vwap_moments = VwapMomentsCache::for_data(&self.data, &raw_trades);
+        self.vwap_moments = VwapMomentsCache::for_data(
+            &self.data,
+            &raw_trades,
+            reported_qty_unit(self.ticker_info),
+        );
         if !preserve_raw_trades {
             self.raw_trades.clear();
             self.raw_trade_runs.clear();
@@ -1003,6 +1008,10 @@ impl KlineSeries {
             volume: point
                 .as_ref()
                 .map(|(kline, _)| kline.volume.total().to_f64()),
+            base_volume: point.as_ref().and_then(|(kline, _)| {
+                base_amount(kline.volume.total(), kline.close, self.qty_unit())
+                    .filter(|volume| volume.is_finite())
+            }),
             directional_volume_available,
             buy_qty,
             sell_qty,
@@ -1400,8 +1409,13 @@ impl KlineSeries {
         let previous_bars = tick_aggr.datapoints.len();
         let previous_trades = tick_aggr.first_trade(previous_bars);
         let first_updated = tick_aggr.insert_trades(trades).unwrap_or(previous_bars);
-        self.vwap_moments
-            .push_bars(tick_aggr, first_updated, previous_trades, trades);
+        self.vwap_moments.push_bars(
+            tick_aggr,
+            first_updated,
+            previous_trades,
+            trades,
+            reported_qty_unit(self.ticker_info),
+        );
         self.update_footprint_pocs(first_updated..self.point_count());
         IndicatorUpdateScope::From(first_updated)
     }
@@ -1429,7 +1443,11 @@ impl KlineSeries {
             let rounded_time = run[0].time.floor_to(interval);
             if series.datapoints.contains_key(&rounded_time) {
                 for trade in run {
-                    self.vwap_moments.push_time(rounded_time, trade);
+                    self.vwap_moments.push_time(
+                        rounded_time,
+                        trade,
+                        reported_qty_unit(self.ticker_info),
+                    );
                 }
             }
         }
@@ -1703,7 +1721,11 @@ impl KlineSeries {
                     if newborn_times.contains(&rounded_time)
                         && series.datapoints.contains_key(&rounded_time)
                     {
-                        self.vwap_moments.push_time(rounded_time, trade);
+                        self.vwap_moments.push_time(
+                            rounded_time,
+                            trade,
+                            reported_qty_unit(self.ticker_info),
+                        );
                     }
                 }
             }
@@ -2031,12 +2053,17 @@ struct BarVwapMoments {
 }
 
 impl BarVwapMoments {
-    fn push(&mut self, trade: &Trade) {
+    /// Weights each trade by its base-asset quantity, so the VWAP matches
+    /// `Σ(p·q_base) / Σq_base` whichever unit the feed reports `qty` in.
+    /// A quote-valued trade at a non-positive price has no base quantity.
+    fn push(&mut self, trade: &Trade, unit: SizeUnit) {
         if trade.qty.units < 0 {
             self.incomplete = true;
             return;
         }
-        let q = trade.qty.to_f64();
+        let Some(q) = base_amount(trade.qty, trade.price, unit) else {
+            return;
+        };
         if q.is_nan() || q <= 0.0 {
             return;
         }
@@ -2061,26 +2088,33 @@ enum VwapMomentsCache {
 }
 
 impl VwapMomentsCache {
-    fn for_data(data: &PlotData<KlineDataPoint>, raw_trades: &[Trade]) -> Self {
+    fn for_data(data: &PlotData<KlineDataPoint>, raw_trades: &[Trade], unit: SizeUnit) -> Self {
         match data {
             PlotData::TimeBased(_) => Self::Time(FxHashMap::default()),
             PlotData::TickBased(bars) => {
                 let mut cache = Self::Tick(Vec::new());
-                cache.push_bars(bars, 0, 0, raw_trades);
+                cache.push_bars(bars, 0, 0, raw_trades, unit);
                 cache
             }
         }
     }
 
-    fn push_time(&mut self, time: UnixMs, trade: &Trade) {
+    fn push_time(&mut self, time: UnixMs, trade: &Trade, unit: SizeUnit) {
         if let Self::Time(map) = self {
-            map.entry(time).or_default().push(trade);
+            map.entry(time).or_default().push(trade, unit);
         }
     }
 
     /// Folds `trades`, whose first has arrival ordinal `start`, into the bars
     /// the aggregator put them in.
-    fn push_bars(&mut self, bars: &TickAggr, first_bar: usize, start: usize, trades: &[Trade]) {
+    fn push_bars(
+        &mut self,
+        bars: &TickAggr,
+        first_bar: usize,
+        start: usize,
+        trades: &[Trade],
+        unit: SizeUnit,
+    ) {
         let Self::Tick(moments) = self else {
             return;
         };
@@ -2089,7 +2123,7 @@ impl VwapMomentsCache {
             let from = bars.first_trade(index).saturating_sub(start);
             let to = bars.first_trade(index + 1).saturating_sub(start);
             for trade in trades.get(from..to).unwrap_or_default() {
-                bar.push(trade);
+                bar.push(trade, unit);
             }
         }
     }
@@ -2431,6 +2465,65 @@ mod tests {
         (series, bar_time)
     }
 
+    /// The `fixture_time_series` trades, with quantities in the unit the feed
+    /// reports for the linear ticker, so VWAP tests see base weights either way.
+    fn vwap_fixture_series() -> (KlineSeries, UnixMs) {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        );
+        let basis = Basis::Time(Timeframe::M1);
+        let tick_size = PriceStep::from(ticker_info.min_ticksize);
+        let mut series =
+            KlineSeries::new_with_basis(ticker_info, SeriesColor::default(), basis, tick_size);
+
+        let bar_time = UnixMs::new(60_000);
+        let kline = Kline::new(
+            bar_time,
+            100.0,
+            101.0,
+            100.0,
+            100.0,
+            Volume::TotalOnly(Qty::from_f64(15.0)),
+            ticker_info.min_ticksize,
+        );
+        series.insert_klines(&[kline], basis);
+
+        let trades = [
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(101.0),
+                reported_qty(ticker_info, 101.0, 8.0),
+            ),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 2.0),
+            ),
+        ];
+        series.insert_time_trades(&trades);
+        (series, bar_time)
+    }
+
+    /// `base_qty` of the asset traded at `price`, in the unit the feed reports
+    /// for `ticker_info`: base as is, or quote value for quote-reported feeds.
+    fn reported_qty(ticker_info: TickerInfo, price: f64, base_qty: f64) -> Qty {
+        match reported_qty_unit(ticker_info) {
+            SizeUnit::Base => Qty::from_f64(base_qty),
+            SizeUnit::Quote => Qty::from_f64(base_qty * price),
+        }
+    }
+
     // Unknown-side volume is covered at the `BarDeltaSummary` layer in
     // `chart::kline::footprint::tests::bar_delta_summary_unknown_side_marks_incomplete`
     // and, end to end through the indicator frame, by
@@ -2633,8 +2726,18 @@ mod tests {
         );
         series.insert_klines(&[kline], basis);
         series.insert_time_trades(&[
-            Trade::native(bar_time, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(bar_time, true, Price::from_f64(102.0), Qty::from_f64(2.0)),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 2.0),
+            ),
         ]);
 
         let frame = series.indicator_frame(0, bar_time, None, true);
@@ -2658,8 +2761,83 @@ mod tests {
     }
 
     #[test]
+    fn vwap_moments_weight_by_base_quantity_in_either_unit() {
+        let time = UnixMs::new(60_000);
+        let base = Trade::native(time, false, Price::from_f64(100.0), Qty::from_f64(5.0));
+        let quote = Trade::native(time, false, Price::from_f64(100.0), Qty::from_f64(500.0));
+        let mut in_base = BarVwapMoments::default();
+        let mut in_quote = BarVwapMoments::default();
+        in_base.push(&base, SizeUnit::Base);
+        in_quote.push(&quote, SizeUnit::Quote);
+
+        assert!((in_base.w - 5.0).abs() < 1e-9);
+        assert!((in_quote.w - in_base.w).abs() < 1e-9);
+        assert!((in_quote.s1 - in_base.s1).abs() < 1e-9);
+        assert!((in_quote.s2 - in_base.s2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vwap_moments_skip_quote_trades_without_a_positive_price() {
+        let time = UnixMs::new(60_000);
+        let free = Trade::native(time, false, Price::from_f64(0.0), Qty::from_f64(500.0));
+        let mut moments = BarVwapMoments::default();
+        moments.push(&free, SizeUnit::Quote);
+
+        assert_eq!(moments.w, 0.0);
+        assert!(!moments.incomplete);
+    }
+
+    #[test]
+    fn indicator_frame_vwap_uses_base_quantity_for_quote_reported_feeds() {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSD", Exchange::BinanceInverse),
+            1.0,
+            1.0,
+            None,
+        );
+        assert_eq!(ticker_info.market_type(), MarketKind::InversePerps);
+        let basis = Basis::Time(Timeframe::M1);
+        let tick_size = PriceStep::from(ticker_info.min_ticksize);
+        let mut series =
+            KlineSeries::new_with_basis(ticker_info, SeriesColor::default(), basis, tick_size);
+        let bar_time = UnixMs::new(60_000);
+        // Inverse perpetuals report quote value: 500 + 204 = 704 across two prices.
+        let kline = Kline::new(
+            bar_time,
+            100.0,
+            102.0,
+            100.0,
+            102.0,
+            Volume::TotalOnly(Qty::from_f64(704.0)),
+            ticker_info.min_ticksize,
+        );
+        series.insert_klines(&[kline], basis);
+        series.insert_time_trades(&[
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                Qty::from_f64(500.0),
+            ),
+            Trade::native(bar_time, true, Price::from_f64(102.0), Qty::from_f64(204.0)),
+        ]);
+
+        let frame = series.indicator_frame(0, bar_time, None, true);
+        // Base quantities are 5 and 2, so the VWAP is (100*5 + 102*2) / 7.
+        let expected_vwap = 704.0 / 7.0;
+        let vwap = frame.chart.vwap.expect("vwap present");
+        assert!((vwap - expected_vwap).abs() < 1e-9, "vwap {vwap}");
+        assert_eq!(frame.chart.volume, Some(704.0));
+        let base_volume = frame.chart.base_volume.expect("base volume present");
+        assert!((base_volume - 704.0 / 102.0).abs() < 1e-9);
+
+        let beyond_bars = series.indicator_frame(1, UnixMs::new(120_000), None, true);
+        assert_eq!(beyond_bars.chart.base_volume, None);
+    }
+
+    #[test]
     fn indicator_frame_vwap_canonical_fixture_bar() {
-        let (series, bar_time) = fixture_time_series();
+        let (series, bar_time) = vwap_fixture_series();
         let frame = series.indicator_frame(0, bar_time, None, true);
         let expected_vwap: f64 = (100.0 * 7.0 + 101.0 * 8.0) / 15.0;
         let expected_sigma: f64 = ((100.0 * 100.0 * 7.0 + 101.0 * 101.0 * 8.0) / 15.0
@@ -2705,9 +2883,19 @@ mod tests {
         );
         series.insert_klines(&[kline], basis);
         series.insert_time_trades(&[
-            Trade::native(bar_time, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
             Trade::native(bar_time, true, Price::from_f64(105.0), Qty::from_units(-1)),
-            Trade::native(bar_time, true, Price::from_f64(102.0), Qty::from_f64(2.0)),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 2.0),
+            ),
         ]);
 
         let frame = series.indicator_frame(0, bar_time, None, true);
@@ -2739,7 +2927,7 @@ mod tests {
     fn indicator_frame_vwap_preserves_exact_moments_across_sub_step_and_regroup() {
         // 1) Coarser regroup on canonical fixture bar collapses delta extrema but
         // preserves exact trade VWAP and bands rather than shifting to bin keys.
-        let (mut series, bar_time) = fixture_time_series();
+        let (mut series, bar_time) = vwap_fixture_series();
         let expected_vwap: f64 = (100.0 * 7.0 + 101.0 * 8.0) / 15.0;
         let expected_sigma: f64 = ((100.0 * 100.0 * 7.0 + 101.0 * 101.0 * 8.0) / 15.0
             - expected_vwap * expected_vwap)
@@ -2790,8 +2978,18 @@ mod tests {
         );
         sub_step_series.insert_klines(&[kline], basis);
         sub_step_series.insert_time_trades(&[
-            Trade::native(bar_time, false, Price::from_f64(100.25), Qty::from_f64(5.0)),
-            Trade::native(bar_time, true, Price::from_f64(101.75), Qty::from_f64(2.0)),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.25),
+                reported_qty(ticker_info, 100.25, 5.0),
+            ),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(101.75),
+                reported_qty(ticker_info, 101.75, 2.0),
+            ),
         ]);
         let exact_frame = sub_step_series
             .indicator_frame(0, bar_time, None, true)
@@ -2827,8 +3025,18 @@ mod tests {
 
         // Trades arriving before their kline bucket must backfill into vwap_moments.
         series.insert_time_trades(&[
-            Trade::native(bar_time, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(bar_time, true, Price::from_f64(102.0), Qty::from_f64(2.0)),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 2.0),
+            ),
         ]);
         let kline = Kline::new(
             bar_time,
@@ -2855,8 +3063,18 @@ mod tests {
             tick_size,
         );
         tick_series.insert_tick_trades(&[
-            Trade::native(bar_time, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(bar_time, true, Price::from_f64(102.0), Qty::from_f64(2.0)),
+            Trade::native(
+                bar_time,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                bar_time,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 2.0),
+            ),
         ]);
         let tick2 = tick_series.indicator_frame(0, bar_time, None, true).chart;
         assert!(tick2.vwap_coverage);
@@ -3115,8 +3333,18 @@ mod tests {
             basis,
         );
         series.insert_time_trades(&[
-            Trade::native(t0, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(t2, true, Price::from_f64(102.0), Qty::from_f64(5.0)),
+            Trade::native(
+                t0,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                t2,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 5.0),
+            ),
         ]);
 
         // Bar 0: single price 100 -> session mean 100, population sigma 0.
@@ -3268,32 +3496,32 @@ mod tests {
                 t_pre_ist_midnight,
                 false,
                 Price::from_f64(100.0),
-                Qty::from_f64(5.0),
+                reported_qty(ticker_info, 100.0, 5.0),
             ),
             Trade::native(
                 t_post_ist_midnight,
                 true,
                 Price::from_f64(102.0),
-                Qty::from_f64(5.0),
+                reported_qty(ticker_info, 102.0, 5.0),
             ),
             Trade::native(
                 t_end_venue_s1,
                 true,
                 Price::from_f64(101.0),
-                Qty::from_f64(10.0),
+                reported_qty(ticker_info, 101.0, 10.0),
             ),
             // No trades at t_start_venue_s2_empty!
             Trade::native(
                 t_venue_s2_trade1,
                 false,
                 Price::from_f64(200.0),
-                Qty::from_f64(4.0),
+                reported_qty(ticker_info, 200.0, 4.0),
             ),
             Trade::native(
                 t_venue_s2_trade2,
                 true,
                 Price::from_f64(202.0),
-                Qty::from_f64(4.0),
+                reported_qty(ticker_info, 202.0, 4.0),
             ),
         ]);
 
@@ -3356,25 +3584,25 @@ mod tests {
                 t_pre_ist_midnight,
                 false,
                 Price::from_f64(100.0),
-                Qty::from_f64(5.0),
+                reported_qty(ticker_info, 100.0, 5.0),
             ),
             Trade::native(
                 t_post_ist_midnight,
                 true,
                 Price::from_f64(102.0),
-                Qty::from_f64(5.0),
+                reported_qty(ticker_info, 102.0, 5.0),
             ),
             Trade::native(
                 t_venue_s2_trade1,
                 false,
                 Price::from_f64(200.0),
-                Qty::from_f64(4.0),
+                reported_qty(ticker_info, 200.0, 4.0),
             ),
             Trade::native(
                 t_venue_s2_trade2,
                 true,
                 Price::from_f64(202.0),
-                Qty::from_f64(4.0),
+                reported_qty(ticker_info, 202.0, 4.0),
             ),
         ]);
         let tick_s1 = tick_series
@@ -3438,10 +3666,29 @@ mod tests {
             basis,
         );
         series.insert_time_trades(&[
-            Trade::unknown(s1_t0, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(s1_t1, true, Price::from_f64(102.0), Qty::from_f64(5.0)),
-            Trade::native(s2_t0, false, Price::from_f64(100.0), Qty::from_f64(5.0)),
-            Trade::native(s2_t1, true, Price::from_f64(102.0), Qty::from_f64(5.0)),
+            Trade::unknown(
+                s1_t0,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                s1_t1,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 5.0),
+            ),
+            Trade::native(
+                s2_t0,
+                false,
+                Price::from_f64(100.0),
+                reported_qty(ticker_info, 100.0, 5.0),
+            ),
+            Trade::native(
+                s2_t1,
+                true,
+                Price::from_f64(102.0),
+                reported_qty(ticker_info, 102.0, 5.0),
+            ),
         ]);
 
         // Within session 1, unknown-side trade marks subsequent bar in session 1 incomplete.

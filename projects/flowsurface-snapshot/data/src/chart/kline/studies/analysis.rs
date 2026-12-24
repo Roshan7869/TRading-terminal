@@ -173,7 +173,7 @@ pub trait BarSource {
 }
 
 /// `qty` in base asset when it was valued at `price`, or `None` if unknown.
-fn base_amount(qty: Qty, price: Price, unit: SizeUnit) -> Option<f64> {
+pub(crate) fn base_amount(qty: Qty, price: Price, unit: SizeUnit) -> Option<f64> {
     match unit {
         SizeUnit::Base => Some(qty.to_f64()),
         SizeUnit::Quote => {

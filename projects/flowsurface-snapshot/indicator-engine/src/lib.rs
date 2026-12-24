@@ -416,6 +416,24 @@ mod tests {
     }
 
     #[test]
+    fn base_volume_is_a_float_series_that_is_na_without_volume() {
+        let source = "language(1)\nindicator(\"Base volume\", id = \"test.base-volume\")\nformat(precision = \"base_ticker_min_tick\")\nplot(chart.base_volume, id = \"base\")";
+        let mut instance = compile(source, "base.ind")
+            .expect("source compiles")
+            .instantiate(IndicatorConfig::default())
+            .expect("inputs bind");
+        let mut with_base = market_frame(0, Some(1.0), Some(1.0), Some(1.0), Some(704.0));
+        with_base.chart.base_volume = Some(6.5);
+        let output = instance.evaluate_closed(with_base).expect("bar evaluates");
+        assert_eq!(plot_value(&output, "base"), &Value::Float(6.5));
+
+        let output = instance
+            .evaluate_closed(market_frame(1, Some(1.0), Some(1.0), Some(1.0), None))
+            .expect("bar evaluates");
+        assert_eq!(plot_value(&output, "base"), &Value::Na);
+    }
+
+    #[test]
     fn anchored_deviation_needs_anchored_history() {
         let source = "language(1)\nindicator(\"History\", id = \"test.history\")\nformat(precision = \"base_ticker_min_tick\")\nplot(ta.avwap_stdev(chart.close, chart.volume, \"Day\"))";
         let compiled = compile(source, "history.ind").expect("history source should compile");
