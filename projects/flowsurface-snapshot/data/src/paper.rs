@@ -873,8 +873,7 @@ pub enum PaperLedgerEventKind {
 pub struct FundingCharge {
     pub settled_at: UnixMs,
     pub rate_e10: i64,
-    /// Falls back to the instrument's latest mark when the venue has none.
-    pub mark_price: Option<Price>,
+    pub mark_price: Price,
 }
 
 /// Where a resting limit order stands in the queue at its price.
@@ -2215,6 +2214,9 @@ pub struct PaperCompanionState {
     /// Price extremes keyed by [`crate::journal::TradeEpisode::open_ledger_index`].
     pub excursions: BTreeMap<u64, EpisodeExcursion>,
     pub annotations: JournalAnnotations,
+    /// Funding is charged for settlements after this time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_from: Option<UnixMs>,
 }
 
 impl PaperCompanionState {
@@ -4516,6 +4518,15 @@ impl PaperEngine {
         }
     }
 
+    /// Starts charging funding for settlements after `at`, unless it already
+    /// started. Earlier trades keep the results they were recorded with.
+    /// Returns whether this changed anything.
+    pub fn start_funding(&mut self, at: UnixMs) -> bool {
+        let starts = self.companion.funding_from.is_none();
+        self.companion.funding_from.get_or_insert(at);
+        starts
+    }
+
     /// Charges published settlements that are not in the ledger yet, on what
     /// was held at each settlement. Returns how many were recorded.
     pub fn apply_funding(
@@ -4525,7 +4536,12 @@ impl PaperEngine {
         as_of: UnixMs,
     ) -> Result<usize, PaperError> {
         let as_of = as_of.max(self.clock);
-        let mut last = self.cache.last_funding.get(&instrument).copied();
+        let mut last = self
+            .cache
+            .last_funding
+            .get(&instrument)
+            .copied()
+            .max(self.companion.funding_from);
         let mut events = Vec::new();
         for charge in settlements {
             if charge.settled_at > as_of || last.is_some_and(|last| charge.settled_at <= last) {
@@ -4535,12 +4551,7 @@ impl PaperEngine {
             if held == 0 {
                 continue;
             }
-            let mark_price = charge
-                .mark_price
-                .or_else(|| self.market_marks.get(&instrument).map(|q| q.mark))
-                .ok_or_else(|| {
-                    PaperError::InvalidOrder(format!("no price to settle funding of {instrument}"))
-                })?;
+            let mark_price = charge.mark_price;
             let (notional_cents, funding_cents) =
                 funding_amounts(instrument, held, mark_price, charge.rate_e10)?;
             last = Some(charge.settled_at);
@@ -4591,6 +4602,7 @@ impl PaperEngine {
             .get(instrument)
             .copied()
             .unwrap_or(steps.first()?.0)
+            .max(self.companion.funding_from.unwrap_or(UnixMs::ZERO))
             .max(checked);
         let (last_change, held) = *steps.last()?;
         (held != 0 || last_change > since).then_some(since)

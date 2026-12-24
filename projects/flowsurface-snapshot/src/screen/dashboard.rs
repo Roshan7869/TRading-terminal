@@ -2578,9 +2578,14 @@ impl Dashboard {
         // Only a book some pane accepted as in sync may price paper fills.
         if accepted
             && dispatch_source != Some(FeedSource::Replay)
-            && let StreamKind::Depth { ticker_info, .. } = stream
+            && let StreamKind::Depth {
+                ticker_info,
+                depth_aggr,
+                ..
+            } = stream
         {
-            self.on_paper_live_depth(*ticker_info, update_t, &depth, meta.arrival_time);
+            let grouped = matches!(depth_aggr, StreamTicksize::ServerSide(m) if m.0 > 1);
+            self.on_paper_live_depth(*ticker_info, update_t, grouped, &depth, meta.arrival_time);
         }
 
         for pane_uuid in painted_demo_panes {

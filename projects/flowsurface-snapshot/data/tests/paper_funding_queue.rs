@@ -43,11 +43,11 @@ fn limit(e: &mut PaperEngine, t: u64, side: PaperOrderSide, qty: f64, price: f64
     e.submit_order(order, ms(t)).unwrap()
 }
 
-fn charge(t: u64, rate_e10: i64, mark: Option<f64>) -> FundingCharge {
+fn charge(t: u64, rate_e10: i64, mark: f64) -> FundingCharge {
     FundingCharge {
         settled_at: ms(t),
         rate_e10,
-        mark_price: mark.map(Price::from_f64),
+        mark_price: Price::from_f64(mark),
     }
 }
 
@@ -61,7 +61,7 @@ fn longs_pay_and_shorts_receive_a_positive_rate() {
         quote(&mut e, 1, 50_000.0, 50_000.0);
         market(&mut e, 2, side, 1.0);
         let n = e
-            .apply_funding(btc(), &[charge(HOUR, BP, None)], ms(HOUR + 5))
+            .apply_funding(btc(), &[charge(HOUR, BP, 50_000.0)], ms(HOUR + 5))
             .unwrap();
         assert_eq!(n, 1);
         let summary = e.summary().unwrap();
@@ -82,10 +82,10 @@ fn late_funding_uses_what_was_held_at_settlement_and_goes_to_that_trade() {
     market(&mut e, 2 * HOUR, PaperOrderSide::Sell, 2.0);
     market(&mut e, 4 * HOUR, PaperOrderSide::Sell, 1.0);
     let rates = [
-        charge(HOUR, BP, Some(40_000.0)),
-        charge(3 * HOUR, BP, Some(40_000.0)), // flat
-        charge(5 * HOUR, 2 * BP, Some(60_000.0)),
-        charge(7 * HOUR, BP, Some(60_000.0)), // not settled yet
+        charge(HOUR, BP, 40_000.0),
+        charge(3 * HOUR, BP, 40_000.0), // flat
+        charge(5 * HOUR, 2 * BP, 60_000.0),
+        charge(7 * HOUR, BP, 60_000.0), // not settled yet
     ];
     assert_eq!(e.apply_funding(btc(), &rates, ms(6 * HOUR)).unwrap(), 2);
     let episodes = build_episodes(e.ledger());
@@ -107,7 +107,7 @@ fn the_same_settlement_is_charged_once_even_after_a_restart() {
     assert_eq!(e.funding_missing_since(&btc(), ms(0)), None);
     market(&mut e, 2, PaperOrderSide::Buy, 1.0);
     assert_eq!(e.funding_missing_since(&btc(), ms(0)), Some(ms(2)));
-    let rates = [charge(HOUR, BP, None), charge(2 * HOUR, -BP, None)];
+    let rates = [charge(HOUR, BP, 50_000.0), charge(2 * HOUR, -BP, 50_000.0)];
     e.apply_funding(btc(), &rates[..1], ms(3 * HOUR)).unwrap();
     let mut e = PaperEngine::from_journal_json(&e.to_journal_json().unwrap()).unwrap();
     assert_eq!(e.funding_missing_since(&btc(), ms(0)), Some(ms(HOUR)));
@@ -127,7 +127,7 @@ fn an_edited_funding_entry_is_refused() {
     let mut e = engine();
     quote(&mut e, 1, 50_000.0, 50_000.0);
     market(&mut e, 2, PaperOrderSide::Buy, 1.0);
-    e.apply_funding(btc(), &[charge(HOUR, BP, None)], ms(HOUR))
+    e.apply_funding(btc(), &[charge(HOUR, BP, 50_000.0)], ms(HOUR))
         .unwrap();
     let json = e.to_journal_json().unwrap();
     let edited = json.replace("\"funding_cents\":500", "\"funding_cents\":-500");
@@ -256,4 +256,20 @@ fn a_bracket_child_filled_from_the_queue_cancels_its_stop() {
     assert_eq!(filled(&print(&mut e, 4, false, 105.0, 3.0)), 1.0);
     assert!(e.live_working_orders().is_empty());
     assert_eq!(e.position(btc()).unwrap().unwrap().signed_qty_units, 0);
+}
+
+#[test]
+fn an_account_from_before_funding_existed_is_not_charged_for_the_past() {
+    let mut e = engine();
+    quote(&mut e, 1, 50_000.0, 50_000.0);
+    market(&mut e, 2, PaperOrderSide::Buy, 1.0);
+    assert!(e.start_funding(ms(2 * HOUR)));
+    let mut e = PaperEngine::from_journal_json(&e.to_journal_json().unwrap()).unwrap();
+    assert!(
+        !e.start_funding(ms(9 * HOUR)),
+        "only the first start counts"
+    );
+    assert_eq!(e.funding_missing_since(&btc(), ms(0)), Some(ms(2 * HOUR)));
+    let rates = [charge(HOUR, BP, 50_000.0), charge(3 * HOUR, BP, 50_000.0)];
+    assert_eq!(e.apply_funding(btc(), &rates, ms(4 * HOUR)).unwrap(), 1);
 }

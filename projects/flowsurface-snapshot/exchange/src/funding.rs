@@ -1,5 +1,6 @@
 //! Settled funding history for perpetual contracts, read from public REST endpoints.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::{Client, Method};
@@ -30,6 +31,11 @@ const OKX_URL: &str = "https://www.okx.com/api/v5/public/funding-rate-history";
 const OKX_PAGE_LIMIT: usize = 100;
 
 const HYPERLIQUID_URL: &str = "https://api.hyperliquid.xyz/info";
+const HOUR_MS: u64 = 3_600_000;
+const BYBIT_CANDLE_URL: &str = "https://api.bybit.com/v5/market/mark-price-kline";
+const BYBIT_CANDLE_LIMIT: u64 = 1000;
+const OKX_CANDLE_URL: &str = "https://www.okx.com/api/v5/market/history-mark-price-candles";
+
 const HYPERLIQUID_PAGE_LIMIT: usize = 500;
 
 /// One funding settlement a venue has published.
@@ -38,7 +44,9 @@ pub struct FundingSettlement {
     pub settled_at: UnixMs,
     /// Fraction per interval, in 1e-10 units.
     pub rate_e10: i64,
-    /// Venue mark price at settlement, when the venue publishes it.
+    /// Price at settlement: the venue's own mark for Binance, otherwise the
+    /// close of the hour that ended then (mark price, or last trade for
+    /// Hyperliquid). `None` when that hour is not published yet.
     pub mark_price: Option<Price>,
 }
 
@@ -72,7 +80,125 @@ pub async fn fetch_settled_funding(
         Venue::Mexc => return Err(not_supported(venue)),
     };
 
-    finish(rows, since)
+    let mut rows = finish(rows, since)?;
+    if rows.iter().any(|row| row.mark_price.is_none())
+        && let (Some(first), Some(last)) = (rows.first(), rows.last())
+    {
+        let from = hour_before(first.settled_at);
+        let to = hour_before(last.settled_at);
+        let closes = fetch_hour_closes(client, ticker, from, to).await?;
+        for row in rows.iter_mut().filter(|row| row.mark_price.is_none()) {
+            row.mark_price = closes.get(&hour_before(row.settled_at)).copied();
+        }
+    }
+    Ok(rows)
+}
+
+/// Opening time of the hourly candle that closes at a settlement. Hyperliquid
+/// stamps settlements a few milliseconds past the hour.
+fn hour_before(settled_at: UnixMs) -> u64 {
+    let ms = settled_at.as_u64();
+    (ms - ms % HOUR_MS).saturating_sub(HOUR_MS)
+}
+
+/// Close of each hourly candle opening in `from..=to`, by opening time.
+async fn fetch_hour_closes(
+    client: &Client,
+    ticker: Ticker,
+    from: u64,
+    to: u64,
+) -> Result<BTreeMap<u64, Price>, AdapterError> {
+    let (symbol, market) = ticker.to_full_symbol_and_type();
+    let mut closes = BTreeMap::new();
+    match ticker.exchange.venue() {
+        Venue::Bybit => {
+            let category = match market {
+                MarketKind::InversePerps => "inverse",
+                _ => "linear",
+            };
+            let symbol = symbol.to_uppercase();
+            let mut start = from;
+            while start <= to {
+                let end = to.min(start + (BYBIT_CANDLE_LIMIT - 1) * HOUR_MS);
+                let url = format!(
+                    "{BYBIT_CANDLE_URL}?category={category}&symbol={symbol}&interval=60&start={start}&end={end}&limit={BYBIT_CANDLE_LIMIT}"
+                );
+                let value = request_json(client, Method::GET, &url, None).await?;
+                closes.extend(parse_bybit_closes(&value)?);
+                start = end + HOUR_MS;
+            }
+        }
+        Venue::Okex => {
+            // `after` returns candles older than it, newest first.
+            let mut after = to + 1;
+            while after > from {
+                let url = format!(
+                    "{OKX_CANDLE_URL}?instId={symbol}&bar=1H&after={after}&limit={OKX_PAGE_LIMIT}"
+                );
+                let value = request_json(client, Method::GET, &url, None).await?;
+                let page = parse_okx_closes(&value)?;
+                let Some(oldest) = page.iter().map(|(time, _)| *time).min() else {
+                    break;
+                };
+                closes.extend(page);
+                if oldest >= after {
+                    break;
+                }
+                after = oldest;
+            }
+        }
+        Venue::Hyperliquid => {
+            let body = serde_json::json!({
+                "type": "candleSnapshot",
+                "req": { "coin": symbol, "interval": "1h", "startTime": from, "endTime": to },
+            });
+            let value = request_json(client, Method::POST, HYPERLIQUID_URL, Some(&body)).await?;
+            closes.extend(parse_hyperliquid_closes(&value)?);
+        }
+        Venue::Binance | Venue::Mexc => {}
+    }
+    Ok(closes)
+}
+
+fn parse_bybit_closes(value: &Value) -> Result<Vec<(u64, Price)>, AdapterError> {
+    let ret_code = field(value, "retCode")?.as_i64().unwrap_or(-1);
+    if ret_code != 0 {
+        let msg = value.get("retMsg").and_then(Value::as_str).unwrap_or("");
+        return Err(venue_error("Bybit", &ret_code.to_string(), msg));
+    }
+    candle_rows(field(field(value, "result")?, "list")?, 0, 4)
+}
+
+fn parse_okx_closes(value: &Value) -> Result<Vec<(u64, Price)>, AdapterError> {
+    let code = field(value, "code")?.as_str().unwrap_or("?");
+    if code != "0" {
+        let msg = value.get("msg").and_then(Value::as_str).unwrap_or("");
+        return Err(venue_error("OKX", code, msg));
+    }
+    candle_rows(field(value, "data")?, 0, 4)
+}
+
+fn parse_hyperliquid_closes(value: &Value) -> Result<Vec<(u64, Price)>, AdapterError> {
+    candle_rows(value, "t", "c")
+}
+
+/// Opening time and close of each candle, given where they sit in a row.
+fn candle_rows<I: serde_json::value::Index + Copy>(
+    rows: &Value,
+    time: I,
+    close: I,
+) -> Result<Vec<(u64, Price)>, AdapterError> {
+    rows.as_array()
+        .ok_or_else(|| parse_err("candle response has no rows"))?
+        .iter()
+        .map(|row| {
+            let missing = || parse_err("candle row is incomplete");
+            let opened = time_value(row.get(time).ok_or_else(missing)?, "candle time")?;
+            let text = row.get(close).and_then(Value::as_str).ok_or_else(missing)?;
+            let units = parse_decimal_units(text, PRICE_SCALE).map_err(parse_err)?;
+            Ok((opened.as_u64(), Price::from_units(units)))
+        })
+        .collect()
 }
 
 async fn fetch_binance(
@@ -897,5 +1023,30 @@ mod tests {
             fetch_settled_funding(&client, hyperliquid_spot, since).await,
             Err(AdapterError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn hour_closes_are_read_from_each_venue() {
+        let hour = 1_670_608_800_000;
+        let expected = vec![(hour, Price::from_f64(17131.64))];
+        let row = json!([
+            hour.to_string(),
+            "17164.16",
+            "17170",
+            "17121.5",
+            "17131.64",
+            "1"
+        ]);
+        let bybit = json!({"retCode": 0, "result": {"list": [row]}});
+        assert_eq!(parse_bybit_closes(&bybit).unwrap(), expected);
+        let okx = json!({"code": "0", "msg": "", "data": [row]});
+        assert_eq!(parse_okx_closes(&okx).unwrap(), expected);
+        let hyperliquid = json!([{"t": hour, "T": hour + 1, "o": "1", "c": "17131.64"}]);
+        assert_eq!(parse_hyperliquid_closes(&hyperliquid).unwrap(), expected);
+        assert!(parse_bybit_closes(&json!({"retCode": 10001, "retMsg": "x"})).is_err());
+        assert!(parse_okx_closes(&json!({"code": "51000", "data": []})).is_err());
+        // The candle that closes at the settlement, a few ms late or not.
+        assert_eq!(hour_before(UnixMs::from(hour + HOUR_MS)), hour);
+        assert_eq!(hour_before(UnixMs::from(hour + HOUR_MS + 73)), hour);
     }
 }

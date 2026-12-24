@@ -586,7 +586,7 @@ impl Default for PaperSession {
 
 /// Whether settled funding can be looked up for `instrument`.
 fn charges_funding(instrument: &InstrumentId) -> bool {
-    instrument.market_kind != MarketKind::Spot && supports_funding(instrument.venue)
+    instrument.market_kind == MarketKind::LinearPerps && supports_funding(instrument.venue)
 }
 
 pub(super) fn funding_text(paid_cents: i64) -> String {
@@ -1198,9 +1198,12 @@ impl PaperSession {
         if !self.live.wall_clock {
             return Vec::new();
         }
-        let Some(engine) = self.engine.as_ref() else {
+        let Some(engine) = self.engine.as_mut() else {
             return Vec::new();
         };
+        if engine.start_funding(UnixMs::now()) {
+            self.autosave.edits = self.autosave.edits.wrapping_add(1);
+        }
         let mut due = Vec::new();
         for position in engine.live_positions() {
             let instrument = position.instrument;
@@ -1227,21 +1230,29 @@ impl PaperSession {
         result: Result<Vec<FundingSettlement>, String>,
     ) {
         let applied = result.and_then(|settlements| {
+            // Charges go in order, so a settlement without a price holds back
+            // the ones after it.
             let charges: Vec<_> = settlements
                 .iter()
-                .map(|s| FundingCharge {
-                    settled_at: s.settled_at,
-                    rate_e10: s.rate_e10,
-                    mark_price: s.mark_price,
+                .map_while(|s| {
+                    Some(FundingCharge {
+                        settled_at: s.settled_at,
+                        rate_e10: s.rate_e10,
+                        mark_price: s.mark_price?,
+                    })
                 })
                 .collect();
             self.engine_mut()?
                 .apply_funding(instrument, &charges, UnixMs::now())
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())?;
+            if charges.len() < settlements.len() {
+                return Err("the price at a settlement is not published yet".to_owned());
+            }
+            Ok(())
         });
         let check = self.live.funding.entry(instrument).or_default();
         match applied {
-            Ok(_) => {
+            Ok(()) => {
                 let through = asked_at.as_u64().saturating_sub(FUNDING_PUBLISH_DELAY_MS);
                 check.checked_through = check.checked_through.max(UnixMs::from_millis(through));
                 check.error = None;
@@ -1260,7 +1271,7 @@ impl PaperSession {
         }
         self.live_positions()
             .iter()
-            .filter(|p| p.instrument.market_kind != MarketKind::Spot)
+            .filter(|p| p.instrument.market_kind == MarketKind::LinearPerps)
             .filter_map(|p| {
                 let instrument = p.instrument;
                 if !charges_funding(&instrument) {
@@ -2859,6 +2870,7 @@ impl Dashboard {
         &mut self,
         ticker: TickerInfo,
         book_time: UnixMs,
+        grouped: bool,
         depth: &Depth,
         received_at: UnixMs,
     ) {
@@ -2880,7 +2892,8 @@ impl Dashboard {
             ask: (ask, ask_qty),
         };
         let mut paper = std::mem::take(&mut self.paper);
-        if let Some(engine) = paper.engine.as_mut() {
+        // A book grouped by the venue cannot tell the size at one price.
+        if !grouped && let Some(engine) = paper.engine.as_mut() {
             engine.observe_queue_book(instrument, book_time, received_at, |side, price| {
                 displayed_at(depth, side, price)
             });
@@ -2952,6 +2965,12 @@ impl Dashboard {
         let ticker = self
             .paper_ticket_instrument()
             .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
+        if ticker.market_type() == MarketKind::InversePerps {
+            return Err(
+                "coin-margined contracts are not supported: their profit is paid in the coin"
+                    .to_owned(),
+            );
+        }
         self.paper.set_ticket_ticker(Some(ticker));
         let replay_active = self.replay_session().is_active();
         let live_snapshot = if replay_active {
@@ -5390,6 +5409,7 @@ mod tests {
         );
         let instrument = ticker.instrument_id();
         let mut session = live_session_long_one(ticker, opened);
+        session.engine_mut().unwrap().start_funding(opened);
         let start = std::time::Instant::now();
 
         assert_eq!(session.due_funding(start), [(instrument, opened)]);
@@ -5407,7 +5427,7 @@ mod tests {
             Ok(vec![FundingSettlement {
                 settled_at: settled,
                 rate_e10: 1_000_000,
-                mark_price: None,
+                mark_price: Some(Price::from_f64(50_000.0)),
             }]),
         );
         assert!(session.funding_gaps().is_empty());
@@ -5448,5 +5468,19 @@ mod tests {
         assert_eq!(shown(PaperOrderSide::Buy, 97.0), None);
         assert_eq!(shown(PaperOrderSide::Sell, 102.0), Some(0.0));
         assert_eq!(shown(PaperOrderSide::Sell, 104.0), None);
+    }
+
+    #[test]
+    fn coin_margined_contracts_are_refused_on_the_ticket() {
+        let mut dash = Dashboard::blank();
+        dash.start_paper_session().unwrap();
+        let ticker =
+            exchange::Ticker::new("BTCUSD_PERP", exchange::adapter::Exchange::BinanceInverse);
+        dash.paper
+            .set_ticket_ticker(Some(TickerInfo::new(ticker, 0.1, 1.0, Some(100.0))));
+        dash.paper.set_qty_input("1".to_owned());
+        let err = dash.submit_paper_ticket().unwrap_err();
+        assert!(err.contains("coin-margined"), "{err}");
+        assert!(dash.paper.live_working_orders().is_empty());
     }
 }

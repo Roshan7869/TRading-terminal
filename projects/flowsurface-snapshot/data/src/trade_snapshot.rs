@@ -123,6 +123,16 @@ impl TradeSnapshot {
         self.after_close_bars as usize >= BARS_AFTER_EXIT
     }
 
+    /// Whether this holds everything `old` does, so it may replace it. Both
+    /// must come from the same chart timeframe.
+    pub fn extends(&self, old: &Self) -> bool {
+        self.after_close_bars >= old.after_close_bars
+            && match (self.bars.first(), old.bars.first()) {
+                (Some(new), Some(old)) => new.time <= old.time,
+                _ => false,
+            }
+    }
+
     /// Whether this snapshot belongs to `episode`.
     pub fn matches(&self, episode: &TradeEpisode) -> bool {
         self.open_ledger_index == episode.open_ledger_index && self.opened == episode.open_time

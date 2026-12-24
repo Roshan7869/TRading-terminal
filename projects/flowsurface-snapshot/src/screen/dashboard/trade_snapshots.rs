@@ -25,6 +25,9 @@ const MAX_SNAPSHOTS: usize = 64;
 const SNAPSHOT_DIR_NAME: &str = "paper-snapshots";
 /// How often trades still waiting for their last bars are looked at again.
 const RECHECK_EVERY: Duration = Duration::from_secs(10);
+/// Looks without a usable chart before a trade is given up: five minutes, so
+/// a chart that is still loading or was just changed is not taken as closed.
+const MAX_MISSES: u32 = 30;
 const CHART_HEIGHT: f32 = 160.0;
 const DASH: [f32; 2] = [4.0, 3.0];
 
@@ -37,10 +40,18 @@ pub(super) struct SnapshotState {
     handled: BTreeSet<u64>,
     memory: BTreeMap<u64, TradeSnapshot>,
     order: VecDeque<u64>,
-    /// Closed trades still waiting for their 20 bars after the exit.
-    waiting: Vec<TradeEpisode>,
+    waiting: Vec<Waiting>,
     next_recheck: Option<Instant>,
     selected: Option<SelectedChart>,
+}
+
+/// A closed trade whose snapshot is missing or lacks bars after the exit.
+#[derive(Debug)]
+struct Waiting {
+    episode: TradeEpisode,
+    /// Timeframe of the chart first captured; only that one may add bars.
+    timeframe_ms: Option<u64>,
+    misses: u32,
 }
 
 /// The chart shown under the selected journal trade.
@@ -277,16 +288,8 @@ impl Dashboard {
 
         if recheck_due {
             let waiting = std::mem::take(&mut self.paper.desk.snapshots.waiting);
-            for episode in waiting {
-                // No chart open any more: stop waiting for this trade.
-                let Some(snapshot) = self.capture_trade(&episode) else {
-                    continue;
-                };
-                let complete = snapshot.is_complete();
-                self.keep_snapshot(snapshot, dir);
-                if !complete {
-                    self.paper.desk.snapshots.waiting.push(episode);
-                }
+            for trade in waiting {
+                self.look_at_trade(trade, dir);
             }
             let state = &mut self.paper.desk.snapshots;
             state.next_recheck = (!state.waiting.is_empty()).then(|| now + RECHECK_EVERY);
@@ -326,23 +329,56 @@ impl Dashboard {
                     .snapshots
                     .handled
                     .insert(episode.open_ledger_index);
-                let Some(snapshot) = self.capture_trade(&episode) else {
-                    continue;
-                };
-                let complete = snapshot.is_complete();
-                self.keep_snapshot(snapshot, dir);
-                if !complete {
-                    let state = &mut self.paper.desk.snapshots;
-                    state.waiting.push(episode);
-                    state.next_recheck.get_or_insert(now + RECHECK_EVERY);
-                }
+                self.look_at_trade(
+                    Waiting {
+                        episode,
+                        timeframe_ms: None,
+                        misses: 0,
+                    },
+                    dir,
+                );
+            }
+            let state = &mut self.paper.desk.snapshots;
+            if !state.waiting.is_empty() {
+                state.next_recheck.get_or_insert(now + RECHECK_EVERY);
             }
         }
     }
 
+    /// Captures a closed trade, or extends its snapshot from a chart of the
+    /// same timeframe, and keeps waiting while bars after the exit are missing.
+    fn look_at_trade(&mut self, mut trade: Waiting, dir: Option<&Path>) {
+        let index = trade.episode.open_ledger_index;
+        let known = self.paper.desk.snapshots.memory.get(&index);
+        let captured = self
+            .capture_trade(&trade.episode, trade.timeframe_ms)
+            .filter(|(_, new)| known.is_none_or(|old| new.extends(old)));
+        let Some((timeframe_ms, snapshot)) = captured else {
+            trade.misses += 1;
+            if trade.misses < MAX_MISSES {
+                self.paper.desk.snapshots.waiting.push(trade);
+            }
+            return;
+        };
+        trade.misses = 0;
+        trade.timeframe_ms = Some(timeframe_ms);
+        let complete = snapshot.is_complete();
+        if known.is_none_or(|old| old.after_close_bars < snapshot.after_close_bars) {
+            self.keep_snapshot(snapshot, dir);
+        }
+        if !complete {
+            self.paper.desk.snapshots.waiting.push(trade);
+        }
+    }
+
     /// Cuts the snapshot for `episode` from the open charts: the smallest
-    /// time-based timeframe whose bars cover the entry wins.
-    fn capture_trade(&self, episode: &TradeEpisode) -> Option<TradeSnapshot> {
+    /// time-based timeframe whose bars cover the entry wins, or `only` that
+    /// timeframe. Returns the chart's timeframe too.
+    fn capture_trade(
+        &self,
+        episode: &TradeEpisode,
+        only: Option<u64>,
+    ) -> Option<(u64, TradeSnapshot)> {
         let live = self.paper.is_live_account();
         let replay = self.replay_session().is_active();
         let mut candidates: Vec<(u64, &KlineSeries)> = Vec::new();
@@ -378,9 +414,11 @@ impl Dashboard {
                 candidates.push((timeframe.to_milliseconds(), series));
             }
         }
+        candidates.retain(|(ms, _)| only.is_none_or(|only| *ms == only));
         candidates.sort_by_key(|(ms, _)| *ms);
         candidates.into_iter().find_map(|(ms, series)| {
             TradeSnapshot::capture(episode, ms, series.points().map(|point| *point.kline))
+                .map(|snapshot| (ms, snapshot))
         })
     }
 
@@ -429,8 +467,10 @@ impl Dashboard {
             return;
         };
         let view = if !episode.is_closed() {
-            match self.capture_trade(&episode) {
-                Some(snapshot) => ChartView::Ready(Arc::new(TradeChart::new(&snapshot, &episode))),
+            match self.capture_trade(&episode, None) {
+                Some((_, snapshot)) => {
+                    ChartView::Ready(Arc::new(TradeChart::new(&snapshot, &episode)))
+                }
                 None => ChartView::Missing,
             }
         } else {
@@ -621,6 +661,28 @@ mod tests {
             Some(ChartView::Failed(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trade_without_a_usable_chart_is_retried_then_given_up() {
+        let mut dash = Dashboard::blank();
+        let mut good = snapshot_of(3);
+        good.after_close_bars = 5;
+        dash.keep_snapshot(good.clone(), None);
+        dash.look_at_trade(
+            Waiting {
+                episode: episode(60_000 * 10, Some(60_000 * 12)),
+                timeframe_ms: Some(60_000),
+                misses: 0,
+            },
+            None,
+        );
+        for _ in 1..MAX_MISSES {
+            let trade = dash.paper.desk.snapshots.waiting.pop().expect("waiting");
+            dash.look_at_trade(trade, None);
+        }
+        assert!(dash.paper.desk.snapshots.waiting.is_empty());
+        assert_eq!(dash.paper.desk.snapshots.memory[&3], good);
     }
 
     #[test]
