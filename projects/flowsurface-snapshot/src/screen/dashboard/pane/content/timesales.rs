@@ -7,7 +7,7 @@ use data::panel::timesales::{
     HistAgg, HistAggValues, MAX_PAUSED_TRADES, MAX_TRADES, StackedBar, TapeTrade, TickerDisplay,
     TimeFormat, prune_trades, quantity_prefix, retention_cutoffs,
 };
-use data::snapshot::{TapeRowSnapshot, TapeSnapshot};
+use data::snapshot::{TAPE_SNAPSHOT_ROWS, TapeRowSnapshot, TapeSnapshot};
 use data::tickers_table::market_suffix;
 use exchange::unit::{Price, Qty};
 use exchange::{
@@ -143,9 +143,11 @@ impl TimeAndSales {
     }
 
     fn refresh_snapshot(&mut self) {
+        // This runs for every trade batch, so it must not copy the whole tape.
+        let skipped = self.recent_trades.len().saturating_sub(TAPE_SNAPSHOT_ROWS);
         let rows = self
             .recent_trades
-            .iter()
+            .range(skipped..)
             .filter_map(|entry| {
                 let source = self
                     .sources
@@ -1471,5 +1473,35 @@ mod tests {
             })
         );
         assert!(panel.click_message(1).is_none());
+    }
+
+    #[test]
+    fn snapshot_keeps_the_newest_rows_and_full_totals() {
+        let ticker = info();
+        let count = TAPE_SNAPSHOT_ROWS + 88;
+        let now = UnixMs::now().as_u64();
+        let trades: Vec<Trade> = (0..count)
+            .map(|n| {
+                Trade::native(
+                    UnixMs::new(now + n as u64),
+                    false,
+                    Price::from_f64(64_000.0),
+                    Qty::from_f64(1.0),
+                )
+            })
+            .collect();
+
+        let mut tape = TimeAndSales::new(None, &[ticker]);
+        tape.insert_buffer(ticker, &trades);
+        let snapshot = tape.snapshot();
+
+        assert_eq!(snapshot.rows.len(), TAPE_SNAPSHOT_ROWS);
+        assert_eq!(snapshot.rows[0].time, trades[88].time);
+        assert_eq!(
+            snapshot.rows.last().unwrap().time,
+            trades.last().unwrap().time
+        );
+        assert_eq!(snapshot.native_buy_count, count as u64);
+        assert_eq!(tape.recent_trades.len(), count);
     }
 }

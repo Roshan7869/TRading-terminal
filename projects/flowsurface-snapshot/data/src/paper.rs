@@ -10,7 +10,10 @@
 //! Paper mode is persistently labelled (`"PAPER"`) across all types and exports,
 //! and cannot instantiate or attach any live broker or network transport.
 
+pub use crate::journal::EpisodeExcursion;
+use crate::journal::JournalAnnotations;
 use crate::replay::{CanonicalHasher, ReplayError, ReplayPlayer, ReplayPlayerSnapshot};
+pub use crate::risk::{RiskLimits, RiskLock, RiskLockReason, RiskState, risk_based_qty};
 use exchange::{
     InstrumentId, Kline, Trade, UnixMs,
     unit::{Price, PriceStep, Qty},
@@ -33,6 +36,8 @@ pub const PAPER_MODE_LABEL: &str = "PAPER TRADING (SIMULATED)";
 
 const CENT_DIVISOR_NO_CS: i128 = 100_000_000_000_000_000; // 10^11 (Price) * 10^8 (Qty) / 10^2 (cents)
 const CONTRACT_SCALE: i128 = 100_000_000; // 10^8
+/// OCO group prefix of engine-made bracket children; refused on user orders.
+const BRACKET_GROUP_PREFIX: &str = "bracket-";
 const CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000_000_000; // 10^17 * 10^8
 
 /// Typed failures for paper configuration, execution, ledger integrity, and
@@ -265,6 +270,9 @@ pub struct PaperConfig {
     pub allow_short: bool,
     #[serde(default)]
     pub ambiguous_bar_tie_break: PaperBarTieBreak,
+    /// Account risk limits; absent from serialized form when every limit is off.
+    #[serde(default, skip_serializing_if = "RiskLimits::is_unset")]
+    pub risk: RiskLimits,
 }
 
 const fn default_allow_short() -> bool {
@@ -290,6 +298,7 @@ impl PaperConfig {
             enforce_cash_balance: false,
             allow_short: true,
             ambiguous_bar_tie_break: PaperBarTieBreak::StopFirstPessimistic,
+            risk: RiskLimits::default(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -359,6 +368,12 @@ impl PaperConfig {
         self
     }
 
+    pub fn with_risk_limits(mut self, limits: RiskLimits) -> Result<Self, PaperError> {
+        self.risk = limits;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn with_ambiguous_bar_tie_break(
         mut self,
         tie_break: PaperBarTieBreak,
@@ -423,6 +438,7 @@ impl PaperConfig {
                 "max_position_abs_qty must be positive".to_owned(),
             ));
         }
+        self.risk.validate().map_err(PaperError::InvalidConfig)?;
         Ok(())
     }
 }
@@ -827,6 +843,13 @@ pub enum PaperLedgerEventKind {
         tie_break: PaperBarTieBreak,
         competing_order_ids: Vec<u64>,
         resolved_order_id: Option<u64>,
+    },
+    /// Protective prices attached to an entry order. Every fill of the parent
+    /// that opens or adds to a position gets its own reduce-only children.
+    BracketAttached {
+        parent_order_id: u64,
+        stop_price: Option<Price>,
+        target_price: Option<Price>,
     },
 }
 
@@ -2104,6 +2127,37 @@ pub struct PaperClientOrderState {
     pub suppressed_duplicate_replays: u64,
 }
 
+/// Persisted state that lives next to the ledger rather than in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaperCompanionState {
+    pub risk: RiskState,
+    /// Price extremes keyed by [`crate::journal::TradeEpisode::open_ledger_index`].
+    pub excursions: BTreeMap<u64, EpisodeExcursion>,
+    pub annotations: JournalAnnotations,
+}
+
+impl PaperCompanionState {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Current risk figures, as of the engine clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskStatus {
+    pub equity_cents: i64,
+    pub day_start_equity_cents: i64,
+    pub daily_pnl_cents: i64,
+    /// Loss still available today, `None` when there is no daily limit.
+    pub daily_loss_left_cents: Option<i64>,
+    pub peak_equity_cents: i64,
+    pub drawdown_bps: u32,
+    pub open_positions: u32,
+    pub gross_exposure_cents: i64,
+    pub locks: Vec<RiskLock>,
+}
+
 /// Versioned journal envelope persisting both the append-only [`PaperLedger`]
 /// and the verified [`PaperClientOrderState`] across app restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2115,6 +2169,10 @@ pub struct PaperPersistedJournal {
     pub config: PaperConfig,
     pub ledger: PaperLedger,
     pub client_order_state: PaperClientOrderState,
+    /// Risk locks, excursions and notes. Hashed into the checksum only when
+    /// non-default so journals written before it existed still verify.
+    #[serde(default, skip_serializing_if = "PaperCompanionState::is_default")]
+    pub companion: PaperCompanionState,
     pub journal_checksum: u64,
 }
 
@@ -2197,13 +2255,23 @@ pub struct PaperEngine {
     touch_no_fill_count: u64,
     suppressed_duplicate_fills: u64,
     suppressed_duplicate_replays: u64,
+    /// Always equal to `fold_ledger(&ledger, &market_marks)`.
+    cache: FoldedPaperState,
+    companion: PaperCompanionState,
 }
 
 impl PaperEngine {
     pub fn new(config: PaperConfig, started_at: UnixMs) -> Result<Self, PaperError> {
         config.validate()?;
         let ledger = PaperLedger::new(&config, started_at);
+        let cache = fold_ledger(&ledger, &BTreeMap::new())?;
+        let mut companion = PaperCompanionState::default();
+        companion
+            .risk
+            .observe(&config.risk, started_at, cache.summary.equity_cents);
         Ok(Self {
+            cache,
+            companion,
             config,
             ledger,
             market_marks: BTreeMap::new(),
@@ -2226,7 +2294,18 @@ impl PaperEngine {
     pub fn from_persisted_journal(journal: PaperPersistedJournal) -> Result<Self, PaperError> {
         journal.verify_integrity()?;
         let state = journal.client_order_state;
+        let cache = fold_ledger(&journal.ledger, &state.market_marks)?;
+        let mut companion = journal.companion;
+        if companion.risk == RiskState::default() {
+            companion.risk.observe(
+                &journal.config.risk,
+                state.clock,
+                cache.summary.equity_cents,
+            );
+        }
         let engine = Self {
+            cache,
+            companion,
             config: journal.config,
             ledger: journal.ledger,
             market_marks: state.market_marks,
@@ -2303,6 +2382,7 @@ impl PaperEngine {
             config: self.config.clone(),
             ledger: self.ledger.clone(),
             client_order_state: self.client_order_state(),
+            companion: self.companion.clone(),
             journal_checksum: 0,
         };
         journal.journal_checksum = compute_paper_journal_checksum(&journal);
@@ -2387,16 +2467,229 @@ impl PaperEngine {
         self.suppressed_duplicate_replays
     }
 
-    fn sync_client_order_state_from_fold(
+    /// Finishes a state change whose new ledger entries start at `start`: adds
+    /// the bracket orders they call for, refolds, and only then replaces engine
+    /// state. On error nothing is changed.
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
         &mut self,
-        ledger: &PaperLedger,
-        folded: &FoldedPaperState,
-    ) {
-        let (orders, fills_by_id, fills_by_key) = build_client_order_sync_maps(ledger, folded);
+        mut ledger: PaperLedger,
+        marks: Option<BTreeMap<InstrumentId, PaperMarketQuote>>,
+        start: usize,
+        as_of: UnixMs,
+        mut next_order_id: u64,
+        next_fill_id: u64,
+        mut risk: RiskState,
+    ) -> Result<(), PaperError> {
+        let marks_ref = marks.as_ref().unwrap_or(&self.market_marks);
+        let mut folded = fold_ledger(&ledger, marks_ref)?;
+        if !folded.bracket_lots.is_empty()
+            && maintain_brackets(
+                &mut ledger,
+                &folded,
+                start,
+                as_of,
+                self.config.order_latency_ms,
+                &mut next_order_id,
+            )?
+        {
+            folded = fold_ledger(&ledger, marks_ref)?;
+        }
+        risk.observe(&self.config.risk, as_of, folded.summary.equity_cents);
+        let (orders, fills_by_id, fills_by_key) = build_client_order_sync_maps(&ledger, &folded);
+
+        record_fill_excursions(
+            &mut self.companion.excursions,
+            self.cache.open_episodes.clone(),
+            ledger.entries.get(start..).unwrap_or_default(),
+        );
         self.orders = orders;
         self.applied_fills_by_id = fills_by_id;
         self.applied_fills_by_key = fills_by_key;
+        self.clock = as_of;
+        self.next_order_id = next_order_id;
+        self.next_fill_id = next_fill_id;
+        self.companion.risk = risk;
+        self.ledger = ledger;
+        if let Some(marks) = marks {
+            self.market_marks = marks;
+        }
+        self.cache = folded;
+        Ok(())
     }
+
+    /// A copy of the risk state rolled forward to `as_of` at current equity.
+    fn risk_at(&self, as_of: UnixMs) -> RiskState {
+        let mut risk = self.companion.risk.clone();
+        risk.observe(&self.config.risk, as_of, self.cache.summary.equity_cents);
+        risk
+    }
+
+    // --- Risk, kill switch and companion state ---
+
+    /// Replaces the risk limits. Locks already set stay set; a tighter limit
+    /// may set one immediately.
+    pub fn set_risk_limits(&mut self, limits: RiskLimits) -> Result<(), PaperError> {
+        limits.validate().map_err(PaperError::InvalidConfig)?;
+        self.config.risk = limits;
+        self.companion.risk = self.risk_at(self.clock);
+        Ok(())
+    }
+
+    pub fn set_max_position_abs_qty(&mut self, qty: Option<Qty>) -> Result<(), PaperError> {
+        self.config = self.config.clone().with_max_position_abs_qty(qty)?;
+        Ok(())
+    }
+
+    pub fn set_max_order_notional_cents(&mut self, cents: Option<i64>) -> Result<(), PaperError> {
+        self.config = self.config.clone().with_max_order_notional_cents(cents)?;
+        Ok(())
+    }
+
+    pub fn risk_status(&self) -> RiskStatus {
+        let equity_cents = self.cache.summary.equity_cents;
+        let risk = self.risk_at(self.clock);
+        let daily_pnl_cents = risk.daily_pnl_cents(equity_cents);
+        RiskStatus {
+            equity_cents,
+            day_start_equity_cents: risk.day_start_equity_cents,
+            daily_pnl_cents,
+            daily_loss_left_cents: self.config.risk.max_daily_loss_cents.map(|max| {
+                max.saturating_sub(daily_pnl_cents.saturating_neg().max(0))
+                    .max(0)
+            }),
+            peak_equity_cents: risk.peak_equity_cents,
+            drawdown_bps: risk.drawdown_bps(equity_cents),
+            open_positions: u32::try_from(self.cache.summary.open_position_count)
+                .unwrap_or(u32::MAX),
+            gross_exposure_cents: self
+                .cache
+                .positions
+                .iter()
+                .fold(0i64, |sum, p| sum.saturating_add(p.open_cost_cents)),
+            locks: risk.active_locks(self.clock),
+        }
+    }
+
+    /// Sets the manual lock and cancels every working order, protective ones
+    /// included. Returns the number cancelled. Never fails: an `as_of` behind
+    /// the engine clock is read as the clock.
+    pub fn engage_kill_switch(&mut self, as_of: UnixMs) -> usize {
+        let as_of = as_of.max(self.clock);
+        let mut risk = self.risk_at(as_of);
+        risk.engage_manual(as_of);
+        self.companion.risk = risk;
+        self.cancel_all_orders(as_of)
+    }
+
+    /// Clears a manual or drawdown lock; see [`RiskState::clear`].
+    pub fn clear_lock(&mut self, reason: RiskLockReason, as_of: UnixMs) -> Result<(), PaperError> {
+        if as_of < self.clock {
+            return Err(PaperError::ClockRegression {
+                current: self.clock,
+                requested: as_of,
+            });
+        }
+        let mut risk = self.risk_at(as_of);
+        risk.clear(reason, as_of, self.cache.summary.equity_cents)
+            .map_err(PaperError::InvalidOrder)?;
+        risk.observe(&self.config.risk, as_of, self.cache.summary.equity_cents);
+        self.clock = as_of;
+        self.companion.risk = risk;
+        Ok(())
+    }
+
+    /// Cancels every working order and returns how many were cancelled. An
+    /// `as_of` behind the engine clock is read as the clock.
+    pub fn cancel_all_orders(&mut self, as_of: UnixMs) -> usize {
+        let as_of = as_of.max(self.clock);
+        // Appending cancels for working orders cannot make a valid ledger
+        // invalid, so an error here means nothing was cancelled.
+        self.try_cancel_all(as_of, "cancel all").unwrap_or(0)
+    }
+
+    fn try_cancel_all(&mut self, as_of: UnixMs, reason: &str) -> Result<usize, PaperError> {
+        let count = self.cache.working_orders.len();
+        let start = self.ledger.entries.len();
+        let mut ledger = self.ledger.clone();
+        for order in &self.cache.working_orders {
+            ledger.push(as_of, cancel_event(order, reason));
+        }
+        let risk = self.risk_at(as_of);
+        self.commit(
+            ledger,
+            None,
+            start,
+            as_of,
+            self.next_order_id,
+            self.next_fill_id,
+            risk,
+        )?;
+        Ok(count)
+    }
+
+    /// Cancels every working order, then closes every open position with a
+    /// reduce-only market order. Works while locked. Returns the number of
+    /// closing orders. Any remainder that cannot fill at once keeps working.
+    pub fn flatten_all(&mut self, as_of: UnixMs) -> Result<usize, PaperError> {
+        if as_of < self.clock {
+            return Err(PaperError::ClockRegression {
+                current: self.clock,
+                requested: as_of,
+            });
+        }
+        let mut staged = self.clone();
+        staged.try_cancel_all(as_of, "flatten all")?;
+        let closes: Vec<PaperOrderRequest> = staged
+            .cache
+            .positions
+            .iter()
+            .filter(|p| p.signed_qty_units != 0)
+            .map(|p| {
+                let side = if p.signed_qty_units > 0 {
+                    PaperOrderSide::Sell
+                } else {
+                    PaperOrderSide::Buy
+                };
+                PaperOrderRequest::market(p.instrument, side, p.abs_qty)
+                    .with_reduce_only(true)
+                    .with_time_in_force(PaperTimeInForce::GoodTilCancelled)
+                    .with_client_tag("flatten")
+            })
+            .collect();
+        let count = closes.len();
+        for request in closes {
+            staged.submit_order_internal(request, as_of, None, None, SubmitIntent::EXIT)?;
+        }
+        *self = staged;
+        Ok(count)
+    }
+
+    pub fn companion(&self) -> &PaperCompanionState {
+        &self.companion
+    }
+
+    pub fn annotations_mut(&mut self) -> &mut JournalAnnotations {
+        &mut self.companion.annotations
+    }
+
+    /// The cached account summary. Unlike [`Self::summary`] it does not refold
+    /// or re-verify the ledger.
+    pub fn live_summary(&self) -> &PaperAccountSummary {
+        &self.cache.summary
+    }
+
+    /// Cached positions; see [`Self::live_summary`].
+    pub fn live_positions(&self) -> &[PaperPosition] {
+        &self.cache.positions
+    }
+
+    /// Cached working orders; see [`Self::live_summary`].
+    pub fn live_working_orders(&self) -> &[PaperWorkingOrder] {
+        &self.cache.working_orders
+    }
+
+    // --- Orders ---
 
     fn advance_clock(&mut self, as_of: UnixMs) -> Result<(), PaperError> {
         if as_of < self.clock {
@@ -2414,7 +2707,36 @@ impl PaperEngine {
         request: PaperOrderRequest,
         as_of: UnixMs,
     ) -> Result<u64, PaperError> {
-        self.submit_order_internal(request, as_of, None, None)
+        refuse_reserved_group(&request)?;
+        self.submit_order_internal(request, as_of, None, None, SubmitIntent::ENTRY)
+    }
+
+    /// Submits an entry order with a protective stop, a target, or both. Each
+    /// fill of the entry creates its own reduce-only children for the filled
+    /// quantity, linked one-cancels-other.
+    pub fn submit_bracket(
+        &mut self,
+        entry: PaperOrderRequest,
+        stop: Option<Price>,
+        target: Option<Price>,
+        as_of: UnixMs,
+    ) -> Result<u64, PaperError> {
+        refuse_reserved_group(&entry)?;
+        if entry.reduce_only {
+            return Err(PaperError::InvalidOrder(
+                "a bracket entry cannot be reduce_only".to_owned(),
+            ));
+        }
+        if stop.is_none() && target.is_none() {
+            return Err(PaperError::InvalidOrder(
+                "a bracket needs a stop, a target, or both".to_owned(),
+            ));
+        }
+        let intent = SubmitIntent {
+            bracket: Some(Bracket { stop, target }),
+            exit: false,
+        };
+        self.submit_order_internal(entry, as_of, None, None, intent)
     }
 
     /// Submits a client order idempotently using `client_order_key`, persisting
@@ -2476,7 +2798,7 @@ impl PaperEngine {
                 requested: as_of,
             });
         }
-        let folded = self.fold()?;
+        let folded = &self.cache;
         let Some(ticket) = folded.tickets.iter().find(|t| t.order_id == order_id) else {
             return Err(PaperError::OrderNotFound(order_id));
         };
@@ -2523,13 +2845,13 @@ impl PaperEngine {
             post_only: replace.new_post_only.unwrap_or(wo.post_only),
             oco_group: wo.oco_group.clone(),
         };
+        let intent = SubmitIntent {
+            bracket: folded.brackets.get(&order_id).copied(),
+            exit: folded.is_bracket_child(wo),
+        };
+        let cancel = (order_id, wo.instrument, wo.remaining_qty, replace.reason);
 
-        self.submit_order_internal(
-            new_req,
-            as_of,
-            Some(order_id),
-            Some((order_id, wo.instrument, wo.remaining_qty, replace.reason)),
-        )
+        self.submit_order_internal(new_req, as_of, Some(order_id), Some(cancel), intent)
     }
 
     pub fn cancel_and_replace(
@@ -2557,6 +2879,7 @@ impl PaperEngine {
         as_of: UnixMs,
         replaces_order_id: Option<u64>,
         cancel_before_replace: Option<(u64, InstrumentId, Qty, String)>,
+        intent: SubmitIntent,
     ) -> Result<u64, PaperError> {
         if as_of < self.clock {
             return Err(PaperError::ClockRegression {
@@ -2610,7 +2933,7 @@ impl PaperEngine {
             }
         };
 
-        let folded = self.fold()?;
+        let folded = &self.cache;
         let current_pos = folded
             .positions
             .iter()
@@ -2623,6 +2946,8 @@ impl PaperEngine {
             .map(|p| p.open_cost_cents)
             .try_fold(0i64, |acc, c| acc.checked_add(c))
             .ok_or_else(|| PaperError::InvalidOrder("open cost sum overflow".to_owned()))?;
+        let cash_balance_cents = folded.summary.cash_balance_cents;
+        let open_position_count = folded.summary.open_position_count;
 
         if request.reduce_only && !is_reduce_only_valid(current_signed_qty, request.side) {
             return Err(PaperError::InvalidOrder(
@@ -2655,18 +2980,67 @@ impl PaperEngine {
             Working,
         }
 
-        let est_price = submitted_price.expect("validated positive submitted_price");
-        let risk_rejection = evaluate_risk_rejection(
+        let est_price = submitted_price
+            .ok_or_else(|| PaperError::InvalidOrder("order has no price".to_owned()))?;
+        // Where a market entry is expected to fill, for bracket validation.
+        let entry_price = match request.order_type {
+            PaperOrderType::Market => apply_slippage(
+                est_price,
+                request.side,
+                self.config.slippage_bps,
+                quote.and_then(|q| q.price_step),
+            ),
+            _ => est_price,
+        };
+        if let Some(bracket) = intent.bracket {
+            bracket.validate(request.side, entry_price)?;
+        }
+
+        let risk = self.risk_at(as_of);
+        let mut risk_rejection = evaluate_risk_rejection(
             &self.config,
             current_signed_qty,
             total_open_cost_cents,
-            folded.summary.cash_balance_cents,
+            cash_balance_cents,
             request.side,
             request.qty,
             est_price,
             request.reduce_only,
+            intent.exit,
             contract_size,
         )?;
+        let increases = !(request.reduce_only
+            || is_strict_reduction(current_signed_qty, request.side, request.qty));
+        if risk_rejection.is_none() {
+            risk_rejection = evaluate_limit_rejection(&LimitCheck {
+                limits: &self.config.risk,
+                lock: risk.active_lock(as_of),
+                increases,
+                current_signed_qty,
+                instrument_open_cost_cents: current_open_cost,
+                total_open_cost_cents,
+                open_positions: open_position_count,
+                qty: request.qty,
+                price: est_price,
+                contract_size,
+            })?;
+        }
+        if risk_rejection.is_none() && increases {
+            risk_rejection =
+                self.submit_rejection(&request, as_of, effective_at, replaces_order_id.is_some());
+        }
+        if risk_rejection.is_none()
+            && let Some(bracket) = intent.bracket
+        {
+            risk_rejection = risk_per_trade_rejection(
+                &self.config.risk,
+                self.cache.summary.equity_cents,
+                bracket,
+                entry_price,
+                request.qty,
+                contract_size,
+            )?;
+        }
 
         let outcome = if let Some(reason) = risk_rejection {
             SubmitOutcome::Reject { reason }
@@ -2776,6 +3150,7 @@ impl PaperEngine {
         };
 
         // Commit state only after all validation, folding, and arithmetic succeed.
+        let start = self.ledger.entries.len();
         let mut staged_ledger = self.ledger.clone();
         let mut staged_marks = self.market_marks.clone();
         let order_id = self.next_order_id;
@@ -2811,6 +3186,16 @@ impl PaperEngine {
                 replaces_order_id,
             },
         );
+        if let Some(bracket) = intent.bracket {
+            staged_ledger.push(
+                as_of,
+                PaperLedgerEventKind::BracketAttached {
+                    parent_order_id: order_id,
+                    stop_price: bracket.stop,
+                    target_price: bracket.target,
+                },
+            );
+        }
 
         match outcome {
             SubmitOutcome::Fill {
@@ -2861,20 +3246,12 @@ impl PaperEngine {
                 if fill_qty == request.qty
                     && let Some(ref group) = request.oco_group
                 {
-                    let post_fold = fold_ledger(&staged_ledger, &staged_marks)?;
-                    for wo in post_fold.working_orders {
+                    for wo in &self.cache.working_orders {
                         if wo.instrument == request.instrument
+                            && Some(wo.order_id) != replaces_order_id
                             && wo.oco_group.as_deref() == Some(group.as_str())
                         {
-                            staged_ledger.push(
-                                as_of,
-                                PaperLedgerEventKind::OrderCancelled {
-                                    order_id: wo.order_id,
-                                    instrument: wo.instrument,
-                                    cancelled_qty: wo.remaining_qty,
-                                    reason: "OCO sibling filled".to_owned(),
-                                },
-                            );
+                            staged_ledger.push(as_of, cancel_event(wo, "OCO sibling filled"));
                         }
                     }
                 }
@@ -2903,15 +3280,94 @@ impl PaperEngine {
             SubmitOutcome::Working => {}
         }
 
-        let post_fold = fold_ledger(&staged_ledger, &staged_marks)?;
-        self.clock = as_of;
-        self.next_order_id = order_id.saturating_add(1);
-        self.next_fill_id = next_fill_id;
-        self.sync_client_order_state_from_fold(&staged_ledger, &post_fold);
-        self.ledger = staged_ledger;
-        self.market_marks = staged_marks;
+        self.commit(
+            staged_ledger,
+            Some(staged_marks),
+            start,
+            as_of,
+            order_id.saturating_add(1),
+            next_fill_id,
+            risk,
+        )?;
 
         Ok(order_id)
+    }
+
+    /// Checks that apply only when an exposure-increasing order is submitted:
+    /// stale feed, duplicate and displayed liquidity.
+    fn submit_rejection(
+        &self,
+        request: &PaperOrderRequest,
+        as_of: UnixMs,
+        effective_at: UnixMs,
+        is_replacement: bool,
+    ) -> Option<String> {
+        let limits = &self.config.risk;
+        let quote = self.market_marks.get(&request.instrument).copied();
+        if let Some(max_age) = limits.max_quote_age_ms {
+            match quote {
+                None => return Some("stale market data: no quote".to_owned()),
+                Some(q) => {
+                    let age = as_of.saturating_diff(q.as_of);
+                    if age > max_age {
+                        return Some(format!(
+                            "stale market data: quote is {age} ms old, limit {max_age} ms"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(window) = limits.duplicate_window_ms
+            && !is_replacement
+            && self.cache.tickets.iter().any(|t| {
+                t.instrument == request.instrument
+                    && t.side == request.side
+                    && t.order_type == request.order_type
+                    && t.submitted_qty == request.qty
+                    && t.status != PaperTicketStatus::Rejected
+                    && as_of.saturating_diff(t.submitted_at) <= window
+                    && !t
+                        .oco_group
+                        .as_deref()
+                        .is_some_and(|g| g.starts_with(BRACKET_GROUP_PREFIX))
+            })
+        {
+            return Some(format!("duplicate order within {window} ms"));
+        }
+        if limits.require_displayed_liquidity {
+            let immediate = if effective_at > as_of {
+                None
+            } else {
+                quote.and_then(|q| {
+                    evaluate_immediate_fill(
+                        request.order_type,
+                        request.side,
+                        q,
+                        self.config.spread_bps,
+                        self.config.slippage_bps,
+                    )
+                })
+            };
+            let taker = request.order_type == PaperOrderType::Market
+                || matches!(immediate, Some((_, PaperLiquidityRole::Taker)));
+            if taker {
+                let displayed = quote.and_then(|q| match request.side {
+                    PaperOrderSide::Buy => q.available_ask_qty,
+                    PaperOrderSide::Sell => q.available_bid_qty,
+                });
+                match displayed {
+                    None => return Some("displayed liquidity is unknown".to_owned()),
+                    Some(shown) if shown < request.qty => {
+                        return Some(format!(
+                            "displayed liquidity {} is smaller than the order {}",
+                            shown.units, request.qty.units
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        None
     }
 
     pub fn cancel_order(
@@ -2926,7 +3382,7 @@ impl PaperEngine {
                 requested: as_of,
             });
         }
-        let folded = self.fold()?;
+        let folded = &self.cache;
         let Some(ticket) = folded.tickets.iter().find(|t| t.order_id == order_id) else {
             return Err(PaperError::OrderNotFound(order_id));
         };
@@ -2936,6 +3392,7 @@ impl PaperEngine {
         ) {
             return Err(PaperError::OrderNotWorking(order_id));
         }
+        let start = self.ledger.entries.len();
         let mut staged_ledger = self.ledger.clone();
         staged_ledger.push(
             as_of,
@@ -2946,11 +3403,16 @@ impl PaperEngine {
                 reason: reason.into(),
             },
         );
-        let post_fold = fold_ledger(&staged_ledger, &self.market_marks)?;
-        self.clock = as_of;
-        self.sync_client_order_state_from_fold(&staged_ledger, &post_fold);
-        self.ledger = staged_ledger;
-        Ok(())
+        let risk = self.risk_at(as_of);
+        self.commit(
+            staged_ledger,
+            None,
+            start,
+            as_of,
+            self.next_order_id,
+            self.next_fill_id,
+            risk,
+        )
     }
 
     /// Delivers a simulated fill with duplicate-fill suppression across partial
@@ -3092,7 +3554,7 @@ impl PaperEngine {
             });
         }
 
-        let folded = self.fold()?;
+        let folded = &self.cache;
         let Some(ticket) = folded
             .tickets
             .iter()
@@ -3160,8 +3622,25 @@ impl PaperEngine {
             delivery.fill_qty,
             delivery.fill_price,
             wo.reduce_only,
+            folded.is_bracket_child(wo),
             contract_size,
         )? {
+            return Err(PaperError::InvalidOrder(reason));
+        }
+        let risk = self.risk_at(delivery.timestamp);
+        if let Some(reason) = evaluate_limit_rejection(&LimitCheck {
+            limits: &self.config.risk,
+            lock: risk.active_lock(delivery.timestamp),
+            increases: !(wo.reduce_only
+                || is_strict_reduction(current_signed_qty, delivery.side, delivery.fill_qty)),
+            current_signed_qty,
+            instrument_open_cost_cents: current_open_cost,
+            total_open_cost_cents: total_open_cost,
+            open_positions: folded.summary.open_position_count,
+            qty: delivery.fill_qty,
+            price: delivery.fill_price,
+            contract_size,
+        })? {
             return Err(PaperError::InvalidOrder(reason));
         }
 
@@ -3238,6 +3717,7 @@ impl PaperEngine {
             (self.next_fill_id, Some(delivery.external_fill_id))
         };
 
+        let start = self.ledger.entries.len();
         let mut staged_ledger = self.ledger.clone();
         let entry = staged_ledger.push(
             delivery.timestamp,
@@ -3261,29 +3741,28 @@ impl PaperEngine {
         if delivery.fill_qty == ticket.remaining_qty
             && let Some(ref group) = wo.oco_group
         {
-            let mid_fold = fold_ledger(&staged_ledger, &self.market_marks)?;
-            for sibling in mid_fold.working_orders {
+            for sibling in &folded.working_orders {
                 if sibling.instrument == delivery.instrument
+                    && sibling.order_id != delivery.order_id
                     && sibling.oco_group.as_deref() == Some(group.as_str())
                 {
                     staged_ledger.push(
                         delivery.timestamp,
-                        PaperLedgerEventKind::OrderCancelled {
-                            order_id: sibling.order_id,
-                            instrument: sibling.instrument,
-                            cancelled_qty: sibling.remaining_qty,
-                            reason: "OCO sibling filled".to_owned(),
-                        },
+                        cancel_event(sibling, "OCO sibling filled"),
                     );
                 }
             }
         }
 
-        let post_fold = fold_ledger(&staged_ledger, &self.market_marks)?;
-        self.clock = delivery.timestamp;
-        self.next_fill_id = fill_id.saturating_add(1);
-        self.sync_client_order_state_from_fold(&staged_ledger, &post_fold);
-        self.ledger = staged_ledger;
+        self.commit(
+            staged_ledger,
+            None,
+            start,
+            delivery.timestamp,
+            self.next_order_id,
+            fill_id.saturating_add(1),
+            risk,
+        )?;
         Ok(PaperFillDeliveryOutcome::Applied {
             entry: Box::new(entry),
             fill_id,
@@ -3297,7 +3776,10 @@ impl PaperEngine {
         client_tag: Option<String>,
     ) -> Result<u64, PaperError> {
         let pos = self
-            .position(instrument)?
+            .cache
+            .positions
+            .iter()
+            .find(|p| p.instrument == instrument)
             .filter(|p| p.side != PaperPositionSide::Flat && p.abs_qty.units > 0)
             .ok_or(PaperError::NoOpenPosition(instrument))?;
 
@@ -3319,6 +3801,15 @@ impl PaperEngine {
         &mut self,
         quote: PaperMarketQuote,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        self.apply_quote(quote, None)
+    }
+
+    /// `bar_start` is when the range in a bar quote began, if known.
+    fn apply_quote(
+        &mut self,
+        quote: PaperMarketQuote,
+        bar_start: Option<UnixMs>,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         if quote.as_of < self.clock {
             return Err(PaperError::ClockRegression {
                 current: self.clock,
@@ -3334,7 +3825,8 @@ impl PaperEngine {
             ));
         }
 
-        let folded = self.fold()?;
+        let remark = self.cache.plan_remark(&quote)?;
+        let folded = &self.cache;
         let mut current_pos = folded
             .positions
             .iter()
@@ -3348,13 +3840,19 @@ impl PaperEngine {
             .map(|p| p.open_cost_cents)
             .try_fold(0i64, |acc, c| acc.checked_add(c))
             .ok_or_else(|| PaperError::InvalidOrder("open cost sum overflow".to_owned()))?;
+        let other_open_positions =
+            folded.summary.open_position_count - usize::from(current_pos.0 != 0);
+        let other_unrealized_cents = remark.unrealized_excluding_instrument;
         let mut running_cash_balance_cents = folded.summary.cash_balance_cents;
+        // Locks reflect equity at this quote before anything fills on it.
+        let mut risk = self.companion.risk.clone();
+        risk.observe(&self.config.risk, quote.as_of, remark.equity_cents);
 
         let mut touch_no_fill_delta = 0u64;
         let mut eligible_orders: Vec<PaperWorkingOrder> = Vec::new();
-        for order in folded.working_orders {
+        for order in &folded.working_orders {
             if order.instrument == quote.instrument && quote.as_of >= order.effective_at {
-                eligible_orders.push(order);
+                eligible_orders.push(order.clone());
             }
         }
 
@@ -3372,7 +3870,20 @@ impl PaperEngine {
         let mut triggered_fills: Vec<TriggeredOrder> = Vec::new();
         let mut non_fill_actions: Vec<PlannedOrderEval> = Vec::new();
 
+        // A bar that began before an order existed may have reached its high or
+        // low before it too, so that order only sees the bar's latest price.
+        let latest_only = PaperMarketQuote {
+            bar_high: quote.bar_high.and(quote.last.or(Some(quote.mark))),
+            bar_low: quote.bar_low.and(quote.last.or(Some(quote.mark))),
+            ..quote
+        };
+
         for order in &eligible_orders {
+            let quote = if bar_start.is_some_and(|start| order.effective_at > start) {
+                latest_only
+            } else {
+                quote
+            };
             if let PaperOrderType::Limit { limit_price } = order.order_type
                 && is_limit_touch_without_fill(order.side, limit_price, quote)
             {
@@ -3478,6 +3989,9 @@ impl PaperEngine {
             std::collections::BTreeSet::new();
         let mut processed_order_ids: std::collections::BTreeSet<u64> =
             std::collections::BTreeSet::new();
+        // Set once a fill on this quote leaves the position flat or reversed.
+        let mut position_reset = false;
+        let mut bracket_filled: BTreeMap<String, i64> = BTreeMap::new();
 
         if cancel_all_triggered {
             for trig in triggered_fills {
@@ -3514,6 +4028,24 @@ impl PaperEngine {
                     ));
                 }
 
+                let bracket_child = self.cache.is_bracket_child(&order);
+                if bracket_child && position_reset {
+                    planned_events.push(cancel_event(&order, "position closed"));
+                    continue;
+                }
+                // A sibling filled earlier on this quote leaves less to protect.
+                let sibling_filled = order
+                    .oco_group
+                    .as_ref()
+                    .and_then(|g| bracket_filled.get(g))
+                    .copied()
+                    .unwrap_or(0);
+                let protect_units = order.remaining_qty.units - sibling_filled;
+                if protect_units <= 0 {
+                    planned_events.push(cancel_event(&order, "OCO sibling filled"));
+                    continue;
+                }
+
                 let (current_signed_qty, current_open_cost) = current_pos;
                 let desired_units = if order.reduce_only {
                     if !is_reduce_only_valid(current_signed_qty, order.side) {
@@ -3525,7 +4057,7 @@ impl PaperEngine {
                         });
                         continue;
                     }
-                    order.remaining_qty.units.min(current_signed_qty.abs())
+                    protect_units.min(current_signed_qty.abs())
                 } else {
                     order.remaining_qty.units
                 };
@@ -3590,8 +4122,30 @@ impl PaperEngine {
                     fill_qty,
                     fill_price,
                     order.reduce_only,
+                    bracket_child,
                     contract_size,
                 )? {
+                    planned_events.push(PaperLedgerEventKind::OrderRejected {
+                        order_id: order.order_id,
+                        instrument: order.instrument,
+                        reason,
+                    });
+                    continue;
+                }
+
+                if let Some(reason) = evaluate_limit_rejection(&LimitCheck {
+                    limits: &self.config.risk,
+                    lock: risk.active_lock(quote.as_of),
+                    increases: !(order.reduce_only
+                        || is_strict_reduction(current_signed_qty, order.side, fill_qty)),
+                    current_signed_qty,
+                    instrument_open_cost_cents: current_open_cost,
+                    total_open_cost_cents: total_open_cost,
+                    open_positions: other_open_positions + usize::from(current_signed_qty != 0),
+                    qty: fill_qty,
+                    price: fill_price,
+                    contract_size,
+                })? {
                     planned_events.push(PaperLedgerEventKind::OrderRejected {
                         order_id: order.order_id,
                         instrument: order.instrument,
@@ -3621,6 +4175,27 @@ impl PaperEngine {
                 running_cash_balance_cents = running_cash_balance_cents
                     .checked_add(transition.gross_realized_pnl_cents - fee_cents)
                     .ok_or_else(|| PaperError::InvalidOrder("cash balance overflow".to_owned()))?;
+                position_reset |= matches!(
+                    transition.effect,
+                    PaperPositionEffect::Close | PaperPositionEffect::Flip
+                );
+                if bracket_child && let Some(ref group) = order.oco_group {
+                    *bracket_filled.entry(group.clone()).or_insert(0) += fill_qty.units;
+                }
+                let mark_value = self::notional_cents(
+                    quote.mark,
+                    Qty::from_units(current_pos.0.abs()),
+                    contract_size,
+                )?;
+                let unrealized = if current_pos.0 >= 0 {
+                    mark_value - current_pos.1
+                } else {
+                    current_pos.1 - mark_value
+                };
+                let equity = running_cash_balance_cents
+                    .saturating_add(other_unrealized_cents)
+                    .saturating_add(unrealized);
+                risk.observe(&self.config.risk, quote.as_of, equity);
 
                 if is_bar {
                     if let Some(ref mut cap) = rem_bar_cap {
@@ -3740,31 +4315,88 @@ impl PaperEngine {
             stored_quote.available_ask_qty = rem_ask_qty.map(Qty::from_units);
         }
 
-        let mut staged_marks = self.market_marks.clone();
-        staged_marks.insert(quote.instrument, stored_quote);
+        let prior_mark_as_of = self.market_marks.get(&quote.instrument).map(|q| q.as_of);
 
         if planned_events.is_empty() {
-            fold_ledger(&self.ledger, &staged_marks)?;
+            // Nothing traded: re-mark the cache instead of refolding the ledger.
+            risk.observe(&self.config.risk, quote.as_of, remark.equity_cents);
+            self.cache.apply_remark(remark);
+            self.market_marks.insert(quote.instrument, stored_quote);
             self.clock = quote.as_of;
-            self.market_marks = staged_marks;
+            self.companion.risk = risk;
+            self.mark_excursion(&quote, bar_start, prior_mark_as_of);
             self.touch_no_fill_count = self.touch_no_fill_count.saturating_add(touch_no_fill_delta);
             return Ok(Vec::new());
         }
 
+        let mut staged_marks = self.market_marks.clone();
+        staged_marks.insert(quote.instrument, stored_quote);
+        let start = self.ledger.entries.len();
         let mut staged_ledger = self.ledger.clone();
-        let mut emitted = Vec::with_capacity(planned_events.len());
         for kind in planned_events {
-            emitted.push(staged_ledger.push(quote.as_of, kind));
+            staged_ledger.push(quote.as_of, kind);
         }
-        let post_fold = fold_ledger(&staged_ledger, &staged_marks)?;
-
-        self.clock = quote.as_of;
-        self.market_marks = staged_marks;
-        self.sync_client_order_state_from_fold(&staged_ledger, &post_fold);
-        self.ledger = staged_ledger;
-        self.next_fill_id = planned_next_fill_id;
+        self.commit(
+            staged_ledger,
+            Some(staged_marks),
+            start,
+            quote.as_of,
+            self.next_order_id,
+            planned_next_fill_id,
+            risk,
+        )?;
+        self.mark_excursion(&quote, bar_start, prior_mark_as_of);
         self.touch_no_fill_count = self.touch_no_fill_count.saturating_add(touch_no_fill_delta);
-        Ok(emitted)
+        Ok(self
+            .ledger
+            .entries
+            .get(start..)
+            .unwrap_or_default()
+            .to_vec())
+    }
+
+    /// Extends the open episode's price range with a quote. A bar that may have
+    /// started before the position opened contributes only its close.
+    fn mark_excursion(
+        &mut self,
+        quote: &PaperMarketQuote,
+        bar_start: Option<UnixMs>,
+        prior_mark_as_of: Option<UnixMs>,
+    ) {
+        let Some(&episode) = self.cache.open_episodes.get(&quote.instrument) else {
+            return;
+        };
+        let Some(opened) = usize::try_from(episode)
+            .ok()
+            .and_then(|i| self.ledger.entries.get(i))
+            .map(|e| e.timestamp)
+        else {
+            return;
+        };
+        let Some(entry_price) = self
+            .cache
+            .positions
+            .iter()
+            .find(|p| p.instrument == quote.instrument)
+            .and_then(|p| p.avg_entry_price)
+        else {
+            return;
+        };
+        let range = self
+            .companion
+            .excursions
+            .entry(episode)
+            .or_insert_with(|| EpisodeExcursion::at(entry_price));
+        range.include(quote.mark);
+        // Without a known start, the previous quote bounds it: bars do not overlap.
+        let whole_bar = bar_start
+            .or(prior_mark_as_of)
+            .is_some_and(|start| start >= opened);
+        if whole_bar {
+            for price in [quote.bar_high, quote.bar_low].into_iter().flatten() {
+                range.include(price);
+            }
+        }
     }
 
     pub fn on_trade(
@@ -3784,7 +4416,7 @@ impl PaperEngine {
         availability_time: UnixMs,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         let quote = PaperMarketQuote::from_bar(instrument, bar, availability_time);
-        self.on_market_quote(quote)
+        self.apply_quote(quote, Some(bar.time))
     }
 
     pub fn sync_from_replay_snapshot(
@@ -3797,7 +4429,6 @@ impl PaperEngine {
                 requested: snapshot.as_of,
             });
         }
-        let _ = self.fold()?;
 
         let instrument = snapshot.instrument;
         let bid = snapshot
@@ -3889,6 +4520,7 @@ impl PaperEngine {
             (None, Some(a), None, None) => a,
             (None, None, None, None) => {
                 self.advance_clock(snapshot.as_of)?;
+                self.companion.risk = self.risk_at(snapshot.as_of);
                 self.last_replay_trade_count
                     .insert(instrument, snapshot.trades.len());
                 self.last_replay_snapshot_fingerprint
@@ -3918,7 +4550,12 @@ impl PaperEngine {
             available_ask_qty: None,
             bar_volume,
         };
-        let emitted = self.on_market_quote(quote)?;
+        let range_start = next_bar_time
+            .and(latest_bar.map(|(_, bar)| bar.time))
+            .into_iter()
+            .chain(new_trades.iter().map(|t| t.time))
+            .min();
+        let emitted = self.apply_quote(quote, range_start)?;
         self.last_replay_trade_count
             .insert(instrument, snapshot.trades.len());
         if let Some(bar_ts) = next_bar_time {
@@ -4129,13 +4766,383 @@ impl PaperEngine {
 
 // --- Internal folding, matching, exact arithmetic, and checksum helpers ---
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bracket {
+    stop: Option<Price>,
+    target: Option<Price>,
+}
+
+impl Bracket {
+    /// The stop must be on the losing side of `entry`, the target on the winning side.
+    fn validate(&self, side: PaperOrderSide, entry: Price) -> Result<(), PaperError> {
+        let beyond = |price: Price, above: bool| {
+            price.units > 0 && if above { price > entry } else { price < entry }
+        };
+        let long = side == PaperOrderSide::Buy;
+        if self.stop.is_some_and(|p| !beyond(p, !long)) {
+            return Err(PaperError::InvalidOrder(
+                "bracket stop is on the wrong side of the entry price".to_owned(),
+            ));
+        }
+        if self.target.is_some_and(|p| !beyond(p, long)) {
+            return Err(PaperError::InvalidOrder(
+                "bracket target is on the wrong side of the entry price".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The part of one parent fill that opened or added to a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BracketLot {
+    parent_order_id: u64,
+    instrument: InstrumentId,
+    exit_side: PaperOrderSide,
+    qty: Qty,
+    ledger_index: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubmitIntent {
+    bracket: Option<Bracket>,
+    /// An engine-protected exit, not subject to the order notional cap.
+    exit: bool,
+}
+
+impl SubmitIntent {
+    const ENTRY: Self = Self {
+        bracket: None,
+        exit: false,
+    };
+    const EXIT: Self = Self {
+        bracket: None,
+        exit: true,
+    };
+}
+
+fn refuse_reserved_group(request: &PaperOrderRequest) -> Result<(), PaperError> {
+    if request
+        .oco_group
+        .as_deref()
+        .is_some_and(|g| g.starts_with(BRACKET_GROUP_PREFIX))
+    {
+        return Err(PaperError::InvalidOrder(format!(
+            "oco_group prefix {BRACKET_GROUP_PREFIX:?} is reserved"
+        )));
+    }
+    Ok(())
+}
+
+/// Fill id encoded in a `bracket-<parent>-<fill_id>` group.
+fn bracket_fill_id(group: Option<&str>) -> Option<u64> {
+    group?
+        .strip_prefix(BRACKET_GROUP_PREFIX)?
+        .split_once('-')?
+        .1
+        .parse()
+        .ok()
+}
+
+fn cancel_event(order: &PaperWorkingOrder, reason: &str) -> PaperLedgerEventKind {
+    PaperLedgerEventKind::OrderCancelled {
+        order_id: order.order_id,
+        instrument: order.instrument,
+        cancelled_qty: order.remaining_qty,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Appends the bracket work the folded ledger calls for: cancels children of a
+/// closed or reversed position, shrinks children that protect more than is
+/// left, and creates children for parent fills at or after `start`.
+fn maintain_brackets(
+    ledger: &mut PaperLedger,
+    folded: &FoldedPaperState,
+    start: usize,
+    as_of: UnixMs,
+    latency_ms: u64,
+    next_order_id: &mut u64,
+) -> Result<bool, PaperError> {
+    let before = ledger.entries.len();
+    let mut filled: BTreeMap<u64, i64> = BTreeMap::new();
+    for ticket in &folded.tickets {
+        if let Some(fill_id) = bracket_fill_id(ticket.oco_group.as_deref()) {
+            *filled.entry(fill_id).or_insert(0) += ticket.filled_qty.units;
+        }
+    }
+    let stale = |lot: &BracketLot| {
+        folded
+            .last_flat
+            .get(&lot.instrument)
+            .is_some_and(|&flat| lot.ledger_index < flat)
+    };
+    let effective_at = as_of.saturating_add(latency_ms);
+    let mut child = |ledger: &mut PaperLedger,
+                     lot: &BracketLot,
+                     group: String,
+                     order_type: PaperOrderType,
+                     price: Price,
+                     qty: Qty,
+                     tag: Option<String>,
+                     replaces_order_id: Option<u64>| {
+        ledger.push(
+            as_of,
+            PaperLedgerEventKind::OrderSubmitted {
+                order_id: *next_order_id,
+                instrument: lot.instrument,
+                side: lot.exit_side,
+                order_type,
+                qty,
+                time_in_force: PaperTimeInForce::GoodTilCancelled,
+                reduce_only: true,
+                submitted_price: Some(price),
+                client_tag: tag,
+                effective_at: Some(effective_at),
+                post_only: false,
+                oco_group: Some(group),
+                replaces_order_id,
+            },
+        );
+        *next_order_id = next_order_id.saturating_add(1);
+    };
+
+    for order in &folded.working_orders {
+        let Some(fill_id) = bracket_fill_id(order.oco_group.as_deref()) else {
+            continue;
+        };
+        let Some(lot) = folded.bracket_lots.get(&fill_id) else {
+            continue;
+        };
+        if stale(lot) {
+            ledger.push(as_of, cancel_event(order, "position closed"));
+            continue;
+        }
+        let protect = lot.qty.units - filled.get(&fill_id).copied().unwrap_or(0);
+        if protect <= 0 {
+            ledger.push(as_of, cancel_event(order, "bracket protection filled"));
+        } else if order.remaining_qty.units > protect
+            && let Some(price) = order.trigger_or_limit_price
+            && let Some(group) = order.oco_group.clone()
+        {
+            ledger.push(as_of, cancel_event(order, "bracket protection resized"));
+            let tag = folded
+                .tickets
+                .iter()
+                .find(|t| t.order_id == order.order_id)
+                .and_then(|t| t.client_tag.clone());
+            child(
+                ledger,
+                lot,
+                group,
+                order.order_type,
+                price,
+                Qty::from_units(protect),
+                tag,
+                Some(order.order_id),
+            );
+        }
+    }
+
+    for (&fill_id, lot) in &folded.bracket_lots {
+        if usize::try_from(lot.ledger_index).map_or(true, |i| i < start)
+            || stale(lot)
+            || filled.contains_key(&fill_id)
+        {
+            continue;
+        }
+        let bracket = folded
+            .brackets
+            .get(&lot.parent_order_id)
+            .copied()
+            .ok_or_else(|| PaperError::LedgerIntegrity("bracket lot without parent".to_owned()))?;
+        let group = format!("{BRACKET_GROUP_PREFIX}{}-{fill_id}", lot.parent_order_id);
+        if let Some(stop_price) = bracket.stop {
+            child(
+                ledger,
+                lot,
+                group.clone(),
+                PaperOrderType::StopMarket { stop_price },
+                stop_price,
+                lot.qty,
+                Some("bracket-stop".to_owned()),
+                None,
+            );
+        }
+        if let Some(limit_price) = bracket.target {
+            child(
+                ledger,
+                lot,
+                group,
+                PaperOrderType::Limit { limit_price },
+                limit_price,
+                lot.qty,
+                Some("bracket-target".to_owned()),
+                None,
+            );
+        }
+    }
+    Ok(ledger.entries.len() > before)
+}
+
+/// Adds the prices of new fills to the range of each episode they touch.
+fn record_fill_excursions(
+    excursions: &mut BTreeMap<u64, EpisodeExcursion>,
+    mut open: BTreeMap<InstrumentId, u64>,
+    entries: &[PaperLedgerEntry],
+) {
+    for entry in entries {
+        let PaperLedgerEventKind::OrderFilled {
+            instrument,
+            fill_price,
+            position_effect,
+            ..
+        } = &entry.kind
+        else {
+            continue;
+        };
+        let mut include = |key: u64| {
+            excursions
+                .entry(key)
+                .or_insert_with(|| EpisodeExcursion::at(*fill_price))
+                .include(*fill_price);
+        };
+        if let Some(&key) = open.get(instrument) {
+            include(key);
+        }
+        match position_effect {
+            PaperPositionEffect::Open | PaperPositionEffect::Flip => {
+                include(entry.index);
+                open.insert(*instrument, entry.index);
+            }
+            PaperPositionEffect::Close => {
+                open.remove(instrument);
+            }
+            PaperPositionEffect::Increase | PaperPositionEffect::Reduce => {}
+        }
+    }
+}
+
+/// Mark-dependent figures of one position: mark, mark value, unrealized, total.
+fn mark_position(
+    instrument: InstrumentId,
+    side: PaperPositionSide,
+    abs_qty: Qty,
+    open_cost_cents: i64,
+    net_realized_pnl_cents: i64,
+    mark_price: Option<Price>,
+) -> Result<(i64, i64, i64), PaperError> {
+    let contract_size = instrument.contract_size.map(|cs| cs.as_f64());
+    let (mark_value_cents, unrealized_pnl_cents) = if side == PaperPositionSide::Flat {
+        (0, 0)
+    } else if let Some(mp) = mark_price {
+        let mv = notional_cents(mp, abs_qty, contract_size)?;
+        let upnl = match side {
+            PaperPositionSide::Long => mv - open_cost_cents,
+            PaperPositionSide::Short => open_cost_cents - mv,
+            PaperPositionSide::Flat => 0,
+        };
+        (mv, upnl)
+    } else {
+        (open_cost_cents, 0)
+    };
+    let total_pnl_cents = net_realized_pnl_cents
+        .checked_add(unrealized_pnl_cents)
+        .ok_or_else(|| PaperError::InvalidOrder("total pnl overflow".to_owned()))?;
+    Ok((mark_value_cents, unrealized_pnl_cents, total_pnl_cents))
+}
+
+/// A computed but not yet applied re-mark of the cached fold.
+struct Remark {
+    /// Position index, mark, mark value, unrealized and total P&L.
+    position: Option<(usize, Price, i64, i64, i64)>,
+    unrealized_excluding_instrument: i64,
+    unrealized_pnl_cents: i64,
+    total_net_pnl_cents: i64,
+    equity_cents: i64,
+    as_of: UnixMs,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct FoldedPaperState {
+    brackets: BTreeMap<u64, Bracket>,
+    /// Keyed by the parent's fill id.
+    bracket_lots: BTreeMap<u64, BracketLot>,
+    /// Ledger index of each instrument's latest closing or reversing fill.
+    last_flat: BTreeMap<InstrumentId, u64>,
+    /// Ledger index of the fill that opened each open position.
+    open_episodes: BTreeMap<InstrumentId, u64>,
     tickets: Vec<PaperTicket>,
     working_orders: Vec<PaperWorkingOrder>,
     chart_markers: Vec<PaperChartMarker>,
     positions: Vec<PaperPosition>,
     fee_entries: Vec<PaperFeeEntry>,
     summary: PaperAccountSummary,
+}
+
+impl FoldedPaperState {
+    fn is_bracket_child(&self, order: &PaperWorkingOrder) -> bool {
+        order.reduce_only
+            && bracket_fill_id(order.oco_group.as_deref())
+                .is_some_and(|id| self.bracket_lots.contains_key(&id))
+    }
+
+    fn plan_remark(&self, quote: &PaperMarketQuote) -> Result<Remark, PaperError> {
+        let overflow = || PaperError::InvalidOrder("account pnl overflow".to_owned());
+        let mut position = None;
+        let mut others = 0i64;
+        let mut marked = 0i64;
+        for (index, p) in self.positions.iter().enumerate() {
+            if p.instrument == quote.instrument {
+                let (value, upnl, total) = mark_position(
+                    p.instrument,
+                    p.side,
+                    p.abs_qty,
+                    p.open_cost_cents,
+                    p.net_realized_pnl_cents,
+                    Some(quote.mark),
+                )?;
+                position = Some((index, quote.mark, value, upnl, total));
+                marked = upnl;
+            } else {
+                others = others
+                    .checked_add(p.unrealized_pnl_cents)
+                    .ok_or_else(overflow)?;
+            }
+        }
+        let unrealized = others.checked_add(marked).ok_or_else(overflow)?;
+        Ok(Remark {
+            position,
+            unrealized_excluding_instrument: others,
+            unrealized_pnl_cents: unrealized,
+            total_net_pnl_cents: self
+                .summary
+                .net_realized_pnl_cents
+                .checked_add(unrealized)
+                .ok_or_else(overflow)?,
+            equity_cents: self
+                .summary
+                .cash_balance_cents
+                .checked_add(unrealized)
+                .ok_or_else(overflow)?,
+            as_of: self.summary.as_of.max(quote.as_of),
+        })
+    }
+
+    fn apply_remark(&mut self, remark: Remark) {
+        if let Some((index, mark, value, upnl, total)) = remark.position
+            && let Some(p) = self.positions.get_mut(index)
+        {
+            p.mark_price = Some(mark);
+            p.mark_value_cents = value;
+            p.unrealized_pnl_cents = upnl;
+            p.total_pnl_cents = total;
+        }
+        self.summary.unrealized_pnl_cents = remark.unrealized_pnl_cents;
+        self.summary.total_net_pnl_cents = remark.total_net_pnl_cents;
+        self.summary.equity_cents = remark.equity_cents;
+        self.summary.as_of = remark.as_of;
+    }
 }
 
 struct PositionAccum {
@@ -4567,13 +5574,16 @@ fn evaluate_risk_rejection(
     qty: Qty,
     est_price: Price,
     reduce_only: bool,
+    protective_exit: bool,
     contract_size: Option<f64>,
 ) -> Result<Option<String>, PaperError> {
     // Estimate notional only for a configured monetary gate that needs it.
     // Computing it unconditionally made resting huge-qty/huge-price orders
     // fail at submit instead of failing atomically at fill time, where the
     // actual fill_price/fill_qty notional is evaluated on planned state.
-    if let Some(max_notional) = config.max_order_notional_cents {
+    if let Some(max_notional) = config.max_order_notional_cents
+        && !protective_exit
+    {
         let est_notional = notional_cents(est_price, qty, contract_size)?;
         if est_notional > max_notional {
             return Ok(Some(format!(
@@ -4598,7 +5608,11 @@ fn evaluate_risk_rejection(
 
     let current_abs = current_signed_qty.abs();
     let projected_abs = projected_signed.abs();
-    let increases_exposure = projected_abs > current_abs;
+    // A reversal opens new exposure even when the resulting position is smaller.
+    let flips = current_signed_qty != 0
+        && projected_signed != 0
+        && projected_signed.signum() != current_signed_qty.signum();
+    let increases_exposure = projected_abs > current_abs || flips;
 
     if let Some(max_pos) = config.max_position_abs_qty
         && increases_exposure
@@ -4625,6 +5639,96 @@ fn evaluate_risk_rejection(
     }
 
     Ok(None)
+}
+
+/// Whether an order only shrinks an open position: opposite side and no larger.
+fn is_strict_reduction(current_signed_qty: i64, side: PaperOrderSide, qty: Qty) -> bool {
+    is_reduce_only_valid(current_signed_qty, side)
+        && qty.units.unsigned_abs() <= current_signed_qty.unsigned_abs()
+}
+
+struct LimitCheck<'a> {
+    limits: &'a RiskLimits,
+    lock: Option<&'a RiskLock>,
+    /// Not reduce-only and not a strict reduction; a reversal counts.
+    increases: bool,
+    current_signed_qty: i64,
+    instrument_open_cost_cents: i64,
+    total_open_cost_cents: i64,
+    open_positions: usize,
+    qty: Qty,
+    price: Price,
+    contract_size: Option<f64>,
+}
+
+/// Lock and account-limit checks, applied at submit and again at fill time.
+fn evaluate_limit_rejection(check: &LimitCheck<'_>) -> Result<Option<String>, PaperError> {
+    if !check.increases {
+        return Ok(None);
+    }
+    if let Some(lock) = check.lock {
+        return Ok(Some(format!(
+            "risk locked ({:?}): {}",
+            lock.reason, lock.detail
+        )));
+    }
+    let limits = check.limits;
+    if let Some(max) = limits.max_open_positions
+        && check.current_signed_qty == 0
+        && check.open_positions as u64 >= u64::from(max)
+    {
+        return Ok(Some(format!("max_open_positions {max} reached")));
+    }
+    if limits.max_gross_exposure_cents.is_none() && limits.max_symbol_exposure_cents.is_none() {
+        return Ok(None);
+    }
+    let notional = notional_cents(check.price, check.qty, check.contract_size)?;
+    for (name, max, held) in [
+        (
+            "max_gross_exposure_cents",
+            limits.max_gross_exposure_cents,
+            check.total_open_cost_cents,
+        ),
+        (
+            "max_symbol_exposure_cents",
+            limits.max_symbol_exposure_cents,
+            check.instrument_open_cost_cents,
+        ),
+    ] {
+        if let Some(max) = max {
+            let exposure = held.saturating_add(notional);
+            if exposure > max {
+                return Ok(Some(format!(
+                    "exposure {exposure} cents exceeds {name} {max}"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn risk_per_trade_rejection(
+    limits: &RiskLimits,
+    equity_cents: i64,
+    bracket: Bracket,
+    entry: Price,
+    qty: Qty,
+    contract_size: Option<f64>,
+) -> Result<Option<String>, PaperError> {
+    let Some(bps) = limits.max_risk_per_trade_bps else {
+        return Ok(None);
+    };
+    let Some(stop) = bracket.stop else {
+        return Ok(Some(
+            "max_risk_per_trade_bps requires a bracket stop".to_owned(),
+        ));
+    };
+    let loss = notional_cents(entry, qty, contract_size)?
+        .saturating_sub(notional_cents(stop, qty, contract_size)?)
+        .saturating_abs();
+    let budget = i128::from(equity_cents.max(0)) * i128::from(bps) / 10_000;
+    Ok((i128::from(loss) > budget)
+        .then(|| format!("loss at stop {loss} cents exceeds the per-trade budget {budget} cents")))
 }
 
 fn is_limit_touch_without_fill(
@@ -4902,6 +6006,10 @@ fn fold_ledger(
     let mut chart_markers: Vec<PaperChartMarker> = Vec::new();
     let mut fee_entries: Vec<PaperFeeEntry> = Vec::new();
     let mut last_ts = UnixMs::ZERO;
+    let mut brackets: BTreeMap<u64, Bracket> = BTreeMap::new();
+    let mut bracket_lots: BTreeMap<u64, BracketLot> = BTreeMap::new();
+    let mut last_flat: BTreeMap<InstrumentId, u64> = BTreeMap::new();
+    let mut open_episodes: BTreeMap<InstrumentId, u64> = BTreeMap::new();
 
     for entry in &ledger.entries {
         last_ts = entry.timestamp;
@@ -5292,6 +6400,39 @@ fn fold_ledger(
 
                 pos.signed_qty_units = transition.new_signed_qty_units;
                 pos.open_cost_cents = transition.new_open_cost_cents;
+                match transition.effect {
+                    PaperPositionEffect::Open => {
+                        open_episodes.insert(*instrument, entry.index);
+                    }
+                    PaperPositionEffect::Flip => {
+                        open_episodes.insert(*instrument, entry.index);
+                        last_flat.insert(*instrument, entry.index);
+                    }
+                    PaperPositionEffect::Close => {
+                        open_episodes.remove(instrument);
+                        last_flat.insert(*instrument, entry.index);
+                    }
+                    PaperPositionEffect::Increase | PaperPositionEffect::Reduce => {}
+                }
+                if brackets.contains_key(order_id) {
+                    let opened = match transition.effect {
+                        PaperPositionEffect::Open | PaperPositionEffect::Increase => fill_qty.units,
+                        PaperPositionEffect::Flip => transition.new_signed_qty_units.abs(),
+                        PaperPositionEffect::Reduce | PaperPositionEffect::Close => 0,
+                    };
+                    if opened > 0 {
+                        bracket_lots.insert(
+                            *fill_id,
+                            BracketLot {
+                                parent_order_id: *order_id,
+                                instrument: *instrument,
+                                exit_side: side.opposite(),
+                                qty: Qty::from_units(opened),
+                                ledger_index: entry.index,
+                            },
+                        );
+                    }
+                }
                 pos.gross_realized_pnl_cents = pos
                     .gross_realized_pnl_cents
                     .checked_add(transition.gross_realized_pnl_cents)
@@ -5492,6 +6633,34 @@ fn fold_ledger(
                 }
                 ambiguous_bar_count = ambiguous_bar_count.saturating_add(1);
             }
+            PaperLedgerEventKind::BracketAttached {
+                parent_order_id,
+                stop_price,
+                target_price,
+            } => {
+                if !tickets_by_id.contains_key(parent_order_id) {
+                    return Err(PaperError::LedgerIntegrity(format!(
+                        "BracketAttached references unknown order_id {parent_order_id}"
+                    )));
+                }
+                let prices = [stop_price, target_price];
+                if prices.iter().all(|p| p.is_none())
+                    || prices.iter().any(|p| p.is_some_and(|p| p.units <= 0))
+                {
+                    return Err(PaperError::LedgerIntegrity(
+                        "BracketAttached needs positive protective prices".to_owned(),
+                    ));
+                }
+                let bracket = Bracket {
+                    stop: *stop_price,
+                    target: *target_price,
+                };
+                if brackets.insert(*parent_order_id, bracket).is_some() {
+                    return Err(PaperError::LedgerIntegrity(format!(
+                        "order_id {parent_order_id} has two brackets"
+                    )));
+                }
+            }
         }
     }
 
@@ -5580,20 +6749,6 @@ fn fold_ledger(
             price_from_cost_and_qty(acc.open_cost_cents, abs_qty.units, contract_size)?;
         let mark_price = market_marks.get(&acc.instrument).map(|q| q.mark);
 
-        let (mark_value_cents, unrealized_pnl_cents) = if side == PaperPositionSide::Flat {
-            (0, 0)
-        } else if let Some(mp) = mark_price {
-            let mv = notional_cents(mp, abs_qty, contract_size)?;
-            let upnl = match side {
-                PaperPositionSide::Long => mv - acc.open_cost_cents,
-                PaperPositionSide::Short => acc.open_cost_cents - mv,
-                PaperPositionSide::Flat => 0,
-            };
-            (mv, upnl)
-        } else {
-            (acc.open_cost_cents, 0)
-        };
-
         if side != PaperPositionSide::Flat {
             open_position_count += 1;
         }
@@ -5601,9 +6756,14 @@ fn fold_ledger(
             .gross_realized_pnl_cents
             .checked_sub(acc.fees_paid_cents)
             .ok_or_else(|| PaperError::InvalidOrder("net realized pnl overflow".to_owned()))?;
-        let total_pnl_cents = net_realized_pnl_cents
-            .checked_add(unrealized_pnl_cents)
-            .ok_or_else(|| PaperError::InvalidOrder("total pnl overflow".to_owned()))?;
+        let (mark_value_cents, unrealized_pnl_cents, total_pnl_cents) = mark_position(
+            acc.instrument,
+            side,
+            abs_qty,
+            acc.open_cost_cents,
+            net_realized_pnl_cents,
+            mark_price,
+        )?;
 
         total_gross_realized_pnl_cents = total_gross_realized_pnl_cents
             .checked_add(acc.gross_realized_pnl_cents)
@@ -5681,6 +6841,10 @@ fn fold_ledger(
     };
 
     Ok(FoldedPaperState {
+        brackets,
+        bracket_lots,
+        last_flat,
+        open_episodes,
         tickets,
         working_orders,
         chart_markers,
@@ -5832,6 +6996,13 @@ fn compute_paper_journal_checksum(journal: &PaperPersistedJournal) -> u64 {
         &mut h,
         &serde_json::to_vec(&journal.client_order_state).unwrap_or_default(),
     );
+    if !journal.companion.is_default() {
+        h.write_str("companion");
+        hash_bytes(
+            &mut h,
+            &serde_json::to_vec(&journal.companion).unwrap_or_default(),
+        );
+    }
     h.finish_u64()
 }
 
@@ -5882,30 +7053,23 @@ fn build_client_order_sync_maps(
     BTreeMap<u64, PaperAppliedFillRecord>,
     BTreeMap<String, PaperAppliedFillRecord>,
 ) {
+    let submitted: BTreeMap<u64, (PaperTimeInForce, bool)> = ledger
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            PaperLedgerEventKind::OrderSubmitted {
+                order_id,
+                time_in_force,
+                reduce_only,
+                ..
+            } => Some((*order_id, (*time_in_force, *reduce_only))),
+            _ => None,
+        })
+        .collect();
     let mut orders = BTreeMap::new();
     for ticket in &folded.tickets {
-        let time_in_force = ledger
-            .entries
-            .iter()
-            .find_map(|entry| match &entry.kind {
-                PaperLedgerEventKind::OrderSubmitted {
-                    order_id,
-                    time_in_force,
-                    ..
-                } if *order_id == ticket.order_id => Some(*time_in_force),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let reduce_only = ledger.entries.iter().any(|entry| {
-            matches!(
-                &entry.kind,
-                PaperLedgerEventKind::OrderSubmitted {
-                    order_id,
-                    reduce_only: true,
-                    ..
-                } if *order_id == ticket.order_id
-            )
-        });
+        let (time_in_force, reduce_only) =
+            submitted.get(&ticket.order_id).copied().unwrap_or_default();
         orders.insert(
             ticket.order_id,
             PaperClientOrderRecord {

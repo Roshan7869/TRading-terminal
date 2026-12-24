@@ -144,10 +144,15 @@ pub struct TapeRowSnapshot {
     pub source: InstrumentId,
 }
 
+/// Most rows a [`TapeSnapshot`] holds.
+pub const TAPE_SNAPSHOT_ROWS: usize = 512;
+
 /// Immutable time-and-sales tape snapshot exposed to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TapeSnapshot {
     pub sources: Vec<InstrumentId>,
+    /// The newest trades, oldest first, up to [`TAPE_SNAPSHOT_ROWS`]. The
+    /// totals below cover the whole retained tape.
     pub rows: Vec<TapeRowSnapshot>,
     pub native_buy_qty: Qty,
     pub native_sell_qty: Qty,
