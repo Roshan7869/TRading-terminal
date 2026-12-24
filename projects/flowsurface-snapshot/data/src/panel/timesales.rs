@@ -6,6 +6,7 @@ use exchange::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::tape_flow::GroupWindow;
 use crate::util::ok_or_default;
 
 const TRADE_RETENTION_MS: u64 = 120_000;
@@ -23,6 +24,10 @@ pub struct Config {
     pub trade_retention: Duration,
     #[serde(deserialize_with = "ok_or_default", default)]
     pub stacked_bar: Option<StackedBar>,
+    #[serde(deserialize_with = "ok_or_default", default)]
+    pub group_window: GroupWindow,
+    #[serde(default)]
+    pub show_speed: bool,
 }
 
 impl Default for Config {
@@ -33,6 +38,8 @@ impl Default for Config {
             trade_size_filter: 0.0,
             trade_retention: default_trade_retention(),
             stacked_bar: StackedBar::Compact(StackedBarRatio::default()).into(),
+            group_window: GroupWindow::default(),
+            show_speed: false,
         }
     }
 }
@@ -397,5 +404,18 @@ impl HistAgg {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_saved_before_grouping_and_speed_still_parse() {
+        let config: Config = serde_json::from_str(r#"{"trade_size_filter":5.0}"#).unwrap();
+        assert_eq!(config.group_window, GroupWindow::Off);
+        assert!(!config.show_speed);
+        assert_eq!(config.trade_size_filter, 5.0);
     }
 }

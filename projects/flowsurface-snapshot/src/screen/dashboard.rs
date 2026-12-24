@@ -3,6 +3,7 @@ pub mod orders;
 pub mod pane;
 pub mod preset;
 pub mod replay;
+mod tape_links;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
@@ -3335,6 +3336,18 @@ impl Dashboard {
                 self.apply_scanner_zone_highlight(main_window, window, pane, highlight);
                 (Task::none(), None)
             }
+            Some(pane::Effect::TapeJump {
+                instrument,
+                time,
+                price,
+            }) => (
+                self.jump_linked_charts(main_window, window, pane, instrument, time, price),
+                None,
+            ),
+            Some(pane::Effect::ShowOnTape { instrument, time }) => (
+                self.scroll_linked_tapes(main_window, window, pane, instrument, time),
+                None,
+            ),
             Some(pane::Effect::FocusWidget(id)) => (iced::widget::operation::focus(id), None),
             Some(pane::Effect::OpenNetworkSettings) => {
                 (Task::none(), Some(Event::OpenNetworkSettings))

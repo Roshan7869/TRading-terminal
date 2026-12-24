@@ -8,6 +8,7 @@ use super::{
     ThemeAccent,
 };
 use crate::chart::Basis;
+use crate::chart::kline::ClusterSettings;
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -139,9 +140,9 @@ impl KlineData {
         }
     }
 
-    pub fn configure_big_trades_threshold(&mut self, threshold: Option<u64>) {
+    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
         if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_big_trades_threshold(threshold);
+            base_series.configure_big_trades(settings);
         }
     }
 
