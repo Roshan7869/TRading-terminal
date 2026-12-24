@@ -198,7 +198,7 @@ pub struct JournalKey {
 #[derive(Debug)]
 pub struct JournalCache {
     key: JournalKey,
-    episodes: Vec<TradeEpisode>,
+    pub(super) episodes: Vec<TradeEpisode>,
     equity: Vec<EquityPoint>,
     overall: PerformanceStats,
     max_drawdown_cents: i64,
@@ -240,6 +240,8 @@ pub struct DeskState {
     journal: Mutex<Option<Arc<JournalCache>>>,
     rows: Mutex<Option<(RowsKey, Arc<RenderedRows>)>>,
     journal_computes: AtomicU64,
+    /// Chart snapshots of closed trades (see `trade_snapshots`).
+    pub(super) snapshots: super::trade_snapshots::SnapshotState,
 }
 
 impl DeskState {
@@ -913,7 +915,7 @@ impl Dashboard {
         Ok((priced.len(), left_open))
     }
 
-    fn desk_journal(&self) -> Result<Arc<JournalCache>, String> {
+    pub(super) fn desk_journal(&self) -> Result<Arc<JournalCache>, String> {
         let engine = self
             .paper
             .engine()
@@ -1086,6 +1088,8 @@ impl Dashboard {
         desk.exit_reason_input = notes.exit_reason.unwrap_or_default();
         desk.trade_setup_input = notes.setup_override.unwrap_or_default();
         desk.mistake_input.clear();
+        let dir = self.trade_snapshot_dir();
+        self.select_trade_chart(index, dir.as_deref());
         Ok(())
     }
 
@@ -1389,6 +1393,10 @@ impl Dashboard {
                 ]
                 .spacing(4),
             );
+        }
+
+        if let Some(index) = desk.selected_trade {
+            section = section.push(self.trade_chart_view(index));
         }
 
         let mut export = row![action("Export trades CSV", Message::ExportTradesCsv)]

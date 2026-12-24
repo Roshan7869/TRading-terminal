@@ -4,6 +4,7 @@ pub mod pane;
 mod paper_desk;
 pub mod preset;
 pub mod replay;
+mod trade_snapshots;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
@@ -2945,6 +2946,8 @@ impl Dashboard {
         }
         self.tick_replay_wall_clock(now);
         self.autosave_paper_journal(now);
+        let snapshot_dir = self.trade_snapshot_dir();
+        self.update_trade_snapshots(now, snapshot_dir.as_deref());
         self.research.pump_once();
         Task::batch(tasks)
     }
