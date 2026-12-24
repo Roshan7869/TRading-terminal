@@ -11,12 +11,12 @@ use demo::{DemoPipeline, FeedSource};
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
 use crate::{
-    market_intel::{self, MarketIntel},
     connector::{
         client::DataSources,
         fetcher::{self, FetchSpec, FetchedData},
         stream::ResolvedStream,
     },
+    market_intel::{self, MarketIntel},
     screen::tickers_table::TickersTable,
     style,
     theme::ThemeState,

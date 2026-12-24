@@ -145,7 +145,8 @@ impl Store {
             .ok()
     }
 
-    /// The next write, once changes have settled and none is in flight.
+    /// The next write, once the debounce has run from the first unsaved change
+    /// and no write is in flight.
     pub fn due_save(&mut self, engine: &MetricAlertEngine, now: u64) -> Option<(u64, String)> {
         let since = self.dirty_since?;
         if self.blocked || self.in_flight.is_some() || now < since + DEBOUNCE_MS {

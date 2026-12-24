@@ -13,7 +13,14 @@ use exchange::{Kline, Ticker, Timeframe, UnixMs};
 use std::collections::HashMap;
 
 /// While a live kline is this recent, the polled mark price is not fed.
-const LIVE_PRICE_HOLD_MS: u64 = 10_000;
+///
+/// Thin markets can go a minute or more between klines. A shorter hold lets
+/// the price source alternate between live and mark on every poll, and each
+/// switch re-baselines the price rules, so a real cross can be swallowed.
+const LIVE_PRICE_HOLD_MS: u64 = 120_000;
+/// A closed bar's absorption is judged once this long after its close, so
+/// trades that arrive late for that bar are counted before the one evaluation.
+const ABSORPTION_SETTLE_MS: u64 = 3_000;
 /// A kline this long past its close is history, not a live update.
 const LIVE_KLINE_GRACE_MS: u64 = 60_000;
 
@@ -132,9 +139,10 @@ impl MarketIntel {
             // Scanner fractions are shown to the user as percent.
             let (scan, scale, time) = match metric {
                 AlertMetric::Price => {
-                    let live = self.feed.live_price_at.get(&ticker).is_some_and(|at| {
-                        now.as_u64().saturating_sub(*at) <= LIVE_PRICE_HOLD_MS
-                    });
+                    let live =
+                        self.feed.live_price_at.get(&ticker).is_some_and(|at| {
+                            now.as_u64().saturating_sub(*at) <= LIVE_PRICE_HOLD_MS
+                        });
                     let snapshot = self.scanner.latest(&ticker);
                     if !live
                         && let Some(snap) = snapshot
@@ -145,7 +153,12 @@ impl MarketIntel {
                     }
                     continue;
                 }
-                AlertMetric::RelativeVolume => (ScanMetric::RelativeVolume, 1.0, Some(now)),
+                // Dated by the bar it is computed from, not by arrival.
+                AlertMetric::RelativeVolume => (
+                    ScanMetric::RelativeVolume,
+                    1.0,
+                    self.scanner.bars_closed_at(&ticker, now),
+                ),
                 AlertMetric::LiquidationUsd1h => (ScanMetric::LiquidationUsd1h, 1.0, Some(now)),
                 AlertMetric::OpenInterestChange1h => {
                     (ScanMetric::OpenInterestChange1h, 100.0, snapshot_time)
@@ -232,12 +245,15 @@ impl MarketIntel {
         let count = series.point_count();
         let closed = |index: usize| {
             series.point_at(index).filter(|point| {
-                point
+                let close = point
                     .kline
                     .time
                     .as_u64()
-                    .saturating_add(timeframe.to_milliseconds())
-                    <= now.as_u64()
+                    .saturating_add(timeframe.to_milliseconds());
+                // The newest bar is judged only once it has settled.
+                close <= now.as_u64()
+                    && (index + 1 < count
+                        || now.as_u64() >= close.saturating_add(ABSORPTION_SETTLE_MS))
             })
         };
         let Some((index, point)) = (count.saturating_sub(2)..count)

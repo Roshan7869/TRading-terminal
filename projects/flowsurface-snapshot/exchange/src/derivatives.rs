@@ -216,23 +216,25 @@ async fn fetch_hyperliquid(
 
     // Perp tickers carry the collateral name as display suffix (BTC -> BTCUSDC),
     // resolved from the spot token table exactly like the metadata fetch does.
-    let collateral = match post_json(
+    let spot = post_json(
         client,
         HYPERLIQUID_INFO,
         &json!({ "type": "spotMetaAndAssetCtxs" }),
     )
-    .await
-    {
-        Ok(spot) => collateral_token_name(&meta, &spot),
-        Err(error) => {
-            log::warn!(
-                "Hyperliquid spot token names unavailable, display symbols may be raw: {error}"
-            );
-            None
-        }
-    };
+    .await;
+    let collateral = hyperliquid_collateral(&meta, spot)?;
 
     parse_hyperliquid_meta_and_asset_ctxs(&meta, collateral.as_deref(), now)
+}
+
+/// Resolves the collateral name from the spot request. A failed spot request
+/// is an error: building tickers without the display suffix would produce
+/// tickers that differ from the metadata ones.
+fn hyperliquid_collateral(
+    meta: &Value,
+    spot: Result<Value, AdapterError>,
+) -> Result<Option<String>, AdapterError> {
+    spot.map(|spot| collateral_token_name(meta, &spot))
 }
 
 async fn fetch_okx(
@@ -591,8 +593,11 @@ fn okx_code_check(value: &Value, what: &str) -> Result<(), AdapterError> {
     Err(parse_err(format!("OKX {what} failed: code {code}: {msg}")))
 }
 
+/// Only USDT-settled linear swaps. The OKX metadata fetch keeps only
+/// `-USDT-SWAP` (and `-USD-SWAP` inverse) rows, so USDC rows could never
+/// open a chart.
 fn is_okx_usd_swap(inst_id: &str) -> bool {
-    inst_id.ends_with("-USDT-SWAP") || inst_id.ends_with("-USDC-SWAP")
+    inst_id.ends_with("-USDT-SWAP")
 }
 
 /// Parses `/market/tickers?instType=SWAP`. The ticker symbol is the `instId`
@@ -1164,10 +1169,7 @@ mod tests {
     fn okx_tickers_use_instid_symbols_and_convert_volume_to_usd() {
         let snaps = parse_okx_swap_tickers(&okx_tickers(), now()).unwrap();
         let symbols: Vec<&str> = snaps.iter().map(|s| s.ticker.as_str()).collect();
-        assert_eq!(
-            symbols,
-            ["BTC-USDT-SWAP", "ETH-USDC-SWAP", "DOGE-USDT-SWAP"]
-        );
+        assert_eq!(symbols, ["BTC-USDT-SWAP", "DOGE-USDT-SWAP"]);
 
         let btc = find(&snaps, "BTC-USDT-SWAP", Exchange::OkexLinear);
         assert_close(btc.turnover_24h_usd, 1234.5678 * 94250.1);
@@ -1186,6 +1188,31 @@ mod tests {
     }
 
     #[test]
+    fn okx_usdc_swaps_are_excluded() {
+        let body = json!({"code": "0", "data": [
+            {"instId": "ETH-USDC-SWAP", "last": "3350.2", "open24h": "3300", "volCcy24h": "5000"},
+            {"instId": "BTC-USDT-SWAP", "last": "94250.1", "open24h": "93000", "volCcy24h": "1"}
+        ]});
+        let snaps = parse_okx_swap_tickers(&body, now()).unwrap();
+        let symbols: Vec<&str> = snaps.iter().map(|s| s.ticker.as_str()).collect();
+        assert_eq!(symbols, ["BTC-USDT-SWAP"]);
+    }
+
+    #[test]
+    fn hyperliquid_failed_spot_request_is_an_error() {
+        let meta = hyperliquid_pair();
+        let err = hyperliquid_collateral(
+            &meta,
+            Err(AdapterError::ParseError("spot request failed".to_string())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AdapterError::ParseError(_)));
+
+        let collateral = hyperliquid_collateral(&meta, Ok(hyperliquid_spot_pair())).unwrap();
+        assert_eq!(collateral.as_deref(), Some("USDC"));
+    }
+
+    #[test]
     fn okx_nonzero_code_is_rejected() {
         let body = json!({"code": "51000", "msg": "Parameter error", "data": []});
         let err = parse_okx_swap_tickers(&body, now()).unwrap_err();
@@ -1201,7 +1228,7 @@ mod tests {
 
         let mark = json!({"code": "0", "data": [
             {"instId": "BTC-USDT-SWAP", "markPx": "94248.7", "ts": "1735686000000"},
-            {"instId": "ETH-USDC-SWAP", "markPx": "0", "ts": "1735686000000"}
+            {"instId": "DOGE-USDT-SWAP", "markPx": "0", "ts": "1735686000000"}
         ]});
         merge_okx_mark_prices(&mut snaps, &mark).unwrap();
 
@@ -1222,10 +1249,12 @@ mod tests {
         assert_eq!(btc.next_funding, Some(UnixMs::from(1_735_718_400_000)));
         assert_eq!(btc.funding_interval_hours, Some(8.0));
 
-        let eth = find(&snaps, "ETH-USDC-SWAP", Exchange::OkexLinear);
-        assert_eq!(eth.mark_price, None, "zero mark price");
-        assert_eq!(eth.funding_interval_hours, None, "no funding row");
-        assert_eq!(eth.open_interest_usd, None);
+        // The USDC row is not in the snapshot set, so merges skip it.
+        assert!(snaps.iter().all(|s| s.ticker.as_str() != "ETH-USDC-SWAP"));
+        let doge = find(&snaps, "DOGE-USDT-SWAP", Exchange::OkexLinear);
+        assert_eq!(doge.mark_price, None, "no mark row");
+        assert_eq!(doge.funding_interval_hours, None, "no funding row");
+        assert_eq!(doge.open_interest_usd, None);
     }
 
     #[test]

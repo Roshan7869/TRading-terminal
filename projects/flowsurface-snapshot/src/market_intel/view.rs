@@ -13,7 +13,9 @@ use data::options::DEALER_ASSUMPTION;
 use exchange::adapter::Venue;
 use exchange::{Ticker, Timeframe, UnixMs};
 
-use iced::widget::{button, column, container, pick_list, row, scrollable, space, text, text_input};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, space, text, text_input,
+};
 use iced::{Alignment, Element, Length};
 
 const DRAWER_HEIGHT: f32 = 260.0;
@@ -44,7 +46,10 @@ fn cell<'a>(value: impl text::IntoFragment<'a>, portion: u16) -> Element<'a, Mes
     small(value).width(Length::FillPortion(portion)).into()
 }
 
-fn chip<'a>(label: impl text::IntoFragment<'a>, selected: bool) -> iced::widget::Button<'a, Message> {
+fn chip<'a>(
+    label: impl text::IntoFragment<'a>,
+    selected: bool,
+) -> iced::widget::Button<'a, Message> {
     button(small(label))
         .padding([2, 6])
         .style(move |theme, status| style::button::menu_body(theme, status, selected))
@@ -174,9 +179,13 @@ impl std::fmt::Display for ExpiryChoice {
     }
 }
 
-fn status_text(rule: &MetricAlertRule, status: Option<RuleStatus>) -> String {
-    let waiting = |metric: AlertMetric, verb: &str| match rule.timeframe {
-        Some(timeframe) if metric.is_bar_metric() => format!(
+pub(super) fn status_text(rule: &MetricAlertRule, status: Option<RuleStatus>) -> String {
+    let waiting = |metric: AlertMetric, verb: &str| match (metric, rule.timeframe) {
+        // A market that is not polled gets its price only from an open chart.
+        (AlertMetric::Price, _) if !super::polled_for_snapshots(rule.ticker.exchange) => {
+            format!("{verb} {} (needs an open chart)", metric.label())
+        }
+        (_, Some(timeframe)) if metric.is_bar_metric() => format!(
             "{verb} {} (needs an open {timeframe} chart)",
             metric.label()
         ),
@@ -196,9 +205,8 @@ fn status_text(rule: &MetricAlertRule, status: Option<RuleStatus>) -> String {
 
 impl MarketIntel {
     fn demo_notice<'a>(&self) -> Option<Element<'a, Message>> {
-        self.demo.then(|| {
-            small("Demo workspace is offline: market data is not fetched here.").into()
-        })
+        self.demo
+            .then(|| small("Demo workspace is offline: market data is not fetched here.").into())
     }
 
     fn scan_view(&self) -> Element<'_, Message> {
@@ -302,8 +310,7 @@ impl MarketIntel {
         );
         let mut head = row![
             small(ticker_text),
-            chip("Use focused pane", false)
-                .on_press_maybe(focused.map(Message::SetFormTicker)),
+            chip("Use focused pane", false).on_press_maybe(focused.map(Message::SetFormTicker)),
             small("Timeframe"),
             pick_list(
                 Timeframe::KLINE,
@@ -506,9 +513,14 @@ impl MarketIntel {
             return body.push(small(empty)).into();
         };
 
-        let atm_iv = match options.expiry {
+        // With "All expiries", the nearest expiry stands for max pain and ATM IV.
+        let shown = match options.expiry {
             Some(expiry) => options.summaries.iter().find(|s| s.expiry == expiry),
             None => options.summaries.first(),
+        };
+        let shown_label = match options.expiry {
+            Some(_) => String::new(),
+            None => shown.map_or_else(String::new, |s| format!(" ({})", date_text(s.expiry))),
         };
         let (call_oi, put_oi) = options
             .summaries
@@ -516,15 +528,11 @@ impl MarketIntel {
             .filter(|s| options.expiry.is_none_or(|e| s.expiry == e))
             .fold((0.0, 0.0), |acc, s| (acc.0 + s.call_oi, acc.1 + s.put_oi));
         let ratio = (call_oi > 0.0).then(|| put_oi / call_oi);
-        let max_pain = options
-            .expiry
-            .and(atm_iv)
-            .or_else(|| options.summaries.first())
-            .and_then(|s| s.max_pain);
+        let max_pain = shown.and_then(|s| s.max_pain);
 
         body = body.push(small(format!(
             "Spot {} ({spot_source})  |  Total GEX {}  |  Gamma flip {}  |  Call wall {}  |  \
-             Put wall {}  |  Put/call OI {}  |  Max pain {}  |  ATM IV {}",
+             Put wall {}  |  Put/call OI {}  |  Max pain{shown_label} {}  |  ATM IV{shown_label} {}",
             price_text(*spot),
             usd(report.total_gex_usd),
             number(report.gamma_flip),
@@ -532,7 +540,7 @@ impl MarketIntel {
             number(report.put_wall),
             ratio.map_or_else(|| "n/a".to_owned(), |r| format!("{r:.2}")),
             number(max_pain),
-            atm_iv.and_then(|s| s.atm_iv).map_or_else(
+            shown.and_then(|s| s.atm_iv).map_or_else(
                 || "n/a".to_owned(),
                 |iv| format!("{:.1}%", iv * 100.0)
             ),
@@ -552,8 +560,8 @@ impl MarketIntel {
             .map(|s| s.net_gex_usd.abs())
             .fold(0.0_f64, f64::max);
 
-        let mut bars = column![small("Net GEX per strike (left negative, right positive)")]
-            .spacing(1);
+        let mut bars =
+            column![small("Net GEX per strike (left negative, right positive)")].spacing(1);
         for strike in nearest {
             bars = bars.push(gex_bar(strike.strike, strike.net_gex_usd, largest));
         }
@@ -584,17 +592,13 @@ impl MarketIntel {
                         2
                     ),
                     cell(
-                        summary.atm_iv.map_or_else(
-                            || "n/a".to_owned(),
-                            |iv| format!("{:.1}%", iv * 100.0)
-                        ),
+                        summary
+                            .atm_iv
+                            .map_or_else(|| "n/a".to_owned(), |iv| format!("{:.1}%", iv * 100.0)),
                         3
                     ),
                     cell(number(summary.max_pain), 3),
-                    cell(
-                        summary.net_gex_usd.map_or_else(|| "n/a".to_owned(), usd),
-                        3
-                    ),
+                    cell(summary.net_gex_usd.map_or_else(|| "n/a".to_owned(), usd), 3),
                 ]
                 .spacing(4),
             );

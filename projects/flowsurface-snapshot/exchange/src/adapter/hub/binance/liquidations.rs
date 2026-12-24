@@ -14,7 +14,7 @@ use crate::serde_util::{value_as_f64, value_as_u64};
 use crate::{Ticker, UnixMs};
 
 use futures::channel::mpsc;
-use futures::{Stream, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -22,8 +22,10 @@ use tokio::task::JoinHandle;
 
 const FORCE_ORDER_STREAM: &str = "!forceOrder@arr";
 const FORCE_ORDER_EVENT: &str = "forceOrder";
-/// Bounded output queue. A full queue drops the update, as the trade adapters do.
+/// Bounded output queue. A full queue drops liquidation batches; the consumer
+/// is told about the gap before any later batch.
 const EVENT_CAPACITY: usize = 512;
+const GAP_REASON: &str = "liquidations were dropped: consumer too slow";
 
 fn is_usd_linear_symbol(symbol: &str) -> bool {
     !symbol.contains('_') && (symbol.ends_with("USDT") || symbol.ends_with("USDC"))
@@ -120,16 +122,96 @@ fn parse_event(item: &Value) -> Result<Option<Liquidation>, String> {
     }))
 }
 
-/// Sends without waiting. Returns `false` once the receiver is gone.
-fn emit(out: &mut mpsc::Sender<LiquidationEvent>, event: LiquidationEvent) -> bool {
-    match out.try_send(event) {
-        Ok(()) => true,
-        Err(error) if error.is_full() => {
-            log::warn!("Liquidation feed queue full, update dropped");
-            true
+/// Result of a non-blocking send into the bounded queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Sent,
+    Full,
+    Closed,
+}
+
+/// Whether the consumer's view of the feed has a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// Every batch so far reached the consumer.
+    Continuous,
+    /// A batch was dropped and the gap marker has not been sent yet.
+    Dropped,
+    /// The gap `Disconnected` was sent; the `Connected` that restarts coverage is owed.
+    Reopening,
+}
+
+/// Decides what reaches the consumer when the bounded queue may be full.
+///
+/// After any dropped batch, the consumer gets `Disconnected(GAP_REASON)` and
+/// then `Connected(now)` as soon as there is room, both before any later batch.
+/// Lifecycle events from the feed itself are not handled here: they are awaited
+/// (never dropped) and call `reset`, because a real disconnect already ends coverage.
+#[derive(Debug)]
+struct LiquidationRelay {
+    coverage: Coverage,
+}
+
+impl LiquidationRelay {
+    fn new() -> Self {
+        Self {
+            coverage: Coverage::Continuous,
         }
-        Err(_) => false,
     }
+
+    /// Delivers a batch (possibly empty, which only repairs a pending gap).
+    /// Returns `false` once the receiver is gone.
+    fn deliver(
+        &mut self,
+        liquidations: Vec<Liquidation>,
+        now: UnixMs,
+        mut try_send: impl FnMut(LiquidationEvent) -> Slot,
+    ) -> bool {
+        if self.coverage == Coverage::Dropped {
+            match try_send(LiquidationEvent::Disconnected(GAP_REASON.to_string())) {
+                Slot::Sent => self.coverage = Coverage::Reopening,
+                Slot::Full => return true,
+                Slot::Closed => return false,
+            }
+        }
+        if self.coverage == Coverage::Reopening {
+            match try_send(LiquidationEvent::Connected(now)) {
+                Slot::Sent => self.coverage = Coverage::Continuous,
+                Slot::Full => return true,
+                Slot::Closed => return false,
+            }
+        }
+        if liquidations.is_empty() {
+            return true;
+        }
+        match try_send(LiquidationEvent::Liquidations(liquidations)) {
+            Slot::Sent => true,
+            Slot::Full => {
+                log::warn!("Liquidation feed queue full, batch dropped");
+                self.coverage = Coverage::Dropped;
+                true
+            }
+            Slot::Closed => false,
+        }
+    }
+
+    /// Called after a feed `Disconnected` was delivered: coverage ends there.
+    fn reset(&mut self) {
+        self.coverage = Coverage::Continuous;
+    }
+}
+
+fn try_slot(out: &mut mpsc::Sender<LiquidationEvent>, event: LiquidationEvent) -> Slot {
+    match out.try_send(event) {
+        Ok(()) => Slot::Sent,
+        Err(error) if error.is_full() => Slot::Full,
+        Err(_) => Slot::Closed,
+    }
+}
+
+/// Waits for room, so lifecycle events are never lost. Returns `false` once the receiver is gone.
+async fn send_lifecycle(out: &mut mpsc::Sender<LiquidationEvent>, event: LiquidationEvent) -> bool {
+    out.send(event).await.is_ok()
 }
 
 /// Connection loop: connect, read frames, reconnect with backoff. It runs
@@ -139,6 +221,7 @@ async fn run_session(
     proxy_cfg: Option<crate::proxy::Proxy>,
 ) {
     let mut backoff = ReconnectBackoff::new();
+    let mut relay = LiquidationRelay::new();
 
     loop {
         let reason = match connect_stream_socket(
@@ -156,7 +239,7 @@ async fn run_session(
                     AnySender::Unbounded(frame_tx),
                 ));
 
-                if !emit(&mut out, LiquidationEvent::Connected(UnixMs::now())) {
+                if !send_lifecycle(&mut out, LiquidationEvent::Connected(UnixMs::now())).await {
                     io.abort();
                     return;
                 }
@@ -172,9 +255,10 @@ async fn run_session(
                             backoff.record_success();
 
                             let liquidations = parse_liquidations(&payload);
-                            if !liquidations.is_empty()
-                                && !emit(&mut out, LiquidationEvent::Liquidations(liquidations))
-                            {
+                            let sent = relay.deliver(liquidations, UnixMs::now(), |event| {
+                                try_slot(&mut out, event)
+                            });
+                            if !sent {
                                 io.abort();
                                 return;
                             }
@@ -190,9 +274,10 @@ async fn run_session(
             Err(reason) => reason,
         };
 
-        if !emit(&mut out, LiquidationEvent::Disconnected(reason)) {
+        if !send_lifecycle(&mut out, LiquidationEvent::Disconnected(reason)).await {
             return;
         }
+        relay.reset();
 
         tokio::time::sleep(backoff.delay()).await;
         backoff.record_failure();
@@ -232,6 +317,7 @@ impl BinanceHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::channel::mpsc;
 
     fn btc_ticker() -> Ticker {
         Ticker::new("BTCUSDT", Exchange::BinanceLinear)
@@ -341,5 +427,142 @@ mod tests {
             r#"{{"data":{{"e":"forceOrder","E":1,"o":{{"s":"{symbol}","S":"SELL","q":"1","p":"1","ap":"1","z":"1","T":1}}}}}}"#
         );
         assert!(parse_liquidations(payload.as_bytes()).is_empty());
+    }
+
+    /// Fake bounded queue: `room` free slots, delivered events recorded.
+    struct FakeQueue {
+        room: usize,
+        closed: bool,
+        events: Vec<LiquidationEvent>,
+    }
+
+    impl FakeQueue {
+        fn new(room: usize) -> Self {
+            Self {
+                room,
+                closed: false,
+                events: Vec::new(),
+            }
+        }
+
+        fn slot(&mut self, event: LiquidationEvent) -> Slot {
+            if self.closed {
+                Slot::Closed
+            } else if self.room == 0 {
+                Slot::Full
+            } else {
+                self.room -= 1;
+                self.events.push(event);
+                Slot::Sent
+            }
+        }
+    }
+
+    fn batch() -> Vec<Liquidation> {
+        vec![Liquidation {
+            ticker: btc_ticker(),
+            time: UnixMs::from(1),
+            side: LiquidatedSide::Long,
+            price: 1.0,
+            notional_usd: 1.0,
+        }]
+    }
+
+    fn is_batch(event: &LiquidationEvent) -> bool {
+        matches!(event, LiquidationEvent::Liquidations(_))
+    }
+
+    #[test]
+    fn relay_full_queue_drops_batch_then_reports_gap_before_next_batch() {
+        let now = UnixMs::from(500);
+        let mut relay = LiquidationRelay::new();
+        let mut queue = FakeQueue::new(0);
+
+        assert!(relay.deliver(batch(), now, |e| queue.slot(e)));
+        assert!(queue.events.is_empty(), "nothing fits, batch dropped");
+
+        queue.room = 1;
+        assert!(relay.deliver(batch(), now, |e| queue.slot(e)));
+        // Only the gap marker fits; the batch waits for the Connected that follows it.
+        assert!(matches!(
+            queue.events.as_slice(),
+            [LiquidationEvent::Disconnected(reason)] if reason == GAP_REASON
+        ));
+
+        queue.room = 10;
+        assert!(relay.deliver(batch(), now, |e| queue.slot(e)));
+        assert!(matches!(
+            queue.events.as_slice(),
+            [
+                LiquidationEvent::Disconnected(reason),
+                LiquidationEvent::Connected(connected),
+                LiquidationEvent::Liquidations(_),
+            ] if reason == GAP_REASON && *connected == now
+        ));
+    }
+
+    #[test]
+    fn relay_empty_batch_repairs_gap_without_sending_data() {
+        let now = UnixMs::from(7);
+        let mut relay = LiquidationRelay::new();
+        let mut queue = FakeQueue::new(0);
+        relay.deliver(batch(), now, |e| queue.slot(e));
+
+        queue.room = 10;
+        assert!(relay.deliver(Vec::new(), now, |e| queue.slot(e)));
+        assert!(matches!(
+            queue.events.as_slice(),
+            [LiquidationEvent::Disconnected(_), LiquidationEvent::Connected(t)] if *t == now
+        ));
+        assert!(!queue.events.iter().any(is_batch));
+    }
+
+    #[test]
+    fn relay_without_drops_forwards_batches_unchanged() {
+        let now = UnixMs::from(1);
+        let mut relay = LiquidationRelay::new();
+        let mut queue = FakeQueue::new(10);
+        assert!(relay.deliver(batch(), now, |e| queue.slot(e)));
+        assert!(relay.deliver(Vec::new(), now, |e| queue.slot(e)));
+        assert_eq!(queue.events.len(), 1);
+        assert!(is_batch(&queue.events[0]));
+    }
+
+    #[test]
+    fn relay_reset_after_feed_disconnect_stops_the_pending_gap() {
+        let now = UnixMs::from(1);
+        let mut relay = LiquidationRelay::new();
+        let mut queue = FakeQueue::new(0);
+        relay.deliver(batch(), now, |e| queue.slot(e));
+        relay.reset();
+
+        queue.room = 10;
+        assert!(relay.deliver(Vec::new(), now, |e| queue.slot(e)));
+        assert!(
+            queue.events.is_empty(),
+            "a real disconnect already ended coverage"
+        );
+    }
+
+    #[test]
+    fn relay_closed_receiver_is_reported() {
+        let now = UnixMs::from(1);
+        let mut relay = LiquidationRelay::new();
+        let mut queue = FakeQueue::new(10);
+        queue.closed = true;
+        assert!(!relay.deliver(batch(), now, |e| queue.slot(e)));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_event_is_delivered_then_reports_closed_receiver() {
+        let (mut tx, mut rx) = mpsc::channel::<LiquidationEvent>(1);
+        assert!(send_lifecycle(&mut tx, LiquidationEvent::Disconnected("real".to_string())).await);
+        assert!(matches!(
+            rx.next().await,
+            Some(LiquidationEvent::Disconnected(reason)) if reason == "real"
+        ));
+
+        drop(rx);
+        assert!(!send_lifecycle(&mut tx, LiquidationEvent::Connected(UnixMs::from(1))).await);
     }
 }

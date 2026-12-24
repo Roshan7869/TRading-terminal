@@ -118,6 +118,9 @@ enum Message {
         event: dashboard::Message,
     },
     Tick(std::time::Instant),
+    /// Once a second, so alerts keep running while no window frames arrive
+    /// (for example while minimized).
+    IntelTick,
     WindowEvent(window::Event),
     ExitRequested(HashMap<window::Id, WindowSpec>),
     SaveStateRequested(HashMap<window::Id, WindowSpec>),
@@ -327,6 +330,11 @@ impl Flowsurface {
                 let task = self.map_dashboard_task(task, None);
                 return Task::batch([task, self.tick_intel()]);
             }
+            Message::IntelTick => {
+                if self.layout_manager.active_layout_id().is_some() {
+                    return self.tick_intel();
+                }
+            }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
                 window,
@@ -481,9 +489,7 @@ impl Flowsurface {
                             modal::layout_manager::Message::OpenDemoWorkspace,
                         ));
                     }
-                    Some(dashboard::Event::Intel(message)) => {
-                        self.update(Message::Intel(message))
-                    }
+                    Some(dashboard::Event::Intel(message)) => self.update(Message::Intel(message)),
                     None => Task::none(),
                 };
 
@@ -767,7 +773,11 @@ impl Flowsurface {
         .map(Message::Intel)
     }
 
-    fn observe_live_kline(&mut self, stream: &exchange::adapter::StreamKind, kline: &exchange::Kline) {
+    fn observe_live_kline(
+        &mut self,
+        stream: &exchange::adapter::StreamKind,
+        kline: &exchange::Kline,
+    ) {
         let exchange::adapter::StreamKind::Kline {
             ticker_info,
             timeframe,
@@ -786,8 +796,7 @@ impl Flowsurface {
                 .and_then(|layout| self.layout_manager.get(layout.unique))
                 .and_then(|layout| layout.dashboard.live_kline_series(ticker, *timeframe));
             if let Some(series) = series {
-                self.intel
-                    .on_chart_series(ticker, *timeframe, series, now);
+                self.intel.on_chart_series(ticker, *timeframe, series, now);
             }
         }
     }
@@ -965,6 +974,9 @@ impl Flowsurface {
             .map(Message::MarketWsEvent);
 
         let tick = iced::window::frames().map(Message::Tick);
+        // Frames stop while the window is minimized, so alerts get their own clock.
+        let intel_tick =
+            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::IntelTick);
 
         let hotkeys = keyboard::listen().filter_map(|event| {
             let keyboard::Event::KeyPressed { key, .. } = event else {
@@ -987,6 +999,7 @@ impl Flowsurface {
             sidebar,
             window_events,
             tick,
+            intel_tick,
             hotkeys,
         ])
     }

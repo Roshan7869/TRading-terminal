@@ -17,9 +17,7 @@ pub use view::drawer;
 
 use crate::screen::dashboard::DrawerKind;
 
-use data::alerts::{
-    AlertCondition, AlertMetric, AlertOp, MetricAlertEngine, MetricAlertEntry,
-};
+use data::alerts::{AlertCondition, AlertMetric, AlertOp, MetricAlertEngine, MetricAlertEntry};
 use data::market_scan::{MarketScanner, ScanFilter, ScanMetric, ScanReport};
 use data::options::{ExpirySummary, GammaReport};
 use exchange::adapter::{AdapterHandles, Exchange, Venue};
@@ -40,6 +38,55 @@ pub const VENUES: [Venue; 4] = [
     Venue::Okex,
     Venue::Hyperliquid,
 ];
+
+/// Markets whose snapshots are polled: the linear perpetuals of [`VENUES`].
+/// Spot, inverse and MEXC markets are never polled.
+const POLLED_MARKETS: [Exchange; 4] = [
+    Exchange::BinanceLinear,
+    Exchange::BybitLinear,
+    Exchange::OkexLinear,
+    Exchange::HyperliquidLinear,
+];
+
+/// Whether snapshot-based metrics (and the mark price) are polled for `exchange`.
+fn polled_for_snapshots(exchange: Exchange) -> bool {
+    POLLED_MARKETS.contains(&exchange)
+}
+
+/// Why a condition can never get data on `exchange`, or `None` when it can.
+/// Price is never refused: it also comes from an open chart.
+fn data_gap(exchange: Exchange, metric: AlertMetric) -> Option<String> {
+    let venue = exchange.venue();
+    let gap = |reason: &str| {
+        Some(format!(
+            "{} has no data on {exchange}: {reason}",
+            metric.label()
+        ))
+    };
+    match metric {
+        AlertMetric::LiquidationUsd1h if exchange != Exchange::BinanceLinear => {
+            gap("only Binance Linear publishes liquidations")
+        }
+        AlertMetric::FundingRate8h
+        | AlertMetric::Premium
+        | AlertMetric::OpenInterestChange1h
+        | AlertMetric::SpreadBps
+        | AlertMetric::BookImbalance
+            if !polled_for_snapshots(exchange) =>
+        {
+            gap("only linear perpetuals on Binance, Bybit, OKX and Hyperliquid are polled")
+        }
+        AlertMetric::OpenInterestChange1h if venue == Venue::Binance => {
+            gap("Binance publishes no bulk open interest")
+        }
+        AlertMetric::SpreadBps | AlertMetric::BookImbalance
+            if matches!(venue, Venue::Okex | Venue::Hyperliquid) =>
+        {
+            gap("no top of book is published")
+        }
+        _ => None,
+    }
+}
 
 const SCAN_INTERVAL_MS: u64 = 60_000;
 const ALERT_ONLY_INTERVAL_MS: u64 = 30_000;
@@ -396,15 +443,15 @@ impl MarketIntel {
                 self.feed_alerts(now);
             }
         }
+        let muted_before = self.alerts.suppressed_muted_count();
         out.fired = self.alerts.evaluate(now);
-        if !out.fired.is_empty() {
+        // Muted fires are not returned, but they still change the history.
+        if !out.fired.is_empty() || self.alerts.suppressed_muted_count() != muted_before {
             self.store.mark_dirty(now_ms);
         }
 
         if self.drawer == Some(DrawerKind::MarketScan)
-            && self
-                .report_at
-                .is_none_or(|at| now_ms >= at + RECOMPUTE_MS)
+            && self.report_at.is_none_or(|at| now_ms >= at + RECOMPUTE_MS)
         {
             self.recompute_report(now);
         }
@@ -540,11 +587,11 @@ impl MarketIntel {
             return;
         }
         let id = self.next_id();
-        self.options.schedules.entry(currency).or_default().start(
-            id,
-            now_ms,
-            OPTIONS_INTERVAL_MS,
-        );
+        self.options
+            .schedules
+            .entry(currency)
+            .or_default()
+            .start(id, now_ms, OPTIONS_INTERVAL_MS);
         out.requests.push(Request::Options { currency, id });
     }
 
@@ -563,10 +610,7 @@ impl MarketIntel {
         self.bar_candidates = self
             .scanner
             .candidates_for_bars(&filter, now, BAR_CANDIDATES);
-        self.report = Some(
-            self.scanner
-                .report(self.metric, &filter, now, REPORT_ROWS),
-        );
+        self.report = Some(self.scanner.report(self.metric, &filter, now, REPORT_ROWS));
     }
 
     fn spot(&self, now: UnixMs) -> Option<(f64, String)> {
@@ -643,11 +687,19 @@ impl MarketIntel {
         match message {
             Message::Snapshots { venue, id, result } => {
                 let schedule = self.venues.get_mut(&venue)?;
-                if !schedule.finish(id, now_ms, result.as_ref().map(|_| ()).map_err(String::as_str))
-                {
+                if !schedule.finish(
+                    id,
+                    now_ms,
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                ) {
                     return None;
                 }
-                if let Ok(snapshots) = result {
+                if let Ok(mut snapshots) = result {
+                    // A slow local clock must not hide rows or block alerts,
+                    // so no snapshot is ever dated after its arrival.
+                    for snapshot in &mut snapshots {
+                        snapshot.time = snapshot.time.min(now);
+                    }
                     self.scanner.ingest_snapshots(&snapshots);
                     self.report_at = None;
                     self.options.computed_at = None;
@@ -657,17 +709,16 @@ impl MarketIntel {
             }
             Message::Bars { ticker, id, result } => {
                 let schedule = self.bars.get_mut(&ticker)?;
-                if !schedule.finish(id, now_ms, result.as_ref().map(|_| ()).map_err(String::as_str))
-                {
+                if !schedule.finish(
+                    id,
+                    now_ms,
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                ) {
                     return None;
                 }
                 if let Ok(bars) = result {
-                    self.scanner.ingest_bars(
-                        ticker,
-                        Timeframe::H1.to_milliseconds(),
-                        &bars,
-                        now,
-                    );
+                    self.scanner
+                        .ingest_bars(ticker, Timeframe::H1.to_milliseconds(), &bars, now);
                 }
             }
             Message::OptionQuotes {
@@ -676,8 +727,11 @@ impl MarketIntel {
                 result,
             } => {
                 let schedule = self.options.schedules.get_mut(&currency)?;
-                if !schedule.finish(id, now_ms, result.as_ref().map(|_| ()).map_err(String::as_str))
-                {
+                if !schedule.finish(
+                    id,
+                    now_ms,
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                ) {
                     return None;
                 }
                 if let Ok(quotes) = result {
@@ -762,15 +816,13 @@ impl MarketIntel {
                 }
             }
             Message::SetFormCooldown(input) => self.form.cooldown_minutes = input,
-            Message::AddRule => {
-                match self.add_rule_from_form() {
-                    Ok(()) => {
-                        self.form.error = None;
-                        self.rules_changed(now_ms);
-                    }
-                    Err(error) => self.form.error = Some(error),
+            Message::AddRule => match self.add_rule_from_form() {
+                Ok(()) => {
+                    self.form.error = None;
+                    self.rules_changed(now_ms);
                 }
-            }
+                Err(error) => self.form.error = Some(error),
+            },
             Message::SetMuted(id, muted) => {
                 if self.alerts.set_muted(id, muted) {
                     self.rules_changed(now_ms);
@@ -830,11 +882,15 @@ impl MarketIntel {
                         op: condition.op,
                         threshold,
                     })
-                    .ok_or_else(|| {
-                        format!("Enter a number for {}", condition.metric.label())
-                    })
+                    .ok_or_else(|| format!("Enter a number for {}", condition.metric.label()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(reason) = conditions
+            .iter()
+            .find_map(|condition| data_gap(ticker.exchange, condition.metric))
+        {
+            return Err(reason);
+        }
         let minutes = self
             .form
             .cooldown_minutes
@@ -847,7 +903,12 @@ impl MarketIntel {
             .then_some(self.form.timeframe);
 
         self.alerts
-            .add_rule(ticker, timeframe, conditions, minutes.saturating_mul(60_000))
+            .add_rule(
+                ticker,
+                timeframe,
+                conditions,
+                minutes.saturating_mul(60_000),
+            )
             .map(|_| ())
             .map_err(|error| error.to_string())
     }

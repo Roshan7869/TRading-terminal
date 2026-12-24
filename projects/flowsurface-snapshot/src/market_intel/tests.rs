@@ -8,11 +8,13 @@ use crate::screen::dashboard::DrawerKind;
 use data::alerts::{
     AlertMetric, AlertOp, MAX_METRIC_ALERT_COOLDOWN_MS, MetricAlertStore, RuleStatus,
 };
+use data::chart::Basis;
+use data::chart::kline::series::{KlineSeries, SeriesColor};
 use data::market_scan::ScanMetric;
 use exchange::adapter::Exchange;
 use exchange::derivatives::{LiquidatedSide, Liquidation, LiquidationEvent, PerpSnapshot};
 use exchange::options::OptionQuote;
-use exchange::unit::Qty;
+use exchange::unit::{PriceStep, Qty};
 use exchange::{Kline, Volume};
 use std::path::PathBuf;
 
@@ -644,18 +646,29 @@ fn polled_mark_is_not_observed_while_a_live_kline_is_fresh() {
         "the mark was not observed, so the rule is still below"
     );
 
-    // Once the live kline is older than 10 s the mark is observed. The source
-    // changed, so the rule is re-baselined and this step does not fire.
-    assert!(tick(&mut intel, arrival + 11_000, None).fired.is_empty());
+    // A thin market's klines can be 90 s apart. The live kline is still within
+    // the 120 s hold at each of these polls, so the mark stays out and the
+    // source does not flip.
+    for at in [arrival + 30_000, arrival + 60_000, arrival + 90_000] {
+        assert!(poll_mark(&mut intel, at, 110.0).is_empty(), "held at {at}");
+    }
     assert_eq!(
-        intel.alerts.status(rule, ms(arrival + 11_000)),
+        intel.alerts.status(rule, ms(arrival + 90_300)),
+        Some(RuleStatus::Armed),
+    );
+
+    // At 150 s the live kline is past the hold, so the mark is observed. The
+    // source changed, so the rule is re-baselined and this step does not fire.
+    assert!(poll_mark(&mut intel, arrival + 150_000, 110.0).is_empty());
+    assert_eq!(
+        intel.alerts.status(rule, ms(arrival + 150_300)),
         Some(RuleStatus::Triggered),
-        "the mark was observed once the live kline went stale"
+        "the mark was observed once the hold had passed"
     );
 
     // With the mark as the source, a later cross fires as usual.
-    assert!(poll_mark(&mut intel, arrival + 30_000, 100.0).is_empty());
-    let fired = poll_mark(&mut intel, arrival + 60_000, 110.0);
+    assert!(poll_mark(&mut intel, arrival + 180_000, 100.0).is_empty());
+    let fired = poll_mark(&mut intel, arrival + 210_000, 110.0);
     assert_eq!(fired.len(), 1);
     assert_eq!(fired[0].rule_id, rule);
 }
@@ -1378,6 +1391,244 @@ fn remove_condition_keeps_at_least_one() {
     let _ = intel.update(Message::RemoveCondition(0), ms(T0));
     let _ = intel.update(Message::RemoveCondition(0), ms(T0));
     assert_eq!(intel.form.conditions.len(), 1);
+}
+
+/// The form error after adding a rule on `ticker` for `metric`, or `None` when it was added.
+fn form_error_for(ticker: Ticker, metric: AlertMetric) -> (MarketIntel, Option<String>) {
+    let scratch = Scratch::new("form-gap");
+    let mut intel = new_intel(&scratch);
+    let _ = intel.update(Message::SetFormTicker(ticker), ms(T0));
+    let _ = intel.update(Message::SetFormMetric(0, metric), ms(T0));
+    let _ = intel.update(Message::SetFormThreshold(0, "1".to_owned()), ms(T0));
+    let _ = intel.update(Message::AddRule, ms(T0));
+    let error = intel.form.error.clone();
+    (intel, error)
+}
+
+#[test]
+fn conditions_that_can_never_get_data_are_refused_with_the_metric_and_venue() {
+    use AlertMetric::*;
+    let cases = [
+        (Exchange::BinanceLinear, OpenInterestChange1h, false),
+        (Exchange::BybitLinear, OpenInterestChange1h, true),
+        (Exchange::OkexLinear, SpreadBps, false),
+        (Exchange::HyperliquidLinear, BookImbalance, false),
+        (Exchange::BybitLinear, SpreadBps, true),
+        (Exchange::BinanceLinear, LiquidationUsd1h, true),
+        (Exchange::BybitLinear, LiquidationUsd1h, false),
+        (Exchange::BinanceSpot, FundingRate8h, false),
+        (Exchange::BybitInverse, Premium, false),
+        (Exchange::MexcLinear, FundingRate8h, false),
+        (Exchange::HyperliquidLinear, FundingRate8h, true),
+        (Exchange::BinanceSpot, Price, true),
+        (Exchange::BinanceInverse, Price, true),
+        (Exchange::MexcSpot, Price, true),
+        (Exchange::BybitSpot, RelativeVolume, true),
+        (Exchange::BinanceLinear, RelativeVolume, true),
+    ];
+    for (exchange, metric, allowed) in cases {
+        let ticker = Ticker::new("BTCUSDT", exchange);
+        let (intel, error) = form_error_for(ticker, metric);
+        if allowed {
+            assert_eq!(error, None, "{metric:?} on {exchange}");
+            assert_eq!(intel.alerts.rules().len(), 1, "{metric:?} on {exchange}");
+        } else {
+            let error = error.unwrap_or_else(|| panic!("{metric:?} on {exchange} was accepted"));
+            assert!(error.contains(metric.label()), "{error}");
+            assert!(error.contains(&exchange.venue().to_string()), "{error}");
+            assert!(intel.alerts.rules().is_empty());
+        }
+    }
+}
+
+#[test]
+fn price_on_an_unpolled_market_says_it_needs_an_open_chart() {
+    for (exchange, needs_chart) in [
+        (Exchange::BinanceSpot, true),
+        (Exchange::BinanceLinear, false),
+    ] {
+        let scratch = Scratch::new("price-status");
+        let mut intel = new_intel(&scratch);
+        add_rule(
+            &mut intel,
+            T0,
+            Ticker::new("BTCUSDT", exchange),
+            AlertMetric::Price,
+            AlertOp::Above,
+            "105",
+        );
+        let rule = &intel.alerts.rules()[0];
+        let text = view::status_text(rule, intel.alerts.status(rule.id, ms(T0)));
+        assert_eq!(text.contains("needs an open chart"), needs_chart, "{text}");
+    }
+}
+
+#[test]
+fn snapshot_dated_after_arrival_is_clamped_to_arrival() {
+    let scratch = Scratch::new("future-snapshot");
+    let mut intel = new_intel(&scratch);
+    let out = tick(&mut intel, T0, MS_DRAWER);
+    let id = ids_for(&out, Venue::Binance);
+    assert_eq!(id.len(), 1);
+
+    // The local clock is an hour behind the venue's timestamp.
+    let future = T0 + 3_600_000;
+    snapshots_ok(
+        &mut intel,
+        Venue::Binance,
+        id[0],
+        T0 + 1_000,
+        vec![snap(btc(), future, 100.0)],
+    );
+    assert_eq!(
+        intel.scanner.latest(&btc()).map(|snap| snap.time),
+        Some(ms(T0 + 1_000)),
+    );
+}
+
+/// A one-minute series with one directional bar per `open` time.
+fn directional_series(opens: &[u64]) -> KlineSeries {
+    let info = TickerInfo::new(btc(), 0.1, 0.001, None);
+    let basis = Basis::Time(Timeframe::M1);
+    let mut series = KlineSeries::new_with_basis(
+        info,
+        SeriesColor::default(),
+        basis,
+        PriceStep::from(info.min_ticksize),
+    );
+    let bars: Vec<Kline> = opens
+        .iter()
+        .map(|open| {
+            Kline::new(
+                ms(*open),
+                100.0,
+                101.0,
+                99.0,
+                100.0,
+                Volume::BuySell(Qty::from_f64(6.0), Qty::from_f64(4.0)),
+                info.min_ticksize,
+            )
+        })
+        .collect();
+    series.insert_klines(&bars, basis);
+    series
+}
+
+#[test]
+fn newest_bar_is_judged_only_three_seconds_after_its_close() {
+    let scratch = Scratch::new("absorption-settle");
+    let mut intel = new_intel(&scratch);
+    let _ = intel.update(Message::SetFormTimeframe(Timeframe::M1), ms(T0));
+    add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::BuyAbsorption,
+        AlertOp::Below,
+        "0.5",
+    );
+    let rule = price_rule_id(&intel);
+    let open = T0 - 10 * MINUTE;
+    let close = open + MINUTE;
+    let series = directional_series(&[open]);
+
+    // The bar has closed but is the newest and has not settled: not judged yet.
+    intel.on_chart_series(btc(), Timeframe::M1, &series, ms(close + 1_000));
+    assert_eq!(
+        intel.alerts.status(rule, ms(close + 1_000)),
+        Some(RuleStatus::WaitingForData(AlertMetric::BuyAbsorption)),
+    );
+
+    // Settled: judged now, and the absence of absorption feeds 0.
+    intel.on_chart_series(btc(), Timeframe::M1, &series, ms(close + 3_000));
+    let _ = tick(&mut intel, close + 3_000, None);
+    assert_eq!(
+        intel.alerts.status(rule, ms(close + 3_000)),
+        Some(RuleStatus::Triggered),
+    );
+}
+
+#[test]
+fn bar_with_a_newer_bar_is_judged_without_waiting() {
+    let scratch = Scratch::new("absorption-newer");
+    let mut intel = new_intel(&scratch);
+    let _ = intel.update(Message::SetFormTimeframe(Timeframe::M1), ms(T0));
+    add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::BuyAbsorption,
+        AlertOp::Below,
+        "0.5",
+    );
+    let rule = price_rule_id(&intel);
+    let open = T0 - 10 * MINUTE;
+    let close = open + MINUTE;
+    // The newer bar is still forming at `now`, but it proves the first one closed.
+    let series = directional_series(&[open, open + MINUTE]);
+
+    intel.on_chart_series(btc(), Timeframe::M1, &series, ms(close + 1_000));
+    let _ = tick(&mut intel, close + 1_000, None);
+    assert_eq!(
+        intel.alerts.status(rule, ms(close + 1_000)),
+        Some(RuleStatus::Triggered),
+    );
+}
+
+#[test]
+fn relative_volume_is_dated_by_the_bar_it_is_computed_from() {
+    const HOUR: u64 = 3_600_000;
+    let scratch = Scratch::new("relvol-dating");
+    let mut intel = new_intel(&scratch);
+    add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::RelativeVolume,
+        AlertOp::Above,
+        "2",
+    );
+    let rule = price_rule_id(&intel);
+
+    // 20 hourly bars at volume 10, then one at 30: the newest closes at T0.
+    let info = TickerInfo::new(btc(), 0.1, 0.001, None);
+    let bars: Vec<Kline> = (0..21u64)
+        .map(|i| {
+            let volume = if i == 20 { 30.0 } else { 10.0 };
+            Kline::new(
+                ms(T0 - (21 - i) * HOUR),
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                Volume::TotalOnly(Qty::from_f64(volume)),
+                info.min_ticksize,
+            )
+        })
+        .collect();
+    intel
+        .scanner
+        .ingest_bars(btc(), HOUR, &bars, ms(T0 + 5_000));
+
+    let _ = tick(&mut intel, T0 + 5_000, None);
+    assert_eq!(
+        intel.alerts.status(rule, ms(T0 + 5_000)),
+        Some(RuleStatus::Triggered),
+        "3x the baseline holds"
+    );
+
+    // The observation carries the bar's close time, so it ages with the bar:
+    // fresh for two hours (the scanner's limit), then stale once it is gone.
+    let _ = tick(&mut intel, T0 + 2 * HOUR, None);
+    assert_eq!(
+        intel.alerts.status(rule, ms(T0 + 2 * HOUR)),
+        Some(RuleStatus::Triggered),
+    );
+    let _ = tick(&mut intel, T0 + 2 * HOUR + 1, None);
+    assert_eq!(
+        intel.alerts.status(rule, ms(T0 + 2 * HOUR + 1)),
+        Some(RuleStatus::Stale(AlertMetric::RelativeVolume)),
+    );
 }
 
 // ---------------------------------------------------------------------------

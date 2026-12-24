@@ -27,6 +27,8 @@ const BASELINE_TARGET_AGE_MS: u64 = HOUR_MS;
 
 /// Snapshots older than this (relative to the newest ingested) are dropped.
 const STALE_TICKER_MS: u64 = DAY_MS;
+/// A snapshot up to this far ahead of `as_of` counts as age 0, not stale.
+const FUTURE_TOLERANCE_MS: u64 = 5_000;
 
 const LIQUIDATION_CAP: usize = 2000;
 
@@ -250,13 +252,23 @@ fn gate(filter: &ScanFilter, ticker: &Ticker, latest: &PerpSnapshot, as_of: Unix
     if !filter.venues.is_empty() && !filter.venues.contains(&ticker.exchange.venue()) {
         return Gate::Venue;
     }
-    if latest.time > as_of || as_of.0 - latest.time.0 > filter.max_age_ms {
+    if age_ms(latest, as_of).is_none_or(|age| age > filter.max_age_ms) {
         return Gate::Stale;
     }
     match latest.turnover_24h_usd {
         Some(turnover) if turnover >= filter.min_turnover_usd => Gate::Pass { turnover },
         _ => Gate::Turnover,
     }
+}
+
+/// Age of a snapshot at `as_of`. A snapshot up to `FUTURE_TOLERANCE_MS` ahead
+/// counts as age 0; further ahead it has no age and is stale.
+fn age_ms(latest: &PerpSnapshot, as_of: UnixMs) -> Option<u64> {
+    if latest.time > as_of {
+        let ahead = latest.time.0 - as_of.0;
+        return (ahead <= FUTURE_TOLERANCE_MS).then_some(0);
+    }
+    Some(as_of.0 - latest.time.0)
 }
 
 struct Ranked {
@@ -549,7 +561,7 @@ impl MarketScanner {
                 row: ScanRow {
                     ticker: *ticker,
                     time: latest.time,
-                    age_ms: as_of.0 - latest.time.0,
+                    age_ms: age_ms(latest, as_of).unwrap_or(0),
                     mark_price: latest.mark_price,
                     values,
                     percentile: None,
@@ -568,6 +580,14 @@ impl MarketScanner {
         });
         report.rows = ranked.into_iter().take(limit).map(|r| r.row).collect();
         report
+    }
+
+    /// Close time of the last closed bar behind the relative volume value at
+    /// `as_of`. `None` exactly when `value(.., RelativeVolume, as_of)` is `None`.
+    pub fn bars_closed_at(&self, ticker: &Ticker, as_of: UnixMs) -> Option<UnixMs> {
+        self.value(ticker, ScanMetric::RelativeVolume, as_of)?;
+        let state = self.tickers.get(ticker)?;
+        bar_stats(state, as_of).map(|stats| stats.last_close)
     }
 
     /// Tickers that pass the filter, highest 24h turnover first.
@@ -635,7 +655,10 @@ fn baseline(state: &TickerState, reference: UnixMs) -> Option<&Sample> {
         .map(|(_, sample)| sample)
 }
 
-fn bar_value(state: &TickerState, metric: ScanMetric, as_of: UnixMs) -> Option<f64> {
+/// The bar stats behind the bar metrics at `as_of`: the newest closed bar set
+/// (shortest timeframe on ties), if it is not in the future and not older
+/// than two of its timeframes.
+fn bar_stats(state: &TickerState, as_of: UnixMs) -> Option<&BarStats> {
     let stats = state
         .bars
         .iter()
@@ -646,6 +669,11 @@ fn bar_value(state: &TickerState, metric: ScanMetric, as_of: UnixMs) -> Option<f
     if as_of.0 - stats.last_close.0 > 2 * stats.timeframe_ms {
         return None;
     }
+    Some(stats)
+}
+
+fn bar_value(state: &TickerState, metric: ScanMetric, as_of: UnixMs) -> Option<f64> {
+    let stats = bar_stats(state, as_of)?;
     match metric {
         ScanMetric::RelativeVolume => stats.relative_volume,
         ScanMetric::VolatilityExpansion => stats.volatility_expansion,
@@ -896,6 +924,29 @@ mod tests {
     // ---- snapshots --------------------------------------------------------
 
     #[test]
+    fn snapshot_up_to_five_seconds_ahead_is_not_stale() {
+        let as_of = UnixMs(500_000);
+        let mut scanner = MarketScanner::default();
+        let ahead = perp(ticker("AHEADUSDT"), as_of.0 + 5_000);
+        let far = perp(ticker("FARUSDT"), as_of.0 + 5_001);
+        scanner.ingest_snapshots(&[ahead, far]);
+
+        // Non-bar metrics need the snapshot at or before as_of, so the ahead
+        // row is counted as a missing metric, not as stale.
+        let report = scanner.report(
+            ScanMetric::PriceChange24h,
+            &ScanFilter::default(),
+            as_of,
+            10,
+        );
+        assert_eq!(report.excluded_stale, 1, "only the far snapshot is stale");
+        assert_eq!(report.missing_metric, 1);
+
+        let candidates = scanner.candidates_for_bars(&ScanFilter::default(), as_of, 10);
+        assert_eq!(candidates, vec![ticker("AHEADUSDT")]);
+    }
+
+    #[test]
     fn stale_snapshots_are_ignored() {
         let mut scanner = MarketScanner::default();
         let mut first = perp(btc(), 100);
@@ -1130,6 +1181,42 @@ mod tests {
             scanner.value(&btc(), ScanMetric::RelativeVolume, as_of),
             None
         );
+    }
+
+    #[test]
+    fn bars_closed_at_is_last_closed_bar_behind_relative_volume() {
+        let mut scanner = MarketScanner::default();
+        let bars = relvol_bars(21);
+        let as_of = UnixMs(21 * MIN);
+        scanner.ingest_bars(btc(), MIN, &bars, as_of);
+        assert_eq!(
+            scanner.bars_closed_at(&btc(), as_of),
+            Some(UnixMs(21 * MIN))
+        );
+
+        // Same bars, later read: still the same close until the two-bar limit.
+        assert_eq!(
+            scanner.bars_closed_at(&btc(), UnixMs(23 * MIN)),
+            Some(UnixMs(21 * MIN))
+        );
+        assert_eq!(scanner.bars_closed_at(&btc(), UnixMs(23 * MIN + 1)), None);
+        // Before the close nothing is closed yet.
+        assert_eq!(scanner.bars_closed_at(&btc(), UnixMs(21 * MIN - 1)), None);
+    }
+
+    #[test]
+    fn bars_closed_at_none_exactly_when_relative_volume_is_none() {
+        let mut scanner = MarketScanner::default();
+        // 20 bars: no baseline, so relative volume is None although bars exist.
+        let bars = relvol_bars(20);
+        let as_of = UnixMs(20 * MIN);
+        scanner.ingest_bars(btc(), MIN, &bars, as_of);
+        assert_eq!(
+            scanner.value(&btc(), ScanMetric::RelativeVolume, as_of),
+            None
+        );
+        assert_eq!(scanner.bars_closed_at(&btc(), as_of), None);
+        assert_eq!(scanner.bars_closed_at(&ticker("NOPEUSDT"), as_of), None);
     }
 
     #[test]

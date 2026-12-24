@@ -11,7 +11,8 @@
 //!   (mirror for below). The latch is released when the value returns to the
 //!   threshold from the crossed side. Latches update on every observation, so a cross
 //!   between two evaluations is not lost, and a cross that spans a stale gap counts.
-//! - Data older than its max age is stale. Non-bar metrics: 180 s. Bar metrics:
+//! - Data older than its max age is stale. Non-bar metrics: 180 s. Relative volume
+//!   (1h bars, observed at the close of its last closed bar): 2 h. Bar metrics:
 //!   timeframe + 60 s. Timestamps up to 5 s in the future are fresh. Stale rules keep
 //!   their last state and never fire.
 //! - Cooldown is measured from the previous fire of the same rule. A fire inside the
@@ -36,6 +37,8 @@ pub const MAX_METRIC_ALERT_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 const NON_BAR_MAX_AGE_MS: u64 = 180_000;
 const BAR_MAX_AGE_GRACE_MS: u64 = 60_000;
+/// Relative volume is computed from 1h bars and observed at their close time.
+const RELATIVE_VOLUME_MAX_AGE_MS: u64 = 7_200_000;
 const FUTURE_TOLERANCE_MS: u64 = 5_000;
 
 /// Market metric a condition can observe.
@@ -123,8 +126,9 @@ impl AlertMetric {
     }
 
     fn max_age_ms(self, timeframe: Option<Timeframe>) -> u64 {
-        match (self.is_bar_metric(), timeframe) {
-            (true, Some(tf)) => tf.to_milliseconds().saturating_add(BAR_MAX_AGE_GRACE_MS),
+        match (self, self.is_bar_metric(), timeframe) {
+            (Self::RelativeVolume, _, _) => RELATIVE_VOLUME_MAX_AGE_MS,
+            (_, true, Some(tf)) => tf.to_milliseconds().saturating_add(BAR_MAX_AGE_GRACE_MS),
             _ => NON_BAR_MAX_AGE_MS,
         }
     }
@@ -1369,6 +1373,28 @@ mod tests {
         assert_eq!(
             far.status(id, at(10_000)),
             Some(RuleStatus::Stale(AlertMetric::Price))
+        );
+    }
+
+    #[test]
+    fn relative_volume_uses_its_own_two_hour_max_age() {
+        let mut engine = MetricAlertEngine::new();
+        let id = engine
+            .add_rule(
+                btc(),
+                None,
+                vec![cond(AlertMetric::RelativeVolume, AlertOp::Above, 0.0)],
+                0,
+            )
+            .unwrap();
+        assert!(engine.observe(btc(), None, AlertMetric::RelativeVolume, sample(1.0, 0)));
+
+        // Well past the 180 s non-bar limit, still fresh within 2 h.
+        assert_eq!(engine.status(id, at(600_000)), Some(RuleStatus::Armed));
+        assert_eq!(engine.status(id, at(7_200_000)), Some(RuleStatus::Armed));
+        assert_eq!(
+            engine.status(id, at(7_200_001)),
+            Some(RuleStatus::Stale(AlertMetric::RelativeVolume))
         );
     }
 
