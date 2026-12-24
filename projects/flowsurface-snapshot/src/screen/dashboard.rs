@@ -1934,12 +1934,6 @@ impl Dashboard {
     }
 
     pub(super) fn research_drawer_content<'a>(&'a self) -> Element<'a, Message> {
-        let surface = self
-            .drawer_surfaces()
-            .into_iter()
-            .find(|s| s.kind == DrawerKind::Research)
-            .expect("research drawer surface exists");
-
         let running = self.research.is_running();
         let start_btn = button(
             text(if running {
@@ -1954,22 +1948,14 @@ impl Dashboard {
         let cancel_btn = button(text("Cancel demo run").size(style::text_size::SMALL))
             .on_press_maybe(running.then_some(Message::ResearchCancel));
 
-        let mut controls = row![
-            text(format!("{}: {}", surface.availability, surface.detail))
-                .size(style::text_size::SMALL),
-            start_btn,
-            cancel_btn,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8);
-
+        let mut demo = column![row![start_btn, cancel_btn].spacing(8)].spacing(4);
         if running && let Some(gen_id) = self.research.in_flight_generation() {
-            controls = controls
-                .push(text(format!("Demo run {gen_id} working")).size(style::text_size::SMALL));
+            demo =
+                demo.push(text(format!("Demo run {gen_id} working")).size(style::text_size::SMALL));
         } else if let (Some(report), Some(ledger)) =
             (self.research.report(), self.research.ledger())
         {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
                     "Demo finished: {} candidates checked, {} trade records",
                     report.candidates.len(),
@@ -1979,7 +1965,7 @@ impl Dashboard {
             );
         }
         if self.research.cancelled_jobs_count() > 0 {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
                     "Cancelled demo runs: {}",
                     self.research.cancelled_jobs_count()
@@ -1987,11 +1973,10 @@ impl Dashboard {
                 .size(style::text_size::SMALL),
             );
         }
-
-        let mut demo = column![controls].spacing(4);
         if let Some(err) = self.research.last_error() {
             demo = demo.push(text(err).size(style::text_size::SMALL));
         }
+
         column![self.research_lab.view().map(Message::Research), demo]
             .spacing(8)
             .into()
