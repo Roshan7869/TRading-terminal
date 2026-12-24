@@ -7,7 +7,7 @@ use super::volume_profile::{ProfileAccumulator, ProfileDistribution};
 use crate::chart::kline::drawing::DrawingId;
 use crate::chart::kline::series::KlineSeries;
 use exchange::unit::{Price, PriceStep, Qty};
-use exchange::{Kline, UnixMs};
+use exchange::{Kline, SizeUnit, UnixMs};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -20,7 +20,7 @@ pub const DEFAULT_DRAWING_VALUE_AREA_PERCENT: u8 = 70;
 const MAX_NODE_ROWS: usize = 16_384;
 const MAX_RANGE_PROFILE_ROWS: usize = 4_096;
 /// Share of a bar's volume its classified trades must reach for the bar to count as covered.
-const TRADE_COVERAGE_PERCENT: i128 = 99;
+const TRADE_COVERAGE_PERCENT: f64 = 99.0;
 
 /// High and low volume node detection options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +162,33 @@ pub trait BarSource {
     fn bar(&self, index: usize) -> Option<Kline>;
     /// Calls `visit(price, buy, sell)` for each traded price of the bar.
     fn visit_trades(&self, index: usize, visit: &mut dyn FnMut(Price, Qty, Qty));
+    /// Unit of bar volumes and trade quantities.
+    fn size_unit(&self) -> SizeUnit {
+        SizeUnit::Base
+    }
+    /// Whether bar volumes are sums of the trades themselves, not exchange klines.
+    fn trade_built(&self) -> bool {
+        false
+    }
+}
+
+/// `qty` in base asset when it was valued at `price`, or `None` if unknown.
+fn base_amount(qty: Qty, price: Price, unit: SizeUnit) -> Option<f64> {
+    match unit {
+        SizeUnit::Base => Some(qty.to_f64()),
+        SizeUnit::Quote => {
+            let price = price.to_f64();
+            (price > 0.0).then(|| qty.to_f64() / price)
+        }
+    }
+}
+
+fn classified_units(bars: &impl BarSource, index: usize) -> i128 {
+    let mut units = 0;
+    bars.visit_trades(index, &mut |_, buy, sell| {
+        units += i128::from(buy.units) + i128::from(sell.units);
+    });
+    units
 }
 
 impl BarSource for KlineSeries {
@@ -179,6 +206,14 @@ impl BarSource for KlineSeries {
                 visit(price, group.buy_qty, group.sell_qty);
             }
         }
+    }
+
+    fn size_unit(&self) -> SizeUnit {
+        self.qty_unit()
+    }
+
+    fn trade_built(&self) -> bool {
+        !self.basis().is_time()
     }
 }
 
@@ -229,13 +264,20 @@ impl ProfileSums {
         if !self.covered {
             return;
         }
-        let mut classified = 0i128;
+        // Exchange klines value the whole bar's quote volume at its close, while
+        // each trade is valued at its own price, so those are compared in base.
+        let unit = if bars.trade_built() {
+            SizeUnit::Base
+        } else {
+            bars.size_unit()
+        };
+        let mut classified = 0.0;
         bars.visit_trades(index, &mut |price, buy, sell| {
-            classified += i128::from(buy.units) + i128::from(sell.units);
+            classified += base_amount(buy + sell, price, unit).unwrap_or_default();
             self.trades.add_volume(price.floor_to_step(step), buy, sell);
         });
-        let volume = i128::from(bar.volume.total().units);
-        self.covered = classified * 100 >= volume * TRADE_COVERAGE_PERCENT;
+        self.covered = base_amount(bar.volume.total(), bar.close, unit)
+            .is_some_and(|volume| classified * 100.0 >= volume * TRADE_COVERAGE_PERCENT);
     }
 
     fn finish(self) -> Option<RangeProfile> {
@@ -259,6 +301,8 @@ struct ClosedRun {
     first_time: UnixMs,
     count: usize,
     last: Option<Kline>,
+    /// Trades of the last bar, which may still arrive after the next bar opens.
+    last_trades: i128,
 }
 
 impl ClosedRun {
@@ -269,6 +313,7 @@ impl ClosedRun {
             first_time,
             count: 0,
             last: None,
+            last_trades: 0,
         }
     }
 
@@ -278,12 +323,16 @@ impl ClosedRun {
             && self.first == first
             && first + self.count <= end
             && bars.bar(first).map(|bar| bar.time) == Some(self.first_time)
-            && (self.count == 0 || bars.bar(first + self.count - 1) == self.last)
+            && (self.count == 0 || {
+                let last = first + self.count - 1;
+                bars.bar(last) == self.last && classified_units(bars, last) == self.last_trades
+            })
     }
 
-    fn push(&mut self, bar: Option<Kline>) {
+    fn push(&mut self, bars: &impl BarSource, index: usize) {
         self.count += 1;
-        self.last = bar;
+        self.last = bars.bar(index);
+        self.last_trades = classified_units(bars, index);
     }
 }
 
@@ -354,13 +403,17 @@ impl RangeProfileBuilder {
         state.high = high;
         for index in first + state.run.count..closed_end {
             state.closed.add(bars, index, step);
-            state.run.push(bars.bar(index));
+            state.run.push(bars, index);
             self.bars_processed += 1;
         }
 
         let mut sums = state.closed.clone();
         if closed_end == last {
             sums.add(bars, last, step);
+            // The forming bar's trades trail its kline, so earlier bars decide.
+            if last > first {
+                sums.covered = state.closed.covered;
+            }
         }
         sums.finish()
     }
@@ -381,8 +434,8 @@ struct VwapSums {
 
 impl VwapSums {
     /// Adds a bar's hlc3, measured from `origin` to keep the variance precise.
-    fn add(&mut self, bar: &Kline, origin: f64) -> Option<VwapPoint> {
-        let weight = bar.volume.total().to_f64();
+    fn add(&mut self, bar: &Kline, origin: f64, unit: SizeUnit) -> Option<VwapPoint> {
+        let weight = base_amount(bar.volume.total(), bar.close, unit).unwrap_or_default();
         if weight > 0.0 {
             let price = (bar.high.to_f64() + bar.low.to_f64() + bar.close.to_f64()) / 3.0 - origin;
             self.weight += weight;
@@ -441,12 +494,12 @@ impl AnchoredVwap {
             let Some(bar) = bars.bar(index) else {
                 break;
             };
-            points.push(self.sums.add(&bar, self.origin));
-            run.push(Some(bar));
+            points.push(self.sums.add(&bar, self.origin, bars.size_unit()));
+            run.push(bars, index);
             self.bars_processed += 1;
         }
         if let Some(forming) = bars.bar(closed_end.max(first)) {
-            points.push({ self.sums }.add(&forming, self.origin));
+            points.push({ self.sums }.add(&forming, self.origin, bars.size_unit()));
         }
         self.points.clone()
     }
@@ -539,7 +592,7 @@ impl DevelopingProfile {
             };
             add(closed, index);
             points.extend(point(closed, bar.time));
-            run.push(Some(bar));
+            run.push(bars, index);
             self.bars_processed += 1;
         }
         let forming_index = closed_end.max(first);
@@ -648,8 +701,8 @@ impl AnalysisCache {
     ) -> Option<Rc<RangeProfile>> {
         let history = self.history.get();
         let count = series.point_count();
-        // A range that ends before the forming bar ignores live updates.
-        let includes_latest = last + 1 >= count;
+        // Older ranges ignore live updates. The last closed bar can still gain trades.
+        let includes_latest = last + 2 >= count;
         let key = RangeKey {
             history,
             live: if includes_latest { self.live.get() } else { 0 },

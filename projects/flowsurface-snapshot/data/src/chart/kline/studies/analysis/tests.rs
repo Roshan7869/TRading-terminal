@@ -1,6 +1,6 @@
 use super::*;
 use crate::chart::kline::studies::volume_profile::ProfileLevel;
-use exchange::Volume;
+use exchange::{SizeUnit, Volume};
 
 fn step() -> PriceStep {
     PriceStep {
@@ -115,6 +115,7 @@ fn range_profile_uses_trades_only_when_every_bar_is_covered() {
     assert_eq!(full.distribution.poc.unwrap().price, price(101));
 
     bars.0.push(bar(3, 102, 50, 1));
+    bars.0.push(bar(4, 102, 0, 0));
     let partial = builder.build(&bars, 0, 2, step(), 0).unwrap();
     assert_eq!(partial.basis, ProfileBasis::CandleApproximation);
     assert_eq!(partial.distribution.total_volume(), qty(80));
@@ -229,4 +230,80 @@ fn current_period_is_empty_without_bars_and_skips_bars_of_earlier_periods() {
         bar(1_001, 100, 1, 1),
     ]);
     assert_eq!(current_period_first_index(&bars, 1_000), Some(1));
+}
+
+/// Bars whose volumes are quote value, as exchange klines report them by default.
+struct QuoteBars(Bars);
+
+impl BarSource for QuoteBars {
+    fn bar_count(&self) -> usize {
+        self.0.bar_count()
+    }
+
+    fn bar(&self, index: usize) -> Option<Kline> {
+        self.0.bar(index)
+    }
+
+    fn visit_trades(&self, index: usize, visit: &mut dyn FnMut(Price, Qty, Qty)) {
+        self.0.visit_trades(index, visit);
+    }
+
+    fn size_unit(&self) -> SizeUnit {
+        SizeUnit::Quote
+    }
+}
+
+#[test]
+fn quote_volumes_are_weighted_by_base_quantity() {
+    // One base unit at 100 and one at 200.
+    let bars = QuoteBars(Bars(vec![bar(1, 100, 100, 0), bar(2, 200, 200, 0)]));
+    let points = AnchoredVwap::default().update(&bars, 0, 0);
+    assert!((points[1].unwrap().vwap - 150.0).abs() < 1e-9);
+}
+
+#[test]
+fn quote_coverage_compares_base_quantities() {
+    // Ten base units traded at 100 in a bar closing at 110: the kline reports
+    // 1100 quote, the trades sum to 1000.
+    let mut full = bar(1, 100, 0, 1_000);
+    full.0.high = price(110);
+    full.0.close = price(110);
+    full.0.volume = Volume::TotalOnly(qty(1_100));
+    let mut bars = QuoteBars(Bars(vec![full, bar(2, 100, 0, 0)]));
+    let basis = |bars: &QuoteBars| {
+        RangeProfileBuilder::default()
+            .build(bars, 0, 0, step(), 0)
+            .unwrap()
+            .basis
+    };
+    assert_eq!(basis(&bars), ProfileBasis::Trades);
+
+    bars.0.0[0].1[0].1 = qty(900);
+    assert_eq!(basis(&bars), ProfileBasis::CandleApproximation);
+}
+
+#[test]
+fn late_trades_of_the_last_closed_bar_are_picked_up() {
+    let mut bars = Bars(vec![
+        bar(1, 100, 10, 10),
+        bar(2, 101, 20, 5),
+        bar(3, 102, 4, 4),
+    ]);
+    let mut builder = RangeProfileBuilder::default();
+    let early = builder.build(&bars, 0, 2, step(), 0).unwrap();
+    assert_eq!(early.basis, ProfileBasis::CandleApproximation);
+
+    bars.0[1] = bar(2, 101, 20, 20);
+    let late = builder.build(&bars, 0, 2, step(), 0).unwrap();
+    assert_eq!(late.basis, ProfileBasis::Trades);
+    assert_eq!(late.distribution.total_volume(), qty(34));
+}
+
+#[test]
+fn a_forming_bar_waiting_for_trades_does_not_switch_the_basis() {
+    let bars = Bars(vec![bar(1, 100, 10, 10), bar(2, 101, 20, 1)]);
+    let profile = RangeProfileBuilder::default()
+        .build(&bars, 0, 1, step(), 0)
+        .unwrap();
+    assert_eq!(profile.basis, ProfileBasis::Trades);
 }

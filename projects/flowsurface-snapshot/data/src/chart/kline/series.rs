@@ -692,6 +692,10 @@ impl KlineSeries {
         self.data.len()
     }
 
+    pub(crate) fn qty_unit(&self) -> SizeUnit {
+        reported_qty_unit(self.ticker_info)
+    }
+
     pub fn time_index_range(&self, earliest: UnixMs, latest: UnixMs) -> Range<usize> {
         if earliest > latest {
             return 0..0;
@@ -2170,6 +2174,16 @@ fn merge_sorted_time_index(existing: &[UnixMs], timestamps: &[UnixMs]) -> Vec<Un
     merged
 }
 
+/// Unit of the quantities the adapters report for `ticker_info`.
+fn reported_qty_unit(ticker_info: TickerInfo) -> SizeUnit {
+    // Adapters report inverse perpetuals in quote value whatever the setting.
+    if ticker_info.market_type() == MarketKind::InversePerps {
+        SizeUnit::Quote
+    } else {
+        volume_size_unit()
+    }
+}
+
 fn empty_plot_data_with_trades(
     basis: Basis,
     tick_size: PriceStep,
@@ -2177,12 +2191,7 @@ fn empty_plot_data_with_trades(
     raw_trades: &[Trade],
 ) -> PlotData<KlineDataPoint> {
     let trade_built = |rule: BarRule| {
-        // Adapters report inverse perpetuals in quote value whatever the setting.
-        let unit = if ticker_info.market_type() == MarketKind::InversePerps {
-            SizeUnit::Quote
-        } else {
-            volume_size_unit()
-        };
+        let unit = reported_qty_unit(ticker_info);
         PlotData::TickBased(TickAggr::new(
             rule,
             tick_size,
