@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""Export one Freqtrade strategy's entry/exit signals to JSONL, with a look-ahead check.
+
+The strategy runs on local feather candles through the installed freqtrade
+package. Only the strategy file and the local modules it imports are copied to a
+temporary folder and run there; the shared signal bus is replaced by neutral
+values and network connections are refused.
+
+This runs the strategy's Python code. It is not a sandbox against hostile code.
+"""
+
+import argparse
+import ast
+import hashlib
+import json
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.append(str(Path(__file__).resolve().parent))
+from list_strategies import catalogue  # noqa: E402
+
+SCHEMA = "flowsurface-signals-v1"
+NEUTRAL_SIGNALS = {"ta_rating": "Hold", "sentiment_score": 0.0, "breaker_state": "HEALTHY"}
+
+SIGNAL_BUS_STUB = f'''
+NEUTRAL = {NEUTRAL_SIGNALS!r}
+
+class SignalBusMixin:
+    """Neutral replacement written by the flowsurface exporter."""
+    def publish_signal(self, *a, **k): pass
+    def get_signal(self, *a, **k): return None
+    def has_signal(self, *a, **k): return False
+    def _load_signals(self): return dict(NEUTRAL)
+'''
+
+# (side, kind, column)
+SIGNAL_COLUMNS = (
+    ("long", "entry", "enter_long"), ("short", "entry", "enter_short"),
+    ("long", "exit", "exit_long"), ("short", "exit", "exit_short"),
+)
+OHLCV = ["date", "open", "high", "low", "close", "volume"]
+CALLBACKS = (
+    "custom_stoploss", "custom_exit", "custom_roi", "custom_stake_amount", "leverage",
+    "custom_entry_price", "custom_exit_price", "confirm_trade_entry", "confirm_trade_exit",
+    "adjust_trade_position", "check_entry_timeout", "check_exit_timeout", "order_filled",
+    "adjust_entry_price", "adjust_order_price",
+)
+
+
+class ExportError(Exception):
+    pass
+
+
+def block_network():
+    def refuse(*_a, **_k):
+        raise ConnectionRefusedError("network access is disabled in the signal exporter")
+
+    socket.socket.connect = refuse
+    socket.socket.connect_ex = refuse
+    socket.create_connection = refuse
+    socket.getaddrinfo = refuse
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_revision(root):
+    try:
+        rev = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--", "user_data/strategies"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        return rev + ("-dirty" if dirty else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def tf_delta(timeframe):
+    units = {"m": "min", "h": "h", "d": "D"}
+    if len(timeframe) < 2 or timeframe[-1] not in units or not timeframe[:-1].isdigit():
+        raise ExportError(f"unsupported timeframe {timeframe!r}")
+    return pd.Timedelta(int(timeframe[:-1]), units[timeframe[-1]])
+
+
+class CandleStore:
+    """Local feather candles, with higher timeframes resampled from the base one."""
+
+    def __init__(self, root, base_timeframe):
+        data = Path(root) / "user_data" / "data"
+        self.dirs = [data / "binance", data]
+        self.base_timeframe = base_timeframe
+        self.cache = {}
+        self.used = {}
+
+    def _file(self, pair, timeframe):
+        stem = pair.replace("/", "_").replace(":", "_")
+        for folder in self.dirs:
+            if ":" in pair:
+                path = folder / "futures" / f"{stem}-{timeframe}-futures.feather"
+            else:
+                path = folder / f"{stem}-{timeframe}.feather"
+            if path.is_file():
+                return path
+        return None
+
+    def _read(self, path, pair, timeframe):
+        frame = pd.read_feather(path)[OHLCV].copy()
+        frame["date"] = pd.to_datetime(frame["date"], utc=True).astype("datetime64[ms, UTC]")
+        frame = frame.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+        self.used[f"{pair} {timeframe}"] = {"file": path.name, "sha256": sha256_file(path)}
+        return frame
+
+    def get(self, pair, timeframe):
+        key = (pair, timeframe)
+        if key not in self.cache:
+            path = self._file(pair, timeframe)
+            if path is None:
+                self.cache[key] = self._resample(pair, timeframe)
+            else:
+                frame = self._read(path, pair, timeframe)
+                self.cache[key] = self._prefer_full_coverage(frame, pair, timeframe)
+        return self.cache[key]
+
+    def _prefer_full_coverage(self, frame, pair, timeframe):
+        """Resample instead when a higher-timeframe file misses part of the base range.
+
+        A partial file leaves indicators empty (or triggers strategy fallbacks)
+        outside its range without any error.
+        """
+        base = self.base_timeframe
+        if tf_delta(timeframe) <= tf_delta(base) or self._file(pair, base) is None:
+            return frame
+        candles = self.get(pair, base)
+        slack = 2 * tf_delta(timeframe)
+        if (len(frame) and frame["date"].iloc[0] <= candles["date"].iloc[0] + slack
+                and frame["date"].iloc[-1] + slack >= candles["date"].iloc[-1]):
+            return frame
+        resampled = self._resample(pair, timeframe)
+        if len(resampled) <= len(frame):
+            return frame
+        covered = (f"{frame['date'].iloc[0]:%Y-%m-%d}..{frame['date'].iloc[-1]:%Y-%m-%d}"
+                   if len(frame) else "nothing")
+        self.used[f"{pair} {timeframe}"] = {"resampled_from": base,
+                                            "reason": f"file covers only {covered}"}
+        return resampled
+
+    def _resample(self, pair, timeframe):
+        base = self.base_timeframe
+        step, base_step = tf_delta(timeframe), tf_delta(base)
+        if step <= base_step or step % base_step or step > pd.Timedelta("1D"):
+            return pd.DataFrame(columns=OHLCV)
+        if self._file(pair, base) is None:
+            return pd.DataFrame(columns=OHLCV)
+        frame = resample(self.get(pair, base), timeframe, base)
+        self.used[f"{pair} {timeframe}"] = {"resampled_from": base}
+        return frame
+
+
+def resample(base, timeframe, base_timeframe):
+    """Aggregate to a higher timeframe, keeping only buckets that have closed."""
+    if base.empty:
+        return base
+    step, base_step = tf_delta(timeframe), tf_delta(base_timeframe)
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    out = (base.set_index("date").resample(step, origin="epoch", label="left", closed="left")
+           .agg(agg).dropna(subset=["open"]).reset_index())
+    out = out[out["date"] + step <= base["date"].iloc[-1] + base_step]
+    return out.reset_index(drop=True)
+
+
+class LocalDataProvider:
+    """The subset of freqtrade's DataProvider that indicator code uses.
+
+    `begin` and `close_time` bound what is visible: a candle is returned only if
+    it had closed by `close_time`.
+    """
+
+    def __init__(self, store, whitelist, timeframe, startup, begin, close_time, runmode):
+        self.store = store
+        self.whitelist = list(whitelist)
+        self.timeframe = timeframe
+        self.startup = startup
+        self.begin = begin
+        self.close_time = close_time
+        self.runmode = runmode
+        self.analyzed = {}
+
+    def current_whitelist(self):
+        return list(self.whitelist)
+
+    def get_pair_dataframe(self, pair, timeframe=None, candle_type=""):
+        timeframe = timeframe or self.timeframe
+        if str(candle_type) not in ("", "spot", "futures"):
+            return pd.DataFrame(columns=OHLCV)
+        frame = self.store.get(pair, timeframe)
+        if frame.empty:
+            return frame.copy()
+        step = tf_delta(timeframe)
+        keep = ((frame["date"] >= self.begin - self.startup * step)
+                & (frame["date"] + step <= self.close_time))
+        return frame.loc[keep].reset_index(drop=True).copy()
+
+    historic_ohlcv = get_pair_dataframe
+    ohlcv = get_pair_dataframe
+
+    def get_analyzed_dataframe(self, pair, timeframe):
+        frame = self.analyzed.get(pair, pd.DataFrame(columns=OHLCV))
+        date = frame["date"].iloc[-1] if len(frame) else datetime.fromtimestamp(0, timezone.utc)
+        return frame, date
+
+
+def local_imports(source_file, search_dirs):
+    """Python files beside the strategy that it imports, transitively."""
+    found, queue = {}, [source_file]
+    while queue:
+        path = queue.pop()
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                top = name.split(".")[0]
+                if top in found or top == "signal_bus_mixin":
+                    continue
+                for folder in search_dirs:
+                    candidate = folder / f"{top}.py"
+                    if candidate.is_file():
+                        found[top] = candidate
+                        queue.append(candidate)
+                        break
+    return found
+
+
+def find_strategy(root, name, include_generated=False, include_archived=False, file=None):
+    base = Path(root) / "user_data" / "strategies"
+    matches = [s for s in catalogue(root) if s["name"] == name]
+    if file:
+        matches = [s for s in matches if s["file"] == file]
+    else:
+        matches = [s for s in matches
+                   if (include_generated or not s["generated"])
+                   and (include_archived or not s["archived"])]
+    if not matches:
+        raise ExportError(f"strategy {name} not found (archived and generated ones need "
+                          "--include-archived / --include-generated)")
+    top = [s for s in matches if "/" not in s["file"]]
+    matches = top or matches
+    if len(matches) > 1:
+        files = ", ".join(s["file"] for s in matches)
+        raise ExportError(f"{name} is defined in several files, pick one with --strategy-file: {files}")
+    return base / matches[0]["file"], matches[0]
+
+
+class Runner:
+    def __init__(self, root, strategy_file, name, pair, timeframe, workdir):
+        self.root = Path(root)
+        self.source = strategy_file
+        self.name = name
+        self.pair = pair
+        base = self.root / "user_data" / "strategies"
+        self.workdir = Path(workdir)
+        self.stage = self.workdir / "user_data" / "strategies" / "one"
+        self.stage.mkdir(parents=True)
+        shutil.copy(strategy_file, self.stage / strategy_file.name)
+        params = strategy_file.with_suffix(".json")
+        self.params_file = params if params.is_file() else None
+        if self.params_file:
+            shutil.copy(params, self.stage / params.name)
+        self.helpers = local_imports(strategy_file, [strategy_file.parent, base])
+        for module, path in self.helpers.items():
+            shutil.copy(path, self.stage / f"{module}.py")
+        (self.stage / "signal_bus_mixin.py").write_text(SIGNAL_BUS_STUB)
+        sys.path.insert(0, str(self.stage))
+        self.timeframe = timeframe
+
+    def load(self):
+        """A fresh strategy instance, so that no state carries between runs."""
+        from freqtrade.enums import CandleType, RunMode, TradingMode
+        from freqtrade.resolvers import StrategyResolver
+
+        futures = ":" in self.pair
+        config = {
+            "strategy": self.name,
+            "strategy_path": str(self.stage),
+            "user_data_dir": self.workdir / "user_data",
+            "datadir": self.workdir / "user_data" / "data",
+            "dry_run": True,
+            "runmode": RunMode.BACKTEST,
+            "stake_currency": self.pair.split("/")[1].split(":")[0],
+            "stake_amount": "unlimited",
+            "trading_mode": TradingMode.FUTURES if futures else TradingMode.SPOT,
+            "candle_type_def": CandleType.FUTURES if futures else CandleType.SPOT,
+            "exchange": {"name": "binance", "pair_whitelist": [self.pair]},
+        }
+        if self.timeframe:
+            config["timeframe"] = self.timeframe
+        return StrategyResolver.load_strategy(config)
+
+    def analyse(self, frame, store, begin, startup):
+        from freqtrade.enums import RunMode
+
+        strategy = self.load()
+        close_time = frame["date"].iloc[-1] + tf_delta(strategy.timeframe)
+        provider = LocalDataProvider(store, [self.pair], strategy.timeframe, startup, begin,
+                                     close_time, RunMode.BACKTEST)
+        strategy.dp = provider
+        strategy.wallets = None
+        if hasattr(strategy, "_load_signals"):
+            strategy._load_signals = lambda: dict(NEUTRAL_SIGNALS)
+        strategy.ft_bot_start()
+        meta = {"pair": self.pair}
+        result = strategy.advise_indicators(frame.copy().reset_index(drop=True), meta)
+        result = strategy.advise_entry(result, meta)
+        result = strategy.advise_exit(result, meta)
+        if len(result) != len(frame):
+            raise ExportError(f"strategy changed the row count ({len(frame)} -> {len(result)})")
+        self.last = strategy  # parameters are only applied once it has started
+        return result.reset_index(drop=True)
+
+
+def flags(frame, column):
+    if column not in frame:
+        return np.zeros(len(frame), dtype=bool)
+    return (pd.to_numeric(frame[column], errors="coerce") == 1).to_numpy()
+
+
+def differing_rows(full, part, rtol):
+    """Boolean mask per column of rows where `part` disagrees with `full`."""
+    out = {}
+    for column in part.columns:
+        if column in OHLCV or column.startswith("date"):
+            continue
+        a, b = part[column], full[column] if column in full else None
+        if b is None:
+            out[column] = np.ones(len(part), dtype=bool)
+            continue
+        if pd.api.types.is_numeric_dtype(a) and pd.api.types.is_numeric_dtype(b):
+            x = a.to_numpy(dtype=float, na_value=np.nan)
+            y = b.to_numpy(dtype=float, na_value=np.nan)
+            same = np.isclose(x, y, rtol=rtol, atol=rtol * 1e-3, equal_nan=True)
+        else:
+            x, y = a.astype(object), b.astype(object)
+            same = ((x == y) | (x.isna() & y.isna())).to_numpy(dtype=bool)
+        if not same.all():
+            out[column] = ~same
+    for column in ("enter_long", "enter_short", "exit_long", "exit_short"):
+        diff = flags(full, column) != flags(part, column)
+        out.pop(column, None)
+        if diff.any():
+            out[column] = diff
+    return out
+
+
+def is_signal_column(name):
+    return name in ("enter_long", "enter_short", "exit_long", "exit_short")
+
+
+def sample_points(full, first, count):
+    """Cut rows: half on rows with signals, the rest spread over the range."""
+    n = len(full)
+    if count <= 0 or n - first < 2:
+        return []
+    signal = np.zeros(n, dtype=bool)
+    for _, _, column in SIGNAL_COLUMNS:
+        signal |= flags(full, column)
+    rows = np.flatnonzero(signal[first:n - 1]) + first
+    points = set()
+    if len(rows):
+        take = min(len(rows), count // 2 or 1)
+        points.update(rows[np.linspace(0, len(rows) - 1, take).astype(int)].tolist())
+    for row in np.linspace(first, n - 2, count).astype(int).tolist():
+        if len(points) >= count:
+            break
+        points.add(row)
+    return sorted(points)
+
+
+def check_lookahead(runner, full, candles, store, begin, startup, first, count):
+    points = sample_points(full, first, count)
+    columns, bad_points, signal_points, errors, rows = set(), 0, 0, [], 0
+    for point in points:
+        try:
+            part = runner.analyse(candles.iloc[:point + 1], store, begin, startup)
+        except Exception as error:  # noqa: BLE001 - any strategy failure is "unchecked"
+            errors.append(f"{type(error).__name__}: {error}"[:200])
+            continue
+        # Every row of the cut run is compared, not only its last one.
+        diff = differing_rows(full.iloc[:point + 1].reset_index(drop=True), part, 1e-8)
+        diff = {c: m[first:] for c, m in diff.items() if m[first:].any()}
+        if diff:
+            bad_points += 1
+            columns.update(diff)
+            rows = max(rows, int(np.logical_or.reduce(list(diff.values())).sum()))
+            signal_points += any(is_signal_column(c) for c in diff)
+    if bad_points:
+        status = "biased"
+    elif errors or not points:
+        status = "unchecked"
+    else:
+        status = "clean"
+    return {"status": status, "points": len(points), "mismatches": bad_points,
+            "signal_mismatches": int(signal_points), "max_rows_differing": rows,
+            "columns": sorted(columns)[:40], "errors": errors[:3]}
+
+
+def check_warmup(runner, full, candles, store, startup, first, count):
+    """Recompute on a live-sized window (startup candles) and compare the last row."""
+    n = len(full)
+    lowest = max(first, startup + 1)
+    if count <= 0 or lowest >= n:
+        return {"status": "unchecked", "points": 0, "mismatches": 0, "columns": []}
+    points = sorted(set(np.linspace(lowest, n - 1, count).astype(int).tolist()))
+    columns, bad, errors = set(), 0, 0
+    for point in points:
+        window = candles.iloc[point - startup:point + 1]
+        try:
+            part = runner.analyse(window, store, window["date"].iloc[-1]
+                                  - startup * tf_delta(runner.timeframe), startup)
+        except Exception:  # noqa: BLE001
+            errors += 1
+            continue
+        diff = differing_rows(full.iloc[point - startup:point + 1].reset_index(drop=True),
+                              part, 1e-3)
+        last = [c for c, mask in diff.items() if mask[-1]]
+        if last:
+            bad += 1
+            columns.update(last)
+    status = "drift" if bad else ("unchecked" if errors else "ok")
+    return {"status": status, "points": len(points), "mismatches": bad,
+            "columns": sorted(columns)[:40]}
+
+
+def parse_timerange(text):
+    if not text:
+        return None, None
+    parts = text.split("-")
+    if len(parts) != 2:
+        raise ExportError("--timerange must look like 20240101-20260101 (either side optional)")
+    try:
+        return tuple(pd.Timestamp(datetime.strptime(p, "%Y%m%d"), tz="UTC") if p else None
+                     for p in parts)
+    except ValueError as error:
+        raise ExportError(f"bad --timerange: {error}") from error
+
+
+def signal_lines(frame, first, can_short):
+    lines, dropped_short = [], 0
+    masks = [(side, kind, flags(frame, column)) for side, kind, column in SIGNAL_COLUMNS]
+    times = frame["date"].astype("datetime64[ms, UTC]").astype("int64").to_numpy()
+    for row in range(first, len(frame)):
+        for side, kind, mask in masks:
+            if not mask[row]:
+                continue
+            if side == "short" and not can_short:
+                dropped_short += kind == "entry"
+                continue
+            line = {"t": int(times[row]), "side": side, "kind": kind, "tag": ""}
+            column = "enter_tag" if kind == "entry" else "exit_tag"
+            if column in frame:
+                tag = frame[column].iloc[row]
+                if isinstance(tag, str):
+                    line["tag"] = tag[:100]
+            lines.append(line)
+    return lines, int(dropped_short)
+
+
+def unmodelled(strategy):
+    from freqtrade.strategy import IStrategy
+
+    names = [n for n in CALLBACKS
+             if getattr(type(strategy), n, None) is not getattr(IStrategy, n, None)]
+    if getattr(strategy, "protections", None):
+        names.append("protections")
+    if getattr(strategy, "position_adjustment_enable", False):
+        names.append("position_adjustment")
+    return sorted(names)
+
+
+def export(args):
+    block_network()
+    logging.basicConfig(level=logging.ERROR)
+    root = Path(args.algotrading).resolve()
+    strategy_file, info = find_strategy(root, args.strategy, args.include_generated,
+                                        args.include_archived, args.strategy_file)
+    with tempfile.TemporaryDirectory(prefix="fs-signals-") as workdir:
+        runner = Runner(root, strategy_file, args.strategy, args.pair, args.timeframe, workdir)
+        strategy = runner.load()
+        timeframe = strategy.timeframe
+        runner.timeframe = timeframe
+        startup = int(strategy.startup_candle_count or 0)
+        store = CandleStore(root, timeframe)
+        all_candles = store.get(args.pair, timeframe)
+        if all_candles.empty:
+            raise ExportError(f"no {timeframe} candles for {args.pair} under {root}/user_data/data")
+        start, end = parse_timerange(args.timerange)
+        if end is not None:
+            all_candles = all_candles[all_candles["date"] < end]
+        # Like freqtrade backtesting: warm-up candles come before the requested start.
+        start_row = 0 if start is None else int((all_candles["date"] < start).sum())
+        lead = max(0, start_row - startup)
+        candles = all_candles.iloc[lead:].reset_index(drop=True)
+        first = start_row - lead if start_row >= startup else min(startup, len(candles))
+        if first >= len(candles):
+            raise ExportError("no candles left in the range after warm-up")
+        begin = candles["date"].iloc[0] + startup * tf_delta(timeframe)
+
+        full = runner.analyse(candles, store, begin, startup)
+        strategy = runner.last
+        lines, dropped_short = signal_lines(full, first, bool(strategy.can_short))
+        lookahead = check_lookahead(runner, full, candles, store, begin, startup, first,
+                                    args.lookahead_points)
+        warmup = check_warmup(runner, full, candles, store, startup, first,
+                              min(args.lookahead_points, 8))
+
+        import freqtrade
+
+        times = candles["date"].astype("int64")
+        header = {
+            "schema": SCHEMA,
+            "strategy": args.strategy,
+            "strategy_file": info["file"],
+            "strategy_sha256": sha256_file(strategy_file),
+            "params_sha256": sha256_file(runner.params_file) if runner.params_file else None,
+            "helper_sha256": {m: sha256_file(p) for m, p in sorted(runner.helpers.items())},
+            "algotrading_revision": git_revision(root),
+            "freqtrade_version": freqtrade.__version__,
+            "archived": info["archived"],
+            "quarantined": info["quarantined"],
+            "pair": args.pair,
+            "timeframe": timeframe,
+            "range": {"start": int(times.iloc[first]), "end": int(times.iloc[-1])},
+            "candle_sha256": store.used[f"{args.pair} {timeframe}"].get("sha256"),
+            "informative": {k: v for k, v in sorted(store.used.items())
+                            if k != f"{args.pair} {timeframe}"},
+            "bars": len(candles) - first,
+            "stoploss": float(strategy.stoploss),
+            "minimal_roi": {str(k): float(v) for k, v in strategy.minimal_roi.items()},
+            "trailing_stop": bool(strategy.trailing_stop),
+            "trailing_stop_positive": strategy.trailing_stop_positive,
+            "trailing_stop_positive_offset": float(strategy.trailing_stop_positive_offset or 0),
+            "trailing_only_offset_is_reached": bool(strategy.trailing_only_offset_is_reached),
+            "use_exit_signal": bool(strategy.use_exit_signal),
+            "exit_profit_only": bool(strategy.exit_profit_only),
+            "ignore_roi_if_entry_signal": bool(strategy.ignore_roi_if_entry_signal),
+            "can_short": bool(strategy.can_short),
+            "dropped_short_entries": dropped_short,
+            "startup_candle_count": startup,
+            "params": {name: parameter.value
+                       for name, parameter in strategy.enumerate_parameters()},
+            "lookahead": lookahead,
+            "warmup": warmup,
+            "neutralised": {"signal_bus": NEUTRAL_SIGNALS, "network": "refused",
+                            "files_beside_strategy": "only the strategy, its params and local imports"},
+            "not_modelled": unmodelled(strategy),
+        }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = out.with_name(out.name + ".partial")
+    with open(partial, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(header, default=_plain, allow_nan=False) + "\n")
+        for line in lines:
+            handle.write(json.dumps(line) + "\n")
+    os.replace(partial, out)
+    return header, lines
+
+
+def _plain(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    return str(value)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--algotrading", required=True, help="path of the algotrading checkout")
+    parser.add_argument("--strategy", required=True, help="strategy class name")
+    parser.add_argument("--strategy-file", help="file relative to user_data/strategies")
+    parser.add_argument("--pair", required=True, help="for example BTC/USDT:USDT")
+    parser.add_argument("--timeframe", help="defaults to the strategy's own")
+    parser.add_argument("--timerange", help="for example 20240101-20260101")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--lookahead-points", type=int, default=25,
+                        help="cut points for the check; 0 records 'unchecked'")
+    parser.add_argument("--include-generated", action="store_true")
+    parser.add_argument("--include-archived", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        header, lines = export(args)
+    except ExportError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    print(f"{args.strategy} {args.pair} {header['timeframe']}: {len(lines)} signals, "
+          f"look-ahead {header['lookahead']['status']}, warm-up {header['warmup']['status']} "
+          f"-> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
