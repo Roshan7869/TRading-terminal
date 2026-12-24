@@ -394,9 +394,10 @@ impl Exchange {
     }
 
     /// Whether [`AdapterHandles::fetch_trades`] can backfill past trades
-    /// from the venue's own API.
+    /// from the venue's own API. Hyperliquid stays out: its archive is a
+    /// requester-pays S3 bucket. MEXC stays out: it only serves the newest trades.
     pub fn has_trade_history(&self) -> bool {
-        matches!(self.venue(), Venue::Binance | Venue::Okex)
+        matches!(self.venue(), Venue::Binance | Venue::Bybit | Venue::Okex)
     }
 
     pub fn market_type(&self) -> MarketKind {
