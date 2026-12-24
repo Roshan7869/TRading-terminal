@@ -372,9 +372,9 @@ fn tpo_profile() -> KlineStudy {
 
 // Workspaces
 
-/// 4h (order blocks, volume), 1h (session profile with nodes, key levels),
-/// 15m (anchored VWAP with bands, market structure), and a 30m TPO chart
-/// underneath.
+/// A 2 x 2 grid: 4h (order blocks, volume) and 1h (session profile with
+/// nodes, key levels) on top; 15m (anchored VWAP with bands, market
+/// structure) and a 30m TPO chart underneath.
 fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
     let four_hour = kline_pane(
         Timeframe::H4,
@@ -420,14 +420,14 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
     );
     split(
         pane_grid::Axis::Horizontal,
-        0.6,
+        0.5,
+        split(pane_grid::Axis::Vertical, 0.5, four_hour, one_hour),
         split(
             pane_grid::Axis::Vertical,
-            0.34,
-            four_hour,
-            split(pane_grid::Axis::Vertical, 0.5, one_hour, fifteen_minute),
+            0.5,
+            fifteen_minute,
+            thirty_minute_tpo,
         ),
-        thirty_minute_tpo,
     )
 }
 
