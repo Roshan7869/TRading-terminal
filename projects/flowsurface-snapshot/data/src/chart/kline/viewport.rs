@@ -235,30 +235,6 @@ impl XAxis {
         }
     }
 
-    pub fn visible_window(
-        self,
-        data_bounds: (i64, i64),
-        output_offset: i64,
-        world: HorizontalWorld,
-        plot_width: f32,
-    ) -> (i64, i64, f32) {
-        let (min_extension, max_extension) = self.output_domain_expansion(output_offset);
-        world.visible_window(
-            (
-                data_bounds.0.saturating_add(min_extension),
-                data_bounds.1.saturating_add(max_extension),
-            ),
-            plot_width,
-        )
-    }
-
-    pub fn output_domain_expansion(self, offset: i64) -> (i64, i64) {
-        match self {
-            Self::Time { .. } => (0, offset),
-            Self::Tick { .. } => (offset.saturating_neg(), 0),
-        }
-    }
-
     #[inline]
     pub fn unit_from_time(self, value: UnixMs) -> i64 {
         match self {

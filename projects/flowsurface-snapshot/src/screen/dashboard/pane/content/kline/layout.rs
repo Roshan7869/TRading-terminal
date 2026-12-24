@@ -15,7 +15,7 @@ use data::chart::kline::{
     IndicatorInstanceStore, IndicatorOutputRef, IndicatorStyleOverrides, IndicatorUpdateScope,
     KlineData, KlineIndexChange, LineStrokeStyle, ThemeAccent,
 };
-use data::config::theme::{ThemeColor, ThemeColorShade};
+use data::config::theme::{ThemeColor, ThemeColorRole, ThemeColorShade};
 use exchange::TickerInfo;
 use rustc_hash::FxHashMap;
 
@@ -650,18 +650,7 @@ impl IndicatorState {
         }
         self.instances = candidate_instances;
         self.composition = candidate_composition;
-        if let Some(spec) = kind.color_specs().first() {
-            let color = spec.default_color();
-            let _ = self.instances.update_color(
-                id,
-                spec.id.clone(),
-                ThemeColor::with_accent(
-                    color.role,
-                    Some(self.next_indicator_accent(data)),
-                    color.shade,
-                ),
-            );
-        }
+        self.assign_indicator_accent(id, &kind, data);
         IndicatorChange::Reconcile {
             request_fetch: true,
         }
@@ -683,19 +672,32 @@ impl IndicatorState {
         data: &KlineData,
     ) -> IndicatorInstanceId {
         let id = self.instances.create(kind.clone());
-        if let Some(spec) = kind.color_specs().first() {
-            let color = spec.default_color();
-            let _ = self.instances.update_color(
-                id,
-                spec.id.clone(),
-                ThemeColor::with_accent(
-                    color.role,
-                    Some(self.next_indicator_accent(data)),
-                    color.shade,
-                ),
-            );
-        }
+        self.assign_indicator_accent(id, &kind, data);
         id
+    }
+
+    /// Gives the instance's lead color an unused accent, so several indicators can be told apart.
+    /// Success and danger colors carry a direction and stay as the indicator declares them.
+    fn assign_indicator_accent(
+        &mut self,
+        id: IndicatorInstanceId,
+        kind: &IndicatorId,
+        data: &KlineData,
+    ) {
+        let Some(spec) = kind.color_specs().first() else {
+            return;
+        };
+        let color = spec.default_color();
+        if matches!(color.role, ThemeColorRole::Success | ThemeColorRole::Danger) {
+            return;
+        }
+
+        let accent = self.next_indicator_accent(data);
+        let _ = self.instances.update_color(
+            id,
+            spec.id.clone(),
+            ThemeColor::with_accent(color.role, Some(accent), color.shade),
+        );
     }
 
     fn next_indicator_accent(&self, data: &KlineData) -> ThemeAccent {

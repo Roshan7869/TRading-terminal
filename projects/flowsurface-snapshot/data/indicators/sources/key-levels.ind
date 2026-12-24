@@ -1,0 +1,93 @@
+language(1)
+// Days and weeks start at 00:00 UTC; weeks start on Monday. The Unix epoch was a Thursday.
+indicator("Key Levels", id = "core.key-levels", max_bars_back = 1, bases = ["time"],
+    description = "Previous day and week levels, the day open, and the opening range. Uses UTC days.")
+display(view = "primary_overlay", layer_name = "Key Levels")
+show_day = input.bool(true, "Previous day high and low", group = "levels")
+show_day_close = input.bool(false, "Previous day close", group = "levels")
+show_day_open = input.bool(true, "Day open", group = "levels")
+show_week = input.bool(true, "Previous week high and low", group = "levels")
+show_range = input.bool(false, "Opening range", group = "opening range")
+range_minutes = input.int(60, "Opening range minutes", min = 1, max = 1440, group = "opening range", visible_when = "show_range")
+
+day_ms = 86400000
+// Time values have no arithmetic of their own; a record field exposes the milliseconds.
+clock = { ms: chart.time }
+time = clock.ms
+day_offset = time % day_ms
+day = time - day_offset
+week = time - (time - 4 * day_ms) % (7 * day_ms)
+
+// A period counts only once its first bar was seen, so partly loaded history shows no level.
+state current_day = day
+state day_complete = day_offset == 0
+state day_high = chart.high
+state day_low = chart.low
+state day_open = chart.open
+state day_close = chart.close
+var previous_high = na
+var previous_low = na
+var previous_close = na
+if day != current_day {
+    previous_high := select(day_complete, day_high, na)
+    previous_low := select(day_complete, day_low, na)
+    previous_close := day_close
+    current_day := day
+    day_complete := true
+    day_high := chart.high
+    day_low := chart.low
+    day_open := chart.open
+} else {
+    day_high := math.max(day_high, chart.high)
+    day_low := math.min(day_low, chart.low)
+}
+day_close := chart.close
+
+state current_week = week
+state week_complete = time == week
+state week_high = chart.high
+state week_low = chart.low
+var previous_week_high = na
+var previous_week_low = na
+if week != current_week {
+    previous_week_high := select(week_complete, week_high, na)
+    previous_week_low := select(week_complete, week_low, na)
+    current_week := week
+    week_complete := true
+    week_high := chart.high
+    week_low := chart.low
+} else {
+    week_high := math.max(week_high, chart.high)
+    week_low := math.min(week_low, chart.low)
+}
+
+state range_day = day
+state range_high = chart.high
+state range_low = chart.low
+if day != range_day {
+    range_day := day
+    range_high := chart.high
+    range_low := chart.low
+} else {
+    if day_offset < range_minutes * 60000 {
+        range_high := math.max(range_high, chart.high)
+        range_low := math.min(range_low, chart.low)
+    }
+}
+
+plot(select(show_day, previous_high, na), id = "previous_day_high", title = "PDH", precision = "instrument", style = "step", color_slot = "day_high", layer_title = "PDH")
+plot(select(show_day, previous_low, na), id = "previous_day_low", title = "PDL", precision = "instrument", style = "step", color_slot = "day_low", layer_title = "PDL")
+plot(select(show_day_close, previous_close, na), id = "previous_day_close", title = "PDC", precision = "instrument", style = "step", color_slot = "day_close", layer_title = "PDC")
+plot(select(show_day_open && day_complete, day_open, na), id = "day_open", title = "Day open", precision = "instrument", style = "step", color_slot = "day_open", layer_title = "DO")
+plot(select(show_week, previous_week_high, na), id = "previous_week_high", title = "PWH", precision = "instrument", style = "step", color_slot = "week_high", layer_title = "PWH", width = 1.6)
+plot(select(show_week, previous_week_low, na), id = "previous_week_low", title = "PWL", precision = "instrument", style = "step", color_slot = "week_low", layer_title = "PWL", width = 1.6)
+plot(select(show_range && day_complete, range_high, na), id = "range_high", title = "ORH", precision = "instrument", style = "step", color_slot = "range", layer_title = "ORH")
+plot(select(show_range && day_complete, range_low, na), id = "range_low", title = "ORL", precision = "instrument", style = "step", color_slot = "range", layer_title = "ORL")
+
+style("day_high", title = "Previous day high", role = "success")
+style("day_low", title = "Previous day low", role = "danger")
+style("day_close", title = "Previous day close", role = "secondary")
+style("day_open", title = "Day open", role = "warning")
+style("week_high", title = "Previous week high", role = "success", shade = "strong")
+style("week_low", title = "Previous week low", role = "danger", shade = "strong")
+style("range", title = "Opening range", role = "primary")

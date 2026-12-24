@@ -1,0 +1,24 @@
+language(1)
+indicator("MACD", id = "core.macd", sourceable = true, max_bars_back = 2,
+    description = "Difference between a fast and a slow EMA, with its signal line and histogram.")
+display(attachment = "panel")
+format(precision = "fixed_step:0.00000001", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero")
+fast_length = input.int(12, "Fast period", min = 1, max = 200)
+slow_length = input.int(26, "Slow period", min = 2, max = 400)
+signal_length = input.int(9, "Signal period", min = 1, max = 100)
+source = input.source(chart.close, "Source")
+
+macd = ta.ema(source, fast_length) - ta.ema(source, slow_length)
+signal = ta.ema(macd, signal_length)
+histogram = macd - signal
+rising = histogram >= 0
+
+plot(histogram, id = "histogram", title = "Histogram", style = "histogram", color_slot = "positive", style_by = "rising", true_color_slot = "positive", false_color_slot = "negative", layer_title = "H")
+plot(macd, id = "value", title = "MACD", color_slot = "main", width = 1.2)
+plot(signal, id = "signal", title = "Signal", color_slot = "signal", layer_title = "S")
+plot(rising, id = "rising", title = "Histogram above zero", display = "none", overlay = false, layer = false)
+
+style("main", title = "MACD", role = "primary")
+style("signal", title = "Signal", role = "warning")
+style("positive", title = "Histogram above zero", role = "success")
+style("negative", title = "Histogram below zero", role = "danger")

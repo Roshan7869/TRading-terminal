@@ -1,0 +1,31 @@
+language(1)
+indicator("Directional Movement (ADX)", id = "core.directional-movement", sourceable = true, max_bars_back = 2,
+    description = "Trend strength (ADX) with the +DI and -DI direction lines.")
+display(attachment = "panel")
+format(precision = "fixed_step:0.01", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero", max_decimals = 1)
+di_length = input.int(14, "DI period", min = 1, max = 200)
+adx_length = input.int(14, "ADX smoothing", min = 1, max = 200)
+threshold = input.float(25.0, "Trend threshold", min = 1.0, max = 99.0, step = 1.0)
+
+high = chart.high
+low = chart.low
+up_move = high - high[1]
+down_move = low[1] - low
+plus_move = select(na(up_move), na, select(up_move > down_move && up_move > 0, up_move, 0.0))
+minus_move = select(na(down_move), na, select(down_move > up_move && down_move > 0, down_move, 0.0))
+range = ta.rma(ta.tr(high, low, chart.close), di_length)
+plus_di = 100 * ta.rma(plus_move, di_length) / range
+minus_di = 100 * ta.rma(minus_move, di_length) / range
+total = plus_di + minus_di
+dx = select(total > 0, 100 * math.abs(plus_di - minus_di) / total, select(na(total), na, 0.0))
+adx = ta.rma(dx, adx_length)
+
+plot(adx, id = "value", title = "ADX", precision = "decimals:2", color_slot = "main", width = 1.4)
+plot(plus_di, id = "plus_di", title = "+DI", precision = "decimals:2", color_slot = "plus", layer_title = "+")
+plot(minus_di, id = "minus_di", title = "-DI", precision = "decimals:2", color_slot = "minus", layer_title = "-")
+plot(threshold, id = "threshold", title = "Threshold", color_slot = "threshold", layer_title = "T", width = 0.8)
+
+style("main", title = "ADX", role = "primary")
+style("plus", title = "+DI", role = "success")
+style("minus", title = "-DI", role = "danger")
+style("threshold", title = "Threshold", role = "secondary")

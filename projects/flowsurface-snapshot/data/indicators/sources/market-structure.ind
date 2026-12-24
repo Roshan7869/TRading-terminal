@@ -1,0 +1,61 @@
+language(1)
+// Swings confirm only after the right lookback, so labels appear late but never repaint.
+indicator("Market Structure", id = "core.market-structure", max_bars_back = 52,
+    description = "Confirmed swing highs and lows, with closes through them marked as BOS (with the trend) or CHoCH (against it).")
+display(view = "primary_overlay", layer_name = "Market Structure")
+pivot_left = input.int(5, "Swing lookback left", min = 1, max = 50)
+pivot_right = input.int(5, "Swing lookback right", min = 1, max = 50)
+show_levels = input.bool(true, "Show unbroken swing levels")
+
+swing_high = ta.pivothigh(chart.high, pivot_left, pivot_right)
+swing_low = ta.pivotlow(chart.low, pivot_left, pivot_right)
+var high_level = na
+var high_bar = na
+var low_level = na
+var low_bar = na
+state trend = 0
+
+if !na(swing_high) {
+    high_level := swing_high
+    high_bar := bar_index - pivot_right
+}
+if !na(swing_low) {
+    low_level := swing_low
+    low_bar := bar_index - pivot_right
+}
+
+broke_up = coalesce(chart.close > high_level, false)
+broke_down = coalesce(chart.close < low_level, false)
+bullish_bos = broke_up && trend >= 0
+bullish_choch = broke_up && trend < 0
+bearish_bos = broke_down && trend <= 0
+bearish_choch = broke_down && trend > 0
+broken_high = high_level
+broken_high_bar = high_bar
+broken_low = low_level
+broken_low_bar = low_bar
+if broke_up {
+    trend := 1
+    high_level := na
+    high_bar := na
+}
+if broke_down {
+    trend := -1
+    low_level := na
+    low_bar := na
+}
+
+plot(select(show_levels, high_level, na), id = "swing_high", title = "Swing high", precision = "instrument", style = "step", color_slot = "swing_high", layer_title = "SH", width = 0.8)
+plot(select(show_levels, low_level, na), id = "swing_low", title = "Swing low", precision = "instrument", style = "step", color_slot = "swing_low", layer_title = "SL", width = 0.8)
+plot(bullish_bos || bullish_choch, id = "bullish_break", title = "Bullish break", display = "none", overlay = false, layer = false)
+plot(bearish_bos || bearish_choch, id = "bearish_break", title = "Bearish break", display = "none", overlay = false, layer = false)
+
+segment(start_value = broken_high, end_value = broken_high, start_index = broken_high_bar, end_index = bar_index, id = "bullish_bos", title = "Bullish BOS", color_slot = "bullish", width = 1.4, visible = bullish_bos, text = "BOS")
+segment(start_value = broken_high, end_value = broken_high, start_index = broken_high_bar, end_index = bar_index, id = "bullish_choch", title = "Bullish CHoCH", color_slot = "bullish", width = 1.4, visible = bullish_choch, text = "CHoCH")
+segment(start_value = broken_low, end_value = broken_low, start_index = broken_low_bar, end_index = bar_index, id = "bearish_bos", title = "Bearish BOS", color_slot = "bearish", width = 1.4, visible = bearish_bos, text = "BOS")
+segment(start_value = broken_low, end_value = broken_low, start_index = broken_low_bar, end_index = bar_index, id = "bearish_choch", title = "Bearish CHoCH", color_slot = "bearish", width = 1.4, visible = bearish_choch, text = "CHoCH")
+
+style("swing_high", title = "Swing high", role = "success", shade = "soft")
+style("swing_low", title = "Swing low", role = "danger", shade = "soft")
+style("bullish", title = "Bullish break", role = "success", shade = "strong")
+style("bearish", title = "Bearish break", role = "danger", shade = "strong")

@@ -809,13 +809,10 @@ impl KlineChart {
                 (self.visible_points() as f32 * self.viewport.horizontal_world.spacing()).max(1.0)
             }
         };
-        let output_offset = self.indicators.instances.max_positive_output_offset();
-        let (autoscale_min, autoscale_max, _) = axis.visible_window(
-            data_bounds,
-            output_offset,
-            self.viewport.horizontal_world,
-            autoscale_width,
-        );
+        let (autoscale_min, autoscale_max, _) = self
+            .viewport
+            .horizontal_world
+            .visible_window(data_bounds, autoscale_width);
         let primary_mark = self
             .indicators
             .composition
@@ -2290,12 +2287,10 @@ impl KlineChart {
         let Some(data_bounds) = axis.data_bounds(self.data.series()) else {
             return;
         };
-        let (left, right, _) = axis.visible_window(
-            data_bounds,
-            self.indicators.instances.max_positive_output_offset(),
-            self.viewport.horizontal_world,
-            width,
-        );
+        let (left, right, _) = self
+            .viewport
+            .horizontal_world
+            .visible_window(data_bounds, width);
         if let (Some(earliest), Some(latest)) =
             (axis.time_from_unit(left), axis.time_from_unit(right))
         {

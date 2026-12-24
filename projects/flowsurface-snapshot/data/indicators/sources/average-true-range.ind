@@ -1,0 +1,16 @@
+language(1)
+indicator("Average True Range", id = "core.average-true-range", sourceable = true, max_bars_back = 1,
+    description = "Smoothed true range: how far price typically travels per bar.")
+display(attachment = "panel")
+format(precision = "fixed_step:0.00000001", axis_labels = "abbreviated", header_labels = "commas")
+period = input.int(14, "Period", min = 1, max = 200)
+method = input.string("Wilder", "Smoothing", options = ["Wilder", "Sma", "Ema"])
+range = ta.tr(chart.high, chart.low, chart.close)
+value = switch method {
+    "Wilder" => ta.rma(range, period),
+    "Sma" => ta.sma(range, period),
+    default => ta.ema(range, period)
+}
+plot(value, id = "value", title = "ATR", color_slot = "main", width = 1.2)
+
+style("main", title = "ATR", role = "primary")

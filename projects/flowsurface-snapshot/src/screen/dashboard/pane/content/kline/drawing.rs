@@ -3,9 +3,9 @@ use super::toolbar::{self, FloatingToolbarEvent, FloatingToolbarState};
 use crate::style;
 use crate::theme::ThemeAccents;
 use crate::widget::chart::kline::drawing::{
-    DrawingAnchor, DrawingColor, DrawingDraft, DrawingDragOperation, DrawingDragTarget,
+    DraftStep, DrawingAnchor, DrawingColor, DrawingDraft, DrawingDragOperation, DrawingDragTarget,
     DrawingEntity, DrawingId, DrawingMeasure, DrawingObject, DrawingSnapshot, DrawingStyle,
-    DrawingTool, DrawingX, KlineWidgetDrawingEvent, MAX_DRAWING_STROKE_WIDTH,
+    DrawingTool, DrawingX, KlineWidgetDrawingEvent, LineExtend, MAX_DRAWING_STROKE_WIDTH,
     MIN_DRAWING_STROKE_WIDTH, MeasureState,
 };
 use crate::widget::{color_swatch_button, tooltip};
@@ -17,16 +17,17 @@ use iced::widget::{checkbox, pick_list, row, text, tooltip::Position as TooltipP
 use iced::{Element, Length};
 
 const SIDEBAR_WIDTH: f32 = 36.0;
-const OBJECT_LIST_SIDEBAR_WIDTH: f32 = 196.0;
+const OBJECT_LIST_SIDEBAR_WIDTH: f32 = 252.0;
 const DRAWING_SIDEBAR_PADDING: f32 = 4.0;
 const DRAWING_STROKE_WIDTH_STEP: f32 = 0.5;
 const DRAWING_FILL_ALPHA: f32 = 0.16;
 const DRAWING_TOOLBAR_SHADE_WIDTH: f32 = 76.0;
 const DRAWING_TOOLBAR_STYLE_TARGET_WIDTH: f32 = 72.0;
 const DRAWING_TOOLBAR_WIDTH_CONTROL_WIDTH: f32 = 64.0;
+const DRAWING_TOOLBAR_EXTEND_WIDTH: f32 = 92.0;
 const DRAWING_TOOLBAR_DIVIDER_HEIGHT: f32 = 24.0;
 
-fn ensure_box_fill_color(style: &mut DrawingStyle) {
+fn ensure_fill_color(style: &mut DrawingStyle) {
     if style.fill_color.is_none() {
         style.fill_color = Some(style.stroke_color.scale_alpha(DRAWING_FILL_ALPHA));
     }
@@ -139,6 +140,22 @@ where
         .spacing(8)
         .on_toggle(move |value| on_sidebar_message(on_toggle(value)))
         .into()
+}
+
+fn drawing_line_extend_picker<'a, Message>(
+    selected: SharedValue<LineExtend>,
+    on_sidebar_message: fn(DrawingMessage) -> Message,
+) -> Element<'a, Message>
+where
+    Message: Clone + 'a + 'static,
+{
+    pick_list(LineExtend::ALL, selected.uniform(), move |extend| {
+        on_sidebar_message(DrawingMessage::SetTrendlineExtend(extend))
+    })
+    .placeholder("Mixed")
+    .padding(4)
+    .width(DRAWING_TOOLBAR_EXTEND_WIDTH)
+    .into()
 }
 
 fn drawing_stroke_controls<'a, Message>(
@@ -272,6 +289,11 @@ impl DrawingState {
                 | DrawingMessage::SetSelectedDrawingStrokeWidth(_)
                 | DrawingMessage::SetHorizontalLineRay(_)
                 | DrawingMessage::SetBoxExtendRight(_)
+                | DrawingMessage::SetTrendlineExtend(_)
+                | DrawingMessage::SetFibExtendRight(_)
+                | DrawingMessage::SetFibExtensions(_)
+                | DrawingMessage::ToggleDrawingLocked(_)
+                | DrawingMessage::ToggleDrawingVisible(_)
                 | DrawingMessage::DeleteSelectedDrawing
                 | DrawingMessage::DeleteDrawing(_)
                 | DrawingMessage::DeleteAllDrawings),
@@ -471,7 +493,10 @@ where
 struct SelectionCapabilities {
     editable_count: usize,
     editable_box_count: usize,
+    editable_fill_count: usize,
     editable_horizontal_line_count: usize,
+    editable_trendline_count: usize,
+    editable_fib_count: usize,
 }
 
 impl SelectionCapabilities {
@@ -481,6 +506,18 @@ impl SelectionCapabilities {
 
     fn has_boxes(self) -> bool {
         self.editable_box_count > 0
+    }
+
+    fn has_fills(self) -> bool {
+        self.editable_fill_count > 0
+    }
+
+    fn has_trendlines(self) -> bool {
+        self.editable_trendline_count > 0
+    }
+
+    fn has_fibs(self) -> bool {
+        self.editable_fib_count > 0
     }
 
     fn has_horizontal_lines(self) -> bool {
@@ -499,6 +536,9 @@ struct DrawingSelectionSummary<'a> {
     fill_shade: SharedValue<ThemeColorShade>,
     box_extend_right: SharedValue<bool>,
     horizontal_line_ray: SharedValue<bool>,
+    trendline_extend: SharedValue<LineExtend>,
+    fib_extend_right: SharedValue<bool>,
+    fib_extensions: SharedValue<bool>,
 }
 
 impl DrawingSelectionSummary<'_> {
@@ -523,9 +563,7 @@ enum DrawingStyleChange {
 impl DrawingStyleChange {
     fn applies_to(self, object: &DrawingObject) -> bool {
         match self {
-            Self::FillColor(_) | Self::FillShade(_) => {
-                matches!(object, DrawingObject::Box { .. })
-            }
+            Self::FillColor(_) | Self::FillShade(_) => object.supports_fill(),
             Self::StrokeColor(_) | Self::StrokeShade(_) | Self::StrokeWidth(_) => true,
         }
     }
@@ -565,6 +603,51 @@ impl DrawingStyleChange {
 enum DrawingObjectChange {
     HorizontalLineRay(bool),
     BoxExtendRight(bool),
+    TrendlineExtend(LineExtend),
+    FibExtendRight(bool),
+    FibExtensions(bool),
+}
+
+impl DrawingObjectChange {
+    /// Applies the change, returning whether it altered the object, or `None` if it does not
+    /// concern this kind of object.
+    fn apply(self, object: &mut DrawingObject) -> Option<bool> {
+        fn set<T: PartialEq>(current: &mut T, value: T) -> bool {
+            let changed = *current != value;
+            *current = value;
+            changed
+        }
+
+        match (self, object) {
+            (Self::HorizontalLineRay(value), DrawingObject::HorizontalLine { ray, .. }) => {
+                Some(set(ray, value))
+            }
+            (Self::BoxExtendRight(value), DrawingObject::Box { extend_right, .. })
+            | (Self::FibExtendRight(value), DrawingObject::FibRetracement { extend_right, .. }) => {
+                Some(set(extend_right, value))
+            }
+            (Self::TrendlineExtend(value), DrawingObject::Trendline { extend, .. }) => {
+                Some(set(extend, value))
+            }
+            (Self::FibExtensions(value), DrawingObject::FibRetracement { extensions, .. }) => {
+                Some(set(extensions, value))
+            }
+            _ => None,
+        }
+    }
+
+    /// Remembers the choice for new drawings, returning whether the default changed.
+    fn store_default(self, settings: &mut DrawingSettings) -> bool {
+        let before = *settings;
+        match self {
+            Self::HorizontalLineRay(value) => settings.horizontal_line_ray = value,
+            Self::BoxExtendRight(value) => settings.box_extend_right = value,
+            Self::TrendlineExtend(value) => settings.trendline_extend = value,
+            Self::FibExtendRight(value) => settings.fib_extend_right = value,
+            Self::FibExtensions(value) => settings.fib_extensions = value,
+        }
+        *settings != before
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -584,6 +667,11 @@ pub enum DrawingMessage {
     SelectBoxFillStyle,
     SetHorizontalLineRay(bool),
     SetBoxExtendRight(bool),
+    SetTrendlineExtend(LineExtend),
+    SetFibExtendRight(bool),
+    SetFibExtensions(bool),
+    ToggleDrawingLocked(DrawingId),
+    ToggleDrawingVisible(DrawingId),
     DeleteSelectedDrawing,
     DeleteDrawing(DrawingId),
     DeleteAllDrawings,
@@ -700,8 +788,8 @@ impl DrawingTools {
     pub fn from_parts(active_tool: DrawingTool, mut drawings: Vec<DrawingEntity>) -> Self {
         drawings.retain(|drawing| drawing.object.coordinates_match(DrawingX::default()));
         for drawing in &mut drawings {
-            if matches!(&drawing.object, DrawingObject::Box { .. }) {
-                ensure_box_fill_color(&mut drawing.style);
+            if drawing.object.supports_fill() {
+                ensure_fill_color(&mut drawing.style);
             }
         }
         let next_drawing_id = drawings
@@ -794,24 +882,26 @@ impl DrawingTools {
 
     fn selection_capabilities(&self) -> SelectionCapabilities {
         let editable_indices = self.selected_editable_indices();
-        let editable_box_count = editable_indices
-            .iter()
-            .filter(|index| matches!(self.drawings[**index].object, DrawingObject::Box { .. }))
-            .count();
-        let editable_horizontal_line_count = editable_indices
-            .iter()
-            .filter(|index| {
-                matches!(
-                    self.drawings[**index].object,
-                    DrawingObject::HorizontalLine { .. }
-                )
-            })
-            .count();
+        let count = |matches: fn(&DrawingObject) -> bool| {
+            editable_indices
+                .iter()
+                .filter(|index| matches(&self.drawings[**index].object))
+                .count()
+        };
 
         SelectionCapabilities {
             editable_count: editable_indices.len(),
-            editable_box_count,
-            editable_horizontal_line_count,
+            editable_box_count: count(|object| matches!(object, DrawingObject::Box { .. })),
+            editable_fill_count: count(DrawingObject::supports_fill),
+            editable_horizontal_line_count: count(|object| {
+                matches!(object, DrawingObject::HorizontalLine { .. })
+            }),
+            editable_trendline_count: count(|object| {
+                matches!(object, DrawingObject::Trendline { .. })
+            }),
+            editable_fib_count: count(|object| {
+                matches!(object, DrawingObject::FibRetracement { .. })
+            }),
         }
     }
 
@@ -832,15 +922,10 @@ impl DrawingTools {
             .copied()
             .filter(|drawing| !drawing.locked)
             .collect::<Vec<_>>();
-        let boxes = editable
+        let filled = editable
             .iter()
             .copied()
-            .filter(|drawing| matches!(drawing.object, DrawingObject::Box { .. }))
-            .collect::<Vec<_>>();
-        let horizontal_lines = editable
-            .iter()
-            .copied()
-            .filter(|drawing| matches!(drawing.object, DrawingObject::HorizontalLine { .. }))
+            .filter(|drawing| drawing.object.supports_fill())
             .collect::<Vec<_>>();
 
         let stroke_color = shared_value(editable.iter().map(|drawing| drawing.style.stroke_color));
@@ -854,28 +939,35 @@ impl DrawingTools {
                 .iter()
                 .map(|drawing| drawing.style.normalized_stroke_width()),
         );
-        let fill_color = shared_value(boxes.iter().map(|drawing| drawing.style.fill_color));
-        let fill_shade = shared_value(boxes.iter().map(|drawing| {
+        let fill_color = shared_value(filled.iter().map(|drawing| drawing.style.fill_color));
+        let fill_shade = shared_value(filled.iter().map(|drawing| {
             drawing
                 .style
                 .fill_color
                 .map(|color| color.shade)
                 .unwrap_or_default()
         }));
-        let box_extend_right =
-            shared_value(boxes.iter().filter_map(|drawing| match drawing.object {
-                DrawingObject::Box { extend_right, .. } => Some(extend_right),
-                _ => None,
-            }));
-        let horizontal_line_ray =
-            shared_value(
-                horizontal_lines
-                    .iter()
-                    .filter_map(|drawing| match drawing.object {
-                        DrawingObject::HorizontalLine { ray, .. } => Some(ray),
-                        _ => None,
-                    }),
-            );
+        let objects = || editable.iter().map(|drawing| &drawing.object);
+        let box_extend_right = shared_value(objects().filter_map(|object| match object {
+            DrawingObject::Box { extend_right, .. } => Some(*extend_right),
+            _ => None,
+        }));
+        let horizontal_line_ray = shared_value(objects().filter_map(|object| match object {
+            DrawingObject::HorizontalLine { ray, .. } => Some(*ray),
+            _ => None,
+        }));
+        let trendline_extend = shared_value(objects().filter_map(|object| match object {
+            DrawingObject::Trendline { extend, .. } => Some(*extend),
+            _ => None,
+        }));
+        let fib_extend_right = shared_value(objects().filter_map(|object| match object {
+            DrawingObject::FibRetracement { extend_right, .. } => Some(*extend_right),
+            _ => None,
+        }));
+        let fib_extensions = shared_value(objects().filter_map(|object| match object {
+            DrawingObject::FibRetracement { extensions, .. } => Some(*extensions),
+            _ => None,
+        }));
 
         Some(DrawingSelectionSummary {
             selected,
@@ -887,6 +979,9 @@ impl DrawingTools {
             fill_shade,
             box_extend_right,
             horizontal_line_ray,
+            trendline_extend,
+            fib_extend_right,
+            fib_extensions,
         })
     }
 
@@ -989,22 +1084,38 @@ impl DrawingTools {
                 }
             }
             DrawingMessage::SetHorizontalLineRay(ray) => {
-                if self
-                    .update_selected_object(DrawingObjectChange::HorizontalLineRay(ray), settings)
-                {
-                    DrawingUpdate::AtomicEdit
-                } else {
-                    DrawingUpdate::None
-                }
+                self.edit_selected_object(DrawingObjectChange::HorizontalLineRay(ray), settings)
             }
             DrawingMessage::SetBoxExtendRight(extend) => {
-                if self
-                    .update_selected_object(DrawingObjectChange::BoxExtendRight(extend), settings)
-                {
-                    DrawingUpdate::AtomicEdit
-                } else {
-                    DrawingUpdate::None
+                self.edit_selected_object(DrawingObjectChange::BoxExtendRight(extend), settings)
+            }
+            DrawingMessage::SetTrendlineExtend(extend) => {
+                self.edit_selected_object(DrawingObjectChange::TrendlineExtend(extend), settings)
+            }
+            DrawingMessage::SetFibExtendRight(extend) => {
+                self.edit_selected_object(DrawingObjectChange::FibExtendRight(extend), settings)
+            }
+            DrawingMessage::SetFibExtensions(enabled) => {
+                self.edit_selected_object(DrawingObjectChange::FibExtensions(enabled), settings)
+            }
+            DrawingMessage::ToggleDrawingLocked(id) => {
+                let Some(index) = self.drawing_index(id) else {
+                    return DrawingUpdate::None;
+                };
+                self.clear_drag();
+                self.drawings[index].locked = !self.drawings[index].locked;
+                DrawingUpdate::AtomicEdit
+            }
+            DrawingMessage::ToggleDrawingVisible(id) => {
+                let Some(index) = self.drawing_index(id) else {
+                    return DrawingUpdate::None;
+                };
+                self.clear_drag();
+                self.drawings[index].visible = !self.drawings[index].visible;
+                if !self.drawings[index].visible {
+                    self.selected_drawings.retain(|selected| *selected != id);
                 }
+                DrawingUpdate::AtomicEdit
             }
             DrawingMessage::DeleteSelectedDrawing => {
                 if self.remove_selected_drawing() {
@@ -1078,7 +1189,7 @@ impl DrawingTools {
         .align_y(iced::Alignment::Center);
 
         if selection.capabilities.has_editable() {
-            if selection.capabilities.has_boxes() {
+            if selection.capabilities.has_fills() {
                 let style_controls = match self.box_style_target {
                     BoxStyleTarget::Border => drawing_stroke_controls(
                         theme_accents,
@@ -1116,15 +1227,7 @@ impl DrawingTools {
                 .spacing(16)
                 .align_y(iced::Alignment::Center);
 
-                controls = controls
-                    .push(style_section)
-                    .push(drawing_toolbar_divider())
-                    .push(drawing_extend_checkbox(
-                        selection.box_extend_right,
-                        "Extend right",
-                        DrawingMessage::SetBoxExtendRight,
-                        on_sidebar_message,
-                    ));
+                controls = controls.push(style_section);
             } else {
                 controls = controls.push(drawing_stroke_controls(
                     theme_accents,
@@ -1133,6 +1236,44 @@ impl DrawingTools {
                     selection.stroke_width,
                     on_sidebar_message,
                 ));
+            }
+
+            if selection.capabilities.has_boxes() {
+                controls = controls
+                    .push(drawing_toolbar_divider())
+                    .push(drawing_extend_checkbox(
+                        selection.box_extend_right,
+                        "Extend right",
+                        DrawingMessage::SetBoxExtendRight,
+                        on_sidebar_message,
+                    ));
+            }
+
+            if selection.capabilities.has_trendlines() {
+                controls =
+                    controls
+                        .push(drawing_toolbar_divider())
+                        .push(drawing_line_extend_picker(
+                            selection.trendline_extend,
+                            on_sidebar_message,
+                        ));
+            }
+
+            if selection.capabilities.has_fibs() {
+                controls = controls
+                    .push(drawing_toolbar_divider())
+                    .push(drawing_extend_checkbox(
+                        selection.fib_extend_right,
+                        "Extend right",
+                        DrawingMessage::SetFibExtendRight,
+                        on_sidebar_message,
+                    ))
+                    .push(drawing_extend_checkbox(
+                        selection.fib_extensions,
+                        "Extensions",
+                        DrawingMessage::SetFibExtensions,
+                        on_sidebar_message,
+                    ));
             }
 
             if selection.capabilities.has_horizontal_lines() {
@@ -1209,10 +1350,43 @@ impl DrawingTools {
             )))
         };
 
-        iced::widget::row![toolbar_button, remove_button]
-            .spacing(4)
-            .align_y(iced::Alignment::Center)
-            .width(iced::Length::Fill)
+        let id = drawing.id;
+        let toggle = |icon, message| {
+            iced::widget::button(style::icon_text(icon, 12))
+                .style(|theme, status| style::button::transparent(theme, status, false))
+                .padding([2, 4])
+                .on_press(on_sidebar_message(message))
+        };
+        let visibility_button = tooltip(
+            toggle(
+                style::Icon::visibility(drawing.visible),
+                DrawingMessage::ToggleDrawingVisible(id),
+            ),
+            Some(if drawing.visible { "Hide" } else { "Show" }),
+            TooltipPosition::Top,
+        );
+        let lock_button = tooltip(
+            toggle(
+                if drawing.locked {
+                    style::Icon::Locked
+                } else {
+                    style::Icon::Unlocked
+                },
+                DrawingMessage::ToggleDrawingLocked(id),
+            ),
+            Some(if drawing.locked { "Unlock" } else { "Lock" }),
+            TooltipPosition::Top,
+        );
+
+        iced::widget::row![
+            toolbar_button,
+            visibility_button,
+            lock_button,
+            remove_button
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center)
+        .width(iced::Length::Fill)
     }
 
     fn view_object_list_sidebar<'a, Message>(
@@ -1317,6 +1491,10 @@ impl DrawingTools {
                 DrawingTool::Box => style::Icon::DrawingBox,
                 DrawingTool::HorizontalLine => style::Icon::HorizontalLine,
                 DrawingTool::VerticalLine => style::Icon::VerticalLine,
+                DrawingTool::FibRetracement => style::Icon::FibRetracement,
+                DrawingTool::ParallelChannel => style::Icon::ParallelChannel,
+                DrawingTool::LongPosition => style::Icon::LongPosition,
+                DrawingTool::ShortPosition => style::Icon::ShortPosition,
                 DrawingTool::Measure => style::Icon::Ruler,
             };
 
@@ -1411,12 +1589,7 @@ impl DrawingTools {
             }
             KlineWidgetDrawingEvent::AnchorPressed(anchor) => {
                 if self.drawing_draft().is_some() {
-                    if self.commit_drawing_draft(anchor).is_some() {
-                        self.active_tool = DrawingTool::Cursor;
-                        DrawingUpdate::AtomicEdit
-                    } else {
-                        DrawingUpdate::None
-                    }
+                    self.place_draft_point(anchor)
                 } else {
                     let started = self.start_drawing_from_anchor(anchor, settings);
                     let committed = started && self.drawing_draft().is_none();
@@ -1619,65 +1792,27 @@ impl DrawingTools {
         changed
     }
 
-    fn update_selected_object(
+    fn edit_selected_object(
         &mut self,
         change: DrawingObjectChange,
         settings: &mut DrawingSettings,
-    ) -> bool {
-        let mut has_compatible_drawing = false;
-        let mut object_changed = false;
+    ) -> DrawingUpdate {
+        let changes = self
+            .selected_editable_indices()
+            .into_iter()
+            .filter_map(|index| change.apply(&mut self.drawings[index].object))
+            .collect::<Vec<_>>();
 
-        for index in self.selected_editable_indices() {
-            let current_changed = match change {
-                DrawingObjectChange::HorizontalLineRay(ray) => {
-                    if let DrawingObject::HorizontalLine { ray: current, .. } =
-                        &mut self.drawings[index].object
-                    {
-                        has_compatible_drawing = true;
-                        let changed = *current != ray;
-                        *current = ray;
-                        changed
-                    } else {
-                        false
-                    }
-                }
-                DrawingObjectChange::BoxExtendRight(extend_right) => {
-                    if let DrawingObject::Box {
-                        extend_right: current,
-                        ..
-                    } = &mut self.drawings[index].object
-                    {
-                        has_compatible_drawing = true;
-                        let changed = *current != extend_right;
-                        *current = extend_right;
-                        changed
-                    } else {
-                        false
-                    }
-                }
-            };
-
-            object_changed |= current_changed;
+        if changes.is_empty() {
+            return DrawingUpdate::None;
         }
 
-        if !has_compatible_drawing {
-            return false;
+        let default_changed = change.store_default(settings);
+        if default_changed || changes.contains(&true) {
+            DrawingUpdate::AtomicEdit
+        } else {
+            DrawingUpdate::None
         }
-
-        let default_changed = match change {
-            DrawingObjectChange::HorizontalLineRay(ray) => {
-                let changed = settings.horizontal_line_ray != ray;
-                settings.horizontal_line_ray = ray;
-                changed
-            }
-            DrawingObjectChange::BoxExtendRight(extend_right) => {
-                let changed = settings.box_extend_right != extend_right;
-                settings.box_extend_right = extend_right;
-                changed
-            }
-        };
-
-        object_changed || default_changed
     }
 
     fn remove_drawing(&mut self, id: DrawingId) -> bool {
@@ -1725,22 +1860,16 @@ impl DrawingTools {
         }
         match self.active_tool {
             DrawingTool::Cursor | DrawingTool::Measure => false,
-            DrawingTool::Trendline => {
-                self.interaction = DrawingInteraction::Drafting(DrawingDraft::Trendline {
-                    start: anchor,
-                    current: anchor,
-                    style: settings.style_defaults.style_for(DrawingTool::Trendline),
-                });
-                self.selected_drawings.clear();
-                true
-            }
-            DrawingTool::Box => {
-                self.interaction = DrawingInteraction::Drafting(DrawingDraft::Box {
-                    start: anchor,
-                    current: anchor,
-                    style: settings.style_defaults.style_for(DrawingTool::Box),
-                    extend_right: settings.box_extend_right,
-                });
+            DrawingTool::Trendline
+            | DrawingTool::Box
+            | DrawingTool::FibRetracement
+            | DrawingTool::ParallelChannel
+            | DrawingTool::LongPosition
+            | DrawingTool::ShortPosition => {
+                let Some(draft) = DrawingDraft::begin(self.active_tool, anchor, settings) else {
+                    return false;
+                };
+                self.interaction = DrawingInteraction::Drafting(draft);
                 self.selected_drawings.clear();
                 true
             }
@@ -1781,14 +1910,26 @@ impl DrawingTools {
         draft.update_anchor(anchor)
     }
 
-    fn commit_drawing_draft(&mut self, end: DrawingAnchor) -> Option<DrawingId> {
-        if !self.accepts_anchor(end) {
-            return None;
+    fn place_draft_point(&mut self, anchor: DrawingAnchor) -> DrawingUpdate {
+        if !self.accepts_anchor(anchor) {
+            return DrawingUpdate::None;
         }
-        let draft = self.take_draft()?;
-        let (object, style) = draft.try_commit(end)?;
+        let Some(mut draft) = self.take_draft() else {
+            return DrawingUpdate::None;
+        };
 
-        Some(self.push_drawing(object, style))
+        match draft.place(anchor) {
+            DraftStep::Pending => {
+                self.interaction = DrawingInteraction::Drafting(draft);
+                DrawingUpdate::Visual
+            }
+            DraftStep::Ready => {
+                let (object, style) = draft.commit();
+                self.push_drawing(object, style);
+                self.active_tool = DrawingTool::Cursor;
+                DrawingUpdate::AtomicEdit
+            }
+        }
     }
 
     fn cancel_drawing_draft(&mut self) -> bool {
@@ -2203,5 +2344,124 @@ impl DrawingTools {
             SidebarPage::Tools => SIDEBAR_WIDTH,
             SidebarPage::ObjectList => OBJECT_LIST_SIDEBAR_WIDTH,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::chart::kline::YUnit;
+
+    fn at(time: u64, y: i64) -> DrawingAnchor {
+        DrawingAnchor {
+            panel_id: PanelId::Main,
+            x: DrawingX::Time(exchange::UnixMs::new(time)),
+            y_unit: YUnit(y),
+        }
+    }
+
+    fn draw(
+        state: &mut DrawingState,
+        settings: &mut DrawingSettings,
+        tool: DrawingTool,
+        points: &[DrawingAnchor],
+    ) -> DrawingId {
+        state.update(Event::Tools(DrawingMessage::SelectTool(tool)), settings);
+        for point in points {
+            state.handle_widget_drawing_event(
+                KlineWidgetDrawingEvent::AnchorPressed(*point),
+                settings,
+            );
+        }
+        assert!(state.tools.drawing_draft().is_none());
+        assert_eq!(state.tools.active_tool(), DrawingTool::Cursor);
+        state.tools.drawings.last().expect("drawing committed").id
+    }
+
+    #[test]
+    fn channel_stays_a_draft_until_the_third_click_and_undoes_in_one_step() {
+        let mut state = DrawingState::default();
+        let mut settings = DrawingSettings::default();
+        state.update(
+            Event::Tools(DrawingMessage::SelectTool(DrawingTool::ParallelChannel)),
+            &mut settings,
+        );
+        for point in [at(0, 100), at(100, 200)] {
+            state.handle_widget_drawing_event(
+                KlineWidgetDrawingEvent::AnchorPressed(point),
+                &settings,
+            );
+            assert!(state.tools.drawing_draft().is_some());
+            assert!(state.tools.drawings.is_empty());
+        }
+        let update = state.handle_widget_drawing_event(
+            KlineWidgetDrawingEvent::AnchorPressed(at(50, 190)),
+            &settings,
+        );
+
+        assert_eq!(update, DrawingUpdate::AtomicEdit);
+        assert_eq!(state.tools.drawings.len(), 1);
+        assert!(state.undo());
+        assert!(state.tools.drawings.is_empty());
+        assert!(state.redo());
+        assert_eq!(state.tools.drawings.len(), 1);
+    }
+
+    #[test]
+    fn trendline_extension_is_undoable_and_becomes_the_default() {
+        let mut state = DrawingState::default();
+        let mut settings = DrawingSettings::default();
+        let points = [at(0, 100), at(100, 200)];
+        draw(&mut state, &mut settings, DrawingTool::Trendline, &points);
+        let extend = |state: &DrawingState| match state.tools.drawings.last().unwrap().object {
+            DrawingObject::Trendline { extend, .. } => extend,
+            _ => panic!("not a trendline"),
+        };
+
+        let message = Event::Tools(DrawingMessage::SetTrendlineExtend(LineExtend::Ray));
+        assert_eq!(
+            state.update(message, &mut settings),
+            DrawingUpdate::AtomicEdit
+        );
+        assert_eq!(state.update(message, &mut settings), DrawingUpdate::None);
+        assert_eq!(extend(&state), LineExtend::Ray);
+        state.undo();
+        assert_eq!(extend(&state), LineExtend::Segment);
+
+        draw(&mut state, &mut settings, DrawingTool::Trendline, &points);
+        assert_eq!(extend(&state), LineExtend::Ray);
+    }
+
+    #[test]
+    fn locked_drawings_resist_edits_and_hidden_ones_leave_the_selection() {
+        let mut state = DrawingState::default();
+        let mut settings = DrawingSettings::default();
+        let id = draw(
+            &mut state,
+            &mut settings,
+            DrawingTool::FibRetracement,
+            &[at(0, 100), at(100, 200)],
+        );
+        let mut send =
+            |state: &mut DrawingState, message| state.update(Event::Tools(message), &mut settings);
+
+        send(&mut state, DrawingMessage::ToggleDrawingLocked(id));
+        for message in [
+            DrawingMessage::SetFibExtensions(true),
+            DrawingMessage::DeleteSelectedDrawing,
+        ] {
+            assert_eq!(send(&mut state, message), DrawingUpdate::None);
+        }
+        assert_eq!(state.tools.drawings.len(), 1);
+
+        send(&mut state, DrawingMessage::ToggleDrawingLocked(id));
+        assert_eq!(
+            send(&mut state, DrawingMessage::SetFibExtensions(true)),
+            DrawingUpdate::AtomicEdit
+        );
+
+        send(&mut state, DrawingMessage::ToggleDrawingVisible(id));
+        assert!(!state.tools.drawings[0].visible);
+        assert!(state.tools.selected_drawings.is_empty());
     }
 }

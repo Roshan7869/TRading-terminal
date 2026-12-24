@@ -110,6 +110,10 @@ pub enum Icon {
     ChevronRight = 59436,
     Eye = 59437,
     EyeOff = 59438,
+    FibRetracement = 59439,
+    ParallelChannel = 59440,
+    LongPosition = 59441,
+    ShortPosition = 59442,
 }
 
 impl Icon {
