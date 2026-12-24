@@ -21,6 +21,10 @@ use iced::{Point, Rectangle, Size};
 const DRAWING_HIT_TOLERANCE_PX: f32 = 7.0;
 const DRAWING_HANDLE_RADIUS_PX: f32 = 4.0;
 const DRAWING_HANDLE_HIT_RADIUS_PX: f32 = 8.0;
+/// Keeps a position readable when its entry and end share a bar.
+const POSITION_MIN_WIDTH_PX: f32 = 48.0;
+const POSITION_FILL_ALPHA: f32 = 0.14;
+const DRAWING_LABEL_GAP_PX: f32 = 4.0;
 
 #[derive(Default)]
 pub(super) struct AxisBadgeFilter {
@@ -43,10 +47,11 @@ impl AxisBadgeFilter {
 }
 
 pub use data::chart::kline::drawing::{
-    AxisLabelAnchor, DrawingAnchor, DrawingColor, DrawingDraft, DrawingDragOperation,
+    AxisLabelAnchor, DraftStep, DrawingAnchor, DrawingColor, DrawingDraft, DrawingDragOperation,
     DrawingDragTarget, DrawingEntity, DrawingHandleKind, DrawingId, DrawingMeasure, DrawingObject,
-    DrawingSnapshot, DrawingStyle, DrawingTool, DrawingX, KlineWidgetDrawingEvent,
-    MAX_DRAWING_STROKE_WIDTH, MIN_DRAWING_STROKE_WIDTH, MeasureState,
+    DrawingSnapshot, DrawingStyle, DrawingTool, DrawingX, KlineWidgetDrawingEvent, LineExtend,
+    MAX_DRAWING_STROKE_WIDTH, MIN_DRAWING_STROKE_WIDTH, MeasureState, fib_levels,
+    position_reward_ratio,
 };
 
 fn iced_color(
@@ -356,7 +361,8 @@ impl DrawingView<'_> {
         &self,
         start: DrawingAnchor,
         end: DrawingAnchor,
-    ) -> Option<(Point, Point, Point, Point, Rectangle)> {
+        extend: LineExtend,
+    ) -> Option<(Point, Point, Rectangle)> {
         if start.panel_id != end.panel_id {
             return None;
         }
@@ -364,16 +370,106 @@ impl DrawingView<'_> {
         let clip_bounds = self.drawing_object_clip_bounds(start.panel_id)?;
         let start_point = self.anchor_to_overlay_point(start)?;
         let end_point = self.anchor_to_overlay_point(end)?;
+        let (line_start, line_end) = extend_segment(start_point, end_point, extend, clip_bounds);
         let (visible_start, visible_end) =
-            clip_segment_to_bounds(start_point, end_point, clip_bounds)?;
+            clip_segment_to_bounds(line_start, line_end, clip_bounds)?;
+
+        Some((visible_start, visible_end, clip_bounds))
+    }
+
+    fn drawing_fib_geometry(
+        &self,
+        start: DrawingAnchor,
+        end: DrawingAnchor,
+        extend_right: bool,
+        extensions: bool,
+    ) -> Option<FibGeometry> {
+        if start.panel_id != end.panel_id {
+            return None;
+        }
+
+        let bounds = self.drawing_object_clip_bounds(start.panel_id)?;
+        let start_point = self.anchor_to_overlay_point(start)?;
+        let end_point = self.anchor_to_overlay_point(end)?;
+        let left = start_point.x.min(end_point.x);
+        let right = if extend_right {
+            bounds.x + bounds.width
+        } else {
+            start_point.x.max(end_point.x)
+        };
+        let levels = fib_levels(start.y_unit, end.y_unit, extensions)
+            .filter_map(|(ratio, y_unit)| {
+                self.y_overlay_for_value(start.panel_id, y_unit)
+                    .map(|y| FibLevel { ratio, y_unit, y })
+            })
+            .collect();
+
+        Some(FibGeometry {
+            start: start_point,
+            end: end_point,
+            left,
+            right: right.max(left + 1.0),
+            levels,
+            bounds,
+        })
+    }
+
+    /// Base line followed by its parallel, both as `(start, end)`.
+    fn drawing_channel_geometry(
+        &self,
+        start: DrawingAnchor,
+        end: DrawingAnchor,
+        offset: i64,
+    ) -> Option<([(Point, Point); 2], Rectangle)> {
+        if start.panel_id != end.panel_id {
+            return None;
+        }
+
+        let bounds = self.drawing_object_clip_bounds(start.panel_id)?;
+        let shifted = |anchor: DrawingAnchor| DrawingAnchor {
+            y_unit: YUnit(anchor.y_unit.0.saturating_add(offset)),
+            ..anchor
+        };
 
         Some((
-            start_point,
-            end_point,
-            visible_start,
-            visible_end,
-            clip_bounds,
+            [
+                (
+                    self.anchor_to_overlay_point(start)?,
+                    self.anchor_to_overlay_point(end)?,
+                ),
+                (
+                    self.anchor_to_overlay_point(shifted(start))?,
+                    self.anchor_to_overlay_point(shifted(end))?,
+                ),
+            ],
+            bounds,
         ))
+    }
+
+    fn drawing_position_geometry(
+        &self,
+        entry: DrawingAnchor,
+        end: DrawingX,
+        stop: YUnit,
+        target: YUnit,
+    ) -> Option<PositionGeometry> {
+        let bounds = self.drawing_object_clip_bounds(entry.panel_id)?;
+        let entry_x = self.x_overlay_for_anchor(entry.x)?;
+        let end_x = self.x_overlay_for_anchor(end)?;
+        let end_x = if end_x < entry_x {
+            end_x.min(entry_x - POSITION_MIN_WIDTH_PX)
+        } else {
+            end_x.max(entry_x + POSITION_MIN_WIDTH_PX)
+        };
+
+        Some(PositionGeometry {
+            entry_x,
+            end_x,
+            entry_y: self.y_overlay_for_value(entry.panel_id, entry.y_unit)?,
+            stop_y: self.y_overlay_for_value(entry.panel_id, stop)?,
+            target_y: self.y_overlay_for_value(entry.panel_id, target)?,
+            bounds,
+        })
     }
 
     fn drawing_box_geometry(
@@ -482,9 +578,9 @@ impl DrawingView<'_> {
             .with_color(iced_color(style.stroke_color, palette, generated_accents))
             .with_width(stroke_width);
         match object {
-            DrawingObject::Trendline { start, end } => {
-                let Some((start, end, _, _, bounds)) =
-                    self.drawing_trendline_geometry(*start, *end)
+            DrawingObject::Trendline { start, end, extend } => {
+                let Some((start, end, bounds)) =
+                    self.drawing_trendline_geometry(*start, *end, *extend)
                 else {
                     return;
                 };
@@ -582,13 +678,212 @@ impl DrawingView<'_> {
                     )
                 });
             }
+            DrawingObject::FibRetracement {
+                start,
+                end,
+                extend_right,
+                extensions,
+            } => {
+                let Some(fib) = self.drawing_fib_geometry(*start, *end, *extend_right, *extensions)
+                else {
+                    return;
+                };
+                let line_color = iced_color(style.stroke_color, palette, generated_accents);
+                let span = pixels.snapped_x_span(fib.left, fib.right);
+                let label_x = fib.left.max(fib.bounds.x) + DRAWING_LABEL_GAP_PX;
+
+                frame.with_clip(fib.bounds, |frame| {
+                    if let Some(fill) = style.fill_color {
+                        let fill = iced_color(fill, palette, generated_accents);
+                        for (index, band) in fib.levels.windows(2).enumerate() {
+                            let rows = pixels
+                                .snapped_y_span(band[0].y.min(band[1].y), band[0].y.max(band[1].y));
+                            frame.fill_rectangle(
+                                Point::new(span.start, rows.start),
+                                Size::new(span.size, rows.size),
+                                fill.scale_alpha(if index % 2 == 0 { 0.35 } else { 0.7 }),
+                            );
+                        }
+                    }
+
+                    frame.stroke(
+                        &canvas::Path::line(fib.start, fib.end),
+                        canvas::Stroke::default()
+                            .with_color(line_color.scale_alpha(0.4))
+                            .with_width(stroke_width),
+                    );
+
+                    for level in &fib.levels {
+                        let y = pixels.snap_stroke_center_y(level.y, stroke_width_phys);
+                        frame.stroke(
+                            &canvas::Path::line(Point::new(fib.left, y), Point::new(fib.right, y)),
+                            stroke,
+                        );
+
+                        let price = self
+                            .format_y_label(start.panel_id, level.y_unit)
+                            .unwrap_or_default();
+                        fill_drawing_label(
+                            frame,
+                            Point::new(label_x, y - 1.0),
+                            format!("{} ({price})", level.ratio),
+                            line_color,
+                            iced::Alignment::Start,
+                            iced::Alignment::End,
+                        );
+                    }
+                });
+            }
+            DrawingObject::ParallelChannel { start, end, offset } => {
+                let Some((lines, bounds)) = self.drawing_channel_geometry(*start, *end, *offset)
+                else {
+                    return;
+                };
+                let [(base_start, base_end), (far_start, far_end)] = lines;
+
+                frame.with_clip(bounds, |frame| {
+                    if let Some(fill) = style.fill_color {
+                        let area = canvas::Path::new(|path| {
+                            path.move_to(base_start);
+                            path.line_to(base_end);
+                            path.line_to(far_end);
+                            path.line_to(far_start);
+                            path.close();
+                        });
+                        frame.fill(&area, iced_color(fill, palette, generated_accents));
+                    }
+                    for (start, end) in lines {
+                        frame.stroke(&canvas::Path::line(start, end), stroke);
+                    }
+                    let middle =
+                        |a: Point, b: Point| Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                    frame.stroke(
+                        &canvas::Path::line(
+                            middle(base_start, far_start),
+                            middle(base_end, far_end),
+                        ),
+                        canvas::Stroke {
+                            line_dash: canvas::LineDash {
+                                segments: &[4.0, 4.0],
+                                offset: 0,
+                            },
+                            ..stroke
+                        },
+                    );
+                });
+            }
+            DrawingObject::Position {
+                entry,
+                end,
+                stop,
+                target,
+            } => {
+                let Some(position) = self.drawing_position_geometry(*entry, *end, *stop, *target)
+                else {
+                    return;
+                };
+                let label = |y_unit: YUnit, name: &str| {
+                    self.position_level_label(entry.panel_id, entry.y_unit, y_unit, name)
+                };
+                let target_label = label(*target, "Target");
+                let stop_label = label(*stop, "Stop");
+                let ratio_label = position_reward_ratio(entry.y_unit, *stop, *target)
+                    .map(|ratio| format!("R:R {ratio:.2}"));
+
+                let left = position.entry_x.min(position.end_x);
+                let right = position.entry_x.max(position.end_x);
+                let span = pixels.snapped_x_span(left, right);
+                let label_x = left.max(position.bounds.x) + DRAWING_LABEL_GAP_PX;
+
+                frame.with_clip(position.bounds, |frame| {
+                    for (y, color, text) in [
+                        (position.target_y, palette.success.base.color, target_label),
+                        (position.stop_y, palette.danger.base.color, stop_label),
+                    ] {
+                        let rows =
+                            pixels.snapped_y_span(y.min(position.entry_y), y.max(position.entry_y));
+                        frame.fill_rectangle(
+                            Point::new(span.start, rows.start),
+                            Size::new(span.size, rows.size),
+                            color.scale_alpha(POSITION_FILL_ALPHA),
+                        );
+                        let line_y = pixels.snap_stroke_center_y(y, stroke_width_phys);
+                        frame.stroke(
+                            &canvas::Path::line(
+                                Point::new(left, line_y),
+                                Point::new(right, line_y),
+                            ),
+                            stroke.with_color(color),
+                        );
+
+                        // Labels sit outside the box so they stay clear of the entry label.
+                        let (label_y, align_y) = if y <= position.entry_y {
+                            (y - 2.0, iced::Alignment::End)
+                        } else {
+                            (y + 2.0, iced::Alignment::Start)
+                        };
+                        fill_drawing_label(
+                            frame,
+                            Point::new(label_x, label_y),
+                            text,
+                            color,
+                            iced::Alignment::Start,
+                            align_y,
+                        );
+                    }
+
+                    let entry_y = pixels.snap_stroke_center_y(position.entry_y, stroke_width_phys);
+                    frame.stroke(
+                        &canvas::Path::line(Point::new(left, entry_y), Point::new(right, entry_y)),
+                        stroke,
+                    );
+                    if let Some(text) = ratio_label {
+                        fill_drawing_label(
+                            frame,
+                            Point::new(label_x, entry_y - 2.0),
+                            text,
+                            palette.background.base.text,
+                            iced::Alignment::Start,
+                            iced::Alignment::End,
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    /// Level name, price and signed distance from the entry.
+    fn position_level_label(
+        &self,
+        panel_id: PanelId,
+        entry: YUnit,
+        level: YUnit,
+        name: &str,
+    ) -> String {
+        let price = self.format_y_label(panel_id, level).unwrap_or_default();
+        let percent = self
+            .context
+            .coordinates
+            .panel_index_for_id(panel_id)
+            .map(|index| self.context.coordinates.panel_value_scale(index))
+            .and_then(|scale| {
+                let entry = scale.unit_to_value(entry);
+                (entry.abs() > 1e-12)
+                    .then(|| (scale.unit_to_value(level) - entry) / entry.abs() * 100.0)
+            });
+
+        match percent {
+            Some(percent) => format!("{name} {price} ({percent:+.2}%)"),
+            None => format!("{name} {price}"),
         }
     }
 
     fn drawing_handle_points(&self, object: &DrawingObject) -> Vec<(DrawingHandleKind, Point)> {
         match object {
-            DrawingObject::Trendline { start, end } => {
-                let mut points = Vec::with_capacity(2);
+            DrawingObject::Trendline { start, end, .. }
+            | DrawingObject::FibRetracement { start, end, .. }
+            | DrawingObject::ParallelChannel { start, end, .. } => {
+                let mut points = Vec::with_capacity(3);
 
                 if let Some(start_point) = self.anchor_to_overlay_point(*start) {
                     points.push((DrawingHandleKind::TrendlineStart, start_point));
@@ -596,6 +891,19 @@ impl DrawingView<'_> {
 
                 if let Some(end_point) = self.anchor_to_overlay_point(*end) {
                     points.push((DrawingHandleKind::TrendlineEnd, end_point));
+                }
+
+                if let DrawingObject::ParallelChannel { offset, .. } = object
+                    && let Some(([_, (far_start, far_end)], _)) =
+                        self.drawing_channel_geometry(*start, *end, *offset)
+                {
+                    points.push((
+                        DrawingHandleKind::ChannelOffset,
+                        Point::new(
+                            (far_start.x + far_end.x) / 2.0,
+                            (far_start.y + far_end.y) / 2.0,
+                        ),
+                    ));
                 }
 
                 points
@@ -650,6 +958,35 @@ impl DrawingView<'_> {
                 .map(|point| (DrawingHandleKind::HorizontalLineStart, point))
                 .collect(),
             DrawingObject::HorizontalLine { .. } | DrawingObject::VerticalLine { .. } => Vec::new(),
+            DrawingObject::Position {
+                entry,
+                end,
+                stop,
+                target,
+            } => self
+                .drawing_position_geometry(*entry, *end, *stop, *target)
+                .map(|position| {
+                    let at = Point::new;
+                    vec![
+                        (
+                            DrawingHandleKind::PositionEntry,
+                            at(position.entry_x, position.entry_y),
+                        ),
+                        (
+                            DrawingHandleKind::PositionEnd,
+                            at(position.end_x, position.entry_y),
+                        ),
+                        (
+                            DrawingHandleKind::PositionStop,
+                            at(position.entry_x, position.stop_y),
+                        ),
+                        (
+                            DrawingHandleKind::PositionTarget,
+                            at(position.entry_x, position.target_y),
+                        ),
+                    ]
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -958,9 +1295,9 @@ impl DrawingView<'_> {
         let tolerance = DRAWING_HIT_TOLERANCE_PX;
 
         match object {
-            DrawingObject::Trendline { start, end } => {
-                let Some((_, _, visible_start, visible_end, _)) =
-                    self.drawing_trendline_geometry(*start, *end)
+            DrawingObject::Trendline { start, end, extend } => {
+                let Some((visible_start, visible_end, _)) =
+                    self.drawing_trendline_geometry(*start, *end, *extend)
                 else {
                     return false;
                 };
@@ -1038,6 +1375,51 @@ impl DrawingView<'_> {
                     && point.y >= (plot.y - tolerance)
                     && point.y <= (plot.y + plot.height + tolerance)
             }
+            DrawingObject::FibRetracement {
+                start,
+                end,
+                extend_right,
+                extensions,
+            } => {
+                let Some(fib) = self.drawing_fib_geometry(*start, *end, *extend_right, *extensions)
+                else {
+                    return false;
+                };
+
+                let on_level = point.x >= fib.left - tolerance
+                    && point.x <= fib.right + tolerance
+                    && fib
+                        .levels
+                        .iter()
+                        .any(|level| (point.y - level.y).abs() <= tolerance);
+
+                on_level || near_visible_segment(point, fib.start, fib.end, fib.bounds)
+            }
+            DrawingObject::ParallelChannel { start, end, offset } => self
+                .drawing_channel_geometry(*start, *end, *offset)
+                .is_some_and(|(lines, bounds)| {
+                    lines
+                        .into_iter()
+                        .any(|(start, end)| near_visible_segment(point, start, end, bounds))
+                }),
+            DrawingObject::Position {
+                entry,
+                end,
+                stop,
+                target,
+            } => self
+                .drawing_position_geometry(*entry, *end, *stop, *target)
+                .is_some_and(|position| {
+                    let left = position.entry_x.min(position.end_x);
+                    let top = position.stop_y.min(position.target_y);
+                    let area = Rectangle {
+                        x: left,
+                        y: top,
+                        width: (position.entry_x - position.end_x).abs(),
+                        height: (position.stop_y - position.target_y).abs(),
+                    };
+                    contains_inclusive(area.expand(tolerance), point)
+                }),
         }
     }
 
@@ -1560,6 +1942,82 @@ impl DrawingDrag {
     }
 }
 
+struct FibLevel {
+    ratio: f64,
+    y_unit: YUnit,
+    y: f32,
+}
+
+struct FibGeometry {
+    start: Point,
+    end: Point,
+    left: f32,
+    right: f32,
+    levels: Vec<FibLevel>,
+    bounds: Rectangle,
+}
+
+struct PositionGeometry {
+    entry_x: f32,
+    end_x: f32,
+    entry_y: f32,
+    stop_y: f32,
+    target_y: f32,
+    bounds: Rectangle,
+}
+
+fn fill_drawing_label(
+    frame: &mut PaintInputs,
+    position: Point,
+    content: String,
+    color: iced::Color,
+    align_x: iced::Alignment,
+    align_y: iced::Alignment,
+) {
+    frame.fill_text(canvas::Text {
+        content,
+        position,
+        color,
+        size: TEXT_SIZE.into(),
+        align_x: align_x.into(),
+        align_y: align_y.into(),
+        font: style::AZERET_MONO,
+        ..Default::default()
+    });
+}
+
+fn near_visible_segment(point: Point, start: Point, end: Point, bounds: Rectangle) -> bool {
+    clip_segment_to_bounds(start, end, bounds).is_some_and(|(start, end)| {
+        point_segment_distance(point, start, end) <= DRAWING_HIT_TOLERANCE_PX
+    })
+}
+
+/// Lengthens a segment far enough to cross `bounds` on every extended side.
+fn extend_segment(
+    start: Point,
+    end: Point,
+    extend: LineExtend,
+    bounds: Rectangle,
+) -> (Point, Point) {
+    let direction = end - start;
+    let length = direction.x.hypot(direction.y);
+    if extend == LineExtend::Segment || length <= f32::EPSILON {
+        return (start, end);
+    }
+
+    let center = bounds.center();
+    let reach = |from: Point| {
+        let distance = from.distance(center) + bounds.width + bounds.height;
+        direction * (distance / length)
+    };
+
+    let extended_end = end + reach(end);
+    match extend {
+        LineExtend::Extended => (start - reach(start), extended_end),
+        LineExtend::Ray | LineExtend::Segment => (start, extended_end),
+    }
+}
+
 fn clip_segment_to_bounds(start: Point, end: Point, bounds: Rectangle) -> Option<(Point, Point)> {
     let left = bounds.x;
     let right = bounds.x + bounds.width;
@@ -1651,4 +2109,48 @@ pub(super) fn fill_marquee_rectangle(
             .with_color(palette.primary.base.color.scale_alpha(0.6))
             .with_width(1.0),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_lines_reach_the_plot_edges_on_the_chosen_sides() {
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1_000.0,
+            height: 500.0,
+        };
+        let visible = |start, end, extend| {
+            let (start, end) = extend_segment(start, end, extend, bounds);
+            clip_segment_to_bounds(start, end, bounds)
+        };
+        let near = |actual: Point, x: f32, y: f32| {
+            assert!(
+                actual.distance(Point::new(x, y)) < 0.5,
+                "{actual:?} is not near ({x}, {y})"
+            );
+        };
+        let (start, end) = (Point::new(400.0, 250.0), Point::new(500.0, 200.0));
+
+        let (from, to) = visible(start, end, LineExtend::Segment).unwrap();
+        near(from, 400.0, 250.0);
+        near(to, 500.0, 200.0);
+
+        let (from, to) = visible(start, end, LineExtend::Ray).unwrap();
+        near(from, 400.0, 250.0);
+        near(to, 900.0, 0.0);
+
+        let (from, _) = visible(start, end, LineExtend::Extended).unwrap();
+        near(from, 0.0, 450.0);
+
+        // Both anchors are off screen, but the ray still crosses the plot.
+        let (start, end) = (Point::new(-9_000.0, 250.0), Point::new(-8_000.0, 250.0));
+        assert!(visible(start, end, LineExtend::Segment).is_none());
+        let (from, to) = visible(start, end, LineExtend::Ray).unwrap();
+        near(from, 0.0, 250.0);
+        near(to, 1_000.0, 250.0);
+    }
 }

@@ -1,0 +1,27 @@
+language(1)
+indicator("Ichimoku Cloud", id = "core.ichimoku-cloud", max_bars_back = 1,
+    description = "Conversion and base lines with the cloud projected ahead of price.")
+display(view = "primary_overlay", layer_name = "Ichimoku")
+conversion_length = input.int(9, "Conversion period", min = 1, max = 200)
+base_length = input.int(26, "Base period", min = 1, max = 400)
+span_length = input.int(52, "Leading span B period", min = 1, max = 800)
+
+conversion = (ta.highest(chart.high, conversion_length) + ta.lowest(chart.low, conversion_length)) / 2
+base = (ta.highest(chart.high, base_length) + ta.lowest(chart.low, base_length)) / 2
+span_a = (conversion + base) / 2
+span_b = (ta.highest(chart.high, span_length) + ta.lowest(chart.low, span_length)) / 2
+bullish = span_a >= span_b
+
+plot(conversion, id = "conversion", title = "Conversion", precision = "instrument", color_slot = "conversion", layer_title = "Conv")
+plot(base, id = "base", title = "Base", precision = "instrument", color_slot = "base", layer_title = "Base")
+plot(span_a, id = "span_a", title = "Leading span A", precision = "instrument", color_slot = "bullish", layer_title = "A", offset = 25, width = 0.9)
+plot(span_b, id = "span_b", title = "Leading span B", precision = "instrument", color_slot = "bearish", layer_title = "B", offset = 25, width = 0.9)
+plot(chart.close, id = "lagging", title = "Lagging span", precision = "instrument", color_slot = "lagging", layer_title = "Lag", offset = -25, width = 0.9)
+plot(bullish, id = "bullish", title = "Bullish cloud", display = "none", overlay = false, layer = false)
+
+style("conversion", title = "Conversion", role = "primary")
+style("base", title = "Base", role = "warning")
+style("bullish", title = "Bullish cloud", role = "success")
+style("bearish", title = "Bearish cloud", role = "danger")
+style("lagging", title = "Lagging span", role = "secondary")
+fill(upper = "span_a", lower = "span_b", geometry = "series_band", color_slot = "bullish", style_by = "bullish", true_color_slot = "bullish", false_color_slot = "bearish", opacity = 0.14)

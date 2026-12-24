@@ -775,23 +775,6 @@ impl IndicatorInstanceStore {
         offsets
     }
 
-    pub fn max_positive_output_offset(&self) -> i64 {
-        self.instances()
-            .iter()
-            .filter_map(|instance| {
-                instance
-                    .kind
-                    .output_channels()
-                    .iter()
-                    .map(|output| output.offset_bars)
-                    .filter(|offset| *offset > 0)
-                    .max()
-            })
-            .map(i64::from)
-            .max()
-            .unwrap_or_default()
-    }
-
     pub fn from_instances(instances: Vec<IndicatorInstance>) -> Self {
         let mut store = Self::default();
         for instance in instances {

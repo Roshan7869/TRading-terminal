@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 pub const MIN_DRAWING_STROKE_WIDTH: f32 = 0.5;
 pub const MAX_DRAWING_STROKE_WIDTH: f32 = 4.0;
 
+/// Reward distance, as a multiple of the risk, given to a newly placed position.
+pub const DEFAULT_POSITION_REWARD_RATIO: i64 = 2;
+
+/// Ratios measured back from the end of the move (0) to its start (1).
+const FIB_RETRACEMENT_RATIOS: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+/// Ratios past the start of the move.
+const FIB_EXTENSION_RATIOS: [f64; 2] = [1.272, 1.618];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DrawingId(pub u64);
 
@@ -18,6 +26,10 @@ pub enum DrawingTool {
     HorizontalLine,
     VerticalLine,
     Box,
+    FibRetracement,
+    ParallelChannel,
+    LongPosition,
+    ShortPosition,
     Measure,
 }
 
@@ -27,10 +39,7 @@ impl DrawingTool {
     }
 
     pub const fn supports_magnet(self) -> bool {
-        matches!(
-            self,
-            Self::Trendline | Self::Box | Self::HorizontalLine | Self::VerticalLine
-        )
+        !matches!(self, Self::Cursor | Self::Measure)
     }
 
     pub const fn all() -> &'static [Self] {
@@ -40,6 +49,10 @@ impl DrawingTool {
             Self::HorizontalLine,
             Self::VerticalLine,
             Self::Box,
+            Self::FibRetracement,
+            Self::ParallelChannel,
+            Self::LongPosition,
+            Self::ShortPosition,
             Self::Measure,
         ]
     }
@@ -51,6 +64,10 @@ impl DrawingTool {
             Self::Box => "Box",
             Self::HorizontalLine => "Horizontal line",
             Self::VerticalLine => "Vertical line",
+            Self::FibRetracement => "Fibonacci retracement",
+            Self::ParallelChannel => "Parallel channel",
+            Self::LongPosition => "Long position",
+            Self::ShortPosition => "Short position",
             Self::Measure => "Measure",
         }
     }
@@ -69,7 +86,12 @@ impl DrawingTool {
                 style.stroke_width = 1.2;
                 style.fill_color = Some(DrawingColor::accent(ThemeAccent::One, 0.16));
             }
-            Self::HorizontalLine => {
+            Self::FibRetracement | Self::ParallelChannel => {
+                style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
+                style.stroke_width = 1.0;
+                style.fill_color = Some(DrawingColor::accent(ThemeAccent::One, 0.16));
+            }
+            Self::HorizontalLine | Self::LongPosition | Self::ShortPosition => {
                 style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
                 style.stroke_width = 1.0;
             }
@@ -166,6 +188,14 @@ impl DrawingX {
         match self {
             Self::Time(_) => true,
             Self::Tick(position) => position.is_finite(),
+        }
+    }
+
+    /// Position on a continuous axis, comparable only within one [`Self::compatible`] basis.
+    fn scalar(self) -> f64 {
+        match self {
+            Self::Time(time) => time.as_u64() as f64,
+            Self::Tick(position) => position,
         }
     }
 
@@ -383,6 +413,9 @@ pub struct DrawingStyleDefaults {
     pub box_drawing: DrawingStyle,
     pub horizontal_line: DrawingStyle,
     pub vertical_line: DrawingStyle,
+    pub fib_retracement: DrawingStyle,
+    pub parallel_channel: DrawingStyle,
+    pub position: DrawingStyle,
 }
 
 impl Default for DrawingStyleDefaults {
@@ -392,6 +425,9 @@ impl Default for DrawingStyleDefaults {
             box_drawing: DrawingTool::Box.default_style(),
             horizontal_line: DrawingTool::HorizontalLine.default_style(),
             vertical_line: DrawingTool::VerticalLine.default_style(),
+            fib_retracement: DrawingTool::FibRetracement.default_style(),
+            parallel_channel: DrawingTool::ParallelChannel.default_style(),
+            position: DrawingTool::LongPosition.default_style(),
         }
     }
 }
@@ -403,6 +439,9 @@ impl DrawingStyleDefaults {
             DrawingTool::Box => self.box_drawing,
             DrawingTool::HorizontalLine => self.horizontal_line,
             DrawingTool::VerticalLine => self.vertical_line,
+            DrawingTool::FibRetracement => self.fib_retracement,
+            DrawingTool::ParallelChannel => self.parallel_channel,
+            DrawingTool::LongPosition | DrawingTool::ShortPosition => self.position,
             DrawingTool::Cursor | DrawingTool::Measure => tool.default_style(),
         }
     }
@@ -413,6 +452,9 @@ impl DrawingStyleDefaults {
             DrawingTool::Box => &mut self.box_drawing,
             DrawingTool::HorizontalLine => &mut self.horizontal_line,
             DrawingTool::VerticalLine => &mut self.vertical_line,
+            DrawingTool::FibRetracement => &mut self.fib_retracement,
+            DrawingTool::ParallelChannel => &mut self.parallel_channel,
+            DrawingTool::LongPosition | DrawingTool::ShortPosition => &mut self.position,
             DrawingTool::Cursor | DrawingTool::Measure => return false,
         };
 
@@ -431,6 +473,62 @@ pub struct DrawingSettings {
     pub style_defaults: DrawingStyleDefaults,
     pub horizontal_line_ray: bool,
     pub box_extend_right: bool,
+    pub trendline_extend: LineExtend,
+    pub fib_extend_right: bool,
+    pub fib_extensions: bool,
+}
+
+/// How far a trendline is drawn past its two anchors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineExtend {
+    #[default]
+    Segment,
+    /// Past the end anchor only.
+    Ray,
+    /// Past both anchors.
+    Extended,
+}
+
+impl LineExtend {
+    pub const ALL: [Self; 3] = [Self::Segment, Self::Ray, Self::Extended];
+}
+
+impl std::fmt::Display for LineExtend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Segment => "Segment",
+            Self::Ray => "Ray",
+            Self::Extended => "Extended",
+        })
+    }
+}
+
+/// Price levels of a retracement as `(ratio, level)`, ordered from the end of the move.
+pub fn fib_levels(
+    start: YUnit,
+    end: YUnit,
+    extensions: bool,
+) -> impl Iterator<Item = (f64, YUnit)> {
+    let span = start.0 as f64 - end.0 as f64;
+    let extension_count = if extensions {
+        FIB_EXTENSION_RATIOS.len()
+    } else {
+        0
+    };
+
+    FIB_RETRACEMENT_RATIOS
+        .into_iter()
+        .chain(FIB_EXTENSION_RATIOS.into_iter().take(extension_count))
+        .map(move |ratio| {
+            let offset = (span * ratio).round() as i64;
+            (ratio, YUnit(end.0.saturating_add(offset)))
+        })
+}
+
+/// Reward divided by risk, or `None` when the stop sits on the entry.
+pub fn position_reward_ratio(entry: YUnit, stop: YUnit, target: YUnit) -> Option<f64> {
+    let risk = entry.0.abs_diff(stop.0);
+    (risk > 0).then(|| entry.0.abs_diff(target.0) as f64 / risk as f64)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -438,6 +536,8 @@ pub enum DrawingObject {
     Trendline {
         start: DrawingAnchor,
         end: DrawingAnchor,
+        #[serde(default)]
+        extend: LineExtend,
     },
     Box {
         start: DrawingAnchor,
@@ -458,6 +558,27 @@ pub enum DrawingObject {
         #[serde(rename = "time")]
         x: DrawingX,
     },
+    FibRetracement {
+        start: DrawingAnchor,
+        end: DrawingAnchor,
+        #[serde(default)]
+        extend_right: bool,
+        #[serde(default)]
+        extensions: bool,
+    },
+    ParallelChannel {
+        start: DrawingAnchor,
+        end: DrawingAnchor,
+        /// Vertical distance from the base line to the parallel line, in y units.
+        offset: i64,
+    },
+    /// A planned trade. It is long when the target is above the entry.
+    Position {
+        entry: DrawingAnchor,
+        end: DrawingX,
+        stop: YUnit,
+        target: YUnit,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,105 +590,196 @@ pub struct DrawingEntity {
     pub visible: bool,
 }
 
+/// Result of placing a point on a [`DrawingDraft`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftStep {
+    /// The point is not usable, or more points are needed.
+    Pending,
+    /// The draft can be committed.
+    Ready,
+}
+
+/// A drawing that is still being placed. `current` follows the pointer.
 #[derive(Debug, Clone, PartialEq)]
-pub enum DrawingDraft {
+pub struct DrawingDraft {
+    start: DrawingAnchor,
+    current: DrawingAnchor,
+    style: DrawingStyle,
+    shape: DraftShape,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DraftShape {
     Trendline {
-        start: DrawingAnchor,
-        current: DrawingAnchor,
-        style: DrawingStyle,
+        extend: LineExtend,
     },
     Box {
-        start: DrawingAnchor,
-        current: DrawingAnchor,
-        style: DrawingStyle,
         extend_right: bool,
+    },
+    FibRetracement {
+        extend_right: bool,
+        extensions: bool,
+    },
+    ParallelChannel {
+        /// Set by the second point; the third one places the parallel line.
+        base_end: Option<DrawingAnchor>,
+    },
+    Position {
+        long: bool,
     },
 }
 
 impl DrawingDraft {
-    pub fn update_anchor(&mut self, anchor: DrawingAnchor) -> bool {
-        match self {
-            DrawingDraft::Trendline { start, current, .. }
-            | DrawingDraft::Box { start, current, .. } => {
-                if anchor.panel_id != start.panel_id {
-                    return false;
-                }
+    /// Starts a multi-point drawing, or returns `None` for tools placed by a single point.
+    pub fn begin(
+        tool: DrawingTool,
+        start: DrawingAnchor,
+        settings: &DrawingSettings,
+    ) -> Option<Self> {
+        let shape = match tool {
+            DrawingTool::Trendline => DraftShape::Trendline {
+                extend: settings.trendline_extend,
+            },
+            DrawingTool::Box => DraftShape::Box {
+                extend_right: settings.box_extend_right,
+            },
+            DrawingTool::FibRetracement => DraftShape::FibRetracement {
+                extend_right: settings.fib_extend_right,
+                extensions: settings.fib_extensions,
+            },
+            DrawingTool::ParallelChannel => DraftShape::ParallelChannel { base_end: None },
+            DrawingTool::LongPosition => DraftShape::Position { long: true },
+            DrawingTool::ShortPosition => DraftShape::Position { long: false },
+            DrawingTool::Cursor
+            | DrawingTool::HorizontalLine
+            | DrawingTool::VerticalLine
+            | DrawingTool::Measure => return None,
+        };
 
-                *current = anchor;
-            }
+        Some(Self {
+            start,
+            current: start,
+            style: settings.style_defaults.style_for(tool),
+            shape,
+        })
+    }
+
+    pub fn update_anchor(&mut self, anchor: DrawingAnchor) -> bool {
+        if anchor.panel_id != self.start.panel_id {
+            return false;
         }
 
+        self.current = anchor;
         true
     }
 
-    pub fn tool(&self) -> DrawingTool {
-        match self {
-            Self::Trendline { .. } => DrawingTool::Trendline,
-            Self::Box { .. } => DrawingTool::Box,
+    /// Places the next point. A point that would collapse the drawing keeps the draft open.
+    pub fn place(&mut self, anchor: DrawingAnchor) -> DraftStep {
+        if !self.start.x.compatible(anchor.x) || !self.update_anchor(anchor) {
+            return DraftStep::Pending;
+        }
+
+        let start = self.start;
+        let usable = match &mut self.shape {
+            DraftShape::Trendline { .. } | DraftShape::Box { .. } => true,
+            DraftShape::FibRetracement { .. } | DraftShape::Position { .. } => {
+                anchor.y_unit != start.y_unit
+            }
+            DraftShape::ParallelChannel { base_end } => match base_end {
+                None => {
+                    if anchor.x != start.x {
+                        *base_end = Some(anchor);
+                    }
+                    false
+                }
+                Some(end) => channel_offset(start, *end, anchor) != 0,
+            },
+        };
+
+        if usable {
+            DraftStep::Ready
+        } else {
+            DraftStep::Pending
         }
     }
 
     pub fn style(&self) -> DrawingStyle {
-        match self {
-            Self::Trendline { style, .. } | Self::Box { style, .. } => *style,
-        }
+        self.style
     }
 
     pub fn preview_object(&self) -> DrawingObject {
-        match self {
-            Self::Trendline { start, current, .. } => DrawingObject::Trendline {
-                start: *start,
-                end: *current,
-            },
-            Self::Box {
+        let Self { start, current, .. } = *self;
+
+        match self.shape {
+            DraftShape::Trendline { extend } => DrawingObject::Trendline {
                 start,
-                current,
+                end: current,
+                extend,
+            },
+            DraftShape::Box { extend_right } => {
+                DrawingObject::normalized_box(start, current, extend_right)
+            }
+            DraftShape::FibRetracement {
                 extend_right,
-                ..
-            } => DrawingObject::normalized_box(*start, *current, *extend_right),
+                extensions,
+            } => DrawingObject::FibRetracement {
+                start,
+                end: current,
+                extend_right,
+                extensions,
+            },
+            DraftShape::ParallelChannel { base_end: None } => DrawingObject::ParallelChannel {
+                start,
+                end: current,
+                offset: 0,
+            },
+            DraftShape::ParallelChannel {
+                base_end: Some(end),
+            } => DrawingObject::ParallelChannel {
+                start,
+                end,
+                offset: channel_offset(start, end, current),
+            },
+            DraftShape::Position { long } => {
+                let risk = start.y_unit.0.saturating_sub(current.y_unit.0).abs();
+                let risk = if long { risk } else { -risk };
+                let reward = risk.saturating_mul(DEFAULT_POSITION_REWARD_RATIO);
+
+                DrawingObject::Position {
+                    entry: start,
+                    end: current.x,
+                    stop: YUnit(start.y_unit.0.saturating_sub(risk)),
+                    target: YUnit(start.y_unit.0.saturating_add(reward)),
+                }
+            }
         }
     }
 
     pub fn panel_id(&self) -> PanelId {
-        match self {
-            Self::Trendline { start, .. } | Self::Box { start, .. } => start.panel_id,
-        }
+        self.start.panel_id
     }
 
     pub fn belongs_to_panel(&self, panel_id: PanelId) -> bool {
-        match self {
-            Self::Trendline { start, current, .. } | Self::Box { start, current, .. } => {
-                start.panel_id == panel_id || current.panel_id == panel_id
-            }
-        }
+        self.start.panel_id == panel_id
     }
 
-    pub fn try_commit(self, end: DrawingAnchor) -> Option<(DrawingObject, DrawingStyle)> {
-        match self {
-            Self::Trendline { start, style, .. } => {
-                if end.panel_id != start.panel_id || !start.x.compatible(end.x) {
-                    return None;
-                }
-
-                Some((DrawingObject::Trendline { start, end }, style))
-            }
-            Self::Box {
-                start,
-                style,
-                extend_right,
-                ..
-            } => {
-                if end.panel_id != start.panel_id || !start.x.compatible(end.x) {
-                    return None;
-                }
-
-                Some((
-                    DrawingObject::normalized_box(start, end, extend_right),
-                    style,
-                ))
-            }
-        }
+    pub fn commit(self) -> (DrawingObject, DrawingStyle) {
+        (self.preview_object(), self.style)
     }
+}
+
+/// Vertical distance from the line through `start` and `end` to `anchor`.
+fn channel_offset(start: DrawingAnchor, end: DrawingAnchor, anchor: DrawingAnchor) -> i64 {
+    let run = end.x.scalar() - start.x.scalar();
+    let progress = if run == 0.0 {
+        0.0
+    } else {
+        (anchor.x.scalar() - start.x.scalar()) / run
+    };
+    let rise = end.y_unit.0 as f64 - start.y_unit.0 as f64;
+    let base = start.y_unit.0.saturating_add((rise * progress) as i64);
+
+    anchor.y_unit.0.saturating_sub(base)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,6 +791,11 @@ pub enum DrawingHandleKind {
     BoxTopRight,
     BoxBottomRight,
     BoxBottomLeft,
+    ChannelOffset,
+    PositionEntry,
+    PositionEnd,
+    PositionStop,
+    PositionTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,7 +839,21 @@ impl DrawingObject {
             Self::Box { .. } => DrawingTool::Box,
             Self::HorizontalLine { .. } => DrawingTool::HorizontalLine,
             Self::VerticalLine { .. } => DrawingTool::VerticalLine,
+            Self::FibRetracement { .. } => DrawingTool::FibRetracement,
+            Self::ParallelChannel { .. } => DrawingTool::ParallelChannel,
+            Self::Position { entry, target, .. } if target.0 >= entry.y_unit.0 => {
+                DrawingTool::LongPosition
+            }
+            Self::Position { .. } => DrawingTool::ShortPosition,
         }
+    }
+
+    /// Whether the style's fill color is drawn for this object.
+    pub fn supports_fill(&self) -> bool {
+        matches!(
+            self,
+            Self::Box { .. } | Self::FibRetracement { .. } | Self::ParallelChannel { .. }
+        )
     }
 
     pub fn title(&self) -> &'static str {
@@ -631,12 +862,20 @@ impl DrawingObject {
             Self::Trendline { .. } => "Trendline",
             Self::HorizontalLine { .. } => "Horizontal Line",
             Self::VerticalLine { .. } => "Vertical Line",
+            Self::FibRetracement { .. } => "Fib Retracement",
+            Self::ParallelChannel { .. } => "Parallel Channel",
+            Self::Position { entry, target, .. } if target.0 >= entry.y_unit.0 => "Long Position",
+            Self::Position { .. } => "Short Position",
         }
     }
 
     pub fn panel_id(&self) -> Option<PanelId> {
         match self {
-            Self::Trendline { start, .. } | Self::Box { start, .. } => Some(start.panel_id),
+            Self::Trendline { start, .. }
+            | Self::Box { start, .. }
+            | Self::FibRetracement { start, .. }
+            | Self::ParallelChannel { start, .. }
+            | Self::Position { entry: start, .. } => Some(start.panel_id),
             Self::HorizontalLine { panel_id, .. } => Some(*panel_id),
             Self::VerticalLine { .. } => None,
         }
@@ -644,9 +883,13 @@ impl DrawingObject {
 
     pub fn handle_panel_id(&self) -> Option<PanelId> {
         match self {
-            Self::Trendline { start, end } | Self::Box { start, end, .. } => {
+            Self::Trendline { start, end, .. }
+            | Self::Box { start, end, .. }
+            | Self::FibRetracement { start, end, .. }
+            | Self::ParallelChannel { start, end, .. } => {
                 (start.panel_id == end.panel_id).then_some(start.panel_id)
             }
+            Self::Position { entry, .. } => Some(entry.panel_id),
             Self::HorizontalLine { panel_id, .. } => Some(*panel_id),
             Self::VerticalLine { .. } => None,
         }
@@ -654,7 +897,9 @@ impl DrawingObject {
 
     pub fn axis_label_anchors(&self) -> Vec<AxisLabelAnchor> {
         match self {
-            Self::Trendline { start, end } => vec![
+            Self::Trendline { start, end, .. }
+            | Self::FibRetracement { start, end, .. }
+            | Self::ParallelChannel { start, end, .. } => vec![
                 AxisLabelAnchor::X { x: start.x },
                 AxisLabelAnchor::Y {
                     panel_id: start.panel_id,
@@ -713,14 +958,36 @@ impl DrawingObject {
                 anchors
             }
             Self::VerticalLine { x } => vec![AxisLabelAnchor::X { x: *x }],
+            Self::Position {
+                entry,
+                end,
+                stop,
+                target,
+            } => {
+                let y = |y_unit| AxisLabelAnchor::Y {
+                    panel_id: entry.panel_id,
+                    y_unit,
+                };
+                vec![
+                    AxisLabelAnchor::X { x: entry.x },
+                    AxisLabelAnchor::X { x: *end },
+                    y(entry.y_unit),
+                    y(*stop),
+                    y(*target),
+                ]
+            }
         }
     }
 
     pub fn belongs_to_panel(&self, panel_id: PanelId) -> bool {
         match self {
-            Self::Trendline { start, end } | Self::Box { start, end, .. } => {
+            Self::Trendline { start, end, .. }
+            | Self::Box { start, end, .. }
+            | Self::FibRetracement { start, end, .. }
+            | Self::ParallelChannel { start, end, .. } => {
                 start.panel_id == panel_id || end.panel_id == panel_id
             }
+            Self::Position { entry, .. } => entry.panel_id == panel_id,
             Self::HorizontalLine {
                 panel_id: drawing_panel,
                 ..
@@ -731,9 +998,13 @@ impl DrawingObject {
 
     pub fn coordinates_match(&self, x: DrawingX) -> bool {
         match self {
-            Self::Trendline { start, end } | Self::Box { start, end, .. } => {
+            Self::Trendline { start, end, .. }
+            | Self::Box { start, end, .. }
+            | Self::FibRetracement { start, end, .. }
+            | Self::ParallelChannel { start, end, .. } => {
                 start.x.compatible(x) && end.x.compatible(x)
             }
+            Self::Position { entry, end, .. } => entry.x.compatible(x) && end.compatible(x),
             Self::HorizontalLine { x: origin, .. } | Self::VerticalLine { x: origin } => {
                 origin.compatible(x)
             }
@@ -750,9 +1021,37 @@ impl DrawingObject {
             })
         };
         Some(match self {
-            Self::Trendline { start, end } => Self::Trendline {
+            Self::Trendline { start, end, extend } => Self::Trendline {
                 start: shift(*start)?,
                 end: shift(*end)?,
+                extend: *extend,
+            },
+            Self::FibRetracement {
+                start,
+                end,
+                extend_right,
+                extensions,
+            } => Self::FibRetracement {
+                start: shift(*start)?,
+                end: shift(*end)?,
+                extend_right: *extend_right,
+                extensions: *extensions,
+            },
+            Self::ParallelChannel { start, end, offset } => Self::ParallelChannel {
+                start: shift(*start)?,
+                end: shift(*end)?,
+                offset: *offset,
+            },
+            Self::Position {
+                entry,
+                end,
+                stop,
+                target,
+            } => Self::Position {
+                entry: shift(*entry)?,
+                end: end.translated(origin.x, current.x)?,
+                stop: Self::shift_y_by_delta(*stop, delta_y),
+                target: Self::shift_y_by_delta(*target, delta_y),
             },
             Self::Box {
                 start,
@@ -791,8 +1090,27 @@ impl DrawingObject {
         }
         if matches!(anchor.x, DrawingX::Tick(_)) {
             let x = match (self, handle) {
-                (Self::Trendline { start, .. }, DrawingHandleKind::TrendlineStart) => start.x,
-                (Self::Trendline { end, .. }, DrawingHandleKind::TrendlineEnd) => end.x,
+                (
+                    Self::Trendline { start, .. }
+                    | Self::FibRetracement { start, .. }
+                    | Self::ParallelChannel { start, .. },
+                    DrawingHandleKind::TrendlineStart,
+                ) => start.x,
+                (
+                    Self::Trendline { end, .. }
+                    | Self::FibRetracement { end, .. }
+                    | Self::ParallelChannel { end, .. },
+                    DrawingHandleKind::TrendlineEnd,
+                ) => end.x,
+                // The pointer picks the distance from the base line, so its own x is used.
+                (Self::ParallelChannel { .. }, DrawingHandleKind::ChannelOffset) => origin.x,
+                (Self::Position { end, .. }, DrawingHandleKind::PositionEnd) => *end,
+                (
+                    Self::Position { entry, .. },
+                    DrawingHandleKind::PositionEntry
+                    | DrawingHandleKind::PositionStop
+                    | DrawingHandleKind::PositionTarget,
+                ) => entry.x,
                 (Self::HorizontalLine { x, .. }, DrawingHandleKind::HorizontalLineStart) => *x,
                 (
                     Self::Box { start, end, .. },
@@ -807,24 +1125,44 @@ impl DrawingObject {
             anchor.x = x.translated(origin.x, anchor.x)?;
         }
         match (self, handle) {
-            (Self::Trendline { start, end }, DrawingHandleKind::TrendlineStart) => {
-                Some(Self::Trendline {
-                    start: DrawingAnchor {
-                        panel_id: start.panel_id,
-                        ..anchor
-                    },
-                    end: *end,
-                })
+            (
+                Self::Trendline { .. } | Self::FibRetracement { .. } | Self::ParallelChannel { .. },
+                DrawingHandleKind::TrendlineStart | DrawingHandleKind::TrendlineEnd,
+            ) => {
+                let mut edited = self.clone();
+                let (Self::Trendline { start, end, .. }
+                | Self::FibRetracement { start, end, .. }
+                | Self::ParallelChannel { start, end, .. }) = &mut edited
+                else {
+                    return None;
+                };
+                let point = if handle == DrawingHandleKind::TrendlineStart {
+                    start
+                } else {
+                    end
+                };
+                *point = DrawingAnchor {
+                    panel_id: point.panel_id,
+                    ..anchor
+                };
+                Some(edited)
             }
-            (Self::Trendline { start, end }, DrawingHandleKind::TrendlineEnd) => {
-                Some(Self::Trendline {
+            (Self::ParallelChannel { start, end, .. }, DrawingHandleKind::ChannelOffset) => {
+                Some(Self::ParallelChannel {
                     start: *start,
-                    end: DrawingAnchor {
-                        panel_id: end.panel_id,
-                        ..anchor
-                    },
+                    end: *end,
+                    offset: channel_offset(*start, *end, anchor),
                 })
             }
+            (
+                Self::Position {
+                    entry,
+                    end,
+                    stop,
+                    target,
+                },
+                handle,
+            ) => Self::resized_position(*entry, *end, *stop, *target, handle, anchor),
             (
                 Self::HorizontalLine {
                     panel_id,
@@ -848,6 +1186,56 @@ impl DrawingObject {
             ) => Self::resized_box(*start, *end, *extend_right, corner, anchor),
             _ => None,
         }
+    }
+
+    /// Moves one position handle while the entry stays strictly between stop and target.
+    fn resized_position(
+        mut entry: DrawingAnchor,
+        mut end: DrawingX,
+        mut stop: YUnit,
+        mut target: YUnit,
+        handle: DrawingHandleKind,
+        anchor: DrawingAnchor,
+    ) -> Option<Self> {
+        if anchor.panel_id != entry.panel_id {
+            return None;
+        }
+
+        let y = anchor.y_unit.0;
+        let direction = if target.0 >= entry.y_unit.0 { 1 } else { -1 };
+        let beyond = |value: i64, limit: i64, side: i64| {
+            if side > 0 {
+                value.max(limit.saturating_add(1))
+            } else {
+                value.min(limit.saturating_sub(1))
+            }
+        };
+
+        match handle {
+            DrawingHandleKind::PositionEntry => {
+                let inside = beyond(beyond(y, stop.0, direction), target.0, -direction);
+                if (inside > stop.0) != (direction > 0) || inside == stop.0 {
+                    return None;
+                }
+                entry.x = anchor.x;
+                entry.y_unit = YUnit(inside);
+            }
+            DrawingHandleKind::PositionEnd => end = anchor.x,
+            DrawingHandleKind::PositionStop => {
+                stop = YUnit(beyond(y, entry.y_unit.0, -direction));
+            }
+            DrawingHandleKind::PositionTarget => {
+                target = YUnit(beyond(y, entry.y_unit.0, direction));
+            }
+            _ => return None,
+        }
+
+        Some(Self::Position {
+            entry,
+            end,
+            stop,
+            target,
+        })
     }
 
     fn resized_box(
@@ -893,11 +1281,7 @@ impl DrawingObject {
                 left = anchor.x;
                 bottom = anchor.y_unit.0;
             }
-            DrawingHandleKind::TrendlineStart
-            | DrawingHandleKind::TrendlineEnd
-            | DrawingHandleKind::HorizontalLineStart => {
-                return None;
-            }
+            _ => return None,
         }
 
         Some(Self::Box {
@@ -926,11 +1310,7 @@ impl DrawingObject {
         let (top, bottom) = match corner {
             DrawingHandleKind::BoxTopLeft => (anchor.y_unit.0, bottom),
             DrawingHandleKind::BoxBottomLeft => (top, anchor.y_unit.0),
-            DrawingHandleKind::TrendlineStart
-            | DrawingHandleKind::TrendlineEnd
-            | DrawingHandleKind::HorizontalLineStart
-            | DrawingHandleKind::BoxTopRight
-            | DrawingHandleKind::BoxBottomRight => return None,
+            _ => return None,
         };
 
         Some(Self::Box {
@@ -956,5 +1336,222 @@ impl DrawingObject {
 impl DrawingEntity {
     pub fn belongs_to_panel(&self, panel_id: PanelId) -> bool {
         self.object.belongs_to_panel(panel_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(time: u64, y: i64) -> DrawingAnchor {
+        DrawingAnchor {
+            panel_id: PanelId::Main,
+            x: DrawingX::Time(UnixMs::new(time)),
+            y_unit: YUnit(y),
+        }
+    }
+
+    fn draw(tool: DrawingTool, points: &[DrawingAnchor]) -> DrawingObject {
+        let mut draft = DrawingDraft::begin(tool, points[0], &DrawingSettings::default())
+            .expect("multi-point tool");
+        let (last, middle) = points[1..].split_last().expect("at least two points");
+        for point in middle {
+            assert_eq!(draft.place(*point), DraftStep::Pending);
+        }
+        assert_eq!(draft.place(*last), DraftStep::Ready);
+        draft.commit().0
+    }
+
+    fn levels(object: &DrawingObject) -> (i64, i64, i64) {
+        let DrawingObject::Position {
+            entry,
+            stop,
+            target,
+            ..
+        } = object
+        else {
+            panic!("not a position: {object:?}");
+        };
+        (stop.0, entry.y_unit.0, target.0)
+    }
+
+    #[test]
+    fn fib_levels_run_from_the_end_of_the_move_to_its_start() {
+        let levels = |start, end, extensions| {
+            fib_levels(YUnit(start), YUnit(end), extensions)
+                .map(|(ratio, level)| (ratio, level.0))
+                .collect::<Vec<_>>()
+        };
+
+        let up = levels(1_000, 2_000, true);
+        assert_eq!(up[0], (0.0, 2_000));
+        assert_eq!(up[4], (0.618, 1_382));
+        assert_eq!(up[6], (1.0, 1_000));
+        assert_eq!(up[8], (1.618, 382));
+
+        let down = levels(2_000, 1_000, false);
+        assert_eq!(down.len(), 7);
+        assert_eq!(down[4], (0.618, 1_618));
+    }
+
+    #[test]
+    fn position_tools_place_the_stop_on_the_losing_side_wherever_the_pointer_is() {
+        for y in [900, 1_100] {
+            let long = draw(DrawingTool::LongPosition, &[at(10, 1_000), at(50, y)]);
+            assert_eq!(levels(&long), (900, 1_000, 1_200));
+            assert_eq!(long.tool(), DrawingTool::LongPosition);
+
+            let short = draw(DrawingTool::ShortPosition, &[at(10, 1_000), at(50, y)]);
+            assert_eq!(levels(&short), (1_100, 1_000, 800));
+            assert_eq!(short.tool(), DrawingTool::ShortPosition);
+        }
+        assert_eq!(
+            position_reward_ratio(YUnit(1_000), YUnit(900), YUnit(1_250)),
+            Some(2.5)
+        );
+        assert_eq!(
+            position_reward_ratio(YUnit(1_000), YUnit(1_000), YUnit(1_250)),
+            None
+        );
+    }
+
+    #[test]
+    fn position_handles_never_flip_the_trade() {
+        for (tool, stop_drag, target_drag, expected) in [
+            (DrawingTool::LongPosition, 1_500, 500, (999, 1_000, 1_001)),
+            (DrawingTool::ShortPosition, 500, 1_500, (1_001, 1_000, 999)),
+        ] {
+            let object = draw(tool, &[at(10, 1_000), at(50, 900)]);
+            let object = object
+                .handle_dragged(
+                    DrawingHandleKind::PositionStop,
+                    at(10, 0),
+                    at(10, stop_drag),
+                )
+                .unwrap();
+            let object = object
+                .handle_dragged(
+                    DrawingHandleKind::PositionTarget,
+                    at(10, 0),
+                    at(10, target_drag),
+                )
+                .unwrap();
+            assert_eq!(levels(&object), expected);
+            assert_eq!(object.tool(), tool);
+        }
+
+        let long = draw(DrawingTool::LongPosition, &[at(10, 1_000), at(50, 900)]);
+        for (y, entry) in [(5_000, 1_199), (0, 901), (1_050, 1_050)] {
+            let moved = long
+                .handle_dragged(DrawingHandleKind::PositionEntry, at(10, 1_000), at(20, y))
+                .unwrap();
+            assert_eq!(levels(&moved), (900, entry, 1_200));
+        }
+    }
+
+    #[test]
+    fn channel_takes_three_points_and_keeps_its_offset_when_the_base_moves() {
+        let mut draft = DrawingDraft::begin(
+            DrawingTool::ParallelChannel,
+            at(0, 100),
+            &DrawingSettings::default(),
+        )
+        .unwrap();
+        // A vertical base line has no parallel offset, so the second point is asked for again.
+        assert_eq!(draft.place(at(0, 300)), DraftStep::Pending);
+        assert_eq!(draft.place(at(100, 200)), DraftStep::Pending);
+        // On the base line: the channel would have no width.
+        assert_eq!(draft.place(at(50, 150)), DraftStep::Pending);
+        assert_eq!(draft.place(at(50, 190)), DraftStep::Ready);
+
+        let (channel, _) = draft.commit();
+        assert_eq!(
+            channel,
+            DrawingObject::ParallelChannel {
+                start: at(0, 100),
+                end: at(100, 200),
+                offset: 40,
+            }
+        );
+        let edited = channel
+            .handle_dragged(DrawingHandleKind::TrendlineEnd, at(100, 200), at(100, 500))
+            .unwrap();
+        assert!(matches!(
+            edited,
+            DrawingObject::ParallelChannel { offset: 40, .. }
+        ));
+        let widened = channel
+            .handle_dragged(DrawingHandleKind::ChannelOffset, at(50, 190), at(50, 50))
+            .unwrap();
+        assert!(matches!(
+            widened,
+            DrawingObject::ParallelChannel { offset: -100, .. }
+        ));
+    }
+
+    #[test]
+    fn collapsed_points_keep_the_draft_open() {
+        for tool in [
+            DrawingTool::FibRetracement,
+            DrawingTool::LongPosition,
+            DrawingTool::ShortPosition,
+        ] {
+            let mut draft =
+                DrawingDraft::begin(tool, at(10, 1_000), &DrawingSettings::default()).unwrap();
+            assert_eq!(draft.place(at(40, 1_000)), DraftStep::Pending);
+            assert_eq!(draft.place(at(40, 900)), DraftStep::Ready);
+        }
+    }
+
+    #[test]
+    fn moving_a_drawing_shifts_every_point() {
+        let origin = at(100, 1_000);
+        let current = at(130, 1_010);
+        let position = draw(DrawingTool::LongPosition, &[at(10, 1_000), at(50, 900)]);
+        assert_eq!(
+            position.translated(origin, current),
+            Some(DrawingObject::Position {
+                entry: at(40, 1_010),
+                end: DrawingX::Time(UnixMs::new(80)),
+                stop: YUnit(910),
+                target: YUnit(1_210),
+            })
+        );
+    }
+
+    #[test]
+    fn saved_drawings_load_with_and_without_the_new_fields() {
+        let old = r#"{"Trendline":{"start":{"panel_id":PANEL,"time":1,"y_unit":2},"end":{"panel_id":PANEL,"time":3,"y_unit":4}}}"#
+            .replace("PANEL", &serde_json::to_string(&PanelId::Main).unwrap());
+        assert_eq!(
+            serde_json::from_str::<DrawingObject>(&old).unwrap(),
+            DrawingObject::Trendline {
+                start: at(1, 2),
+                end: at(3, 4),
+                extend: LineExtend::Segment,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<DrawingSettings>(r#"{"box_extend_right":true}"#).unwrap(),
+            DrawingSettings {
+                box_extend_right: true,
+                ..DrawingSettings::default()
+            }
+        );
+
+        for object in [
+            draw(DrawingTool::FibRetracement, &[at(1, 10), at(9, 90)]),
+            draw(DrawingTool::ShortPosition, &[at(1, 10), at(9, 90)]),
+            draw(
+                DrawingTool::ParallelChannel,
+                &[at(1, 10), at(9, 90), at(5, 0)],
+            ),
+        ] {
+            let json = serde_json::to_string(&object).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DrawingObject>(&json).unwrap(),
+                object
+            );
+        }
     }
 }

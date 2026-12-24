@@ -1417,19 +1417,10 @@ impl<'a> KlineWidget<'a> {
         let x_axis = XAxis::for_series(self.basis, self.series)?;
         let data_bounds = x_axis.data_bounds(self.series)?;
         let data_max_x = data_bounds.1;
-        let output_offset = self.indicator_instances.max_positive_output_offset();
-        let (min_x_unit, max_x_unit, right_x_unit) = x_axis.visible_window(
-            data_bounds,
-            output_offset,
-            horizontal_world,
-            x_axis_plot_width,
-        );
-        let (autoscale_min_x_unit, autoscale_max_x_unit, _) = x_axis.visible_window(
-            data_bounds,
-            output_offset,
-            horizontal_world,
-            autoscale_plot_width,
-        );
+        let (min_x_unit, max_x_unit, right_x_unit) =
+            horizontal_world.visible_window(data_bounds, x_axis_plot_width);
+        let (autoscale_min_x_unit, autoscale_max_x_unit, _) =
+            horizontal_world.visible_window(data_bounds, autoscale_plot_width);
         let source_offsets = self.indicator_instances.source_offsets();
         let (source_min_x_unit, source_max_x_unit) =
             x_axis.source_window(autoscale_min_x_unit, autoscale_max_x_unit, &source_offsets);

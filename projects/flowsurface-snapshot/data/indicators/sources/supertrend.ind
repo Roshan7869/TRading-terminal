@@ -1,0 +1,28 @@
+language(1)
+indicator("Supertrend", id = "core.supertrend", max_bars_back = 2,
+    description = "ATR trailing band that flips side when the close crosses it.")
+display(view = "primary_overlay", layer_name = "Supertrend")
+period = input.int(10, "ATR period", min = 1, max = 200)
+multiplier = input.float(3.0, "ATR multiplier", min = 0.1, max = 20.0, step = 0.1)
+
+range = ta.rma(ta.tr(chart.high, chart.low, chart.close), period)
+upper_basic = chart.hl2 + multiplier * range
+lower_basic = chart.hl2 - multiplier * range
+close = chart.close
+previous_close = close[1]
+
+state upper_band = upper_basic
+state lower_band = lower_basic
+state trend = 1
+previous_upper = upper_band
+previous_lower = lower_band
+upper_band := select(upper_basic < previous_upper || previous_close > previous_upper, upper_basic, previous_upper)
+lower_band := select(lower_basic > previous_lower || previous_close < previous_lower, lower_basic, previous_lower)
+trend := select(close > previous_upper, 1, select(close < previous_lower, -1, trend))
+
+rising = trend > 0
+plot(select(rising, lower_band, na), id = "up", title = "Uptrend", precision = "instrument", color_slot = "up", width = 1.4)
+plot(select(rising, na, upper_band), id = "down", title = "Downtrend", precision = "instrument", color_slot = "down", width = 1.4)
+
+style("up", title = "Uptrend", role = "success")
+style("down", title = "Downtrend", role = "danger")

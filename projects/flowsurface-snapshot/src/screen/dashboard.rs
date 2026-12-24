@@ -8203,6 +8203,21 @@ mod tests {
         let _ = dash.update(Message::ReplayLoadDemoFixture, &win, &ds, &resources);
         assert!(dash.replay_is_active());
 
+        // Loading starts a scan of its own. While that one is in flight the seek below would
+        // only queue its scan for a later tick, and the hook barrier would never be reached.
+        let scan_pending = |dash: &Dashboard| {
+            let player = dash.replay_session().player().expect("player");
+            player.scan_pending()
+        };
+        for _ in 0..1_000 {
+            if !scan_pending(&dash) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            let _ = dash.tick(Instant::now(), &ds, main);
+        }
+        assert!(!scan_pending(&dash));
+
         let r_entered = Arc::new(Barrier::new(2));
         let r_release = Arc::new(Barrier::new(2));
         let r_entered_clone = Arc::clone(&r_entered);

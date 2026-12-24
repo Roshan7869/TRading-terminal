@@ -648,6 +648,62 @@
       ]
     },
     {
+      "uid": "f5bad402edd65ef0b080a9f7c878bc95",
+      "css": "fib-retracement",
+      "code": 59439,
+      "src": "custom_icons",
+      "selected": true,
+      "svg": {
+        "path": "M125 125L875 125L875 187L125 187ZM125 360L875 360L875 422L125 422ZM125 578L875 578L875 640L125 640ZM125 813L875 813L875 875L125 875ZM219 769L281 769L325 813L325 875L281 919L219 919L175 875L175 813ZM719 81L781 81L825 125L825 187L781 231L719 231L675 187L675 125Z",
+        "width": 1000
+      },
+      "search": [
+        "fib-retracement"
+      ]
+    },
+    {
+      "uid": "5b7d64d07e075c25931f638becfd09ff",
+      "css": "parallel-channel",
+      "code": 59440,
+      "src": "custom_icons",
+      "selected": true,
+      "svg": {
+        "path": "M106 556L681 101L719 149L144 604ZM281 851L856 396L894 444L319 899ZM96 510L154 510L195 551L195 609L154 650L96 650L55 609L55 551ZM671 55L729 55L770 96L770 154L729 195L671 195L630 154L630 96ZM561 575L619 575L660 616L660 674L619 715L561 715L520 674L520 616Z",
+        "width": 1000
+      },
+      "search": [
+        "parallel-channel"
+      ]
+    },
+    {
+      "uid": "348f479bc77956bd8c091951868f0251",
+      "css": "long-position",
+      "code": 59441,
+      "src": "custom_icons",
+      "selected": true,
+      "svg": {
+        "path": "M125 125L500 125L500 560L125 560ZM125 622L500 622L500 684L125 684ZM125 813L500 813L500 875L125 875ZM125 684L187 684L187 813L125 813ZM438 684L500 684L500 813L438 813ZM719 250L781 250L781 875L719 875ZM774 169L639 339L591 301L726 131ZM774 131L909 301L861 339L726 169Z",
+        "width": 1000
+      },
+      "search": [
+        "long-position"
+      ]
+    },
+    {
+      "uid": "e2ebf9c5fc675a178aba023e6a9133e7",
+      "css": "short-position",
+      "code": 59442,
+      "src": "custom_icons",
+      "selected": true,
+      "svg": {
+        "path": "M125 125L500 125L500 187L125 187ZM125 316L500 316L500 378L125 378ZM125 187L187 187L187 316L125 316ZM438 187L500 187L500 316L438 316ZM125 440L500 440L500 875L125 875ZM719 125L781 125L781 750L719 750ZM726 869L591 699L639 661L774 831ZM726 831L861 661L909 699L774 869Z",
+        "width": 1000
+      },
+      "search": [
+        "short-position"
+      ]
+    },
+    {
       "uid": "ae3a89aadecd41adb671cce8d6d8583c",
       "css": "info",
       "code": 57344,
