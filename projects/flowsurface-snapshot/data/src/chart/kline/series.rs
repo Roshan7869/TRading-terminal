@@ -1998,7 +1998,7 @@ impl BarVwapMoments {
             return;
         }
         let q = trade.qty.to_f64();
-        if !(q > 0.0) {
+        if q.is_nan() || q <= 0.0 {
             return;
         }
         let p = trade.price.to_f64();

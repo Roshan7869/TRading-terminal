@@ -71,8 +71,11 @@ fn a_plateau_gives_one_node_at_its_middle() {
     assert_eq!(nodes(&[5; 7]), vec![(price(103), NodeKind::High)]);
 }
 
+/// A bar with its classified trades as `(price, buy, sell)`.
+type TradeBar = (Kline, Vec<(Price, Qty, Qty)>);
+
 #[derive(Default)]
-struct Bars(Vec<(Kline, Vec<(Price, Qty, Qty)>)>);
+struct Bars(Vec<TradeBar>);
 
 impl BarSource for Bars {
     fn bar_count(&self) -> usize {

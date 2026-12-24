@@ -1123,9 +1123,10 @@ mod tests {
             value_area_indexes(&rows(&[2, 5, 5, 1]), 70),
             (Some(2), Some(2), Some(1))
         );
+        // Target 6 of 11 TPOs: the POC row holds 5, so the area takes the row below it.
         assert_eq!(
             value_area_indexes(&rows(&[5, 1, 5]), 50),
-            (Some(2), Some(2), Some(2))
+            (Some(2), Some(2), Some(1))
         );
     }
 

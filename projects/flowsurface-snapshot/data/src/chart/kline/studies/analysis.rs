@@ -135,11 +135,10 @@ pub fn volume_nodes(profile: &ProfileDistribution, settings: NodeSettings) -> Ve
     for (index, &position) in highs.iter().enumerate() {
         if let Some(&previous) = index.checked_sub(1).and_then(|i| highs.get(i)) {
             let limit = runs[previous].2.min(runs[position].2) * i128::from(settings.lvn_percent);
-            for between in previous + 1..position {
-                if is_extreme(between, false)
-                    && runs[between].2 * 100 <= limit
-                    && let Some(price) = price_at(between)
-                {
+            let lows = (previous + 1..position)
+                .filter(|&between| is_extreme(between, false) && runs[between].2 * 100 <= limit);
+            for between in lows {
+                if let Some(price) = price_at(between) {
                     nodes.push(VolumeNode {
                         price,
                         kind: NodeKind::Low,
