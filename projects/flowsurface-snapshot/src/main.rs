@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod autosave;
 mod connector;
 mod deferred;
 mod layout;
 mod logger;
 mod modal;
 mod notify;
+mod perf;
 mod screen;
 mod style;
 mod theme;
@@ -103,6 +105,8 @@ struct Flowsurface {
     /// Corrupt saved state without a verified backup copy: every save of
     /// the saved state is inhibited so the original file stays untouched.
     inhibit_saves: bool,
+    perf: perf::Perf,
+    autosave: autosave::Autosave,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +122,7 @@ enum Message {
     WindowEvent(window::Event),
     ExitRequested(HashMap<window::Id, WindowSpec>),
     SaveStateRequested(HashMap<window::Id, WindowSpec>),
+    AutosaveRequested(HashMap<window::Id, WindowSpec>),
     GoBack,
     RemoveNotification(usize),
     WindowScaleFactorUpdated {
@@ -175,6 +180,8 @@ impl Flowsurface {
             theme_editor: ThemeEditor::new(saved_state.custom_theme),
             boot_recovery_error,
             inhibit_saves,
+            perf: perf::Perf::new(perf::soak_from_env()),
+            autosave: autosave::Autosave::default(),
             window_scale_factors: window::WindowScaleFactors::new(main_window_id),
             audio_stream,
             sidebar,
@@ -245,15 +252,32 @@ impl Flowsurface {
             })
         });
 
+        let start_soak = if state.perf.is_soak() {
+            // A soak run must not depend on an exchange being reachable.
+            Task::done(Message::Layouts(
+                modal::layout_manager::Message::OpenDemoWorkspace,
+            ))
+        } else {
+            Task::none()
+        };
+
         (
             state,
             open_main_window
                 .chain(load_layout)
+                .chain(start_soak)
                 .chain(launch_sidebar.map(Message::Sidebar)),
         )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let started = std::time::Instant::now();
+        let task = self.handle_message(message);
+        self.perf.record_update(started.elapsed());
+        task
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MarketWsEvent(event) => {
                 let main_window_id = self.main_window.id;
@@ -300,6 +324,10 @@ impl Flowsurface {
                 }
             }
             Message::Tick(now) => {
+                if let perf::TickOutcome::SoakFinished(report) = self.perf.on_frame(now) {
+                    std::process::exit(perf::finish_soak(&report));
+                }
+
                 let main_window_id = self.main_window.id;
                 let data_sources = Arc::clone(&self.data_sources);
                 if self.layout_manager.active_layout_id().is_none() {
@@ -309,7 +337,11 @@ impl Flowsurface {
                 let task = self
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
-                return self.map_dashboard_task(task, None);
+                let task = self.map_dashboard_task(task, None);
+                if !self.inhibit_saves && self.autosave.is_due(now) {
+                    return Task::batch([task, self.collect_specs(Message::AutosaveRequested)]);
+                }
+                return task;
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -324,6 +356,14 @@ impl Flowsurface {
             }
             Message::SaveStateRequested(windows) => {
                 self.save_state_to_disk(&windows);
+            }
+            Message::AutosaveRequested(windows) => {
+                if self.layout_manager.active_layout_id().is_some() {
+                    match self.serialize_state(&windows) {
+                        Ok(json) => self.autosave.write_if_changed(json),
+                        Err(e) => log::error!("Failed to serialize layout: {e}"),
+                    }
+                }
             }
             Message::GoBack => {
                 let main_window = self.main_window.id;
@@ -712,11 +752,18 @@ impl Flowsurface {
             return Task::none();
         }
 
+        self.collect_specs(Message::SaveStateRequested)
+    }
+
+    fn collect_specs(
+        &self,
+        message: fn(HashMap<window::Id, WindowSpec>) -> Message,
+    ) -> Task<Message> {
         let mut active_windows: Vec<window::Id> =
             self.active_dashboard().popout.keys().copied().collect();
         active_windows.push(self.main_window.id);
 
-        window::collect_window_specs(active_windows, Message::SaveStateRequested)
+        window::collect_window_specs(active_windows, message)
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
@@ -872,6 +919,7 @@ impl Flowsurface {
             window_events,
             tick,
             hotkeys,
+            perf::input_subscription(),
         ])
     }
 
@@ -1222,6 +1270,34 @@ impl Flowsurface {
             return;
         }
 
+        self.autosave.finish();
+        match self.serialize_state(windows) {
+            Ok(layout_str) => {
+                let file_name = data::SAVED_STATE_PATH;
+                if let Err(e) = data::write_json_to_file(&layout_str, file_name) {
+                    log::error!("Failed to write layout state to file: {}", e);
+                } else {
+                    log::info!("Persisted state to {file_name}");
+                    self.autosave.note_saved(layout_str);
+                }
+            }
+            Err(e) => log::error!("Failed to serialize layout: {}", e),
+        }
+
+        if self.layout_manager.active_layout_id().is_some()
+            && self.active_dashboard().paper_session().is_initialized()
+            && let Err(err) = self.active_dashboard().save_paper_journal()
+        {
+            log::warn!("Paper journal save skipped: {err}");
+        }
+
+        self.sidebar.persist_metadata_cache();
+    }
+
+    fn serialize_state(
+        &mut self,
+        windows: &HashMap<window::Id, WindowSpec>,
+    ) -> serde_json::Result<String> {
         self.active_dashboard_mut()
             .popout
             .iter_mut()
@@ -1257,25 +1333,6 @@ impl Flowsurface {
             *self.settings.boot.wanted(),
         );
 
-        match serde_json::to_string(&state) {
-            Ok(layout_str) => {
-                let file_name = data::SAVED_STATE_PATH;
-                if let Err(e) = data::write_json_to_file(&layout_str, file_name) {
-                    log::error!("Failed to write layout state to file: {}", e);
-                } else {
-                    log::info!("Persisted state to {file_name}");
-                }
-            }
-            Err(e) => log::error!("Failed to serialize layout: {}", e),
-        }
-
-        if self.layout_manager.active_layout_id().is_some()
-            && self.active_dashboard().paper_session().is_initialized()
-            && let Err(err) = self.active_dashboard().save_paper_journal()
-        {
-            log::warn!("Paper journal save skipped: {err}");
-        }
-
-        self.sidebar.persist_metadata_cache();
+        serde_json::to_string(&state)
     }
 }

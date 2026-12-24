@@ -7,6 +7,7 @@ pub mod log;
 pub mod metadata;
 pub mod panel;
 pub mod paper;
+pub mod perf;
 pub mod replay;
 pub mod research;
 pub mod scanner;
@@ -41,6 +42,8 @@ pub use metadata::{MarketMetadata, MetadataSource};
 use crate::layout::pane::VisualConfig;
 
 pub const SAVED_STATE_PATH: &str = "saved-state.json";
+/// Copy of the last saved state that parsed at boot, used for rollback.
+pub const LAST_GOOD_STATE_PATH: &str = "saved-state.last-good.json";
 
 #[derive(Debug, Clone)]
 pub enum PaneSettingsSnapshot {
@@ -101,6 +104,29 @@ pub fn write_json_to_file(json: &str, file_name: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Copy the saved state, byte for byte, to [`LAST_GOOD_STATE_PATH`]. Call
+/// after it parsed at boot. A file that does not parse or has no layouts
+/// never replaces the previous copy. Failures are only logged.
+pub fn store_last_good_saved_state() {
+    if let Err(e) = try_store_last_good_saved_state() {
+        warn!("Could not store last good saved state: {e}");
+    }
+}
+
+fn try_store_last_good_saved_state() -> std::io::Result<()> {
+    let contents = std::fs::read_to_string(data_path(Some(SAVED_STATE_PATH)))?;
+    let state: State = serde_json::from_str(&contents)?;
+
+    if state.layout_manager.layouts.is_empty()
+        || std::fs::read(data_path(Some(LAST_GOOD_STATE_PATH)))
+            .is_ok_and(|existing| existing == contents.as_bytes())
+    {
+        return Ok(());
+    }
+
+    write_json_to_file(&contents, LAST_GOOD_STATE_PATH)
 }
 
 /// Non-destructive read: a parse failure leaves the file in place. Callers

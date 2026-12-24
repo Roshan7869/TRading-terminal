@@ -4,6 +4,9 @@ pub(super) mod ladder;
 pub(super) mod scanner;
 pub(super) mod timesales;
 
+#[cfg(test)]
+mod ingest_cost;
+
 use super::{
     ChartAction,
     state::{Event, Message},
