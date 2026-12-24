@@ -33,7 +33,7 @@ const MARKER_INFO_PADDING: f32 = 6.0;
 const MARKER_INFO_LINE_HEIGHT: f32 = 13.0;
 const MARKER_INFO_CHAR_WIDTH: f32 = 0.62;
 /// Dark backing behind marker labels, so they read over trade bubbles.
-const MARKER_LABEL_BG_ALPHA: f32 = 0.6;
+const MARKER_LABEL_BG_ALPHA: f32 = 0.92;
 const MARKER_LABEL_PAD_PX: f32 = 3.0;
 /// Gap between a marker's row and the label drawn beside it.
 const MARKER_LABEL_GAP_PX: f32 = 4.0;

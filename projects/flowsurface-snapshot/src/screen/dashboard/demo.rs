@@ -24,6 +24,9 @@ pub const MAX_DEMO_FETCH_QUEUE: usize = 32;
 const DEMO_BASE_PRICE: f64 = 64_000.0;
 const DEMO_STEP_INTERVAL_MS: u64 = 250;
 const DEMO_MAX_HISTORY_BARS: u64 = 160;
+/// Profile sources ask for short bars over many sessions, and ask again for
+/// whatever part of the range an answer leaves out.
+const DEMO_MAX_PROFILE_BARS: u64 = 50_000;
 const DEMO_MAX_HISTORY_TRADES: u64 = 64;
 
 /// The bar immediately before the pipeline anchor bar — already closed
@@ -573,6 +576,7 @@ pub fn fulfill_fetch_requests(
                     from,
                     to,
                     anchor_ms,
+                    DEMO_MAX_HISTORY_BARS,
                 );
                 FetchedData::Klines {
                     has_data: !bars.is_empty(),
@@ -592,6 +596,7 @@ pub fn fulfill_fetch_requests(
                     from,
                     to,
                     anchor_ms,
+                    DEMO_MAX_PROFILE_BARS,
                 );
                 FetchedData::Klines {
                     has_data: !bars.is_empty(),
@@ -891,12 +896,13 @@ fn deterministic_historical_klines(
     from: UnixMs,
     to: UnixMs,
     anchor_ms: u64,
+    max_bars: u64,
 ) -> Vec<Kline> {
     let dt = timeframe.to_milliseconds().max(1);
     let anchor_bar_ms = UnixMs::from_millis(anchor_ms).floor_to(timeframe).as_u64();
     let end_ms = to.floor_to(timeframe).as_u64().max(anchor_bar_ms);
     let requested_start = from.floor_to(timeframe).as_u64();
-    let max_span = DEMO_MAX_HISTORY_BARS.saturating_mul(dt);
+    let max_span = max_bars.saturating_mul(dt);
     let start_ms = requested_start.max(end_ms.saturating_sub(max_span));
 
     let tick = tick_step(ticker);
@@ -1345,6 +1351,6 @@ mod tests {
             wall_steps.last().copied(),
             Some(DEMO_WALL_START_STEP + DEMO_WALL_STEPS - 1)
         );
-        assert!(DEMO_WALL_STEPS * DEMO_STEP_INTERVAL_MS >= 5_000);
+        const { assert!(DEMO_WALL_STEPS * DEMO_STEP_INTERVAL_MS >= 5_000) };
     }
 }

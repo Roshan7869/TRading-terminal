@@ -324,7 +324,7 @@ fn find_study(predicate: impl Fn(&KlineStudy) -> bool) -> KlineStudy {
         .expect("bundled study default exists")
 }
 
-/// Session volume profile (recurring) with high and low volume nodes.
+/// Daily session volume profile with high and low volume nodes.
 fn session_profile_with_nodes() -> KlineStudy {
     match find_study(|study| {
         matches!(
@@ -338,14 +338,16 @@ fn session_profile_with_nodes() -> KlineStudy {
     }) {
         KlineStudy::VolumeProfile {
             source,
-            schedule,
             colors,
             width_percent,
             opacity_percent,
             visible,
+            ..
         } => KlineStudy::VolumeProfile {
             source,
-            schedule,
+            schedule: VolumeProfileSchedule::Recurring {
+                interval: Timeframe::D1,
+            },
             colors: colors.with_nodes(NodeSettings {
                 enabled: true,
                 ..NodeSettings::defaults()
