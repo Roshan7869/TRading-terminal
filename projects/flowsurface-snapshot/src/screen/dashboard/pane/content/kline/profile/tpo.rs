@@ -23,6 +23,7 @@ struct TpoBuildKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TpoDisplaySettings {
     merge: u8,
+    anchor: TpoAnchor,
     price_step: PriceStep,
     value_area_percent: u8,
 }
@@ -89,9 +90,11 @@ impl TpoState {
         let settings = match study {
             Some(KlineStudy::TpoProfile {
                 merge_sessions,
+                anchor,
                 value_area_percent,
                 ..
             }) => Some(TpoDisplaySettings {
+                anchor,
                 merge: data::chart::kline::normalized_merge_sessions(merge_sessions),
                 price_step,
                 value_area_percent,
@@ -111,6 +114,7 @@ impl TpoState {
             Some(settings) if settings.merge > 1 => Some(self.merge_cache.merged(
                 &self.profiles,
                 settings.merge,
+                settings.anchor,
                 settings.price_step,
                 settings.value_area_percent,
             )),
@@ -553,10 +557,12 @@ mod tests {
     use data::chart::kline::TpoRow;
     use exchange::unit::price::Price;
 
+    const DAY: u64 = 86_400_000;
+
     fn completed(start: u64, price: i64) -> TpoProfile {
         TpoProfile {
             start: UnixMs::new(start),
-            end: UnixMs::new(start + 1_000),
+            end: UnixMs::new(start + DAY),
             period_count: 1,
             rows: vec![TpoRow {
                 price: Price::from_units(price),
@@ -610,7 +616,7 @@ mod tests {
     fn merge_setting_changes_only_the_composite_layer() {
         let step = PriceStep { units: 1 };
         let mut state = TpoState {
-            profiles: vec![completed(0, 10), completed(1_000, 11), completed(2_000, 12)],
+            profiles: vec![completed(0, 10), completed(DAY, 11), completed(2 * DAY, 12)],
             ..Default::default()
         };
 

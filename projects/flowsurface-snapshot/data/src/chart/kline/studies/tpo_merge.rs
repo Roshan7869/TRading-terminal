@@ -2,17 +2,21 @@
 //!
 //! A merge sums the TPO counts of its members per price. Each member's letter
 //! periods are offset so they stay distinct, and POC and value area are
-//! recomputed on the summed rows. Only completed sessions merge: a developing
+//! recomputed on the summed rows. Groups are fixed blocks of the calendar, so
+//! loading older history never regroups what is already on screen. Only
+//! completed sessions merge: a developing
 //! or incomplete session stays on its own profile. The incremental session
 //! cache is not touched; composites are a second layer over it, cached per
 //! group and recomputed only when a member profile changes.
 
 use super::MAX_PROFILE_PRICE_ROWS;
 use super::tpo::{
-    MAX_TPO_VALUE_AREA_PERCENT, MIN_TPO_VALUE_AREA_PERCENT, TpoProfile, TpoProfileStatus, TpoRow,
-    repeated_extremes, value_area_indexes,
+    MAX_TPO_VALUE_AREA_PERCENT, MIN_TPO_VALUE_AREA_PERCENT, TpoAnchor, TpoProfile,
+    TpoProfileStatus, TpoRow, repeated_extremes, value_area_indexes,
 };
+use chrono::Datelike;
 use exchange::unit::price::{Price, PriceStep};
+use exchange::{Timeframe, UnixMs};
 use std::collections::BTreeMap;
 
 /// Session counts offered by the "Merge sessions" setting; 1 is off.
@@ -34,8 +38,34 @@ pub const fn normalized_merge_sessions(requested: u8) -> u8 {
     }
 }
 
+/// Position of the session starting at `start` in the anchor's calendar;
+/// neighbouring sessions differ by one.
+fn session_ordinal(anchor: TpoAnchor, start: UnixMs) -> i64 {
+    let start = anchor.floor(start);
+    let days = (start.as_u64() / Timeframe::D1.to_milliseconds()) as i64;
+    match anchor {
+        TpoAnchor::Daily => days,
+        TpoAnchor::Weekly => days.div_euclid(7),
+        TpoAnchor::Monthly => start.as_datetime_utc().map_or(days, |time| {
+            i64::from(time.year()) * 12 + i64::from(time.month0())
+        }),
+    }
+}
+
+/// Row step a session was built with. A wide session is built on a multiple
+/// of the chart's step so that it stays within the row limit.
+fn row_step(profile: &TpoProfile, fallback: PriceStep) -> PriceStep {
+    match profile.rows.as_slice() {
+        [first, second, ..] => PriceStep {
+            units: (second.price.units - first.price.units).max(fallback.units),
+        },
+        _ => fallback,
+    }
+}
+
 /// Combine completed sessions into one profile. Returns `None` when a member
-/// is not complete, has no range, or the merged range would be too large.
+/// is not complete or has no range. The rows use the coarsest member step,
+/// coarsened further if the merged range needs it.
 pub fn merge_sessions(
     members: &[TpoProfile],
     price_step: PriceStep,
@@ -46,8 +76,7 @@ pub fn merge_sessions(
 
     let mut high: Option<Price> = None;
     let mut low: Option<Price> = None;
-    let mut counts: BTreeMap<Price, Vec<u16>> = BTreeMap::new();
-    let mut period_count = 0usize;
+    let mut step = price_step;
     for member in members {
         if member.status != TpoProfileStatus::Complete {
             return None;
@@ -56,8 +85,17 @@ pub fn merge_sessions(
         let member_low = member.session_low?;
         high = Some(high.map_or(member_high, |current| current.max(member_high)));
         low = Some(low.map_or(member_low, |current| current.min(member_low)));
+        step.units = step.units.max(row_step(member, price_step).units);
+    }
+    let (high, low) = (high?, low?);
+    let step = step.coarsened_to_fit(low, high, MAX_PROFILE_PRICE_ROWS)?;
+    let (high, low) = (high.floor_to_step(step), low.floor_to_step(step));
+
+    let mut counts: BTreeMap<Price, Vec<u16>> = BTreeMap::new();
+    let mut period_count = 0usize;
+    for member in members {
         for row in &member.rows {
-            let periods = counts.entry(row.price).or_default();
+            let periods = counts.entry(row.price.floor_to_step(step)).or_default();
             for period in &row.periods {
                 let index = u16::try_from(period_count + usize::from(*period)).ok()?;
                 periods.push(index);
@@ -65,15 +103,19 @@ pub fn merge_sessions(
         }
         period_count += member.period_count;
     }
-    let (high, low) = (high?, low?);
-    let row_count = Price::steps_between_inclusive(low, high, price_step)?;
+    // Rows folded into a coarser one count each period once.
+    for periods in counts.values_mut() {
+        periods.sort_unstable();
+        periods.dedup();
+    }
+    let row_count = Price::steps_between_inclusive(low, high, step)?;
     if row_count > MAX_PROFILE_PRICE_ROWS {
         return None;
     }
 
     let rows = (0..row_count)
         .map(|index| {
-            let price = low.checked_add_steps(index as i64, price_step)?;
+            let price = low.checked_add_steps(index as i64, step)?;
             Some(TpoRow {
                 price,
                 periods: counts.remove(&price).unwrap_or_default(),
@@ -134,14 +176,15 @@ pub struct TpoMergeCache {
 
 impl TpoMergeCache {
     /// Profiles to draw for `sessions` (in time order) at `merge` sessions per
-    /// composite. A merge of 1 returns the sessions unchanged. A run of
-    /// completed sessions is grouped from its first session; the newest
-    /// group may hold fewer members. Developing and incomplete sessions pass
-    /// through on their own.
+    /// composite. A merge of 1 returns the sessions unchanged. Completed
+    /// neighbours in the same calendar block of `merge` sessions combine, so
+    /// a group at either edge may hold fewer members. Developing and
+    /// incomplete sessions pass through on their own.
     pub fn merged(
         &mut self,
         sessions: &[TpoProfile],
         merge: u8,
+        anchor: TpoAnchor,
         price_step: PriceStep,
         value_area_percent: u8,
     ) -> Vec<TpoProfile> {
@@ -160,22 +203,26 @@ impl TpoMergeCache {
                 index += 1;
                 continue;
             }
+            let block = |session: &TpoProfile| {
+                session_ordinal(anchor, session.start).div_euclid(i64::from(merge))
+            };
+            let current = block(&sessions[index]);
             let run_end = sessions[index..]
                 .iter()
-                .position(|session| session.status != TpoProfileStatus::Complete)
+                .position(|session| {
+                    session.status != TpoProfileStatus::Complete || block(session) != current
+                })
                 .map_or(sessions.len(), |offset| index + offset);
-            for chunk in sessions[index..run_end].chunks(usize::from(merge)) {
-                if let [single] = chunk {
-                    out.push(single.clone());
-                    continue;
-                }
-                match self.composite(slot, chunk, price_step, value_area_percent) {
-                    Some(profile) => {
-                        out.push(profile);
-                        slot += 1;
-                    }
-                    None => out.extend(chunk.iter().cloned()),
-                }
+            let chunk = &sessions[index..run_end];
+            if let [single] = chunk {
+                out.push(single.clone());
+            } else if let Some(profile) =
+                self.composite(slot, chunk, price_step, value_area_percent)
+            {
+                out.push(profile);
+                slot += 1;
+            } else {
+                out.extend(chunk.iter().cloned());
             }
             index = run_end;
         }
@@ -226,6 +273,8 @@ mod tests {
         Price::from_units(value)
     }
 
+    const DAY: u64 = 86_400_000;
+
     /// A complete session whose rows are `(price, period indices)`.
     fn session(start: u64, rows: &[(i64, &[u16])], period_count: usize) -> TpoProfile {
         let rows: Vec<TpoRow> = rows
@@ -239,7 +288,7 @@ mod tests {
         let high = rows.last().map(|row| row.price);
         TpoProfile {
             start: UnixMs::new(start),
-            end: UnixMs::new(start + 1_000),
+            end: UnixMs::new(start + DAY),
             period_count,
             rows,
             session_high: high,
@@ -265,12 +314,12 @@ mod tests {
     #[test]
     fn merge_sums_counts_and_keeps_periods_distinct() {
         let a = session(0, &[(10, &[0]), (11, &[0, 1])], 2);
-        let b = session(1_000, &[(11, &[0]), (12, &[0])], 1);
+        let b = session(DAY, &[(11, &[0]), (12, &[0])], 1);
         let merged = merge_sessions(&[a, b], step(), 70).expect("merge");
 
         assert_eq!(merged.period_count, 3);
         assert_eq!(merged.start, UnixMs::new(0));
-        assert_eq!(merged.end, UnixMs::new(2_000));
+        assert_eq!(merged.end, UnixMs::new(2 * DAY));
         let counts: Vec<usize> = merged.rows.iter().map(TpoRow::count).collect();
         assert_eq!(counts, vec![1, 3, 1]);
         // Member two's period 0 becomes composite period 2.
@@ -284,7 +333,7 @@ mod tests {
     fn merge_recomputes_poc_and_value_area_on_summed_rows() {
         // Each member alone has its POC at 10; the summed profile moves it to 11.
         let a = session(0, &[(10, &[0, 1, 2]), (11, &[0])], 3);
-        let b = session(1_000, &[(10, &[0]), (11, &[0, 1, 2, 3])], 4);
+        let b = session(DAY, &[(10, &[0]), (11, &[0, 1, 2, 3])], 4);
         let merged = merge_sessions(&[a, b], step(), 100).expect("merge");
         assert_eq!(merged.poc, Some(price(11)));
         assert_eq!(merged.vah, Some(price(11)));
@@ -295,7 +344,7 @@ mod tests {
     #[test]
     fn merge_fills_price_gaps_with_empty_rows_and_marks_single_prints() {
         let a = session(0, &[(10, &[0])], 1);
-        let b = session(1_000, &[(12, &[0])], 1);
+        let b = session(DAY, &[(12, &[0])], 1);
         let merged = merge_sessions(&[a, b], step(), 70).expect("merge");
         let counts: Vec<usize> = merged.rows.iter().map(TpoRow::count).collect();
         assert_eq!(counts, vec![1, 0, 1]);
@@ -306,57 +355,63 @@ mod tests {
     fn merge_refuses_incomplete_or_developing_members() {
         let mut incomplete = session(0, &[(10, &[0])], 1);
         incomplete.status = TpoProfileStatus::Incomplete;
-        let complete = session(1_000, &[(10, &[0])], 1);
+        let complete = session(DAY, &[(10, &[0])], 1);
         assert!(merge_sessions(&[incomplete, complete.clone()], step(), 70).is_none());
-        assert!(merge_sessions(&[complete, developing(2_000)], step(), 70).is_none());
+        assert!(merge_sessions(&[complete, developing(2 * DAY)], step(), 70).is_none());
     }
 
     #[test]
     fn merged_list_leaves_the_running_session_on_its_own() {
         let sessions = vec![
             session(0, &[(10, &[0])], 1),
-            session(1_000, &[(11, &[0])], 1),
-            session(2_000, &[(12, &[0])], 1),
-            developing(3_000),
+            session(DAY, &[(11, &[0])], 1),
+            session(2 * DAY, &[(12, &[0])], 1),
+            developing(3 * DAY),
         ];
         let mut cache = TpoMergeCache::default();
-        let out = cache.merged(&sessions, 2, step(), 70);
+        let out = cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 70);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].start, UnixMs::new(0));
-        assert_eq!(out[0].end, UnixMs::new(2_000));
+        assert_eq!(out[0].end, UnixMs::new(2 * DAY));
         // The newest completed session has no partner and shows as it is.
-        assert_eq!(out[1].start, UnixMs::new(2_000));
+        assert_eq!(out[1].start, UnixMs::new(2 * DAY));
         assert_eq!(out[1].period_count, 1);
         assert_eq!(out[2].status, TpoProfileStatus::Developing);
     }
 
     #[test]
     fn merge_of_one_returns_sessions_unchanged() {
-        let sessions = vec![session(0, &[(10, &[0])], 1), developing(1_000)];
+        let sessions = vec![session(0, &[(10, &[0])], 1), developing(DAY)];
         let mut cache = TpoMergeCache::default();
-        assert_eq!(cache.merged(&sessions, 1, step(), 70), sessions);
+        assert_eq!(
+            cache.merged(&sessions, 1, TpoAnchor::Daily, step(), 70),
+            sessions
+        );
     }
 
     #[test]
     fn composite_is_reused_until_a_member_changes() {
         let mut sessions = vec![
             session(0, &[(10, &[0])], 1),
-            session(1_000, &[(11, &[0])], 1),
-            developing(2_000),
+            session(DAY, &[(11, &[0])], 1),
+            developing(2 * DAY),
         ];
         let mut cache = TpoMergeCache::default();
-        let first = cache.merged(&sessions, 2, step(), 70);
+        let first = cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 70);
         assert_eq!(cache.composites.len(), 1);
         let cached_profile = cache.composites[0].profile.clone();
 
         // Same members: the stored composite is returned as it is.
-        assert_eq!(cache.merged(&sessions, 2, step(), 70), first);
+        assert_eq!(
+            cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 70),
+            first
+        );
         assert_eq!(cache.composites[0].profile, cached_profile);
 
         // A changed member rebuilds the composite.
         sessions[1].rows[0].periods.push(1);
         sessions[1].period_count = 2;
-        let changed = cache.merged(&sessions, 2, step(), 70);
+        let changed = cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 70);
         assert_ne!(changed[0], first[0]);
         assert_eq!(changed[0].rows[1].count(), 2);
     }
@@ -365,11 +420,11 @@ mod tests {
     fn a_changed_value_area_rebuilds_the_composite() {
         let sessions = vec![
             session(0, &[(10, &[0, 1]), (11, &[0])], 2),
-            session(1_000, &[(10, &[0]), (11, &[0])], 1),
+            session(DAY, &[(10, &[0]), (11, &[0])], 1),
         ];
         let mut cache = TpoMergeCache::default();
-        let wide = cache.merged(&sessions, 2, step(), 100);
-        let narrow = cache.merged(&sessions, 2, step(), 10);
+        let wide = cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 100);
+        let narrow = cache.merged(&sessions, 2, TpoAnchor::Daily, step(), 10);
         assert_eq!(wide[0].val, Some(price(10)));
         assert_eq!(narrow[0].val, narrow[0].poc);
     }
@@ -382,5 +437,52 @@ mod tests {
         for choice in TPO_MERGE_CHOICES {
             assert_eq!(normalized_merge_sessions(choice), choice);
         }
+    }
+
+    #[test]
+    fn loading_older_sessions_does_not_regroup_the_newer_ones() {
+        let loaded: Vec<_> = (3..8)
+            .map(|day| session(day * DAY, &[(10, &[0])], 1))
+            .collect();
+        let older: Vec<_> = (2..8)
+            .map(|day| session(day * DAY, &[(10, &[0])], 1))
+            .collect();
+        let mut cache = TpoMergeCache::default();
+        let before = cache.merged(&loaded, 2, TpoAnchor::Daily, step(), 70);
+        let after = cache.merged(&older, 2, TpoAnchor::Daily, step(), 70);
+        assert_eq!(&after[after.len() - 2..], &before[before.len() - 2..]);
+    }
+
+    #[test]
+    fn a_coarsened_member_sets_the_composite_row_step() {
+        // One session built on a step of 1, one too wide for it on a step of 5.
+        let fine = session(0, &[(10, &[0]), (11, &[0, 1])], 2);
+        let coarse = session(DAY, &[(10, &[0]), (15, &[0])], 1);
+        let merged = merge_sessions(&[fine, coarse], step(), 70).expect("merge");
+        let rows: Vec<(Price, usize)> = merged
+            .rows
+            .iter()
+            .map(|row| (row.price, row.count()))
+            .collect();
+        // Periods 0 and 1 of the fine session count once each in the row at 10.
+        assert_eq!(rows, vec![(price(10), 3), (price(15), 1)]);
+    }
+
+    #[test]
+    fn calendar_ordinals_step_by_one_per_session() {
+        // 2024-01-29, a Monday, and 2024-02-05.
+        let monday = UnixMs::new(1_706_486_400_000);
+        let next = UnixMs::new(1_706_486_400_000 + 7 * DAY);
+        for anchor in TpoAnchor::ALL {
+            let first = session_ordinal(anchor, monday);
+            assert_eq!(
+                session_ordinal(anchor, anchor.offset(anchor.floor(monday), 1)),
+                first + 1
+            );
+        }
+        assert_ne!(
+            session_ordinal(TpoAnchor::Monthly, monday),
+            session_ordinal(TpoAnchor::Monthly, next)
+        );
     }
 }

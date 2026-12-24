@@ -135,10 +135,17 @@ impl LayoutManager {
         self.get(id).map(|layout| &layout.dashboard)
     }
 
+    /// The layout the Demo button returns to. Demo variants of the "New
+    /// workspace" templates are separate workspaces and do not count.
     pub fn demo_layout_id(&self) -> Option<Uuid> {
         self.layouts
             .iter()
-            .find(|layout| layout.dashboard.is_demo_active())
+            .find(|layout| {
+                layout.dashboard.is_demo_active()
+                    && !WorkspaceTemplate::ALL
+                        .iter()
+                        .any(|template| layout.id.name.starts_with(&template.demo_layout_name()))
+            })
             .map(|layout| layout.id.unique)
     }
 
@@ -712,7 +719,13 @@ mod tests {
             layout.id.name.clone()
         };
         assert_eq!(demo_name, WorkspaceTemplate::Liquidity.demo_layout_name());
-        assert!(manager.demo_layout_id().is_some());
+        // The Demo button still opens the Demo workspace, not this one.
+        assert_eq!(manager.demo_layout_id(), None);
+        let Some(Action::Select(button_id)) = manager.update(Message::OpenDemoWorkspace) else {
+            panic!("Demo button opens a workspace");
+        };
+        assert_ne!(button_id, id);
+        assert_eq!(manager.demo_layout_id(), Some(button_id));
 
         manager.update(Message::SetUseDemoData(false));
         let action = manager.update(Message::OpenWorkspace(WorkspaceTemplate::Liquidity));
