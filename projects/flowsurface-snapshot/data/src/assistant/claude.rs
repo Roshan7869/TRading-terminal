@@ -235,8 +235,10 @@ pub fn load_key() -> Result<Option<String>, String> {
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => {
             log::warn!("Claude API key could not be read from the keychain: {error}");
-            Err("The system keychain could not be read, so a key saved there cannot be used."
-                .to_owned())
+            Err(
+                "The system keychain could not be read, so a key saved there cannot be used."
+                    .to_owned(),
+            )
         }
     }
 }

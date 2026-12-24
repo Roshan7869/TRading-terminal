@@ -501,7 +501,7 @@ fn results_table<'a>(results: &ResultsView) -> Element<'a, Message> {
             fmt_num(row_data.net_bps_per_trade, 1),
             fmt_num(row_data.ci_lower_bps, 1),
             fmt_num(Some(row_data.total_net_pnl), 2),
-            format!("{}%", fmt_num(Some(row_data.max_drawdown_pct), 1)),
+            format!("{}%", fmt_num(Some(row_data.max_drawdown_pct * 100.0), 1)),
             fmt_num(Some(row_data.random_p), 3),
             fmt_num(Some(row_data.corrected_p), 3),
         ];

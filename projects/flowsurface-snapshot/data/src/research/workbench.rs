@@ -93,6 +93,7 @@ pub struct ResultRow {
     /// Lower bound of the 95% interval of `net_bps_per_trade`.
     pub ci_lower_bps: Option<f64>,
     pub total_net_pnl: f64,
+    /// Fraction of capital, so 0.05 is 5%.
     pub max_drawdown_pct: f64,
     pub random_p: f64,
     /// Holm-corrected over every row of this run.
