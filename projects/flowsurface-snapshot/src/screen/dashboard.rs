@@ -1127,6 +1127,18 @@ impl Dashboard {
         data_sources: &DataSources,
         chart_resources: &SharedChartResources,
     ) -> (Task<Message>, Option<Event>) {
+        let result = self.apply_update(message, main_window, data_sources, chart_resources);
+        self.sync_research_trade_marks();
+        result
+    }
+
+    fn apply_update(
+        &mut self,
+        message: Message,
+        main_window: &Window,
+        data_sources: &DataSources,
+        chart_resources: &SharedChartResources,
+    ) -> (Task<Message>, Option<Event>) {
         match message {
             Message::SavePopoutSpecs(specs) => {
                 for (window_id, new_spec) in specs {
@@ -8498,5 +8510,91 @@ mod tests {
                 >= 1
         );
         assert!(dash.replay_session().painted_worker_scan().is_none());
+    }
+
+    fn research_marks_requested(
+        dash: &Dashboard,
+        main: window::Id,
+        pane_id: pane_grid::Pane,
+    ) -> bool {
+        let state = dash.get_pane(main, main, pane_id).expect("pane exists");
+        matches!(
+            &state.content,
+            pane::Content::Kline { chart: Some(chart), .. } if chart.research_trade_marks().is_some()
+        )
+    }
+
+    #[test]
+    fn research_trade_marks_reach_only_live_charts() {
+        use data::chart::Basis;
+        use data::research::TradeDirection;
+        use data::research::trade_marks::{TradeMark, TradeMarks};
+        use exchange::adapter::{MarketKind, Venue};
+
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let (_scanner, live_chart, demo_chart, _, _, _) =
+            setup_scanner_with_btc_and_eth_zones(&mut dash, &ds, main);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            demo_chart,
+            binance_btc(),
+            ContentKind::CandlestickChart,
+        );
+        let basis = match &dash.get_pane(main, main, live_chart).expect("pane").content {
+            pane::Content::Kline {
+                chart: Some(chart), ..
+            } => chart.basis(),
+            _ => panic!("kline chart expected"),
+        };
+        let Basis::Time(timeframe) = basis else {
+            panic!("time chart expected");
+        };
+        let mark = TradeMark {
+            entry_time: UnixMs::new(3_600_000),
+            entry_price: 100.0,
+            exit_time: UnixMs::new(7_200_000),
+            exit_price: 101.0,
+            exit_at_open: false,
+            direction: TradeDirection::Long,
+            net_bps: 4.0,
+        };
+        let marks = TradeMarks::new(
+            "Test".to_owned(),
+            "BTCUSDT",
+            MarketKind::LinearPerps,
+            Venue::Binance,
+            timeframe,
+            false,
+            vec![mark],
+        );
+        dash.research_lab
+            .set_trade_marks_for_test(Some(Arc::new(marks)));
+
+        let set_feed = |dash: &mut Dashboard, pane_id, source: FeedSource| {
+            let state = dash.get_mut_pane(main, main, pane_id).expect("pane exists");
+            state.set_feed_source(source, 1);
+        };
+        set_feed(&mut dash, live_chart, FeedSource::Live { connected: true });
+        set_feed(&mut dash, demo_chart, FeedSource::Demo);
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Replay);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Live { connected: true });
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, demo_chart));
+
+        dash.research_lab.set_trade_marks_for_test(None);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
     }
 }

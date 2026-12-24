@@ -14,6 +14,7 @@ mod painting;
 mod presentation;
 mod scene;
 pub mod studies;
+mod trade_marks;
 
 use axes::AxisInputs;
 
@@ -43,6 +44,7 @@ use data::chart::kline::{
 };
 use data::chart::kline::{HorizontalWorld, IndicatorHost, IndicatorInstanceStore};
 pub use data::chart::kline::{YUnit, YUnitRange};
+use data::research::trade_marks::TradeMarks;
 
 use drawing::{
     DrawingMeasure, DrawingPointerInput, DrawingSnapshot, DrawingTool, DrawingView,
@@ -90,12 +92,13 @@ pub const MIN_FULL_CACHE_REFRESH_INTERVAL: Duration = Duration::from_micros(33_3
 ///
 /// Keep plot, widget, and legend passes separate because `iced_wgpu` renders
 /// quads before meshes and text within each renderer layer.
-const PAINT_ORDER: [PaintStep; 14] = [
+const PAINT_ORDER: [PaintStep; 15] = [
     PaintStep::Canvas(CanvasLayer::PlotUnderlay),
     PaintStep::Canvas(CanvasLayer::StudyUnderlay),
     PaintStep::Canvas(CanvasLayer::SeriesPlots),
     PaintStep::Canvas(CanvasLayer::SavedDrawings),
     PaintStep::Canvas(CanvasLayer::PriceBars),
+    PaintStep::Canvas(CanvasLayer::TradeMarks),
     PaintStep::Canvas(CanvasLayer::YAxisLabels),
     PaintStep::Canvas(CanvasLayer::XAxisLabels),
     PaintStep::Canvas(CanvasLayer::Overlay),
@@ -276,6 +279,7 @@ pub struct KlineWidget<'a> {
     version: u64,
     theme: &'a ThemeState,
     should_capture_escape: bool,
+    trade_marks: Option<&'a TradeMarks>,
 }
 
 impl<'a> KlineWidget<'a> {
@@ -321,11 +325,18 @@ impl<'a> KlineWidget<'a> {
             version: 0,
             theme,
             should_capture_escape: false,
+            trade_marks: None,
         }
     }
 
     pub fn with_study_legend(mut self, legend: chrome::StudiesLegend) -> Self {
         self.study_legend = Some(legend);
+        self
+    }
+
+    /// Holdout trades of a finished research run, drawn over the candles.
+    pub fn with_research_trade_marks(mut self, marks: Option<&'a TradeMarks>) -> Self {
+        self.trade_marks = marks;
         self
     }
 
@@ -632,6 +643,11 @@ impl<'a> KlineWidget<'a> {
                 CanvasLayer::SavedDrawings => self
                     .drawing_view_at(scene, None, state.interaction.modifiers())
                     .fill_drawing_objects(&mut inputs, palette, accents, pixels),
+                CanvasLayer::TradeMarks => {
+                    if let Some(marks) = self.trade_marks {
+                        trade_marks::fill_trade_marks(&mut inputs, scene, marks, palette);
+                    }
+                }
                 CanvasLayer::YAxisLabels => self.fill_y_axis_labels(
                     &mut inputs,
                     scene,

@@ -1440,7 +1440,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::research::dataset_io::DataMarket;
     use crate::research::signals::SIGNAL_SCHEMA;
@@ -1611,7 +1611,7 @@ mod tests {
         run_lab(job, |_| {}, || false).unwrap()
     }
 
-    fn shared() -> &'static (LabRun, LabJob) {
+    pub(crate) fn shared() -> &'static (LabRun, LabJob) {
         static RUN: OnceLock<(LabRun, LabJob)> = OnceLock::new();
         RUN.get_or_init(|| {
             let job = fixture("shared");

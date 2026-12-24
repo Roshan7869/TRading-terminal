@@ -17,15 +17,19 @@ use data::research::CostModel;
 use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
 use data::research::lab::{Combination, FactorAnalysis, FamilyStability};
 use data::research::signals::LookaheadStatus;
+use data::research::trade_marks::TradeMarks;
 use data::research::workbench::{
     self, LabJob, LabRun, ResultRow, RowSource, RowVerdict, SkippedFile, WorkbenchError,
 };
 use exchange::Timeframe;
+use exchange::adapter::MarketKind;
 use iced::task::{Handle, Straw, sipper};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Element, Length, Task, Theme};
 
+use super::demo::FeedSource;
+use super::{Dashboard, pane};
 use crate::style::text_size;
 
 /// Seed for the built-in candidate search. Fixed so that the same data and
@@ -94,6 +98,32 @@ pub enum Message {
     },
     SaveReport,
     ReportSaved(Result<(PathBuf, PathBuf), String>),
+    TradeMarksPicked(MarkChoice),
+}
+
+/// One entry of the "Show trades on chart" pick list. `row` is the index into
+/// the run's rows; `None` shows nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkChoice {
+    row: Option<usize>,
+    label: String,
+}
+
+impl fmt::Display for MarkChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// What the open charts show of the picked trades, reported by the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MarkTargets {
+    /// Open charts of the same symbol, market and timeframe that show the trades.
+    pub charts: usize,
+    /// A matching chart's loaded history starts after one of the trades.
+    pub short_history: bool,
+    /// The candles come from a different venue than a matching chart.
+    pub other_venue: bool,
 }
 
 /// The part of a finished run that the drawer shows. Built once from the
@@ -244,6 +274,12 @@ pub struct ResearchLab {
     run_handle: Option<Handle>,
     saving: bool,
     save_status: Option<Result<(PathBuf, PathBuf), String>>,
+    /// The row picked under "Show trades on chart". A new run clears it.
+    mark_pick: Option<MarkChoice>,
+    /// The picked row's holdout trades, built when it is picked.
+    trade_marks: Option<Arc<TradeMarks>>,
+    /// What the open charts show of `trade_marks`, set by the dashboard.
+    mark_targets: Option<MarkTargets>,
 }
 
 impl Default for ResearchLab {
@@ -264,6 +300,9 @@ impl Default for ResearchLab {
             run_handle: None,
             saving: false,
             save_status: None,
+            mark_pick: None,
+            trade_marks: None,
+            mark_targets: None,
         }
     }
 }
@@ -577,6 +616,10 @@ impl ResearchLab {
                 self.save_status = Some(result);
                 Task::none()
             }
+            Message::TradeMarksPicked(choice) => {
+                self.pick_trade_marks(choice);
+                Task::none()
+            }
         }
     }
 
@@ -718,6 +761,9 @@ impl ResearchLab {
             step: "Starting".to_owned(),
         };
         self.save_status = None;
+        self.mark_pick = None;
+        self.trade_marks = None;
+        self.mark_targets = None;
         task
     }
 
@@ -765,6 +811,37 @@ impl ResearchLab {
         self.saving = true;
         self.save_status = None;
         Task::perform(save_to_data_dir(run), Message::ReportSaved)
+    }
+
+    /// The trades of the picked row, if one is picked.
+    pub fn trade_marks(&self) -> Option<Arc<TradeMarks>> {
+        self.trade_marks.clone()
+    }
+
+    /// What the open charts show of the picked trades. The dashboard calls this
+    /// after every change that can move a chart.
+    pub fn set_mark_targets(&mut self, targets: Option<MarkTargets>) {
+        self.mark_targets = targets;
+    }
+
+    /// Sets the picked trades directly, for tests of what the charts show.
+    #[cfg(test)]
+    pub(crate) fn set_trade_marks_for_test(&mut self, marks: Option<Arc<TradeMarks>>) {
+        self.mark_pick = marks.as_ref().map(|marks| MarkChoice {
+            row: Some(0),
+            label: marks.strategy.clone(),
+        });
+        self.trade_marks = marks;
+    }
+
+    fn pick_trade_marks(&mut self, choice: MarkChoice) {
+        let marks = choice.row.and_then(|row| {
+            let run = self.latest_run()?;
+            TradeMarks::from_row(&run, row)
+        });
+        self.trade_marks = marks.map(Arc::new);
+        self.mark_pick = Some(choice);
+        self.mark_targets = None;
     }
 
     /// The run behind the results on screen, if a run has finished. The
@@ -914,7 +991,10 @@ impl ResearchLab {
                 .size(text_size::SMALL)
                 .style(danger_text)
                 .into(),
-            RunState::Finished(finished) => finished_view(&finished.results),
+            RunState::Finished(finished) => {
+                let marks = self.trade_marks_section(&finished.results.rows);
+                finished_view(&finished.results, marks)
+            }
         });
 
         scrollable(body.padding([0, 14]))
@@ -924,7 +1004,112 @@ impl ResearchLab {
     }
 }
 
-fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
+/// Pick list choices: "None", then every row that has trades.
+fn mark_choices(rows: &[ResultRow]) -> Vec<MarkChoice> {
+    let none = MarkChoice {
+        row: None,
+        label: "None".to_owned(),
+    };
+    std::iter::once(none)
+        .chain(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| row.trades > 0)
+                .map(|(index, row)| MarkChoice {
+                    row: Some(index),
+                    label: format!("{} · {} trades", ellipsize(&row.title(), 40), row.trades),
+                }),
+        )
+        .collect()
+}
+
+fn trade_marks_line(marks: &TradeMarks) -> String {
+    let period = marks
+        .date_range()
+        .and_then(|(first, last)| {
+            Some(format!(
+                "{} to {}",
+                first.format_utc("%Y-%m-%d")?,
+                last.format_utc("%Y-%m-%d")?
+            ))
+        })
+        .unwrap_or_else(|| "dates unknown".to_owned());
+    let future = if marks.looks_ahead {
+        " This strategy uses future data."
+    } else {
+        ""
+    };
+    let count = marks.marks.len();
+    let noun = if count == 1 { "trade" } else { "trades" };
+    format!(
+        "Showing {}: {count} {noun}, {period}. Simulated on past data, not real trades.{future}",
+        marks.strategy,
+    )
+}
+
+/// What the open charts do with the picked trades, one line each.
+fn trade_marks_status(marks: &TradeMarks, targets: Option<MarkTargets>) -> Vec<String> {
+    let targets = targets.unwrap_or_default();
+    let mut lines = Vec::new();
+    if targets.charts == 0 {
+        let market = if marks.market == MarketKind::Spot {
+            "spot"
+        } else {
+            "perp"
+        };
+        lines.push(format!(
+            "No open chart matches. Open a {} {market} {} candlestick chart to see these trades.",
+            marks.symbol, marks.timeframe,
+        ));
+        return lines;
+    }
+    let plural = if targets.charts == 1 { "" } else { "s" };
+    lines.push(format!("Shown on {} open chart{plural}.", targets.charts));
+    if targets.short_history {
+        lines.push(
+            "The history of a matching chart does not reach every trade. Scroll back or load more history."
+                .to_owned(),
+        );
+    }
+    if targets.other_venue {
+        lines.push(format!(
+            "The candles behind these trades come from {}, not from this chart's exchange.",
+            marks.venue,
+        ));
+    }
+    lines
+}
+
+impl ResearchLab {
+    /// The "Show trades on chart" pick list and what it shows, under the results table.
+    fn trade_marks_section<'a>(&self, rows: &[ResultRow]) -> Element<'a, Message> {
+        let selected = self.mark_pick.clone().unwrap_or_else(|| MarkChoice {
+            row: None,
+            label: "None".to_owned(),
+        });
+        let mut section = column![
+            label("Show trades on chart"),
+            pick_list(
+                mark_choices(rows),
+                Some(selected),
+                Message::TradeMarksPicked
+            )
+            .text_size(text_size::SMALL)
+            .width(Length::Fill),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+        if let Some(marks) = &self.trade_marks {
+            section = section.push(small(trade_marks_line(marks)));
+            for line in trade_marks_status(marks, self.mark_targets) {
+                section = section.push(small(line));
+            }
+        }
+        section.into()
+    }
+}
+
+fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Element<'a, Message> {
     let gaps = format!(
         "{} gaps ({} missing bars)",
         results.gaps, results.missing_bars
@@ -940,6 +1125,7 @@ fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
             source_name(&results.source),
         )),
         results_table(results),
+        marks,
     ]
     .spacing(6)
     .width(Length::Fill);
@@ -995,9 +1181,63 @@ fn finished_view<'a>(results: &ResultsView) -> Element<'a, Message> {
         .into()
 }
 
+impl Dashboard {
+    /// Gives every open kline chart on a live feed the picked trades, and
+    /// reports to the drawer how many charts show them. Demo and replay panes
+    /// never get trade marks.
+    pub(super) fn sync_research_trade_marks(&mut self) {
+        let marks = self.research_lab.trade_marks();
+        let first_entry = marks
+            .as_deref()
+            .and_then(|marks| marks.marks.first())
+            .map(|mark| mark.entry_time);
+        let mut targets = MarkTargets::default();
+
+        for state in self.panes.iter_mut().map(|(_, state)| state).chain(
+            self.popout
+                .values_mut()
+                .flat_map(|(panes, _)| panes.iter_mut().map(|(_, state)| state)),
+        ) {
+            let live = matches!(state.feed_source(), FeedSource::Live { .. });
+            let pane::Content::Kline {
+                chart: Some(chart), ..
+            } = &mut state.content
+            else {
+                continue;
+            };
+            let request = if live { marks.clone() } else { None };
+            chart.set_research_trade_marks(request);
+
+            let Some(marks) = marks
+                .as_deref()
+                .filter(|marks| live && chart.accepts_research_trade_marks(marks))
+            else {
+                continue;
+            };
+            targets.charts += 1;
+            let loaded = chart.first_loaded_time();
+            if let Some(first) = first_entry
+                && loaded.is_none_or(|time| time > first)
+            {
+                targets.short_history = true;
+            }
+            if chart.base_ticker_info().exchange().venue() != marks.venue {
+                targets.other_venue = true;
+            }
+        }
+
+        self.research_lab
+            .set_mark_targets(marks.is_some().then_some(targets));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use data::research::TradeDirection;
+    use data::research::trade_marks::TradeMark;
+    use exchange::UnixMs;
+    use exchange::adapter::{MarketKind, Venue};
 
     fn candle(symbol: &str, market: DataMarket, timeframe: Timeframe) -> CandleFile {
         CandleFile {
@@ -1342,5 +1582,81 @@ mod tests {
     fn dataset_label_matches_the_drawer_copy() {
         let choice = DatasetChoice(candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1));
         assert_eq!(choice.to_string(), "BTCUSDT perp, 1h");
+    }
+
+    fn sample_marks(looks_ahead: bool) -> TradeMarks {
+        let mark = TradeMark {
+            entry_time: UnixMs::new(3_600_000),
+            entry_price: 100.0,
+            exit_time: UnixMs::new(7_200_000),
+            exit_price: 101.0,
+            exit_at_open: false,
+            direction: TradeDirection::Long,
+            net_bps: 4.0,
+        };
+        TradeMarks::new(
+            "ema_cross_fast".to_owned(),
+            "BTCUSDT",
+            MarketKind::LinearPerps,
+            Venue::Binance,
+            Timeframe::H1,
+            looks_ahead,
+            vec![mark],
+        )
+    }
+
+    #[test]
+    fn trade_pick_lists_none_and_only_rows_with_trades() {
+        let with_trades = result_row("ema_cross_fast", RowVerdict::Passed, None);
+        let mut without = result_row("rsi_reversion", RowVerdict::NoEdge, None);
+        without.trades = 0;
+        let labels: Vec<String> = mark_choices(&[with_trades, without])
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(labels, ["None", "ema_cross_fast · 42 trades"]);
+    }
+
+    #[test]
+    fn trade_status_says_what_is_shown_and_which_chart_to_open() {
+        let marks = sample_marks(true);
+        let line = trade_marks_line(&marks);
+        assert!(line.contains("Showing ema_cross_fast: 1 trade, "), "{line}");
+        assert!(line.contains("Simulated on past data, not real trades."));
+        assert!(line.ends_with("This strategy uses future data."), "{line}");
+        assert!(!trade_marks_line(&sample_marks(false)).contains("future"));
+
+        let none = trade_marks_status(&marks, None);
+        assert_eq!(
+            none,
+            [
+                "No open chart matches. Open a BTCUSDT perp 1h candlestick chart to see these trades."
+            ]
+        );
+
+        let targets = MarkTargets {
+            charts: 2,
+            short_history: true,
+            other_venue: true,
+        };
+        let shown = trade_marks_status(&marks, Some(targets)).join("\n");
+        assert!(shown.contains("Shown on 2 open charts."), "{shown}");
+        assert!(shown.contains("does not reach every trade"), "{shown}");
+        assert!(shown.contains("come from Binance"), "{shown}");
+    }
+
+    #[test]
+    fn a_new_run_clears_the_trade_pick() {
+        let mut lab = ResearchLab::default();
+        found(
+            &mut lab,
+            vec![candle("BTCUSDT", DataMarket::LinearPerp, Timeframe::H1)],
+        );
+        lab.set_trade_marks_for_test(Some(Arc::new(sample_marks(false))));
+        assert!(lab.trade_marks().is_some());
+
+        let _ = lab.update(Message::RunPressed);
+        assert!(lab.trade_marks().is_none());
+        assert!(lab.mark_pick.is_none());
     }
 }

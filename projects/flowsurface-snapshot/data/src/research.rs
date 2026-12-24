@@ -10,6 +10,7 @@ pub mod lab;
 pub mod signals;
 pub mod similar;
 pub mod stats;
+pub mod trade_marks;
 pub mod workbench;
 
 use crate::replay::CanonicalHasher;
