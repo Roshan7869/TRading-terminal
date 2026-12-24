@@ -18,7 +18,13 @@ use crate::adapter::{KlinePage, kline_page_end};
 use csv::ReaderBuilder;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, io::BufReader, path::PathBuf, time::UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    io::BufReader,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::UNIX_EPOCH,
+};
 
 #[derive(Deserialize, Debug, Clone)]
 struct FetchedKline(
@@ -582,6 +588,52 @@ async fn fetch_intraday_trades(
     Ok(trades)
 }
 
+type HistDayKey = (TickerInfo, chrono::NaiveDate, bool);
+
+/// The day most recently parsed from its archive file. Paged callers ask for
+/// the same day again on every page, so the parse is kept for the next one.
+static HIST_DAY_CACHE: Mutex<Option<(HistDayKey, Arc<Vec<Trade>>)>> = Mutex::new(None);
+
+fn lookup_hist_day(key: &HistDayKey) -> Option<Arc<Vec<Trade>>> {
+    let cache = HIST_DAY_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache
+        .as_ref()
+        .filter(|(cached, _)| cached == key)
+        .map(|(_, trades)| Arc::clone(trades))
+}
+
+fn store_hist_day(key: HistDayKey, trades: Arc<Vec<Trade>>) {
+    let mut cache = HIST_DAY_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *cache = Some((key, trades));
+}
+
+/// Archive booleans are `True`/`False` in some files and `true`/`false` in others.
+fn parse_archive_bool(raw: &str) -> Option<bool> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Archive timestamps are milliseconds, but spot files from 2025-01-01 on are
+/// microseconds. Values past 1e14 cannot be milliseconds (that is year 5138),
+/// so they are scaled down by magnitude.
+fn archive_time_to_ms(raw: u64) -> u64 {
+    match raw {
+        t if t >= 100_000_000_000_000_000 => t / 1_000_000,
+        t if t >= 100_000_000_000_000 => t / 1_000,
+        t => t,
+    }
+}
+
 async fn get_hist_trades_with_client(
     client: &reqwest::Client,
     ticker_info: TickerInfo,
@@ -652,26 +704,64 @@ async fn get_hist_trades_with_client(
         let csv_file = archive
             .by_index(i)
             .map_err(|e| AdapterError::ParseError(format!("Failed to read csv: {e}")))?;
-
-        let mut csv_reader = ReaderBuilder::new()
-            .has_headers(false)
-            .from_reader(BufReader::new(csv_file));
-
-        trades.extend(csv_reader.records().filter_map(|record| {
-            record.ok().and_then(|record| {
-                let time = record.get(5)?.parse::<u64>().ok()?;
-                let is_sell = record.get(6)?.parse::<bool>().ok()?;
-                let price_f64 = record.get(1)?.parse::<f64>().ok()?;
-
-                let price = Price::from_f64(price_f64).round_to_min_tick(ticker_info.min_ticksize);
-                let qty = qty_norm.normalize_qty(record.get(2)?.parse::<f64>().ok()?, price_f64);
-
-                Some(Trade::native(time.into(), is_sell, price, qty))
-            })
-        }));
+        trades.extend(parse_hist_trades_csv(csv_file, ticker_info, &qty_norm)?);
     }
 
     Ok(trades)
+}
+
+/// Parses one aggTrades csv. A file with rows but none parsable is an error,
+/// not an empty day.
+fn parse_hist_trades_csv(
+    reader: impl std::io::Read,
+    ticker_info: TickerInfo,
+    qty_norm: &QtyNormalization,
+) -> Result<Vec<Trade>, AdapterError> {
+    let mut trades = Vec::new();
+    let mut rows = 0_usize;
+    let csv_reader = ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(BufReader::new(reader));
+
+    for record in csv_reader.into_records() {
+        rows += 1;
+        let Ok(record) = record else {
+            continue;
+        };
+        let parsed = (|| {
+            let time = archive_time_to_ms(record.get(5)?.parse::<u64>().ok()?);
+            let is_sell = parse_archive_bool(record.get(6)?)?;
+            let price_f64 = record.get(1)?.parse::<f64>().ok()?;
+
+            let price = Price::from_f64(price_f64).round_to_min_tick(ticker_info.min_ticksize);
+            let qty = qty_norm.normalize_qty(record.get(2)?.parse::<f64>().ok()?, price_f64);
+
+            Some(Trade::native(time.into(), is_sell, price, qty))
+        })();
+        trades.extend(parsed);
+    }
+
+    if rows > 0 && trades.is_empty() {
+        return Err(AdapterError::ParseError(format!(
+            "Historical trades file holds {rows} rows but none could be parsed"
+        )));
+    }
+    Ok(trades)
+}
+
+async fn load_hist_day(
+    client: &reqwest::Client,
+    ticker_info: TickerInfo,
+    date: chrono::NaiveDate,
+    base_path: PathBuf,
+) -> Result<Arc<Vec<Trade>>, AdapterError> {
+    let key = (ticker_info, date, volume_size_unit() == SizeUnit::Quote);
+    if let Some(day) = lookup_hist_day(&key) {
+        return Ok(day);
+    }
+    let day = Arc::new(get_hist_trades_with_client(client, ticker_info, date, base_path).await?);
+    store_hist_day(key, Arc::clone(&day));
+    Ok(day)
 }
 
 pub(super) async fn fetch_trades(
@@ -707,11 +797,15 @@ pub(super) async fn fetch_trades(
 
     let client = hub.client().clone();
 
-    match get_hist_trades_with_client(&client, ticker_info, from_date, data_path).await {
-        Ok(mut trades) => {
+    match load_hist_day(&client, ticker_info, from_date, data_path).await {
+        Ok(day) => {
             // The day file starts at midnight; earlier trades were already
             // delivered by the previous page.
-            trades.retain(|trade| trade.time >= from_time);
+            let mut trades: Vec<Trade> = day
+                .iter()
+                .filter(|trade| trade.time >= from_time)
+                .copied()
+                .collect();
             if let Some(latest_trade) = trades.last().copied() {
                 // The file holds all of its last millisecond.
                 let resume = latest_trade.time.saturating_add(1);
@@ -736,6 +830,91 @@ pub(super) async fn fetch_trades(
             );
             fetch_intraday_trades(hub, ticker_info, from_time).await
         }
+    }
+}
+
+#[cfg(test)]
+mod hist_trade_csv_tests {
+    use super::*;
+    use crate::{Ticker, adapter::Exchange};
+
+    fn btc() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+
+    fn norm(ticker_info: TickerInfo) -> QtyNormalization {
+        QtyNormalization::with_raw_qty_unit(
+            false,
+            ticker_info,
+            raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+        )
+    }
+
+    fn parse(csv: &str) -> Result<Vec<Trade>, AdapterError> {
+        let ticker_info = btc();
+        parse_hist_trades_csv(csv.as_bytes(), ticker_info, &norm(ticker_info))
+    }
+
+    #[test]
+    fn archive_booleans_are_accepted_in_any_case() {
+        let trades = parse(
+            "1,100.0,1.0,1,1,1700000000000,True\n\
+             2,100.0,1.0,1,1,1700000000001,False\n\
+             3,100.0,1.0,1,1,1700000000002,true\n\
+             4,100.0,1.0,1,1,1700000000003,FALSE\n",
+        )
+        .expect("parses");
+        let sells: Vec<bool> = trades.iter().map(|t| t.is_sell).collect();
+        assert_eq!(sells, vec![true, false, true, false]);
+    }
+
+    #[test]
+    fn archive_microsecond_timestamps_are_normalised_to_milliseconds() {
+        // 2025-01-01T00:00:00Z in microseconds, then the same instant in ms.
+        let trades = parse(
+            "1,100.0,1.0,1,1,1735689600000000,False\n\
+             2,100.0,1.0,1,1,1735689600001000,False\n\
+             3,100.0,1.0,1,1,1735689600002,False\n",
+        )
+        .expect("parses");
+        let times: Vec<u64> = trades.iter().map(|t| t.time.as_u64()).collect();
+        assert_eq!(
+            times,
+            vec![1_735_689_600_000, 1_735_689_600_001, 1_735_689_600_002]
+        );
+    }
+
+    #[test]
+    fn archive_file_with_rows_but_no_parsable_row_is_an_error() {
+        let err = parse("garbage,row,here\nmore,junk,rows,x,y,z,Maybe\n");
+        assert!(matches!(err, Err(AdapterError::ParseError(_))));
+
+        // An empty file is a genuinely empty day, not an error.
+        assert_eq!(parse("").expect("empty file parses").len(), 0);
+    }
+
+    #[test]
+    fn day_cache_returns_the_stored_day_for_the_same_key_only() {
+        let ticker_info = btc();
+        let day = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).expect("date");
+        let key = (ticker_info, day, false);
+        let trades = Arc::new(vec![Trade::native(
+            UnixMs::new(1),
+            false,
+            Price::from_f64(100.0),
+            Qty::from_f64(1.0),
+        )]);
+        store_hist_day(key, Arc::clone(&trades));
+
+        let hit = lookup_hist_day(&key).expect("cached day");
+        assert!(Arc::ptr_eq(&hit, &trades));
+        let other_day = (ticker_info, day.succ_opt().expect("next day"), false);
+        assert!(lookup_hist_day(&other_day).is_none());
     }
 }
 
