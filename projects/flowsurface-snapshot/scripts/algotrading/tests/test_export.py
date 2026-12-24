@@ -164,3 +164,144 @@ def test_network_is_refused():
             "socket.create_connection(('127.0.0.1', 9))")
     done = subprocess.run([sys.executable, "-c", code, str(HERE)], capture_output=True, text=True)
     assert "network access is disabled" in done.stderr
+
+
+UNFINISHED_4H = '''
+import pandas as pd
+from freqtrade.strategy import IStrategy
+from signal_bus_mixin import SignalBusMixin
+import talib.abstract as ta
+
+
+class {name}(IStrategy, SignalBusMixin):
+    """Same pattern as MacdRsiStrategy: 4h values placed on the 1h row with the same date.
+
+    A 4h bar is stamped with its opening time, so the 1h row at that time would see
+    indicator values that need the 4h bar's later hours.
+    """
+    INTERFACE_VERSION = 3
+    timeframe = "1h"
+    stoploss = -0.1
+    minimal_roi = {{"0": 0.2}}
+    startup_candle_count = 30
+
+    def populate_indicators(self, df, metadata):
+        df["mean"] = df["close"].rolling(10).mean()
+        inf = self.dp.get_pair_dataframe(metadata["pair"], "4h")
+        inf["ema_4h"] = ta.EMA(inf, timeperiod=5)
+        inf = inf[["date", "ema_4h"]]
+        df = pd.merge(df, inf, on="date", how="left")
+        df["ema_4h"] = df["ema_4h"].ffill()
+        return df
+
+    def populate_entry_trend(self, df, metadata):
+        df.loc[df["close"] > df["ema_4h"], "enter_long"] = 1
+        return df
+
+    def populate_exit_trend(self, df, metadata):
+        df.loc[df["close"] < df["mean"], "exit_long"] = 1
+        return df
+'''
+
+CORRECT_4H = '''
+from freqtrade.strategy import IStrategy, merge_informative_pair
+from signal_bus_mixin import SignalBusMixin
+import talib.abstract as ta
+
+
+class {name}(IStrategy, SignalBusMixin):
+    INTERFACE_VERSION = 3
+    timeframe = "1h"
+    stoploss = -0.1
+    minimal_roi = {{"0": 0.2}}
+    startup_candle_count = 30
+
+    def populate_indicators(self, df, metadata):
+        df["mean"] = df["close"].rolling(10).mean()
+        inf = self.dp.get_pair_dataframe(metadata["pair"], "4h")
+        inf["ema"] = ta.EMA(inf, timeperiod=5)
+        return merge_informative_pair(df, inf[["date", "close", "ema"]], self.timeframe, "4h",
+                                      ffill=True)
+
+    def populate_entry_trend(self, df, metadata):
+        df.loc[df["close"] > df["ema_4h"], "enter_long"] = 1
+        return df
+
+    def populate_exit_trend(self, df, metadata):
+        df.loc[df["close"] < df["mean"], "exit_long"] = 1
+        return df
+'''
+
+PACKAGE_USER = '''
+from freqtrade.strategy import IStrategy
+from signal_bus_mixin import SignalBusMixin
+from helpers_pkg.maths import double
+
+
+class {name}(IStrategy, SignalBusMixin):
+    INTERFACE_VERSION = 3
+    timeframe = "1h"
+    stoploss = -0.1
+    minimal_roi = {{"0": 0.2}}
+    startup_candle_count = 30
+
+    def populate_indicators(self, df, metadata):
+        df["mean"] = double(df["close"].rolling(10).mean()) / 2
+        return df
+
+    def populate_entry_trend(self, df, metadata):
+        df.loc[df["close"] > df["mean"], "enter_long"] = 1
+        return df
+
+    def populate_exit_trend(self, df, metadata):
+        df.loc[df["close"] < df["mean"], "exit_long"] = 1
+        return df
+'''
+
+
+def test_unfinished_4h_candle_is_caught(repo):
+    (repo / "user_data" / "strategies" / "unfinished.py").write_text(
+        UNFINISHED_4H.format(name="Unfinished"))
+    header, _ = run(repo, "Unfinished")
+    assert header["lookahead"]["status"] == "biased"
+    assert "ema_4h" in header["lookahead"]["columns"]
+
+
+def test_correct_merge_informative_pair_is_clean(repo):
+    (repo / "user_data" / "strategies" / "correct4h.py").write_text(
+        CORRECT_4H.format(name="Correct4h"))
+    header, signals = run(repo, "Correct4h")
+    assert header["lookahead"]["status"] == "clean", header["lookahead"]
+    assert header["informative"]["BTC/USDT:USDT 4h"] == {"resampled_from": "1h"}
+
+
+def test_local_package_is_copied_and_runs(repo):
+    package = repo / "user_data" / "strategies" / "helpers_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "maths.py").write_text("def double(x):\n    return x * 2\n")
+    (repo / "user_data" / "strategies" / "pkguse.py").write_text(
+        PACKAGE_USER.format(name="PkgUse"))
+    header, _ = run(repo, "PkgUse")
+    assert header["lookahead"]["status"] == "clean"
+    assert "helpers_pkg" in header["helper_sha256"]
+
+
+def test_missing_module_gives_a_plain_reason(repo):
+    (repo / "user_data" / "strategies" / "needy.py").write_text(
+        TOY.format(name="Needy", shift=1, extra="pass").replace(
+            "from signal_bus_mixin", "from no_such_module import thing\nfrom signal_bus_mixin"))
+    done = subprocess.run(
+        [sys.executable, str(HERE / "export_signals.py"), "--algotrading", str(repo),
+         "--strategy", "Needy", "--pair", "BTC/USDT:USDT", "--out", str(repo / "x.jsonl")],
+        capture_output=True, text=True)
+    assert done.returncode == 2
+    assert "needs module no_such_module" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_header_records_neutral_settings(repo):
+    header, _ = run(repo, "Clean")
+    assert header["neutralised"]["shared_config_dir"] == "empty folder"
+    assert header["fingerprint"]
+    assert header["timeframe_override"] is False

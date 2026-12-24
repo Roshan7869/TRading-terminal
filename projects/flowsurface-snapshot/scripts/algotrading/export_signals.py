@@ -79,6 +79,75 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+_DIGESTS = {}
+
+
+def digest_path(path):
+    """sha256 of a file, or of a package folder's files (names and contents)."""
+    path = Path(path)
+    if not path.is_dir():
+        return sha256_file(path)
+    digest = hashlib.sha256()
+    for item in sorted(p for p in path.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(item.relative_to(path).as_posix().encode())
+        digest.update(bytes.fromhex(digest_path(item)))
+    return digest.hexdigest()
+
+
+def cached_digest(path):
+    """digest_path, remembered per file version so that a batch hashes each file once."""
+    stat = Path(path).stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if key not in _DIGESTS:
+        _DIGESTS[key] = digest_path(path)
+    return _DIGESTS[key]
+
+
+def candle_files(root, pair):
+    """Every local candle file of a pair, whatever its timeframe."""
+    stem = pair.replace("/", "_").replace(":", "_")
+    data = Path(root) / "user_data" / "data"
+    found = []
+    for folder in (data / "binance", data):
+        if folder.is_dir():
+            found += sorted(folder.glob(f"{stem}-*.feather"))
+            found += sorted((folder / "futures").glob(f"{stem}-*-futures.feather"))
+    return sorted(set(found))
+
+
+def fingerprint(root, strategy_file, name, pair, timeframe, timerange, lookahead_points):
+    """Hash of everything that decides an export's result, computed without running it.
+
+    The batch runner compares this with the fingerprint stored in an existing
+    output to decide whether that output is still up to date.
+    """
+    root = Path(root)
+    strategy_file = Path(strategy_file)
+    params = strategy_file.with_suffix(".json")
+    helpers = local_imports(strategy_file, [strategy_file.parent, root / "user_data" / "strategies"])
+    try:
+        from importlib.metadata import version
+        freqtrade_version = version("freqtrade")
+    except Exception:  # noqa: BLE001 - not installed: the export would fail anyway
+        freqtrade_version = None
+    material = {
+        "schema": SCHEMA,
+        "exporter": sha256_file(Path(__file__).resolve()),
+        "strategy": name,
+        "strategy_sha256": sha256_file(strategy_file),
+        "params_sha256": sha256_file(params) if params.is_file() else None,
+        "helper_sha256": {m: cached_digest(p) for m, p in sorted(helpers.items())},
+        "candle_sha256": {p.name: cached_digest(p) for p in candle_files(root, pair)},
+        "pair": pair,
+        "timeframe": timeframe,
+        "timerange": timerange or "",
+        "lookahead_points": int(lookahead_points),
+        "freqtrade_version": freqtrade_version,
+    }
+    text = json.dumps(material, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def git_revision(root):
     try:
         rev = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
@@ -226,15 +295,20 @@ class LocalDataProvider:
 
 
 def local_imports(source_file, search_dirs):
-    """Python files beside the strategy that it imports, transitively."""
+    """Local modules and packages the strategy imports, transitively.
+
+    Returns {top_level_name: path}. The path is a .py file, or a package folder
+    (one with __init__.py) that is copied whole. `signal_bus_mixin` is left out
+    because the exporter supplies its own neutral version.
+    """
     found, queue = {}, [source_file]
     while queue:
         path = queue.pop()
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 names = [node.module]
             else:
                 continue
@@ -244,11 +318,64 @@ def local_imports(source_file, search_dirs):
                     continue
                 for folder in search_dirs:
                     candidate = folder / f"{top}.py"
+                    package = folder / top
                     if candidate.is_file():
                         found[top] = candidate
                         queue.append(candidate)
                         break
+                    if (package / "__init__.py").is_file():
+                        found[top] = package
+                        queue.extend(sorted(package.rglob("*.py")))
+                        break
     return found
+
+
+def copy_helpers(helpers, stage):
+    for module, path in helpers.items():
+        if path.is_dir():
+            shutil.copytree(path, stage / module,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            shutil.copy(path, stage / f"{module}.py")
+
+
+def unresolved_imports(source_file, helpers):
+    """Top-level imports that neither the freqtrade environment nor the copied helpers provide.
+
+    Freqtrade hides the name of a missing module inside its own error, so the check is
+    made here, before the strategy is loaded.
+    """
+    import importlib.util
+
+    tree = ast.parse(source_file.read_text(encoding="utf-8", errors="replace"))
+    missing = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names = [node.module]
+        else:
+            continue
+        for name in names:
+            top = name.split(".")[0]
+            if top in helpers or top == "signal_bus_mixin" or top in missing:
+                continue
+            try:
+                available = importlib.util.find_spec(top) is not None
+            except (ImportError, ValueError):
+                available = False
+            if not available:
+                missing.append(top)
+    return missing
+
+
+def load_error_reason(error):
+    """A plain reason for a strategy that will not import or load."""
+    if isinstance(error, ModuleNotFoundError) and error.name:
+        top = error.name.split(".")[0]
+        return (f"needs module {top}, which is neither installed in the freqtrade "
+                f"environment nor a file beside the strategy or in user_data/strategies")
+    return f"strategy failed to load: {type(error).__name__}: {error}"
 
 
 def find_strategy(root, name, include_generated=False, include_archived=False, file=None):
@@ -287,8 +414,7 @@ class Runner:
         if self.params_file:
             shutil.copy(params, self.stage / params.name)
         self.helpers = local_imports(strategy_file, [strategy_file.parent, base])
-        for module, path in self.helpers.items():
-            shutil.copy(path, self.stage / f"{module}.py")
+        copy_helpers(self.helpers, self.stage)
         (self.stage / "signal_bus_mixin.py").write_text(SIGNAL_BUS_STUB)
         sys.path.insert(0, str(self.stage))
         self.timeframe = timeframe
@@ -434,8 +560,10 @@ def check_warmup(runner, full, candles, store, startup, first, count):
     for point in points:
         window = candles.iloc[point - startup:point + 1]
         try:
-            part = runner.analyse(window, store, window["date"].iloc[-1]
-                                  - startup * tf_delta(runner.timeframe), startup)
+            # Same rule as the full run: informative data is kept from the window's
+            # start, so the window sees only as much history as a live run would.
+            part = runner.analyse(window, store, window["date"].iloc[0]
+                                  + startup * tf_delta(runner.timeframe), startup)
         except Exception:  # noqa: BLE001
             errors += 1
             continue
@@ -502,9 +630,25 @@ def export(args):
     root = Path(args.algotrading).resolve()
     strategy_file, info = find_strategy(root, args.strategy, args.include_generated,
                                         args.include_archived, args.strategy_file)
+    native = info["timeframe"]
+    if args.timeframe and native and args.timeframe != native:
+        print(f"warning: {args.strategy} is written for {native}; running it on "
+              f"{args.timeframe} because --timeframe asked for that", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="fs-signals-") as workdir:
-        runner = Runner(root, strategy_file, args.strategy, args.pair, args.timeframe, workdir)
-        strategy = runner.load()
+        # Strategies that read live signal files get an empty folder, never the live one.
+        os.environ["SHARED_CONFIG_DIR"] = str(Path(workdir) / "no-shared-config")
+        try:
+            runner = Runner(root, strategy_file, args.strategy, args.pair, args.timeframe, workdir)
+            missing = unresolved_imports(strategy_file, runner.helpers)
+            if missing:
+                raise ExportError("needs module " + ", ".join(missing) + ", which is neither "
+                                  "installed in the freqtrade environment nor a file beside "
+                                  "the strategy or in user_data/strategies")
+            strategy = runner.load()
+        except ExportError:
+            raise
+        except Exception as error:  # noqa: BLE001 - every load failure gets a plain reason
+            raise ExportError(load_error_reason(error)) from error
         timeframe = strategy.timeframe
         runner.timeframe = timeframe
         startup = int(strategy.startup_candle_count or 0)
@@ -534,20 +678,24 @@ def export(args):
 
         import freqtrade
 
-        times = candles["date"].astype("int64")
+        times = candles["date"].astype("datetime64[ms, UTC]").astype("int64")
         header = {
             "schema": SCHEMA,
             "strategy": args.strategy,
             "strategy_file": info["file"],
             "strategy_sha256": sha256_file(strategy_file),
             "params_sha256": sha256_file(runner.params_file) if runner.params_file else None,
-            "helper_sha256": {m: sha256_file(p) for m, p in sorted(runner.helpers.items())},
+            "helper_sha256": {m: digest_path(p) for m, p in sorted(runner.helpers.items())},
             "algotrading_revision": git_revision(root),
             "freqtrade_version": freqtrade.__version__,
+            "fingerprint": fingerprint(root, strategy_file, args.strategy, args.pair, timeframe,
+                                       args.timerange, args.lookahead_points),
             "archived": info["archived"],
             "quarantined": info["quarantined"],
             "pair": args.pair,
             "timeframe": timeframe,
+            "native_timeframe": native,
+            "timeframe_override": bool(native and timeframe != native),
             "range": {"start": int(times.iloc[first]), "end": int(times.iloc[-1])},
             "candle_sha256": store.used[f"{args.pair} {timeframe}"].get("sha256"),
             "informative": {k: v for k, v in sorted(store.used.items())
@@ -570,6 +718,7 @@ def export(args):
             "lookahead": lookahead,
             "warmup": warmup,
             "neutralised": {"signal_bus": NEUTRAL_SIGNALS, "network": "refused",
+                            "shared_config_dir": "empty folder",
                             "files_beside_strategy": "only the strategy, its params and local imports"},
             "not_modelled": unmodelled(strategy),
         }
@@ -613,6 +762,10 @@ def main(argv=None):
     except ExportError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except Exception as error:  # noqa: BLE001 - the strategy's own code failed while running
+        print(f"error: strategy failed while running: {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return 3
     print(f"{args.strategy} {args.pair} {header['timeframe']}: {len(lines)} signals, "
           f"look-ahead {header['lookahead']['status']}, warm-up {header['warmup']['status']} "
           f"-> {args.out}")
