@@ -171,6 +171,7 @@ pub struct ResearchLab {
 impl Default for ResearchLab {
     fn default() -> Self {
         Self {
+            run: RunState::Idle,
             folder: String::new(),
             signals_folder: String::new(),
             fee: "5".to_owned(),
@@ -181,7 +182,6 @@ impl Default for ResearchLab {
             datasets: Vec::new(),
             selected: None,
             run_generation: 0,
-            run: RunState::Idle,
             cancel: None,
             run_handle: None,
             saving: false,
@@ -367,11 +367,16 @@ const COLUMNS: [(&str, u16); 10] = [
     ("Verdict", 4),
 ];
 
-fn cell<'a>(value: String, portion: u16, style: fn(&Theme) -> text::Style) -> Element<'a, Message> {
+fn cell<'a>(
+    value: String,
+    portion: u16,
+    style: fn(&Theme) -> text::Style,
+    wrapping: Wrapping,
+) -> Element<'a, Message> {
     container(
         text(value)
             .size(text_size::SMALL)
-            .wrapping(Wrapping::None)
+            .wrapping(wrapping)
             .style(style),
     )
     .width(Length::FillPortion(portion))
@@ -392,6 +397,7 @@ fn results_table<'a>(results: &ResultsView) -> Element<'a, Message> {
                     (*name).to_owned(),
                     *portion,
                     crate::style::text_color::muted,
+                    Wrapping::Word,
                 )
             })
             .collect(),
@@ -410,46 +416,28 @@ fn results_table<'a>(results: &ResultsView) -> Element<'a, Message> {
             RowSource::BuiltIn => "Built-in",
             RowSource::Python => "Python",
         };
-        let cells = vec![
-            cell(ellipsize(&row_data.label, 36), COLUMNS[0].1, number_style),
-            cell(source.to_owned(), COLUMNS[1].1, number_style),
-            cell(row_data.trades.to_string(), COLUMNS[2].1, number_style),
-            cell(
-                fmt_num(row_data.net_bps_per_trade, 1),
-                COLUMNS[3].1,
-                number_style,
-            ),
-            cell(
-                fmt_num(row_data.ci_lower_bps, 1),
-                COLUMNS[4].1,
-                number_style,
-            ),
-            cell(
-                fmt_num(Some(row_data.total_net_pnl), 2),
-                COLUMNS[5].1,
-                number_style,
-            ),
-            cell(
-                format!("{}%", fmt_num(Some(row_data.max_drawdown_pct), 1)),
-                COLUMNS[6].1,
-                number_style,
-            ),
-            cell(
-                fmt_num(Some(row_data.random_p), 3),
-                COLUMNS[7].1,
-                number_style,
-            ),
-            cell(
-                fmt_num(Some(row_data.corrected_p), 3),
-                COLUMNS[8].1,
-                number_style,
-            ),
-            cell(
-                row_data.verdict.label().to_owned(),
-                COLUMNS[9].1,
-                verdict_style(row_data.verdict),
-            ),
+        let values = [
+            ellipsize(&row_data.label, 26),
+            source.to_owned(),
+            row_data.trades.to_string(),
+            fmt_num(row_data.net_bps_per_trade, 1),
+            fmt_num(row_data.ci_lower_bps, 1),
+            fmt_num(Some(row_data.total_net_pnl), 2),
+            format!("{}%", fmt_num(Some(row_data.max_drawdown_pct), 1)),
+            fmt_num(Some(row_data.random_p), 3),
+            fmt_num(Some(row_data.corrected_p), 3),
         ];
+        let mut cells: Vec<Element<'_, Message>> = values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| cell(value, COLUMNS[index].1, number_style, Wrapping::None))
+            .collect();
+        cells.push(cell(
+            row_data.verdict.label().to_owned(),
+            COLUMNS[9].1,
+            verdict_style(row_data.verdict),
+            Wrapping::None,
+        ));
         body = body.push(table_row(cells));
     }
     body.into()
@@ -805,7 +793,7 @@ impl ResearchLab {
             RunState::Finished(finished) => finished_view(&finished.results),
         });
 
-        scrollable(body)
+        scrollable(body.padding([0, 14]))
             .width(Length::Fill)
             .height(Length::Fixed(BODY_HEIGHT))
             .into()
