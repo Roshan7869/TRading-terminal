@@ -507,18 +507,23 @@ mod tests {
 
     #[test]
     fn threshold_applies_to_the_cluster_total() {
-        let trades = [trade(1_000, BUY, 100.0, 1.0), trade(1_200, BUY, 100.4, 3.0)];
+        // Notional is the quantity under the default quote size unit.
+        let trades = [
+            trade(1_000, BUY, 100.0, 100.0),
+            trade(1_200, BUY, 100.4, 300.0),
+        ];
         assert!(build(350, &trades[..1]).entries.is_empty());
 
         let cache = build(350, &trades);
         let entry = cache.entries[0];
-        assert_eq!((entry.count, entry.qty), (2, Qty::from_f64(4.0)));
+        assert_eq!((entry.count, entry.qty), (2, Qty::from_f64(400.0)));
         assert_eq!(entry.price, Price::from_f64(100.3));
         assert_eq!(entry.last_time, UnixMs::new(1_200));
 
         // Off keeps per-trade filtering.
-        let off = BigTradesCache::new(350, settings(false), &trades, &info(), BASIS);
-        assert!(off.entries.is_empty());
+        let off = BigTradesCache::new(250, settings(false), &trades, &info(), BASIS);
+        assert_eq!(off.entries.len(), 1);
+        assert_eq!(off.entries[0].qty, Qty::from_f64(300.0));
     }
 
     #[test]
@@ -556,7 +561,8 @@ mod tests {
         (0..600)
             .map(|i| {
                 let side = if i % 11 < 6 { BUY } else { SELL };
-                trade(1_000 + i * 70, side, 100.0 + (i % 9) as f64 * 0.1, 1.0)
+                let qty = 1.0 + (i % 4) as f64 * 40.0;
+                trade(1_000 + i * 70, side, 100.0 + (i % 9) as f64 * 0.1, qty)
             })
             .collect()
     }
@@ -587,10 +593,10 @@ mod tests {
     #[test]
     fn tick_basis_entries_stay_in_index_order() {
         let trades = [
-            trade(1_000, BUY, 100.0, 1.0),
-            trade(1_001, SELL, 100.0, 9.0),
+            trade(1_000, BUY, 100.0, 100.0),
+            trade(1_001, SELL, 100.0, 600.0),
             // The buy cluster crosses the threshold after the later sell.
-            trade(1_002, BUY, 100.0, 9.0),
+            trade(1_002, BUY, 100.0, 500.0),
         ];
         let basis = Basis::Tick(data_tick());
         let cache = BigTradesCache::new(500, settings(true), &trades, &info(), basis);
