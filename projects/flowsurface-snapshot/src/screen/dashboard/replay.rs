@@ -339,6 +339,7 @@ fn resolve_import_metadata(
             min_ticksize: units.tick_size,
             min_qty: units.lot_size,
             contract_size: instrument.contract_size.or(units.contract_size),
+            tick_multiple: units.tick_multiple,
         }
     } else if let Some(catalog_info) = exchange::supported_public_instruments()
         .into_iter()

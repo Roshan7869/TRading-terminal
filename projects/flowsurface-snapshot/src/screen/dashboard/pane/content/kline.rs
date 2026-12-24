@@ -2691,6 +2691,11 @@ impl KlineChart {
                 self.options.footprint = self.options.footprint.with_poc(config);
                 changed.then_some(UpdatePolicy::Redraw)
             }
+            ChartCommand::SetOrderFlowSignalConfig { config } => {
+                let changed = self.options.footprint.signals != config;
+                self.options.footprint = self.options.footprint.with_signals(config);
+                changed.then_some(UpdatePolicy::Redraw)
+            }
             ChartCommand::ResetFootprintSettings => {
                 let default_options = self.options.footprint.with_default_options();
                 let changed = self.options.footprint != default_options;
@@ -3251,6 +3256,9 @@ pub enum ChartCommand {
     },
     SetFootprintPocConfig {
         config: FootprintPocConfig,
+    },
+    SetOrderFlowSignalConfig {
+        config: data::chart::kline::OrderFlowSignalConfig,
     },
     ResetFootprintSettings,
     SetTickMultiplier {

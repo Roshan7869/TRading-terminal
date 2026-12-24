@@ -3,7 +3,7 @@ use crate::{
     Timeframe, Trade, UnixMs, UpdateCoverage, UpdateMeta, Volume,
     adapter::{
         MarketKind, StreamKind, StreamTicksize,
-        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
+        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport, control_message},
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     serde_util::de_string_to_number,
@@ -198,6 +198,19 @@ fn parse_websocket_message(payload: &[u8]) -> Result<StreamData, AdapterError> {
     }
 }
 
+/// Hyperliquid answers a refused subscription on the `error` channel.
+/// A repeated subscription is reported there too, but its data keeps flowing.
+fn subscription_refusal(payload: &[u8]) -> Option<String> {
+    let message = control_message(payload)?;
+    if message.get("channel")?.as_str() != Some("error") {
+        return None;
+    }
+    let reason = message
+        .get("data")
+        .map_or_else(|| "no reason given".to_owned(), ToString::to_string);
+    (!reason.contains("Already subscribed")).then_some(reason)
+}
+
 struct TradeAdapter {
     symbol_to_ticker: FxHashMap<String, Ticker>,
     buffer: TradeBuffer,
@@ -208,6 +221,10 @@ struct TradeAdapter {
 impl WsAdapter for TradeAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         HYPERLIQUID_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -355,6 +372,10 @@ struct DepthAdapter {
 impl WsAdapter for DepthAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         HYPERLIQUID_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -545,6 +566,10 @@ impl WsAdapter for KlineAdapter {
         HYPERLIQUID_HEARTBEAT
     }
 
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
+    }
+
     async fn connect(&mut self) -> Result<WsTransport, String> {
         let mut websocket = connect_websocket(WS_DOMAIN, "/ws", self.proxy_cfg.as_ref())
             .await
@@ -670,4 +695,21 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_refusals_are_reported() {
+        assert!(
+            subscription_refusal(br#"{"channel":"error","data":"Invalid subscription"}"#).is_some()
+        );
+        assert!(
+            subscription_refusal(br#"{"channel":"error","data":"Already subscribed: x"}"#)
+                .is_none()
+        );
+        assert!(subscription_refusal(br#"{"channel":"trades","data":[]}"#).is_none());
+    }
 }

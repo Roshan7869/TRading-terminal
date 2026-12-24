@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::time::Duration;
 
-const MARKET_METADATA_CACHE_PATH: &str = "metadata-cache.json";
+const MARKET_METADATA_CACHE_PATH: &str = "metadata-cache-v2.json";
 
 /// Cache is background-refreshed when older than this.
 const MARKET_METADATA_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -21,6 +21,8 @@ struct MetadataCacheInfo {
     min_ticksize: MinTicksize,
     min_qty: MinQtySize,
     contract_size: Option<ContractSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tick_multiple: Option<std::num::NonZeroU32>,
 }
 
 impl From<TickerInfo> for MetadataCacheInfo {
@@ -29,6 +31,7 @@ impl From<TickerInfo> for MetadataCacheInfo {
             min_ticksize: info.min_ticksize,
             min_qty: info.min_qty,
             contract_size: info.contract_size,
+            tick_multiple: info.tick_multiple,
         }
     }
 }
@@ -40,6 +43,7 @@ impl MetadataCacheInfo {
             min_ticksize: self.min_ticksize,
             min_qty: self.min_qty,
             contract_size: self.contract_size,
+            tick_multiple: self.tick_multiple,
         }
     }
 }

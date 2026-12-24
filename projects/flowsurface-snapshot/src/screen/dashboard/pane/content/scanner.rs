@@ -9,9 +9,7 @@ use data::scanner::{
 };
 use exchange::{
     InstrumentId, Kline, SessionTag, TickerInfo, Timeframe, Trade, UnixMs, UpdateCoverage,
-    UpdateMeta,
-    adapter::StreamKind,
-    unit::{Price, PriceStep},
+    UpdateMeta, adapter::StreamKind, unit::Price,
 };
 
 use iced::{
@@ -737,7 +735,7 @@ impl Scanner {
                 .collect();
             let blocks = match scan_bars(
                 &scan_bars_input,
-                PriceStep::from(entry.ticker_info.min_ticksize),
+                entry.ticker_info.tick_step(),
                 OrderBlockConfig::default(),
             ) {
                 Ok(blocks) => blocks,

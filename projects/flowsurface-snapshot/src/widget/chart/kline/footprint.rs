@@ -12,8 +12,8 @@ use data::chart::kline::poc::{NPoc, PocFillAt};
 use data::chart::kline::series::KlineSeries;
 use data::chart::kline::viewport::{TickIndex, XAxis};
 use data::chart::kline::{
-    CandlestickColorSlot, CandlestickConfig, FootprintConfig, FootprintImbalanceConfig,
-    FootprintPocColorSlot,
+    BarEdge, CandlestickColorSlot, CandlestickConfig, FootprintConfig, FootprintImbalanceConfig,
+    FootprintPocColorSlot, OrderFlowSignalKind, orderflow::order_flow_signals,
 };
 use data::config::theme::ACCENT_COUNT;
 use data::config::theme::{composite_color, contrast_ratio};
@@ -186,6 +186,7 @@ struct FootprintImbalance<'a> {
     tick_size: PriceStep,
     threshold_percent: usize,
     ignore_zeros: bool,
+    min_volume: f64,
     color: iced::Color,
 }
 
@@ -196,6 +197,7 @@ impl<'a> FootprintImbalance<'a> {
         tick_size: PriceStep,
         threshold_percent: usize,
         ignore_zeros: bool,
+        min_volume: f64,
         color: iced::Color,
     ) -> Self {
         Self {
@@ -204,6 +206,7 @@ impl<'a> FootprintImbalance<'a> {
             tick_size,
             threshold_percent,
             ignore_zeros,
+            min_volume,
             color,
         }
     }
@@ -229,22 +232,24 @@ impl<'a> FootprintImbalance<'a> {
             });
 
         ImbalanceSides {
-            sell: higher_buy_qty.is_some_and(|diagonal_qty| {
-                exceeds_diagonal_threshold(
-                    sell_qty,
-                    diagonal_qty,
-                    self.threshold_percent,
-                    self.ignore_zeros,
-                )
-            }),
-            buy: lower_sell_qty.is_some_and(|diagonal_qty| {
-                exceeds_diagonal_threshold(
-                    buy_qty,
-                    diagonal_qty,
-                    self.threshold_percent,
-                    self.ignore_zeros,
-                )
-            }),
+            sell: sell_qty >= self.min_volume
+                && higher_buy_qty.is_some_and(|diagonal_qty| {
+                    exceeds_diagonal_threshold(
+                        sell_qty,
+                        diagonal_qty,
+                        self.threshold_percent,
+                        self.ignore_zeros,
+                    )
+                }),
+            buy: buy_qty >= self.min_volume
+                && lower_sell_qty.is_some_and(|diagonal_qty| {
+                    exceeds_diagonal_threshold(
+                        buy_qty,
+                        diagonal_qty,
+                        self.threshold_percent,
+                        self.ignore_zeros,
+                    )
+                }),
         }
     }
 }
@@ -277,10 +282,9 @@ fn exceeds_diagonal_threshold(
 /// over it (see [`footprint_zone_origin_range`]).
 pub(super) const FOOTPRINT_ZONE_MAX_EXTENSION_BARS: usize = 50;
 
-/// Minimum run of adjacent qualifying diagonal levels forming one confirmed
-/// zone. Two levels, or qualifying levels separated by a missing tick, never
-/// confirm a zone.
-const FOOTPRINT_ZONE_MIN_CONSECUTIVE_LEVELS: usize = 3;
+/// Below this size a signal tag is drawn as a dot of its colour.
+const ORDER_FLOW_TAG_MIN_SIZE_PX: f32 = 7.0;
+const ORDER_FLOW_DOT_PX: f32 = 4.0;
 
 /// Zoom- and coalescing-invariant identity of a confirmed zone: the origin
 /// bar index, side, and price boundaries derived from the bar's pre-coalescing
@@ -480,7 +484,7 @@ fn footprint_zone_origin_range(visible_range: Range<usize>, point_count: usize) 
 }
 
 /// A stacked diagonal-imbalance zone confirmed by at least
-/// [`FOOTPRINT_ZONE_MIN_CONSECUTIVE_LEVELS`] adjacent qualifying levels on one
+/// [`FootprintImbalanceConfig::min_stacked_levels`] adjacent qualifying levels on one
 /// bar, together with its forward extent and origin-bar statistics.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ConfirmedFootprintZone {
@@ -552,7 +556,6 @@ fn confirmed_footprint_zones(
     config: &FootprintImbalanceConfig,
 ) -> Vec<ConfirmedFootprintZone> {
     let mut stacked_config = config.stacked_imbalance_config();
-    stacked_config.min_consecutive_levels = FOOTPRINT_ZONE_MIN_CONSECUTIVE_LEVELS;
     let point_count = series.point_count();
     let closed_point_count = footprint_zone_closed_point_count(series);
     let mut zones = Vec::new();
@@ -564,6 +567,12 @@ fn confirmed_footprint_zones(
             continue;
         };
         let origin_summary = point.bar_delta_summary();
+        if config.min_volume_percent > 0 {
+            let mean_row_volume = point
+                .footprint
+                .mean_row_volume(footprint_zone_native_step(series));
+            stacked_config.min_volume = Qty::from_f64(config.min_volume(mean_row_volume));
+        }
         for zone in series.stacked_imbalance_zones(origin_index, &stacked_config) {
             let last_needed = origin_index
                 .saturating_add(FOOTPRINT_ZONE_MAX_EXTENSION_BARS)
@@ -1362,7 +1371,7 @@ fn draw_footprint_incomplete_delta_marker(
 /// follows the grouped display step and would inflate zone boundaries
 /// whenever trades are regrouped (e.g. 25x tick multiplier).
 fn footprint_zone_native_step(series: &KlineSeries) -> PriceStep {
-    PriceStep::from(series.ticker_info.min_ticksize)
+    series.ticker_info.tick_step()
 }
 
 /// Price-space edges of a confirmed zone: half a native tick beyond the
@@ -2103,6 +2112,118 @@ impl FootprintRenderer<'_> {
         });
     }
 
+    /// Tags closed bars with their order-flow signals: above the bar for
+    /// signals at its high, below for signals at its low.
+    pub(super) fn fill_order_flow_signals(
+        &self,
+        frame: &mut PaintInputs,
+        scene: &Scene,
+        palette: &Extended,
+        pixels: PixelGeometry,
+    ) {
+        let config = &self.footprint.signals;
+        let Some(series) = self.series.first() else {
+            return;
+        };
+        let Some(visible) = footprint_visible_point_range(scene, series) else {
+            return;
+        };
+        let signals = order_flow_signals(
+            series,
+            visible,
+            footprint_zone_closed_point_count(series),
+            config,
+        );
+        if signals.is_empty() {
+            return;
+        }
+
+        let anchor = scene
+            .primary
+            .series_percent_anchors
+            .first()
+            .copied()
+            .flatten();
+        let width = (scene.logical_bar_spacing() - FOOTPRINT_CELL_INSET_PX * 2.0).max(1.0);
+        let longest_tag = 3.0;
+        let text_size = (width / (longest_tag * (CHAR_W / TEXT_SIZE))).min(TEXT_SIZE * 0.85);
+        let shows_text = text_size >= ORDER_FLOW_TAG_MIN_SIZE_PX;
+        let line_height = if shows_text {
+            text_size + 2.0
+        } else {
+            ORDER_FLOW_DOT_PX + 2.0
+        };
+        frame.with_clip(*scene.primary_plot(), |frame| {
+            let mut next = 0;
+            scene.for_each_bar(self.series, |series_index, index, _, x_unit, point| {
+                if series_index != 0 {
+                    return;
+                }
+                while next < signals.len() && signals[next].index < index {
+                    next += 1;
+                }
+                let x = scene.map_x_plot(x_unit);
+                // Footprint rows reach past the wick, plain candles do not.
+                let step = series.tick_size();
+                let has_rows = !point.footprint.trades.is_empty();
+                let half_row = if has_rows {
+                    row_height(scene, point.kline.high, step, anchor) * 0.5
+                } else {
+                    0.0
+                };
+                let mut stacked = [0usize; 2];
+                while let Some(signal) = signals.get(next).filter(|signal| signal.index == index) {
+                    next += 1;
+                    let (price, direction, slot, edge_color) = match signal.edge {
+                        BarEdge::High => (point.kline.high, -1.0, 0, palette.danger.strong.color),
+                        BarEdge::Low => (point.kline.low, 1.0, 1, palette.success.strong.color),
+                    };
+                    let price = if has_rows {
+                        price.round_to_step(step)
+                    } else {
+                        price
+                    };
+                    let edge_y = scene
+                        .map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor)
+                        + direction * half_row;
+
+                    // An unfinished auction marks a price, not a direction.
+                    let color = if signal.kind == OrderFlowSignalKind::UnfinishedAuction {
+                        frame.fill_rectangle(
+                            Point::new(x - width * 0.5, edge_y),
+                            Size::new(width, pixels.logical_width_from_physical(2)),
+                            palette.warning.base.color,
+                        );
+                        palette.warning.base.color
+                    } else {
+                        edge_color
+                    };
+
+                    let offset = (stacked[slot] as f32 + 0.5) * line_height + 3.0;
+                    stacked[slot] += 1;
+                    let y = edge_y + direction * offset;
+                    if shows_text {
+                        draw_footprint_text(
+                            frame,
+                            signal.kind.tag().to_owned(),
+                            Point::new(x, y),
+                            text_size,
+                            color,
+                            iced::Alignment::Center,
+                        );
+                    } else if signal.kind != OrderFlowSignalKind::UnfinishedAuction {
+                        let size = ORDER_FLOW_DOT_PX.min(width);
+                        frame.fill_rectangle(
+                            Point::new(x - size * 0.5, y - size * 0.5),
+                            Size::new(size, size),
+                            color,
+                        );
+                    }
+                }
+            });
+        });
+    }
+
     pub(super) fn fill_footprint_overlay(
         &self,
         frame: &mut PaintInputs,
@@ -2327,6 +2448,10 @@ impl FootprintRenderer<'_> {
                             max_cluster_qty,
                             footprint.max_cluster_qty_all(self.footprint.cluster_kind),
                         );
+                        let min_imbalance_volume = self.footprint.imbalance.min_volume(
+                            point.bar_delta_summary().total_qty.to_f64()
+                                / footprint.trades.len().max(1) as f64,
+                        );
                         for (price, group) in &footprint.trades {
                             let row_height =
                                 row_height(scene, *price, tick_size, anchor).max(min_row_height);
@@ -2360,6 +2485,7 @@ impl FootprintRenderer<'_> {
                                         tick_size,
                                         threshold_percent,
                                         ignore_zeros,
+                                        min_imbalance_volume,
                                         color,
                                     )
                                 }),

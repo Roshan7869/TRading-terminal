@@ -1,4 +1,6 @@
 pub const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+/// Where this build's commits live; the package repository is the upstream project.
+const SOURCE_REPOSITORY_URL: &str = "https://github.com/Roshan7869/TRading-terminal";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const BUILD_GIT_SHA: Option<&str> = option_env!("FLOWSURFACE_GIT_SHA");
@@ -30,5 +32,5 @@ pub fn app_build_version_parts() -> (String, Option<String>) {
 }
 
 pub fn build_commit_url() -> Option<String> {
-    BUILD_GIT_SHA.map(|sha| format!("{GITHUB_REPOSITORY_URL}/commit/{sha}"))
+    BUILD_GIT_SHA.map(|sha| format!("{SOURCE_REPOSITORY_URL}/commit/{sha}"))
 }

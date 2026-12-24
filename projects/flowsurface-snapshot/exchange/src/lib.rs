@@ -520,6 +520,10 @@ pub struct TickerInfo {
     pub min_ticksize: MinTicksize,
     pub min_qty: MinQtySize,
     pub contract_size: Option<ContractSize>,
+    /// Exchange tick as a multiple of `min_ticksize`, for ticks that are not a
+    /// power of ten (a `0.05` tick is five steps of `0.01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_multiple: Option<std::num::NonZeroU32>,
 }
 
 impl TickerInfo {
@@ -529,11 +533,29 @@ impl TickerInfo {
         min_qty: f32,
         contract_size: Option<f32>,
     ) -> Self {
+        let tick = f64::from(min_ticksize);
+        let min_ticksize = MinTicksize::dividing(tick);
+        let multiple = (tick / min_ticksize.as_f64()).round();
         Self {
             ticker,
-            min_ticksize: MinTicksize::from(min_ticksize),
+            min_ticksize,
             min_qty: MinQtySize::from(min_qty),
             contract_size: contract_size.map(ContractSize::from),
+            tick_multiple: (multiple > 1.0)
+                .then(|| std::num::NonZeroU32::new(multiple as u32))
+                .flatten(),
+        }
+    }
+
+    /// Smallest price increment the exchange trades at. `min_ticksize` is only
+    /// the decimal precision that this increment needs.
+    pub fn tick_step(&self) -> PriceStep {
+        let precision = PriceStep::from(self.min_ticksize);
+        let multiple = self
+            .tick_multiple
+            .map_or(1, |multiple| i64::from(multiple.get()));
+        PriceStep {
+            units: precision.units.saturating_mul(multiple),
         }
     }
 
@@ -609,6 +631,9 @@ pub struct TickLotUnits {
     pub tick_size: MinTicksize,
     pub lot_size: MinQtySize,
     pub contract_size: Option<ContractSize>,
+    /// See [`TickerInfo::tick_multiple`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_multiple: Option<std::num::NonZeroU32>,
 }
 
 impl From<TickerInfo> for TickLotUnits {
@@ -617,6 +642,7 @@ impl From<TickerInfo> for TickLotUnits {
             tick_size: info.min_ticksize,
             lot_size: info.min_qty,
             contract_size: info.contract_size,
+            tick_multiple: info.tick_multiple,
         }
     }
 }
@@ -1327,7 +1353,6 @@ impl TickMultiplier {
 
     /// Returns the final tick step after applying the user selected multiplier.
     pub fn multiply_with_min_tick_step(&self, ticker_info: TickerInfo) -> PriceStep {
-        let min_step: PriceStep = ticker_info.min_ticksize.into();
-        self.multiply_step(min_step)
+        self.multiply_step(ticker_info.tick_step())
     }
 }

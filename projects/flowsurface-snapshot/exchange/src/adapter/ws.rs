@@ -179,6 +179,21 @@ pub(super) trait WsAdapter {
         async { Vec::new() }
     }
 
+    /// Reads an exchange's refusal of a subscription from a text message.
+    ///
+    /// A refused subscription delivers no data, so the session reports it as a
+    /// disconnect and retries with backoff instead of waiting in silence.
+    fn subscription_error(&self, _payload: &[u8]) -> Option<String> {
+        None
+    }
+
+    /// Whether one bad stream makes the exchange refuse the whole request.
+    /// Otherwise a refusal in a session with several streams is only logged,
+    /// so it cannot stop the streams that do work.
+    fn refusal_covers_all_streams(&self) -> bool {
+        false
+    }
+
     /// Called when a text message is received.
     ///
     /// Adapters parse incoming data and return resulting `Event`s.
@@ -219,6 +234,7 @@ impl WsSession {
                 return;
             }
 
+            let stream_count = streams.len();
             let mut backoff = ReconnectBackoff::new();
 
             loop {
@@ -257,11 +273,15 @@ impl WsSession {
 
                             match frame {
                                 Some(Ok(payload)) => {
-                                    backoff.record_success();
-
                                     if !payload.is_empty() {
-                                        match adapter.on_text(&payload).await {
+                                        match handle_text(&mut adapter, &payload, stream_count).await {
                                             Ok(events) => {
+                                                // Only delivered data proves that the
+                                                // subscription works; acknowledgements
+                                                // must not reset the backoff.
+                                                if !events.is_empty() {
+                                                    backoff.record_success();
+                                                }
                                                 for event in events {
                                                     let _ = event_tx.send(event);
                                                 }
@@ -279,7 +299,7 @@ impl WsSession {
                                             drained += 1;
                                             match drain {
                                                 Ok(payload) => {
-                                                    match adapter.on_text(&payload).await {
+                                                    match handle_text(&mut adapter, &payload, stream_count).await {
                                                         Ok(events) => {
                                                             for event in events {
                                                                 let _ = event_tx.send(event);
@@ -314,7 +334,11 @@ impl WsSession {
                             }
                         }
                         _ = &mut tick_sleep => {
-                            for event in adapter.on_tick().await {
+                            let events = adapter.on_tick().await;
+                            if !events.is_empty() {
+                                backoff.record_success();
+                            }
+                            for event in events {
                                 let _ = event_tx.send(event);
                             }
                             tick_sleep
@@ -349,6 +373,31 @@ impl WsSession {
             task,
         }
     }
+}
+
+async fn handle_text<A: WsAdapter>(
+    adapter: &mut A,
+    payload: &[u8],
+    stream_count: usize,
+) -> Result<Vec<Event>, String> {
+    if let Some(reason) = adapter.subscription_error(payload) {
+        if stream_count <= 1 || adapter.refusal_covers_all_streams() {
+            return Err(format!("Subscription refused: {reason}"));
+        }
+        log::error!("Subscription refused for one of {stream_count} streams: {reason}");
+        return Ok(Vec::new());
+    }
+    adapter.on_text(payload).await
+}
+
+/// Control replies are short, so market data skips the JSON parse.
+const MAX_CONTROL_MESSAGE_LEN: usize = 1024;
+
+/// Parses a short control message, such as a subscription reply.
+pub(super) fn control_message(payload: &[u8]) -> Option<serde_json::Value> {
+    (payload.len() <= MAX_CONTROL_MESSAGE_LEN)
+        .then(|| serde_json::from_slice(payload).ok())
+        .flatten()
 }
 
 /// Wire representation for an outbound heartbeat payload.
@@ -993,7 +1042,14 @@ impl TradeBuffer {
         self.push_with_seq(ticker, trade, None);
     }
 
+    /// Buffers a trade. A trade whose sequence was already seen is a repeated
+    /// delivery and is dropped, so it cannot count twice in volume or delta.
     pub(super) fn push_with_seq(&mut self, ticker: Ticker, trade: Trade, seq: Option<u64>) {
+        if let (Some(seq), Some(&last)) = (seq, self.last_seq.get(&ticker))
+            && seq <= last
+        {
+            return;
+        }
         self.buffer_map.entry(ticker).or_default().push(trade);
         if let Some(seq) = seq {
             let entry =
@@ -1061,5 +1117,28 @@ impl TradeBuffer {
         }
 
         events
+    }
+}
+
+#[cfg(test)]
+mod trade_buffer_tests {
+    use super::*;
+    use crate::{adapter::Exchange, unit::Price, unit::qty::Qty};
+
+    #[test]
+    fn repeated_trades_are_buffered_once() {
+        let ticker = Ticker::new("BTCUSDT", Exchange::BinanceLinear);
+        let mut buffer = TradeBuffer::new(FxHashMap::default());
+        let trade = Trade::native(
+            UnixMs::new(1),
+            false,
+            Price::from_f64(100.0),
+            Qty::from_f64(1.0),
+        );
+        for seq in [5, 6, 6, 5, 7] {
+            buffer.push_with_seq(ticker, trade, Some(seq));
+        }
+        assert_eq!(buffer.buffer_map[&ticker].len(), 3);
+        assert_eq!(buffer.pending_seq[&ticker].2, UpdateCoverage::Complete);
     }
 }

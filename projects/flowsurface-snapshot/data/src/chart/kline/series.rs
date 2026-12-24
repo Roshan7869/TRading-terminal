@@ -1088,7 +1088,7 @@ impl KlineSeries {
             time: time.as_u64() as i64,
             basis: self.indicator_frame_basis(),
             instrument: InstrumentContext {
-                min_tick: Some(self.ticker_info.min_ticksize.as_f64()),
+                min_tick: Some(self.ticker_info.tick_step().to_f64_lossy()),
             },
             chart: self.indicator_chart_frame(index, time, trade_data_enabled),
             open_interest,
@@ -1464,7 +1464,7 @@ impl KlineSeries {
         index: usize,
         config: &StackedImbalanceConfig,
     ) -> Vec<StackedImbalanceZone> {
-        let base_step = PriceStep::from(self.ticker_info.min_ticksize);
+        let base_step = self.ticker_info.tick_step();
         self.stacked_imbalance_zones_at_step(index, base_step, config)
     }
 

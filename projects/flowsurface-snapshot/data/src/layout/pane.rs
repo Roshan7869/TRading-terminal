@@ -291,7 +291,7 @@ impl PaneSetup {
 
         let price_step = match tick_multiplier {
             Some(tm) => tm.multiply_with_min_tick_step(base_ticker),
-            None => base_ticker.min_ticksize.into(),
+            None => base_ticker.tick_step(),
         };
 
         let depth_aggr = exchange.stream_ticksize(tick_multiplier, TickMultiplier(50));

@@ -133,6 +133,16 @@ pub fn heatmap_shader_cfg_view<'a>(
                 ));
         }
 
+        if kind == HeatmapIndicator::OrderFlowImbalance && enabled {
+            checkbox_row = checkbox_row
+                .push(iced::widget::space::horizontal())
+                .push(tooltip(
+                    button("i").style(style::button::info),
+                    Some("Change in size at the best bid and ask, including limit orders and\ncancellations. This is not trade delta. Green is buying pressure.\nMeasured between received books, not every order event."),
+                    TooltipPosition::Left,
+                ));
+        }
+
         let mut controls = column![checkbox_row];
         if let Some(reason) = unsupported_reason {
             controls = controls.push(
@@ -142,7 +152,7 @@ pub fn heatmap_shader_cfg_view<'a>(
         }
         if enabled {
             let settings: Option<iced::Element<'_, Message>> = match kind {
-                HeatmapIndicator::Volume => None,
+                HeatmapIndicator::Volume | HeatmapIndicator::OrderFlowImbalance => None,
                 HeatmapIndicator::VolumeProfile => indicators
                     .volume_profile
                     .map(|kind| volume_profile_controls(kind, basis)),

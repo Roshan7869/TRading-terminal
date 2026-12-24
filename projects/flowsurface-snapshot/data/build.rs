@@ -1,9 +1,51 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     generate_bundled_source_manifest().unwrap_or_else(|error| panic!("{error}"));
+    emit_code_revision();
+}
+
+/// Crates whose code decides research and replay results.
+const RESULT_CRATES: [&str; 3] = [".", "../exchange", "../indicator-engine"];
+
+/// Stamps the commit into this crate, so research reports name the code that
+/// produced them. Without git the report falls back to the crate version.
+fn emit_code_revision() {
+    for path in RESULT_CRATES {
+        println!("cargo:rerun-if-changed={path}/src");
+        println!("cargo:rerun-if-changed={path}/Cargo.toml");
+    }
+    // `logs/HEAD` changes with every commit and checkout.
+    for name in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git_output(&["rev-parse", "--git-path", name])
+            && Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+
+    let Some(revision) = git_output(&["rev-parse", "HEAD"]) else {
+        return;
+    };
+    println!("cargo:rustc-env=FLOWSURFACE_DATA_GIT_SHA={revision}");
+
+    let mut status = vec!["status", "--porcelain", "--"];
+    status.extend(RESULT_CRATES);
+    if let Some(changes) = git_output(&status) {
+        let dirty = !changes.is_empty();
+        println!("cargo:rustc-env=FLOWSURFACE_DATA_GIT_DIRTY={dirty}");
+    }
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
 fn generate_bundled_source_manifest() -> Result<(), String> {

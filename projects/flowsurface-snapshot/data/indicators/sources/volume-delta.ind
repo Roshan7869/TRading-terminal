@@ -1,0 +1,14 @@
+language(1)
+indicator("Volume Delta", id = "core.volume-delta", sourceable = true, max_bars_back = 1,
+    description = "Aggressive buying minus aggressive selling in each bar. Bars with unknown sides stay empty.")
+display(attachment = "panel")
+format(precision = "base_ticker_min_qty", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero")
+
+delta = select(chart.directional_volume_available, chart.buy_qty - chart.sell_qty, na)
+rising = coalesce(delta >= 0, false)
+
+plot(delta, id = "value", title = "Delta", precision = "instrument", style = "histogram", color_slot = "positive", style_by = "rising", true_color_slot = "positive", false_color_slot = "negative")
+plot(rising, id = "rising", title = "Delta above zero", display = "none", overlay = false, layer = false)
+
+style("positive", title = "Net buying", role = "success")
+style("negative", title = "Net selling", role = "danger")

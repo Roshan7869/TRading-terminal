@@ -230,6 +230,10 @@ impl InstanceBuilder {
             .range(UnixMs::new(earliest_profile_time)..=UnixMs::new(latest_profile_time))
         {
             for t in dp.grouped_trades.iter() {
+                if t.side.is_unknown() {
+                    // Counting it on either side would invent an aggressor.
+                    continue;
+                }
                 let rel_y_bin =
                     w.y_bin_for_price_texture_aligned(t.price, base_price, step, y_anchor);
                 let idx = rel_y_bin - min_rel_y_bin;

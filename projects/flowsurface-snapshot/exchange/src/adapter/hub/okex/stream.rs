@@ -3,7 +3,7 @@ use crate::{
     UnixMs, UpdateCoverage, UpdateMeta, Volume,
     adapter::{
         MarketKind, StreamKind, StreamTicksize,
-        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
+        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport, control_message},
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     serde_util::{self, de_string_to_number},
@@ -155,6 +155,18 @@ fn feed_de(slice: &[u8]) -> Result<StreamData, AdapterError> {
     Err(AdapterError::ParseError("Unknown data".to_string()))
 }
 
+/// OKX answers a refused subscription with `"event": "error"`.
+fn subscription_refusal(payload: &[u8]) -> Option<String> {
+    let message = control_message(payload)?;
+    (message.get("event")?.as_str() == Some("error")).then(|| {
+        message
+            .get("msg")
+            .and_then(|reason| reason.as_str())
+            .unwrap_or("no reason given")
+            .to_owned()
+    })
+}
+
 struct TradeAdapter {
     symbol_to_ticker: FxHashMap<String, Ticker>,
     buffer: TradeBuffer,
@@ -165,6 +177,10 @@ struct TradeAdapter {
 impl WsAdapter for TradeAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         OKX_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -304,7 +320,12 @@ impl WsAdapter for DepthAdapter {
         OKX_HEARTBEAT
     }
 
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
+    }
+
     async fn connect(&mut self) -> Result<WsTransport, String> {
+        self.orderbook.reset();
         connect_and_subscribe(&self.subscribe_message, "public", self.proxy_cfg.as_ref()).await
     }
 
@@ -313,6 +334,11 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
+        if self.orderbook.resync_required {
+            // Only a new subscription makes the exchange send a snapshot.
+            return Err("Order book sequence gap; resubscribing for a snapshot".to_owned());
+        }
+
         if let Ok(StreamData::Depth(de_depth, data_type, time)) = feed_de(payload) {
             let depth = DepthPayload {
                 last_update_id: de_depth.update_id,
@@ -362,8 +388,15 @@ impl WsAdapter for DepthAdapter {
                 let seq = depth.last_update_id;
                 let expected_prev = self.orderbook.last_update_id;
                 let prev_seq = de_depth.prev_seq_id.unwrap_or(expected_prev);
-                let is_gap = !self.orderbook.is_synced
-                    || (expected_prev > 0 && prev_seq != expected_prev && seq != expected_prev);
+                if self.orderbook.is_synced && seq <= expected_prev && prev_seq < expected_prev {
+                    // Repeated or late: replaying it would bring back sizes
+                    // that newer updates already replaced.
+                    return Ok(Vec::new());
+                }
+                // A chained update with a lower sequence is an exchange-side
+                // sequence reset, which consumers can only follow by snapshot.
+                let is_gap =
+                    !self.orderbook.is_synced || prev_seq != expected_prev || seq < expected_prev;
                 let coverage = if is_gap {
                     self.orderbook.mark_resync_required();
                     UpdateCoverage::Gapped
@@ -458,6 +491,10 @@ struct KlineAdapter {
 impl WsAdapter for KlineAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         OKX_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -601,4 +638,98 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::Exchange;
+
+    fn adapter() -> DepthAdapter {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::OkexLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        DepthAdapter {
+            stream: StreamKind::Depth {
+                ticker_info,
+                depth_aggr: StreamTicksize::Client,
+                push_freq: PushFrequency::ServerDefault,
+            },
+            ticker_info,
+            qty_norm: QtyNormalization::with_raw_qty_unit(
+                false,
+                ticker_info,
+                raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+            ),
+            orderbook: LocalDepthCache::default(),
+            subscribe_message: serde_json::Value::Null,
+            proxy_cfg: None,
+        }
+    }
+
+    fn coverage(events: &[Event]) -> Option<UpdateCoverage> {
+        events.first().map(|event| match event {
+            Event::DepthReceived(_, _, _, meta) => meta.coverage,
+            other => panic!("unexpected event {other:?}"),
+        })
+    }
+
+    fn book(action: &str, prev: i64, seq: u64, bid_qty: &str) -> Vec<u8> {
+        format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT-SWAP"}},"action":"{action}","data":[{{"asks":[["100.1","2","0","1"]],"bids":[["100.0","{bid_qty}","0","1"]],"ts":"1700000000000","prevSeqId":{prev},"seqId":{seq}}}]}}"#
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn gap_forces_a_resubscription_and_late_deltas_are_dropped() {
+        let mut adapter = adapter();
+        let events = adapter
+            .on_text(&book("snapshot", -1, 10, "1"))
+            .await
+            .unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Snapshot));
+        // OKX sequences are chained by `prevSeqId`, not consecutive.
+        let events = adapter.on_text(&book("update", 10, 15, "5")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Complete));
+
+        let before = adapter.orderbook.depth.clone();
+        assert!(
+            adapter
+                .on_text(&book("update", 10, 15, "9"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(adapter.orderbook.depth.bids, before.bids);
+
+        let events = adapter.on_text(&book("update", 17, 20, "7")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Gapped));
+        assert!(adapter.on_text(&book("update", 20, 21, "7")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sequence_reset_is_a_gap() {
+        let mut adapter = adapter();
+        adapter
+            .on_text(&book("snapshot", -1, 10, "1"))
+            .await
+            .unwrap();
+        let events = adapter.on_text(&book("update", 10, 3, "5")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Gapped));
+    }
+
+    #[test]
+    fn refused_subscription_is_reported() {
+        assert_eq!(
+            subscription_refusal(br#"{"event":"error","code":"60012","msg":"Invalid request"}"#)
+                .as_deref(),
+            Some("Invalid request")
+        );
+        assert!(subscription_refusal(br#"{"event":"subscribe","arg":{}}"#).is_none());
+        assert!(subscription_refusal(b"pong").is_none());
+    }
 }

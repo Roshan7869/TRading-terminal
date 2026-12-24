@@ -47,19 +47,27 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
             (self.time.latest_bucket.max(0) as u64).saturating_mul(self.time.interval_ms),
         );
         let readout_time = self.cursor_time.unwrap_or(latest_time);
-        let values =
-            self.indicators
-                .value_at(self.kind, self.ticker_info.min_ticksize, readout_time);
+        let values = self.indicators.value_at(
+            self.kind,
+            self.ticker_info.min_ticksize,
+            readout_time,
+            self.time.interval_ms,
+        );
 
         let readouts = match (values, self.kind) {
             (Some(IndicatorValues::Spread(value)), _) => vec![("Spread", Some(value))],
             (Some(IndicatorValues::Depth { bid, ask }), _) => {
                 vec![("Bid", Some(bid)), ("Ask", Some(ask))]
             }
+            (Some(IndicatorValues::OrderFlowImbalance(value)), _) => vec![("OFI", Some(value))],
+            (None, HeatmapPanel::OrderFlowImbalance) => vec![("OFI", None)],
             (None, HeatmapPanel::Spread) => vec![("Spread", None)],
             (None, HeatmapPanel::Depth) => vec![("Bid", None), ("Ask", None)],
         };
-        let colors = chart::heatmap::panel_colors(self.kind, theme);
+        let mut colors = chart::heatmap::panel_colors(self.kind, theme);
+        if matches!(values, Some(IndicatorValues::OrderFlowImbalance(value)) if value < 0.0) {
+            colors.reverse();
+        }
 
         let scale = self
             .kind
@@ -76,6 +84,7 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
                 };
                 format!("Spread ({unit})")
             }
+            HeatmapPanel::OrderFlowImbalance => "OFI (best bid/ask)".to_owned(),
             HeatmapPanel::Depth => format!("Depth ({}%)", self.indicators.config().distance),
         };
 

@@ -411,6 +411,15 @@ impl PlotRenderer<'_> {
             );
         }
 
+        if layer == CanvasLayer::PriceBars
+            && self.trade_data_enabled
+            && self.footprints.footprint.visible
+            && self.footprints.footprint.signals.show
+        {
+            self.footprints
+                .fill_order_flow_signals(frame, scene, palette, pixels);
+        }
+
         if layer == CanvasLayer::PriceBars {
             self.study_objects.paint(
                 LayerPaintPhase::AfterIndicators,

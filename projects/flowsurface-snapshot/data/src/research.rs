@@ -92,7 +92,7 @@ pub struct CodeRevision {
 impl CodeRevision {
     pub fn current() -> Self {
         let crate_version = env!("CARGO_PKG_VERSION").to_owned();
-        let revision = option_env!("FLOWSURFACE_GIT_SHA")
+        let revision = option_env!("FLOWSURFACE_DATA_GIT_SHA")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
@@ -100,7 +100,7 @@ impl CodeRevision {
         Self {
             revision,
             crate_version,
-            dirty: None,
+            dirty: option_env!("FLOWSURFACE_DATA_GIT_DIRTY").map(|dirty| dirty == "true"),
         }
     }
 

@@ -195,6 +195,7 @@ impl HeatmapShader {
     pub fn set_analytics_paused(&mut self, paused: bool) {
         if self.analytics_paused != paused {
             self.analytics_paused = paused;
+            self.indicators.interrupt_order_flow();
             if paused {
                 self.replay.cancel();
             }
@@ -205,6 +206,7 @@ impl HeatmapShader {
 
     pub fn resync_depth_snapshot(&mut self, depth: &Depth, update_t: UnixMs) {
         self.analytics_paused = false;
+        self.indicators.interrupt_order_flow();
         self.insert_depth(depth, update_t);
     }
 
@@ -220,6 +222,7 @@ impl HeatmapShader {
         self.replay.cancel();
         self.replay_requested = None;
         self.analytics_paused = false;
+        self.indicators.interrupt_order_flow();
         self.last_depth_level_count = 0;
         self.data_gen = 1;
         self.canvas_invalidation.mark_all();
@@ -530,6 +533,8 @@ impl HeatmapShader {
         self.last_depth_level_count = depth.bids.len() + depth.asks.len();
 
         if !self.analytics_paused {
+            self.indicators
+                .ingest_order_flow(depth, update_t, self.depth_history.aggr_time);
             self.indicators.ingest(
                 HeatmapPanel::Spread,
                 depth,
