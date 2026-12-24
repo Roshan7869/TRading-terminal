@@ -255,6 +255,11 @@ fn parse_import_paths(raw: &str) -> Result<Vec<PathBuf>, String> {
         entries.push(PathBuf::from(trimmed));
     }
 
+    check_import_paths(entries)
+}
+
+/// Paths that may be imported, given as they are: no text parsing.
+pub(super) fn check_import_paths(entries: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     if entries.is_empty() {
         return Err("Enter one or more local .jsonl replay segment file paths".to_string());
     }
@@ -1115,7 +1120,16 @@ impl Dashboard {
     }
 
     pub(super) fn start_replay_jsonl_import(&mut self) -> Task<Message> {
-        let paths = match parse_import_paths(&self.replay.import_path_input) {
+        self.start_import(parse_import_paths(&self.replay.import_path_input))
+    }
+
+    /// Imports recordings the Recording list named, without going through text.
+    pub(super) fn start_recording_import(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        self.start_import(check_import_paths(paths))
+    }
+
+    fn start_import(&mut self, paths: Result<Vec<PathBuf>, String>) -> Task<Message> {
+        let paths = match paths {
             Ok(paths) => paths,
             Err(err) => {
                 self.replay.pending_import_id = None;

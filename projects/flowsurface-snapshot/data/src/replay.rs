@@ -3347,6 +3347,18 @@ impl ReplayReducers {
     }
 
     fn mark_gap(&mut self, marker: GapMarker, is_damage_gap: bool) {
+        let resumed_at = marker
+            .to_availability_time
+            .or(self.last_availability_time)
+            .unwrap_or(UnixMs::ZERO);
+        self.ladder_trades.mark_gap(resumed_at);
+        for series in self
+            .chart_series
+            .values_mut()
+            .chain(self.confirmed_series.values_mut())
+        {
+            series.mark_trade_gap(resumed_at);
+        }
         self.active_gaps.push(marker.clone());
         self.completeness = if is_damage_gap || self.completeness == ReplayCompleteness::Damaged {
             ReplayCompleteness::Damaged

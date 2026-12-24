@@ -36,6 +36,8 @@ const FILE_PREFIX: &str = "rec-";
 const SEALED_SUFFIX: &str = ".jsonl";
 const PARTIAL_SUFFIX: &str = ".jsonl.partial";
 const CORRUPT_SUFFIX: &str = ".jsonl.corrupt";
+/// Scratch file while a leftover partial is sealed.
+const TEMP_SUFFIX: &str = ".jsonl.tmp";
 /// Sidecar written beside a recording (see `replay::bookmark_path`).
 const BOOKMARK_SUFFIX: &str = ".jsonl.bookmarks.json";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -146,6 +148,8 @@ struct DepthPin {
     stream: StreamKind,
     rank: (u64, u64),
     last_seen: UnixMs,
+    /// Set once the silence has been recorded as a gap, so it is recorded once.
+    silence_reported: bool,
 }
 
 struct LastBook {
@@ -185,6 +189,10 @@ struct Instrument {
     tie_sensitive: UnixMs,
     pin: Option<DepthPin>,
     book: Option<LastBook>,
+    /// Coverage of the latest depth update received, before any conversion.
+    last_depth_coverage: Option<UpdateCoverage>,
+    /// Generation of the latest non-empty trade batch.
+    trade_generation: Option<u64>,
     bars: BTreeMap<Timeframe, PendingBar>,
     pending_gap: Option<GapReason>,
     last_was_gap: bool,
@@ -204,6 +212,8 @@ impl Instrument {
             tie_sensitive: UnixMs::ZERO,
             pin: None,
             book: None,
+            last_depth_coverage: None,
+            trade_generation: None,
             bars: BTreeMap::new(),
             pending_gap: None,
             last_was_gap: false,
@@ -372,17 +382,24 @@ fn recover_partial(path: &Path, now: UnixMs) -> io::Result<Recovery> {
         return Ok(Recovery::Corrupt);
     };
 
-    let temporary = with_suffix(path, ".jsonl.tmp");
-    let mut output = BufWriter::new(File::create(&temporary)?);
+    let temporary = with_suffix(path, TEMP_SUFFIX);
+    if let Err(error) = write_sealed(&segment, &temporary, &with_suffix(path, SEALED_SUFFIX)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    fs::remove_file(path)?;
+    Ok(Recovery::Sealed(segment.footer))
+}
+
+fn write_sealed(segment: &ReplaySegment, temporary: &Path, sealed: &Path) -> io::Result<()> {
+    let mut output = BufWriter::new(File::create(temporary)?);
     segment
         .write_jsonl(&mut output)
         .map_err(|e| io::Error::other(e.to_string()))?;
     output.flush()?;
     output.get_ref().sync_all()?;
     drop(output);
-    fs::rename(&temporary, with_suffix(path, SEALED_SUFFIX))?;
-    fs::remove_file(path)?;
-    Ok(Recovery::Sealed(segment.footer))
+    fs::rename(temporary, sealed)
 }
 
 /// The synchronous recorder. Time is passed in, so behaviour is reproducible.
@@ -440,6 +457,18 @@ impl RecorderCore {
             }
             Event::TradesReceived(stream, _, trades, meta) => {
                 let id = self.instrument(*stream, meta.units);
+                let mut gap = meta.coverage == UpdateCoverage::Gapped;
+                if !trades.is_empty()
+                    && let Some(instrument) = self.instruments.get_mut(&id)
+                {
+                    gap |= instrument
+                        .trade_generation
+                        .replace(meta.generation)
+                        .is_some_and(|previous| previous != meta.generation);
+                }
+                if gap {
+                    self.mark_gap(id, GapReason::UpstreamCoverageGap, now);
+                }
                 for trade in trades {
                     if !self.prepare(id, now) {
                         self.stats.rejected += 1;
@@ -480,6 +509,7 @@ impl RecorderCore {
     pub fn tick(&mut self, now: UnixMs) {
         let ids: Vec<InstrumentId> = self.instruments.keys().copied().collect();
         for id in ids {
+            self.silent_depth(id, now);
             self.complete_idle_bars(id, now);
             let Some(instrument) = self.instruments.get_mut(&id) else {
                 continue;
@@ -497,6 +527,20 @@ impl RecorderCore {
         if now.saturating_diff(self.retention_checked_at) >= RETENTION_INTERVAL_MS {
             self.apply_retention(now);
         }
+    }
+
+    /// A pinned depth stream that has gone quiet has lost its updates. Record
+    /// that once; the book is then dropped, so the next depth is a snapshot.
+    fn silent_depth(&mut self, id: InstrumentId, now: UnixMs) {
+        let silence = self.config.silence_gap_ms;
+        let Some(pin) = self.instruments.get_mut(&id).and_then(|i| i.pin.as_mut()) else {
+            return;
+        };
+        if pin.silence_reported || now.saturating_diff(pin.last_seen) < silence {
+            return;
+        }
+        pin.silence_reported = true;
+        self.mark_gap(id, GapReason::UpstreamCoverageGap, now);
     }
 
     /// Seal every open segment (recording stopped or app exit).
@@ -552,28 +596,36 @@ impl RecorderCore {
         let silent;
         match &mut instrument.pin {
             Some(pin) if pin.stream == stream => {
-                silent = now.saturating_diff(pin.last_seen) >= gap_after;
+                silent = !pin.silence_reported && now.saturating_diff(pin.last_seen) >= gap_after;
                 pin.last_seen = now;
+                pin.silence_reported = false;
             }
             Some(pin) if rank >= pin.rank && now.saturating_diff(pin.last_seen) < quiet_after => {
                 self.stats.skipped_streams += 1;
                 return;
             }
             previous => {
-                silent = previous
-                    .as_ref()
-                    .is_some_and(|pin| now.saturating_diff(pin.last_seen) >= gap_after);
+                silent = previous.as_ref().is_some_and(|pin| {
+                    !pin.silence_reported && now.saturating_diff(pin.last_seen) >= gap_after
+                });
                 *previous = Some(DepthPin {
                     stream,
                     rank,
                     last_seen: now,
+                    silence_reported: false,
                 });
                 // Another stream means another book: start from a snapshot.
                 instrument.book = None;
             }
         }
 
-        if meta.coverage == UpdateCoverage::Gapped || silent {
+        // A snapshot after complete updates means the stream resynced, so
+        // whatever was lost in between is a gap. Snapshot-only streams are
+        // not affected.
+        let resync = meta.coverage == UpdateCoverage::Snapshot
+            && instrument.last_depth_coverage == Some(UpdateCoverage::Complete);
+        instrument.last_depth_coverage = Some(meta.coverage);
+        if meta.coverage == UpdateCoverage::Gapped || silent || resync {
             self.mark_gap(id, GapReason::UpstreamCoverageGap, now);
             if meta.coverage == UpdateCoverage::Gapped {
                 return;
@@ -664,7 +716,20 @@ impl RecorderCore {
                 return;
             }
             if kline.time > pending.kline.time && !pending.completed {
-                self.complete_bar(id, timeframe, meta.arrival_time, now);
+                // Only the adjacent bar of the same generation proves that the
+                // pending one saw its last update; anything else leaves a gap.
+                let successor = pending
+                    .kline
+                    .time
+                    .saturating_add(timeframe.to_milliseconds())
+                    == kline.time
+                    && pending.meta.generation == meta.generation;
+                if successor {
+                    self.complete_bar(id, timeframe, meta.arrival_time, now);
+                } else {
+                    instrument.bars.remove(&timeframe);
+                    self.mark_gap(id, GapReason::UpstreamCoverageGap, now);
+                }
             }
         }
         if !self.prepare(id, now) {
@@ -732,9 +797,16 @@ impl RecorderCore {
             .iter()
             .filter(|(timeframe, bar)| {
                 let close = bar.kline.time.saturating_add(timeframe.to_milliseconds());
+                // A local clock running ahead by the offset seen on the bar's
+                // last update would otherwise complete the bar early.
+                let skew = bar
+                    .meta
+                    .arrival_time
+                    .saturating_diff(bar.meta.exchange_time);
+                let exchange_now = now.saturating_sub(skew);
                 !bar.completed
                     && bar.updated_at.saturating_add(grace) >= close
-                    && now >= close.max(bar.updated_at).saturating_add(grace)
+                    && exchange_now >= close.max(bar.updated_at).saturating_add(grace)
             })
             .map(|(&timeframe, _)| timeframe)
             .collect();
@@ -1045,13 +1117,15 @@ impl RecorderCore {
         }
     }
 
-    /// Delete the oldest sealed recordings beyond the age and size limits.
+    /// Delete leftovers and the oldest sealed recordings beyond the age and
+    /// size limits. Partials are never deleted: they may be open.
     fn apply_retention(&mut self, now: UnixMs) {
         self.retention_checked_at = now;
         let Ok(entries) = fs::read_dir(&self.config.dir) else {
             return;
         };
         let mut sealed = Vec::new();
+        let mut leftovers = Vec::new();
         let mut total = 0u64;
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1059,8 +1133,12 @@ impl RecorderCore {
             let size = entry.metadata().map_or(0, |m| m.len());
             if let Some(start) = parse_start(name, SEALED_SUFFIX) {
                 sealed.push((start, entry.path(), size));
+            } else if let Some(start) = [CORRUPT_SUFFIX, TEMP_SUFFIX]
+                .iter()
+                .find_map(|suffix| parse_start(name, suffix))
+            {
+                leftovers.push((start, entry.path(), size));
             } else if parse_start(name, PARTIAL_SUFFIX).is_none()
-                && parse_start(name, CORRUPT_SUFFIX).is_none()
                 && parse_start(name, BOOKMARK_SUFFIX).is_none()
             {
                 continue;
@@ -1068,17 +1146,25 @@ impl RecorderCore {
             total += size;
         }
         sealed.sort_unstable();
+        leftovers.sort_unstable();
 
         let limits = self.config.retention;
-        for (start, path, size) in sealed {
+        // Leftovers go before any good recording.
+        let candidates = leftovers
+            .into_iter()
+            .map(|c| (c, false))
+            .chain(sealed.into_iter().map(|c| (c, true)));
+        for ((start, path, size), is_recording) in candidates {
             let expired = now.as_u64().saturating_sub(start) > limits.max_age_ms;
             if !expired && total <= limits.max_total_bytes {
-                break;
+                continue;
             }
             match fs::remove_file(&path) {
                 Ok(()) => {
                     total = total.saturating_sub(size);
-                    let _ = fs::remove_file(crate::replay::bookmark_path(&path));
+                    if is_recording {
+                        let _ = fs::remove_file(crate::replay::bookmark_path(&path));
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => self.io_error(format!("cannot delete an old recording: {error}")),
@@ -1118,11 +1204,21 @@ fn create_segment_file(path: &Path, header: &SegmentHeader) -> io::Result<(BufWr
         .to_jsonl_line()
         .map_err(|e| io::Error::other(e.to_string()))?;
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    // Held while the file is open, so another instance leaves it alone.
-    file.try_lock()?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    writer.write_all(&line)?;
-    writer.flush()?;
+    // Held while the file is open, so another instance leaves it alone.
+    let written = writer
+        .get_ref()
+        .try_lock()
+        .map_err(io::Error::from)
+        .and_then(|()| {
+            writer.write_all(&line)?;
+            writer.flush()
+        });
+    if let Err(error) = written {
+        drop(writer);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok((writer, line.len() as u64))
 }
 
@@ -1260,10 +1356,14 @@ fn run_writer(config: RecorderConfig, receiver: &Receiver<Command>, shared: &Sha
 pub struct RecordingInfo {
     pub path: PathBuf,
     pub instrument: InstrumentId,
+    pub segment_id: u64,
     pub start: Option<UnixMs>,
     pub end: Option<UnixMs>,
     pub size: u64,
     pub events: u64,
+    /// `None` when the segment holds no events.
+    pub first_sequence: Option<u64>,
+    pub last_sequence: Option<u64>,
 }
 
 fn read_info(path: PathBuf) -> io::Result<Option<RecordingInfo>> {
@@ -1287,10 +1387,13 @@ fn read_info(path: PathBuf) -> io::Result<Option<RecordingInfo>> {
     Ok(Some(RecordingInfo {
         path,
         instrument: header.instrument,
+        segment_id: footer.segment_id,
         start: footer.min_availability_time,
         end: footer.max_availability_time,
         size,
         events: footer.event_count,
+        first_sequence: footer.first_sequence,
+        last_sequence: footer.last_sequence,
     }))
 }
 

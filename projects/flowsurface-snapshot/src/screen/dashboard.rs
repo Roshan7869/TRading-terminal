@@ -49,6 +49,7 @@ use iced::{
 };
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -123,7 +124,7 @@ pub enum Message {
     /// Recording controls in the Replay drawer; handled by the app.
     Recording(crate::recording::Message),
     /// Import a recording from the list into the replay import path.
-    RecordingLoad(String),
+    RecordingLoad(Vec<PathBuf>),
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -1406,9 +1407,8 @@ impl Dashboard {
             Message::Recording(message) => {
                 return (Task::none(), Some(Event::Recording(message)));
             }
-            Message::RecordingLoad(path) => {
-                self.replay.import_path_input = path;
-                return (self.start_replay_jsonl_import(), None);
+            Message::RecordingLoad(paths) => {
+                return (self.start_recording_import(paths), None);
             }
             Message::ReplayPlay => {
                 self.replay_play();

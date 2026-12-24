@@ -1,6 +1,9 @@
 //! Recording controls and the recordings list, shown above the Replay transport.
 
 use super::Message;
+use super::replay::{
+    MAX_REPLAY_IMPORT_FILE_BYTES, MAX_REPLAY_IMPORT_FILES, MAX_REPLAY_IMPORT_TOTAL_BYTES,
+};
 use crate::recording::{self, RecordingView};
 use crate::style;
 
@@ -10,10 +13,14 @@ use iced::{
     Alignment, Element, Length,
     widget::{button, column, row, scrollable, text},
 };
+use std::path::PathBuf;
 
 /// Recordings shown at once; the rest are reachable by scrolling past the newest.
 const MAX_VISIBLE: usize = 20;
 const LIST_HEIGHT: f32 = 160.0;
+/// Largest pause between one recording's end and the next one's start that
+/// still counts as the same session.
+const SESSION_GAP_MS: u64 = 10_000;
 
 pub(super) fn recording_panel(view: &RecordingView) -> Element<'_, Message> {
     let record_label = if view.recording {
@@ -50,8 +57,9 @@ fn recordings_list(view: &RecordingView) -> Element<'_, Message> {
     }
 
     let mut rows = column![].spacing(2);
-    for info in visible_recordings(view) {
-        rows = rows.push(recording_row(info));
+    // The visible rows are the newest ones, so they are the first of the list.
+    for (index, info) in visible_recordings(view).iter().enumerate() {
+        rows = rows.push(recording_row(info, session_paths(&view.recordings, index)));
     }
     let list = scrollable(rows).height(Length::Fixed(LIST_HEIGHT));
     if view.recordings.len() > MAX_VISIBLE {
@@ -86,7 +94,44 @@ fn list_note(view: &RecordingView) -> Option<String> {
     None
 }
 
-fn recording_row(info: &RecordingInfo) -> Element<'_, Message> {
+/// The recording at `index` followed by the recordings that continue it: same
+/// instrument, the next sequence, and a start close to the previous end. Stops
+/// at the import limits. One entry means there is nothing to add.
+fn session_paths(recordings: &[RecordingInfo], index: usize) -> Vec<PathBuf> {
+    let Some(first) = recordings.get(index) else {
+        return Vec::new();
+    };
+    let mut session = vec![first];
+    let mut bytes = first.size;
+    while session.len() < MAX_REPLAY_IMPORT_FILES {
+        let last = session[session.len() - 1];
+        let Some(next) = recordings.iter().find(|next| continues(last, next)) else {
+            break;
+        };
+        if next.size > MAX_REPLAY_IMPORT_FILE_BYTES
+            || bytes.saturating_add(next.size) > MAX_REPLAY_IMPORT_TOTAL_BYTES
+        {
+            break;
+        }
+        bytes += next.size;
+        session.push(next);
+    }
+    session.iter().map(|info| info.path.clone()).collect()
+}
+
+fn continues(previous: &RecordingInfo, next: &RecordingInfo) -> bool {
+    let next_sequence = matches!(
+        (previous.last_sequence, next.first_sequence),
+        (Some(last), Some(first)) if first == last.saturating_add(1)
+    );
+    let close = matches!(
+        (previous.end, next.start),
+        (Some(end), Some(start)) if start.as_u64().abs_diff(end.as_u64()) <= SESSION_GAP_MS
+    );
+    next.instrument == previous.instrument && next_sequence && close
+}
+
+fn recording_row(info: &RecordingInfo, session: Vec<PathBuf>) -> Element<'_, Message> {
     let duration = match (info.start, info.end) {
         (Some(start), Some(end)) => format_duration_ms(end.as_u64().saturating_sub(start.as_u64())),
         _ => "unknown".to_string(),
@@ -104,12 +149,24 @@ fn recording_row(info: &RecordingInfo) -> Element<'_, Message> {
         text(format_bytes(info.size))
             .size(style::text_size::SMALL)
             .width(Length::FillPortion(2)),
-        button(text("Load").size(style::text_size::SMALL))
-            .on_press(Message::RecordingLoad(info.path.display().to_string())),
+        load_buttons(info, session),
     ]
     .align_y(Alignment::Center)
     .spacing(6)
     .into()
+}
+
+fn load_buttons(info: &RecordingInfo, session: Vec<PathBuf>) -> Element<'_, Message> {
+    let load = button(text("Load").size(style::text_size::SMALL))
+        .on_press(Message::RecordingLoad(vec![info.path.clone()]));
+    let mut buttons = row![load].spacing(6);
+    if session.len() > 1 {
+        buttons = buttons.push(
+            button(text("Load session").size(style::text_size::SMALL))
+                .on_press(Message::RecordingLoad(session)),
+        );
+    }
+    buttons.into()
 }
 
 /// One line in plain words describing what recording is doing.
@@ -203,6 +260,7 @@ mod tests {
     use crate::recording::test_support::{TempDir, trade_event};
     use data::recorder::{Recorder, RecorderConfig, RecorderState, RecorderStats};
     use exchange::{Ticker, TickerInfo, adapter::Exchange};
+    use std::fs;
     use std::path::PathBuf;
 
     fn recording_view(open: usize, bytes: u64) -> RecordingView {
@@ -284,6 +342,32 @@ mod tests {
         assert_eq!(format_duration_ms(2 * 3_600_000 + 5 * 60_000), "2h 05m");
     }
 
+    fn part(
+        name: &str,
+        symbol: &str,
+        sequences: (u64, u64),
+        times: (u64, u64),
+        size: u64,
+    ) -> RecordingInfo {
+        let ticker = TickerInfo::new(
+            Ticker::new(symbol, Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        RecordingInfo {
+            path: PathBuf::from(name),
+            instrument: ticker.instrument_id(),
+            segment_id: 0,
+            start: Some(UnixMs::new(times.0)),
+            end: Some(UnixMs::new(times.1)),
+            size,
+            events: 10,
+            first_sequence: Some(sequences.0),
+            last_sequence: Some(sequences.1),
+        }
+    }
+
     fn numbered_recordings(count: u64) -> Vec<RecordingInfo> {
         let ticker = TickerInfo::new(
             Ticker::new("BTCUSDT", Exchange::BinanceLinear),
@@ -295,10 +379,13 @@ mod tests {
             .map(|i| RecordingInfo {
                 path: PathBuf::from(format!("rec-{i}.jsonl")),
                 instrument: ticker.instrument_id(),
+                segment_id: i,
                 start: Some(UnixMs::new(1_700_000_000_000 + i)),
                 end: Some(UnixMs::new(1_700_000_060_000 + i)),
                 size: 1024,
                 events: 10,
+                first_sequence: Some(1),
+                last_sequence: Some(10),
             })
             .collect()
     }
@@ -350,6 +437,65 @@ mod tests {
         assert_eq!(recordings.len(), 1);
         replay::import_jsonl_files_blocking(&[recordings[0].path.clone()])
             .expect("a recording from the recorder must load through the Load button path");
+    }
+
+    #[test]
+    fn load_passes_the_path_on_without_text_parsing() {
+        let temp = TempDir::new("odd-path");
+        let folder = temp.0.join("a \"quoted\", semi;colon");
+        fs::create_dir_all(&folder).unwrap();
+        let recorder = Recorder::start(RecorderConfig::new(folder.clone()));
+        for offset in 0..20 {
+            recorder.submit(&trade_event(offset));
+        }
+        recorder.shutdown();
+        let recordings = data::recorder::list_recordings(&folder).unwrap();
+
+        let main = crate::window::Id::unique();
+        let mut dash = Dashboard::orderflow();
+        let _ = dash.start_recording_import(vec![recordings[0].path.clone()]);
+        let request_id = dash
+            .replay_session()
+            .pending_import_id()
+            .expect("the import started");
+        let result = replay::import_jsonl_files_blocking(&[recordings[0].path.clone()]);
+        dash.complete_replay_jsonl_import(main, request_id, result);
+        assert!(dash.replay_session().error.is_none());
+        assert!(dash.replay_is_active());
+    }
+
+    #[test]
+    fn load_session_names_the_following_recordings_of_the_same_instrument() {
+        let a = part("a.jsonl", "BTCUSDT", (1, 10), (0, 60_000), 1);
+        let b = part("b.jsonl", "BTCUSDT", (11, 20), (62_000, 120_000), 1);
+        let recordings = vec![
+            // Sequence continues, but the start is 80 s after b ends.
+            part("c.jsonl", "BTCUSDT", (21, 30), (200_000, 260_000), 1),
+            // Right place in the sequence, but another instrument.
+            part("other.jsonl", "ETHUSDT", (21, 30), (121_000, 130_000), 1),
+            b.clone(),
+            a.clone(),
+        ];
+        assert_eq!(
+            session_paths(&recordings, 3),
+            [a.path.clone(), b.path.clone()]
+        );
+        assert_eq!(session_paths(&recordings, 2), std::slice::from_ref(&b.path));
+        assert_eq!(session_paths(&recordings, 0), [PathBuf::from("c.jsonl")]);
+    }
+
+    #[test]
+    fn load_session_stops_at_the_total_size_limit() {
+        let a = part("a.jsonl", "BTCUSDT", (1, 10), (0, 60_000), 1);
+        let b = part(
+            "b.jsonl",
+            "BTCUSDT",
+            (11, 20),
+            (62_000, 120_000),
+            MAX_REPLAY_IMPORT_TOTAL_BYTES,
+        );
+        let recordings = vec![b, a];
+        assert_eq!(session_paths(&recordings, 1), [PathBuf::from("a.jsonl")]);
     }
 
     #[test]

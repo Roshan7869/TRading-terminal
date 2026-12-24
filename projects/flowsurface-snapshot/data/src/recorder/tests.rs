@@ -770,3 +770,348 @@ fn recorder_size_of_delta_and_snapshot_encoding() {
     );
     assert!(delta * 5 < full);
 }
+
+fn kline_event_in(open: u64, exchange: u64, arrival: u64, close: f64, generation: u64) -> Event {
+    let kline = Kline::new(
+        at(open),
+        100.0,
+        110.0,
+        90.0,
+        close,
+        exchange::Volume::TotalOnly(Qty::from_f64(2.0)),
+        ticker().min_ticksize,
+    );
+    let meta = UpdateMeta::new(
+        generation,
+        ticker(),
+        at(exchange),
+        at(arrival),
+        Some(arrival),
+        None,
+        UpdateCoverage::Complete,
+    );
+    Event::KlineReceived(kline_stream(), kline, meta)
+}
+
+fn trade_batch(offset: u64, coverage: UpdateCoverage, generation: u64) -> Event {
+    let meta = UpdateMeta::new(
+        generation,
+        ticker(),
+        at(offset),
+        at(offset),
+        Some(offset),
+        None,
+        coverage,
+    );
+    Event::TradesReceived(
+        StreamKind::Trades {
+            ticker_info: ticker(),
+        },
+        at(offset),
+        vec![Trade::native(
+            at(offset),
+            false,
+            price(101.0),
+            Qty::from_f64(0.5),
+        )]
+        .into_boxed_slice(),
+        meta,
+    )
+}
+
+#[test]
+fn a_successor_completes_a_bar_only_when_adjacent_and_of_the_same_generation() {
+    // A bar whose updates stopped early, then a bar two periods later.
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (10_000, kline_event_in(0, 10_000, 10_000, 101.0, 1)),
+            (180_000, kline_event_in(120_000, 180_000, 180_000, 102.0, 1)),
+        ],
+    );
+    core.seal_all(at(181_000));
+    assert_eq!(payloads(&segments(&dir)), ["forming", "gap", "forming"]);
+
+    // The adjacent bar, but from another generation.
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (10_000, kline_event_in(0, 10_000, 10_000, 101.0, 1)),
+            (20_000, kline_event_in(60_000, 20_000, 20_000, 102.0, 2)),
+        ],
+    );
+    core.seal_all(at(21_000));
+    assert_eq!(payloads(&segments(&dir)), ["forming", "gap", "forming"]);
+    let (_, snapshot) = play(&dir);
+    assert!(snapshot.confirmed_bars.is_empty());
+}
+
+#[test]
+fn a_fast_local_clock_does_not_complete_a_bar_early() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    // The exchange saw this update at 40 s; the local clock reads 18 s ahead.
+    feed(
+        &mut core,
+        &[(58_000, kline_event_in(0, 40_000, 58_000, 101.0, 1))],
+    );
+    // Close at 60 s plus the 10 s grace is 70 s on the exchange clock, which
+    // is 88 s locally.
+    core.tick(at(70_000));
+    assert_eq!(core.stats().events_written, 1);
+    core.tick(at(88_000));
+    core.seal_all(at(89_000));
+    assert_eq!(payloads(&segments(&dir)), ["forming", "completed"]);
+}
+
+#[test]
+fn a_silent_depth_stream_is_marked_once_by_tick_and_the_next_depth_is_a_snapshot() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    let book_a = book(&[(99.0, 1.0)], &[(101.0, 1.0)]);
+    feed(&mut core, &[(0, depth_event(0, &book_a))]);
+    core.tick(at(10_000));
+    assert_eq!(core.stats().gaps, 0);
+    core.tick(at(40_000));
+    core.tick(at(50_000));
+    core.tick(at(60_000));
+    assert_eq!(core.stats().gaps, 1);
+    core.seal_all(at(61_000));
+    assert_eq!(payloads(&segments(&dir)), ["snapshot", "gap"]);
+    let (player, _) = play(&dir);
+    assert!(player.raw_depth().is_none());
+
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (0, depth_event(0, &book_a)),
+            (40_000, depth_event(40_000, &book_a)),
+        ],
+    );
+    core.tick(at(50_000));
+    feed(&mut core, &[(60_000, depth_event(60_000, &book_a))]);
+    core.seal_all(at(61_000));
+    assert_eq!(payloads(&segments(&dir)), ["snapshot", "gap", "snapshot"]);
+    assert_eq!(core.stats().gaps, 1);
+}
+
+#[test]
+fn a_gapped_trade_batch_writes_a_gap_and_the_next_depth_is_a_snapshot() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    let first = book(&[(99.0, 1.0)], &[(101.0, 1.0)]);
+    let second = book(&[(99.0, 2.0)], &[(101.0, 1.0)]);
+    feed(
+        &mut core,
+        &[
+            (100, depth_event(100, &first)),
+            (200, depth_event(200, &second)),
+            (300, trade_batch(300, UpdateCoverage::Gapped, 1)),
+            (400, depth_event(400, &second)),
+        ],
+    );
+    core.seal_all(at(500));
+    assert_eq!(
+        payloads(&segments(&dir)),
+        ["snapshot", "delta", "gap", "trade", "snapshot"]
+    );
+    let (player, snapshot) = play(&dir);
+    assert_book(&player, &second);
+    assert_eq!(snapshot.gap_markers.len(), 1);
+    assert!(player.ladder_trades().has_gap());
+}
+
+#[test]
+fn trade_batches_from_a_new_generation_and_consecutive_gapped_batches_are_each_a_gap() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (100, trade_batch(100, UpdateCoverage::Complete, 1)),
+            (200, trade_batch(200, UpdateCoverage::Complete, 2)),
+            (300, trade_batch(300, UpdateCoverage::Gapped, 2)),
+            (400, trade_batch(400, UpdateCoverage::Gapped, 2)),
+        ],
+    );
+    core.seal_all(at(500));
+    assert_eq!(
+        payloads(&segments(&dir)),
+        ["trade", "gap", "trade", "gap", "trade", "gap", "trade"]
+    );
+    assert_eq!(core.stats().gaps, 3);
+}
+
+#[test]
+fn trade_gaps_match_between_sequential_playback_and_a_checkpointed_seek() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    let first = book(&[(99.0, 1.0)], &[(101.0, 1.0)]);
+    feed(
+        &mut core,
+        &[
+            (100, depth_event(100, &first)),
+            (200, trade_batch(200, UpdateCoverage::Complete, 1)),
+            (300, trade_batch(300, UpdateCoverage::Gapped, 1)),
+            (400, trade_batch(400, UpdateCoverage::Complete, 1)),
+            (60_200, kline_event(60_000, 60_200, 104.0)),
+            (61_000, trade_batch(61_000, UpdateCoverage::Gapped, 1)),
+            (62_000, trade_batch(62_000, UpdateCoverage::Complete, 1)),
+        ],
+    );
+    core.seal_all(at(63_000));
+
+    let stream = ReplayStream::load_jsonl_segments(dir.sealed()).expect("stream loads");
+    let end = UnixMs::new(u64::MAX / 2);
+    let mut sequential =
+        ReplayPlayer::new(stream.clone(), ReplayPlayerConfig::new(ticker())).expect("player");
+    sequential.play();
+    let mut clock = 0;
+    while sequential.clock() < end {
+        clock += 1_000;
+        sequential.tick(1_000).expect("tick");
+        if clock > 120_000 {
+            break;
+        }
+    }
+    sequential.pump_until_idle();
+    let mut seeking = ReplayPlayer::new(stream, ReplayPlayerConfig::new(ticker())).expect("player");
+    seeking.seek(at(250)).expect("seek");
+    seeking.seek(at(65_000)).expect("seek");
+    seeking.pump_until_idle();
+    sequential.seek(at(65_000)).expect("seek");
+    sequential.pump_until_idle();
+    assert!(sequential.ladder_trades().has_gap());
+    assert_eq!(sequential.snapshot(), seeking.snapshot());
+}
+
+#[test]
+fn a_snapshot_after_complete_depth_is_a_resync_gap_but_snapshot_only_streams_are_not() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    let first = book(&[(99.0, 1.0)], &[(101.0, 1.0)]);
+    let second = book(&[(99.0, 2.0)], &[(101.0, 1.0)]);
+    feed(
+        &mut core,
+        &[
+            (100, depth_event(100, &first)),
+            (200, depth_event(200, &second)),
+            (
+                300,
+                depth_on(depth_stream(), 300, &first, UpdateCoverage::Snapshot),
+            ),
+        ],
+    );
+    core.seal_all(at(400));
+    assert_eq!(
+        payloads(&segments(&dir)),
+        ["snapshot", "delta", "gap", "snapshot"]
+    );
+
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (
+                100,
+                depth_on(depth_stream(), 100, &first, UpdateCoverage::Snapshot),
+            ),
+            (
+                200,
+                depth_on(depth_stream(), 200, &second, UpdateCoverage::Snapshot),
+            ),
+            (
+                300,
+                depth_on(depth_stream(), 300, &first, UpdateCoverage::Snapshot),
+            ),
+        ],
+    );
+    core.seal_all(at(400));
+    assert_eq!(core.stats().gaps, 0);
+    assert!(!payloads(&segments(&dir)).contains(&"gap"));
+}
+
+#[test]
+fn a_leftover_partial_whose_recovery_fails_leaves_no_tmp_file() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    core.handle_event(&trade_event(100, 101.0), at(100));
+    drop(core);
+    let partial = dir.files(PARTIAL_SUFFIX).remove(0);
+    // Make the sealed name unusable so the final rename fails.
+    fs::create_dir(with_suffix(&partial, SEALED_SUFFIX)).unwrap();
+
+    let core = RecorderCore::new(config(&dir), at(0));
+    assert!(core.stats().io_errors >= 1);
+    assert!(dir.files(".jsonl.tmp").is_empty());
+    assert!(partial.exists());
+}
+
+#[test]
+fn retention_expires_corrupt_and_stale_tmp_files_and_drops_them_before_good_recordings() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    core.handle_event(&trade_event(100, 101.0), at(100));
+    core.seal_all(at(200));
+    let good = dir.files(SEALED_SUFFIX).remove(0);
+    let good_size = fs::metadata(&good).unwrap().len();
+    let id = ticker().instrument_id();
+    let junk = |start: u64, suffix: &str| {
+        let path = dir
+            .0
+            .join(format!("{}{suffix}", file_stem(id, at(start), 7)));
+        fs::write(&path, vec![b'x'; 1_000]).unwrap();
+        path
+    };
+    let fresh_corrupt = junk(60_000, ".jsonl.corrupt");
+    let stale_tmp = junk(0, ".jsonl.tmp");
+
+    // Over the byte limit: junk goes first, the good recording stays.
+    let mut settings = config(&dir);
+    settings.retention.max_total_bytes = good_size;
+    let _ = RecorderCore::new(settings.clone(), at(120_000));
+    assert!(!fresh_corrupt.exists() && !stale_tmp.exists());
+    assert!(good.exists());
+
+    // Within limits, a young corrupt file is kept; an expired one is not.
+    let fresh_corrupt = junk(60_000, ".jsonl.corrupt");
+    let old_corrupt = junk(0, ".jsonl.corrupt");
+    settings.retention = RetentionLimits {
+        max_total_bytes: u64::MAX,
+        max_age_ms: DAY_MS,
+    };
+    let _ = RecorderCore::new(settings.clone(), at(DAY_MS / 2));
+    assert!(fresh_corrupt.exists());
+    let _ = RecorderCore::new(settings, at(DAY_MS + 30_000));
+    assert!(!old_corrupt.exists());
+    assert!(fresh_corrupt.exists());
+}
+
+#[test]
+fn listing_reports_the_segment_and_its_sequence_range() {
+    let dir = TempDir::new();
+    let mut core = RecorderCore::new(config(&dir), at(0));
+    feed(
+        &mut core,
+        &[
+            (100, trade_event(100, 101.0)),
+            (200, trade_event(200, 101.0)),
+            (300, trade_event(300, 101.0)),
+        ],
+    );
+    core.seal_all(at(400));
+    let segment = &segments(&dir)[0];
+    let listed = list_recordings(&dir.0).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].segment_id, segment.header.segment_id);
+    assert_eq!(listed[0].first_sequence, Some(1));
+    assert_eq!(listed[0].last_sequence, Some(3));
+    assert_eq!(listed[0].events, 3);
+}

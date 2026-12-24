@@ -136,10 +136,11 @@ impl RecordingControl {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ToggleRecording => {
-                self.set_recording(!self.settings.enabled);
-                self.list()
-            }
+            Message::ToggleRecording => match self.set_recording(!self.settings.enabled) {
+                // The file being sealed is missing from a listing taken now.
+                Some(sealed) => Task::perform(wait_until_sealed(sealed), |()| Message::Refresh),
+                None => self.list(),
+            },
             Message::ToggleRawFrames => {
                 self.set_raw_frames(!self.settings.raw_frames);
                 Task::none()
@@ -165,7 +166,9 @@ impl RecordingControl {
         }
     }
 
-    fn set_recording(&mut self, enabled: bool) {
+    /// Returns a receiver that gets a signal once a stopped recorder has
+    /// sealed its files.
+    fn set_recording(&mut self, enabled: bool) -> Option<Receiver<()>> {
         self.settings.enabled = enabled;
         self.view.recording = enabled;
         if enabled {
@@ -174,9 +177,17 @@ impl RecordingControl {
                 config.retention = self.settings.retention;
                 self.recorder = Some(Recorder::start(config));
             }
+            None
         } else if let Some(recorder) = self.recorder.take() {
             self.view.recorder = RecorderStats::default();
-            retire(move || recorder.shutdown());
+            let (sealed, done) = mpsc::channel();
+            retire(move || {
+                recorder.shutdown();
+                let _ = sealed.send(());
+            });
+            Some(done)
+        } else {
+            None
         }
     }
 
@@ -268,6 +279,11 @@ fn retire(work: impl FnOnce() + Send + 'static) {
     {
         log::error!("Could not stop recording in the background: {error}");
     }
+}
+
+/// Resolves when the background shutdown has finished, or has been abandoned.
+async fn wait_until_sealed(done: Receiver<()>) {
+    let _ = tokio::task::spawn_blocking(move || done.recv()).await;
 }
 
 async fn list_off_thread(dir: PathBuf) -> Result<Vec<RecordingInfo>, String> {
@@ -366,10 +382,13 @@ mod tests {
         RecordingInfo {
             path: PathBuf::from(instrument_path),
             instrument: ticker_info().instrument_id(),
+            segment_id: 0,
             start: start.map(UnixMs::new),
             end: None,
             size: 0,
             events: 0,
+            first_sequence: None,
+            last_sequence: None,
         }
     }
 
@@ -421,6 +440,23 @@ mod tests {
         assert!(!control.settings().raw_frames);
         assert!(!control.view().raw_frames);
         control.shutdown();
+    }
+
+    #[test]
+    fn the_stop_signal_comes_once_the_recording_is_sealed() {
+        let temp = TempDir::new("stop-sealed");
+        let dirs = temp.dirs();
+        let mut control = RecordingControl::with_dirs(enabled_settings(), dirs.clone());
+        for offset in 0..50 {
+            control.submit(&trade_event(offset));
+        }
+        let sealed = control
+            .set_recording(false)
+            .expect("a running recorder was stopped");
+        sealed.recv().expect("the shutdown signal");
+        let recordings = recorder::list_recordings(&dirs.recordings).unwrap();
+        assert_eq!(recordings.len(), 1);
+        assert!(recordings[0].events >= 50);
     }
 
     #[test]

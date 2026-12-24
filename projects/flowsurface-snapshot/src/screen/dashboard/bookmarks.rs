@@ -31,6 +31,8 @@ pub struct BookmarkImport {
     /// Files that are never overwritten, with the reason: their sidecar could
     /// not be read, or it holds bookmarks of other segments.
     locked: BTreeMap<PathBuf, String>,
+    /// Imported files whose first line is not a segment header.
+    unmapped: usize,
     errors: Vec<String>,
 }
 
@@ -53,6 +55,7 @@ pub(super) struct BookmarkState {
     save_errors: BTreeMap<PathBuf, String>,
     files: BTreeMap<u64, PathBuf>,
     locked: BTreeMap<PathBuf, String>,
+    unmapped: usize,
     write_in_flight: bool,
     pending: BTreeMap<PathBuf, Vec<ReplayBookmark>>,
 }
@@ -77,6 +80,7 @@ impl BookmarkState {
         self.entries = import.entries;
         self.files = import.files;
         self.locked = import.locked;
+        self.unmapped = import.unmapped;
         self.label_input.clear();
         if !import.errors.is_empty() {
             self.error = Some(import.errors.join("; "));
@@ -173,6 +177,10 @@ pub(super) fn import_recording_bookmarks(paths: &[PathBuf], texts: &[String]) ->
             .find(|line| !line.trim().is_empty())
             .and_then(SegmentHeader::from_jsonl_line);
         let Some(segment_id) = header.map(|h| h.segment_id) else {
+            import.unmapped += 1;
+            import
+                .errors
+                .push(format!("{} has no readable segment header", path.display()));
             continue;
         };
         if import.files.contains_key(&segment_id) {
@@ -255,10 +263,13 @@ pub(super) fn write_task(job: Option<WriteJob>) -> Task<Message> {
 
 /// Note shown when the loaded recording has no file to save bookmarks to.
 pub(super) fn unsaved_note(state: &BookmarkState) -> Option<&'static str> {
-    state
-        .files
-        .is_empty()
-        .then_some("Not saved: demo recording")
+    if !state.files.is_empty() {
+        return None;
+    }
+    if state.unmapped > 0 {
+        return Some("Not saved: the file has no readable segment header");
+    }
+    Some("Not saved: demo recording")
 }
 
 impl Dashboard {
@@ -521,6 +532,20 @@ mod tests {
         dash.replay_bookmark_go_to(1);
         assert_eq!(position(&dash), Some((1, 3, t)));
         assert_eq!(dash.replay.player().map(ReplayPlayer::cursor), Some(3));
+    }
+
+    #[test]
+    fn an_unreadable_header_is_not_reported_as_a_demo_recording() {
+        let import = import_recording_bookmarks(
+            &[PathBuf::from("/tmp/not-a-segment.jsonl")],
+            &["not a segment header".to_string()],
+        );
+        let mut state = BookmarkState::default();
+        state.attach(import);
+        assert_eq!(
+            unsaved_note(&state),
+            Some("Not saved: the file has no readable segment header")
+        );
     }
 
     #[test]
