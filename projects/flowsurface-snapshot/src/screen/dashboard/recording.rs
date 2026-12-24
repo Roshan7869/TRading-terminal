@@ -11,7 +11,7 @@ use data::recorder::RecordingInfo;
 use exchange::UnixMs;
 use iced::{
     Alignment, Element, Length,
-    widget::{button, column, row, scrollable, text},
+    widget::{button, column, container, row, scrollable, text},
 };
 use std::path::PathBuf;
 
@@ -22,33 +22,35 @@ const LIST_HEIGHT: f32 = 160.0;
 /// still counts as the same session.
 const SESSION_GAP_MS: u64 = 10_000;
 
-pub(super) fn recording_panel(view: &RecordingView) -> Element<'_, Message> {
+/// `replay_loaded` hides the list, which would leave no room for the charts.
+pub(super) fn recording_panel(view: &RecordingView, replay_loaded: bool) -> Element<'_, Message> {
     let record_label = if view.recording {
         "Stop recording"
     } else {
         "Record live data"
     };
-    let controls = row![
+    let status = text(status_line(view)).size(style::text_size::SMALL);
+    let mut controls = row![
         button(text(record_label).size(style::text_size::SMALL))
             .style(move |theme, status| style::button::menu_body(theme, status, view.recording))
             .on_press(Message::Recording(recording::Message::ToggleRecording)),
         button(text("Raw frames").size(style::text_size::SMALL))
             .style(move |theme, status| style::button::menu_body(theme, status, view.raw_frames))
             .on_press(Message::Recording(recording::Message::ToggleRawFrames)),
-        button(text("Refresh").size(style::text_size::SMALL))
-            .on_press(Message::Recording(recording::Message::Refresh)),
     ]
     .align_y(Alignment::Center)
     .spacing(6);
+    if replay_loaded {
+        return controls.push(status).into();
+    }
 
-    let mut panel = column![
-        controls,
-        text(status_line(view)).size(style::text_size::SMALL)
-    ]
-    .spacing(4);
-
-    panel = panel.push(recordings_list(view));
-    panel.into()
+    controls = controls
+        .push(
+            button(text("Refresh").size(style::text_size::SMALL))
+                .on_press(Message::Recording(recording::Message::Refresh)),
+        )
+        .push(status);
+    column![controls, recordings_list(view)].spacing(4).into()
 }
 
 fn recordings_list(view: &RecordingView) -> Element<'_, Message> {
@@ -61,7 +63,8 @@ fn recordings_list(view: &RecordingView) -> Element<'_, Message> {
     for (index, info) in visible_recordings(view).iter().enumerate() {
         rows = rows.push(recording_row(info, session_paths(&view.recordings, index)));
     }
-    let list = scrollable(rows).height(Length::Fixed(LIST_HEIGHT));
+    let list =
+        scrollable(rows.padding(iced::Padding::ZERO.right(14))).height(Length::Fixed(LIST_HEIGHT));
     if view.recordings.len() > MAX_VISIBLE {
         column![
             list,
@@ -149,7 +152,7 @@ fn recording_row(info: &RecordingInfo, session: Vec<PathBuf>) -> Element<'_, Mes
         text(format_bytes(info.size))
             .size(style::text_size::SMALL)
             .width(Length::FillPortion(2)),
-        load_buttons(info, session),
+        container(load_buttons(info, session)).width(Length::Fixed(160.0)),
     ]
     .align_y(Alignment::Center)
     .spacing(6)
@@ -241,7 +244,7 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn format_local_start(start: Option<UnixMs>) -> String {
+pub(super) fn format_local_start(start: Option<UnixMs>) -> String {
     start
         .and_then(|start| i64::try_from(start.as_u64()).ok())
         .and_then(chrono::DateTime::from_timestamp_millis)

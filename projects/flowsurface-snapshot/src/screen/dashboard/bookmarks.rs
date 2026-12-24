@@ -15,7 +15,7 @@ use data::replay::{
 };
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{button, column, row, scrollable, text, text_input},
+    widget::{button, column, container, row, scrollable, text, text_input},
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -326,7 +326,7 @@ pub(super) fn bookmark_panel(state: &BookmarkState, can_add: bool) -> Element<'_
             };
             rows = rows.push(
                 row![
-                    text(format!("{}ms", bookmark.time.as_u64()))
+                    text(super::recording::format_local_start(Some(bookmark.time)))
                         .size(style::text_size::SMALL)
                         .width(Length::FillPortion(2)),
                     text(label)
@@ -341,7 +341,10 @@ pub(super) fn bookmark_panel(state: &BookmarkState, can_add: bool) -> Element<'_
                 .spacing(6),
             );
         }
-        panel = panel.push(scrollable(rows).height(Length::Fixed(LIST_HEIGHT)));
+        panel = panel.push(
+            container(scrollable(rows.padding(iced::Padding::ZERO.right(14))))
+                .max_height(LIST_HEIGHT),
+        );
     }
 
     if let Some(error) = &state.error {

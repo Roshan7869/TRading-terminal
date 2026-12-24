@@ -1638,7 +1638,7 @@ impl Dashboard {
             status_row = status_row.push(text(source_label.as_str()).size(style::text_size::SMALL));
         }
 
-        let mut content = column![transport_row, import_row, status_row].spacing(4);
+        let mut content = column![transport_row.wrap(), import_row, status_row.wrap()].spacing(4);
         content = content.push(super::bookmarks::bookmark_panel(
             &self.replay.bookmarks,
             player.position().is_some(),

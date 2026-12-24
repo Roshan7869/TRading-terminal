@@ -1946,7 +1946,10 @@ impl Dashboard {
         let mut drawer = column![tabs].spacing(4).padding(4);
         if let Some(kind) = open {
             if kind == DrawerKind::Replay {
-                drawer = drawer.push(recording::recording_panel(recording));
+                drawer = drawer.push(recording::recording_panel(
+                    recording,
+                    self.replay_is_active(),
+                ));
                 drawer = drawer.push(self.replay_drawer_content());
             } else if kind == DrawerKind::Research {
                 drawer = drawer.push(self.research_drawer_content());
