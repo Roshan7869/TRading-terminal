@@ -4,6 +4,7 @@ pub mod pane;
 pub mod preset;
 pub mod replay;
 mod tape_links;
+pub mod workspace_presets;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
