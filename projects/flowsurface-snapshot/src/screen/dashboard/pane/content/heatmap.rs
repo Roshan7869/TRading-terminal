@@ -79,6 +79,8 @@ impl HeatmapContent {
         }
     }
 }
+/// Books further apart than this are not treated as consecutive.
+const MAX_BOOK_SILENCE_MS: u64 = 3_000;
 
 pub struct HeatmapShader {
     pub last_tick: Option<Instant>,
@@ -543,6 +545,12 @@ impl HeatmapShader {
     }
 
     pub fn insert_depth(&mut self, depth: &Depth, update_t: UnixMs) {
+        // An empty time bucket is ordinary jitter; only a long silence means
+        // books are missing. Sequence loss arrives as a pause or resync.
+        let silent = self
+            .depth_history
+            .latest_time()
+            .is_some_and(|last| update_t.saturating_diff(last) > MAX_BOOK_SILENCE_MS);
         let gap_start = match self.depth_history.insert_latest_depth(depth, update_t) {
             DepthSnapshotUpdate::Stale => return,
             DepthSnapshotUpdate::Continuous => None,
@@ -552,7 +560,7 @@ impl HeatmapShader {
 
         if !self.analytics_paused {
             // Books either side of a missing span are not consecutive: measure nothing across it.
-            if gap_start.is_some() {
+            if silent {
                 self.indicators.interrupt_order_flow();
                 self.liquidity.reset();
             }
@@ -1300,5 +1308,50 @@ impl HeatmapShader {
             self.ticker_info.min_ticksize,
         )
         .unwrap_or(DEFAULT_Y_AXIS_GUTTER);
+    }
+}
+
+#[cfg(test)]
+mod liquidity_tests {
+    use super::*;
+    use exchange::{Ticker, Timeframe, adapter::Exchange, unit::Qty};
+
+    #[test]
+    fn skipped_buckets_keep_walls_and_a_long_silence_drops_them() {
+        let info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            0.001,
+            None,
+        );
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let config = data::chart::heatmap::Config {
+            show_walls: true,
+            ..Default::default()
+        };
+        let mut chart = HeatmapShader::new(
+            Basis::Time(Timeframe::MS100),
+            step,
+            info,
+            Some(config),
+            HeatmapIndicatorConfig::default(),
+        );
+        let level = |p: u32, q: f64| (Price::from_f64(f64::from(p)), Qty::from_f64(q));
+        let depth = Depth {
+            bids: (94..=100)
+                .map(|p| level(p, if p == 98 { 20.0 } else { 1.0 }))
+                .collect(),
+            asks: (101..=107).map(|p| level(p, 1.0)).collect(),
+        };
+        // 250 ms apart: a 100 ms bucket is skipped every time.
+        for time in (1_000..=7_000).step_by(250) {
+            chart.insert_depth(&depth, UnixMs::new(time));
+        }
+        assert_eq!(chart.liquidity.walls().count(), 1);
+
+        chart.insert_depth(&depth, UnixMs::new(20_000));
+        assert_eq!(chart.liquidity.walls().count(), 0);
     }
 }

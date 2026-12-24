@@ -239,10 +239,9 @@ pub fn heatmap_shader_cfg_view<'a>(
         }
         if enabled {
             let settings: Option<iced::Element<'_, Message>> = match kind {
-                HeatmapIndicator::Volume
-                | HeatmapIndicator::OrderFlowImbalance
-                | HeatmapIndicator::PriceImpact => None,
-                HeatmapIndicator::MultiLevelOfi => {
+                HeatmapIndicator::Volume | HeatmapIndicator::OrderFlowImbalance => None,
+                // Price impact is fitted on the same levels.
+                HeatmapIndicator::MultiLevelOfi | HeatmapIndicator::PriceImpact => {
                     let mut levels = column![].spacing(4);
                     for option in OfiLevels::ALL {
                         levels = levels.push(radio(
