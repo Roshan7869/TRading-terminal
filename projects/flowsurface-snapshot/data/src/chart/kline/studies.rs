@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod big_trades;
 pub mod tpo;
+pub mod tpo_merge;
 pub mod tpo_shape;
 pub mod volume_profile;
 
@@ -99,6 +100,10 @@ enum PersistedKlineStudy {
         letter_period: Timeframe,
         #[serde(default = "default_tpo_value_area_percent")]
         value_area_percent: u8,
+        #[serde(default = "tpo_merge::default_tpo_merge_sessions")]
+        merge_sessions: u8,
+        #[serde(default)]
+        split_periods: bool,
         #[serde(default)]
         colors: TpoColorConfig,
         #[serde(default = "default_tpo_visible")]
@@ -141,6 +146,10 @@ pub enum KlineStudy {
         letter_period: Timeframe,
         #[serde(default = "default_tpo_value_area_percent")]
         value_area_percent: u8,
+        #[serde(default = "tpo_merge::default_tpo_merge_sessions")]
+        merge_sessions: u8,
+        #[serde(default)]
+        split_periods: bool,
         #[serde(default)]
         colors: TpoColorConfig,
         #[serde(default = "default_tpo_visible")]
@@ -189,6 +198,8 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 anchor,
                 letter_period,
                 value_area_percent,
+                merge_sessions,
+                split_periods,
                 colors,
                 visible,
             } => Ok(Self::TpoProfile {
@@ -197,6 +208,8 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 letter_period,
                 value_area_percent: value_area_percent
                     .clamp(MIN_TPO_VALUE_AREA_PERCENT, MAX_TPO_VALUE_AREA_PERCENT),
+                merge_sessions: tpo_merge::normalized_merge_sessions(merge_sessions),
+                split_periods,
                 colors,
                 visible,
             }),
@@ -242,6 +255,8 @@ impl KlineStudy {
             anchor: TpoAnchor::Daily,
             letter_period: DEFAULT_TPO_LETTER_PERIOD,
             value_area_percent: DEFAULT_TPO_VALUE_AREA_PERCENT,
+            merge_sessions: tpo_merge::default_tpo_merge_sessions(),
+            split_periods: false,
             colors: TpoColorConfig::defaults(),
             visible: true,
         },
@@ -268,6 +283,8 @@ impl KlineStudy {
             anchor: TpoAnchor::Daily,
             letter_period: DEFAULT_TPO_LETTER_PERIOD,
             value_area_percent: DEFAULT_TPO_VALUE_AREA_PERCENT,
+            merge_sessions: tpo_merge::default_tpo_merge_sessions(),
+            split_periods: false,
             colors: TpoColorConfig::defaults(),
             visible: true,
         },
@@ -390,6 +407,8 @@ impl KlineStudy {
                 anchor,
                 letter_period,
                 value_area_percent,
+                merge_sessions,
+                split_periods,
                 colors,
                 ..
             } => Self::TpoProfile {
@@ -397,6 +416,8 @@ impl KlineStudy {
                 anchor,
                 letter_period,
                 value_area_percent,
+                merge_sessions,
+                split_periods,
                 colors,
                 visible,
             },
@@ -466,7 +487,7 @@ impl KlineStudy {
                     letter_period,
                     value_area_percent,
                     colors: _,
-                    visible: _,
+                    ..
                 },
                 Self::TpoProfile {
                     source: previous_source,
@@ -474,7 +495,7 @@ impl KlineStudy {
                     letter_period: previous_letter_period,
                     value_area_percent: previous_value_area_percent,
                     colors: _,
-                    visible: _,
+                    ..
                 },
             ) => {
                 (source, anchor, letter_period, value_area_percent)
@@ -696,6 +717,21 @@ impl KlineStudy {
         }
     }
 
+    /// Sessions per composite; `None` for studies that are not TPO profiles.
+    pub const fn tpo_merge_sessions(self) -> Option<u8> {
+        match self {
+            Self::TpoProfile { merge_sessions, .. } => Some(merge_sessions),
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+        }
+    }
+
+    pub const fn tpo_split_periods(self) -> Option<bool> {
+        match self {
+            Self::TpoProfile { split_periods, .. } => Some(split_periods),
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+        }
+    }
+
     pub const fn recurring_profile_interval(self) -> Option<Timeframe> {
         match self {
             Self::VolumeProfile {
@@ -738,5 +774,84 @@ impl Display for KlineStudy {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tpo_study_saved_before_merge_and_split_still_loads_with_defaults() {
+        // The JSON a build from before these fields wrote: the same study
+        // with the two new keys absent.
+        let current = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| study.is_tpo_profile())
+            .expect("default TPO study");
+        let mut old = serde_json::to_value(current).expect("serialize TPO study");
+        let fields = old
+            .get_mut("TpoProfile")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("TPO study object");
+        fields.remove("merge_sessions");
+        fields.remove("split_periods");
+        let study: KlineStudy = serde_json::from_value(old).expect("old TPO study JSON parses");
+        match study {
+            KlineStudy::TpoProfile {
+                merge_sessions,
+                split_periods,
+                ..
+            } => {
+                assert_eq!(merge_sessions, 1, "saved studies stay unmerged");
+                assert!(!split_periods, "saved studies stay stacked");
+            }
+            other => panic!("unexpected study {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tpo_study_merge_setting_round_trips_and_is_normalized() {
+        let study = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| study.is_tpo_profile())
+            .expect("default TPO study");
+        let KlineStudy::TpoProfile {
+            source,
+            anchor,
+            letter_period,
+            value_area_percent,
+            colors,
+            visible,
+            ..
+        } = study
+        else {
+            unreachable!()
+        };
+        let edited = KlineStudy::TpoProfile {
+            source,
+            anchor,
+            letter_period,
+            value_area_percent,
+            merge_sessions: 5,
+            split_periods: true,
+            colors,
+            visible,
+        };
+        let json = serde_json::to_string(&edited).expect("serialize TPO study");
+        let parsed: KlineStudy = serde_json::from_str(&json).expect("parse TPO study");
+        assert_eq!(parsed, edited);
+
+        let oversized = json.replace("\"merge_sessions\":5", "\"merge_sessions\":9");
+        let clamped: KlineStudy = serde_json::from_str(&oversized).expect("parse clamped");
+        assert!(matches!(
+            clamped,
+            KlineStudy::TpoProfile {
+                merge_sessions: 5,
+                ..
+            }
+        ));
     }
 }

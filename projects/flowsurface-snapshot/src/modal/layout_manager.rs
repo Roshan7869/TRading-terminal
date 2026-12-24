@@ -1,5 +1,6 @@
 use crate::connector::client::DataSources;
 use crate::layout::{Layout, LayoutId, SharedChartResources};
+use crate::screen::dashboard::workspace_presets::WorkspaceTemplate;
 use crate::screen::dashboard::{self, Dashboard, preset};
 use crate::style::icon_text;
 use crate::widget::column_drag::DragEvent;
@@ -10,7 +11,7 @@ use data::layout::MAX_NAME_LENGTH;
 use data::layout::presets::{self, Library as PresetLibrary};
 
 use iced::widget::{
-    button, center, column, container, row, scrollable, space, text, text_input,
+    button, center, checkbox, column, container, row, scrollable, space, text, text_input,
     tooltip::Position as TooltipPosition,
 };
 use iced::{Element, padding, window};
@@ -37,6 +38,8 @@ pub enum Message {
     Reorder(DragEvent),
     OpenOrderflowAsNewWorkspace,
     OpenDemoWorkspace,
+    OpenWorkspace(WorkspaceTemplate),
+    SetUseDemoData(bool),
 }
 
 #[derive(Debug)]
@@ -53,6 +56,8 @@ pub struct LayoutManager {
     /// Show the "Open as new workspace" offer (existing users only; set by
     /// the startup loader for restored layouts).
     offer_orderflow_preset: bool,
+    /// Build the next "New workspace" on the offline demo feed.
+    use_demo_data: bool,
 }
 
 impl LayoutManager {
@@ -96,6 +101,7 @@ impl LayoutManager {
             active_layout_id: Some(default_layout.unique),
             edit_mode: Editing::None,
             offer_orderflow_preset: false,
+            use_demo_data: false,
         }
     }
 
@@ -110,6 +116,7 @@ impl LayoutManager {
             active_layout_id: Some(default_layout.unique),
             edit_mode: Editing::None,
             offer_orderflow_preset: false,
+            use_demo_data: false,
         }
     }
 
@@ -146,6 +153,7 @@ impl LayoutManager {
             active_layout_id: active_layout.map(|l| l.unique),
             edit_mode: Editing::None,
             offer_orderflow_preset: false,
+            use_demo_data: false,
         };
         manager.ensure_layout();
         manager
@@ -380,6 +388,26 @@ impl LayoutManager {
 
                 return Some(Action::Select(new_layout.unique));
             }
+            Message::OpenWorkspace(template) => {
+                let demo = self.use_demo_data;
+                let id = Uuid::new_v4();
+                let base_name = if demo {
+                    template.demo_layout_name()
+                } else {
+                    template.layout_name().to_owned()
+                };
+                let new_layout = LayoutId {
+                    unique: id,
+                    name: self.ensure_unique_name(&base_name, id),
+                };
+
+                self.insert_layout(new_layout.clone(), template.dashboard(demo));
+
+                return Some(Action::Select(new_layout.unique));
+            }
+            Message::SetUseDemoData(enabled) => {
+                self.use_demo_data = enabled;
+            }
             Message::OpenDemoWorkspace => {
                 if let Some(existing_id) = self.demo_layout_id() {
                     if self.active_layout_id == Some(existing_id) {
@@ -538,6 +566,27 @@ impl LayoutManager {
             );
         };
 
+        content = content.push(text("New workspace").size(crate::style::text_size::BODY));
+        for template in WorkspaceTemplate::ALL {
+            content = content.push(
+                button(column![
+                    text(template.name()),
+                    text(template.description())
+                        .size(crate::style::text_size::TINY)
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                ])
+                .style(move |t, s| style::button::transparent(t, s, true))
+                .width(iced::Length::Fill)
+                .on_press(Message::OpenWorkspace(template)),
+            );
+        }
+        content = content.push(
+            checkbox(self.use_demo_data)
+                .label("Use demo data")
+                .text_size(crate::style::text_size::BODY)
+                .on_toggle(Message::SetUseDemoData),
+        );
+
         if !self
             .active_dashboard()
             .is_some_and(Dashboard::is_demo_active)
@@ -623,4 +672,55 @@ fn create_layout_button<'a>(
     .style(style::button::manager_entry)
     .on_press_maybe(on_press)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::dashboard::workspace_presets::install_bundled_catalog_for_tests;
+
+    #[test]
+    fn repeated_new_workspaces_get_unique_names() {
+        install_bundled_catalog_for_tests();
+        let mut manager = LayoutManager::new();
+        for template in WorkspaceTemplate::ALL {
+            manager.update(Message::OpenWorkspace(template));
+            manager.update(Message::OpenWorkspace(template));
+        }
+        let names: std::collections::BTreeSet<_> = manager
+            .layouts
+            .iter()
+            .map(|layout| layout.id.name.clone())
+            .collect();
+        assert_eq!(names.len(), manager.layouts.len());
+        assert!(names.contains("Context"));
+        assert!(names.contains("Paper"));
+    }
+
+    #[test]
+    fn demo_toggle_builds_the_demo_variant_and_selects_it() {
+        install_bundled_catalog_for_tests();
+        let mut manager = LayoutManager::new();
+        manager.update(Message::SetUseDemoData(true));
+        let action = manager.update(Message::OpenWorkspace(WorkspaceTemplate::Liquidity));
+        let Some(Action::Select(id)) = action else {
+            panic!("new workspace is selected");
+        };
+        let demo_name = {
+            let layout = manager.get(id).expect("workspace layout");
+            assert!(layout.dashboard.is_demo_active());
+            layout.id.name.clone()
+        };
+        assert_eq!(demo_name, WorkspaceTemplate::Liquidity.demo_layout_name());
+        assert!(manager.demo_layout_id().is_some());
+
+        manager.update(Message::SetUseDemoData(false));
+        let action = manager.update(Message::OpenWorkspace(WorkspaceTemplate::Liquidity));
+        let Some(Action::Select(live_id)) = action else {
+            panic!("new workspace is selected");
+        };
+        let live = manager.get(live_id).expect("live workspace layout");
+        assert!(!live.dashboard.is_demo_active());
+        assert_ne!(live.id.name, demo_name);
+    }
 }

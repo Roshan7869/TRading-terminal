@@ -199,7 +199,6 @@ pub struct DemoPipeline {
     step_index: u64,
     trade_seq: u64,
     depth_seq: u64,
-    kline_seq: u64,
     depth_snapshot_sent: bool,
     last_step_at: Option<Instant>,
     trade_queue: VecDeque<DemoTradeBatch>,
@@ -233,7 +232,6 @@ impl DemoPipeline {
             step_index: 0,
             trade_seq: 0,
             depth_seq: 0,
-            kline_seq: 0,
             depth_snapshot_sent: false,
             last_step_at: None,
             trade_queue: VecDeque::with_capacity(MAX_DEMO_TRADE_QUEUE),
@@ -366,7 +364,6 @@ impl DemoPipeline {
         self.step_index = 0;
         self.trade_seq = 0;
         self.depth_seq = 0;
-        self.kline_seq = 0;
         self.depth_snapshot_sent = false;
         self.last_step_at = None;
         self.trade_queue.clear();
@@ -420,7 +417,7 @@ impl DemoPipeline {
         &mut self,
         ticker: TickerInfo,
         generation: u64,
-        timeframe: Timeframe,
+        timeframes: &[Timeframe],
         depth_aggr: StreamTicksize,
         push_freq: PushFrequency,
         now: Instant,
@@ -431,12 +428,7 @@ impl DemoPipeline {
 
         let offset_ms = step.saturating_mul(DEMO_STEP_INTERVAL_MS);
         let event_time = UnixMs::from_millis(self.anchor_ms.saturating_add(offset_ms));
-        let bar_time = event_time.floor_to(timeframe);
 
-        let kline_stream = StreamKind::Kline {
-            ticker_info: ticker,
-            timeframe,
-        };
         let depth_stream = StreamKind::Depth {
             ticker_info: ticker,
             depth_aggr,
@@ -450,24 +442,30 @@ impl DemoPipeline {
         // Live bars are always generic — including the anchor bar, which is
         // the zone's non-mitigating successor — never the zone bar, whose
         // candle and trades arrive only as historical data.
-        let kline_next_seq = self.kline_seq.saturating_add(1);
-        let kline_prev = (self.kline_seq > 0).then_some(self.kline_seq);
-        let kline = deterministic_kline_at(step, bar_time, ticker);
-        if self.enqueue_kline(DemoKlineUpdate {
-            pane_id: None,
-            stream: kline_stream,
-            kline,
-            meta: UpdateMeta::new(
-                generation,
-                ticker,
-                event_time,
-                event_time,
-                Some(kline_next_seq),
-                kline_prev,
-                UpdateCoverage::Complete,
-            ),
-        }) {
-            self.kline_seq = kline_next_seq;
+        // Live klines carry no source sequence, so each timeframe is sent
+        // without one. Several timeframes of one instrument can share a pane
+        // (the TPO and profile sources add an M1 stream), and a shared
+        // per-instrument sequence would reject the other timeframe's bars.
+        for &timeframe in timeframes {
+            let bar_time = event_time.floor_to(timeframe);
+            let kline = deterministic_kline_at(step, bar_time, ticker);
+            let _ = self.enqueue_kline(DemoKlineUpdate {
+                pane_id: None,
+                stream: StreamKind::Kline {
+                    ticker_info: ticker,
+                    timeframe,
+                },
+                kline,
+                meta: UpdateMeta::new(
+                    generation,
+                    ticker,
+                    event_time,
+                    event_time,
+                    None,
+                    None,
+                    UpdateCoverage::Complete,
+                ),
+            });
         }
 
         // 2. Deterministic orderbook depth (initial snapshot, then incremental updates).
