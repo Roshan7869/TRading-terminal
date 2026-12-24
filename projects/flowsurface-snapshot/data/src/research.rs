@@ -9,6 +9,7 @@ pub mod dataset_io;
 pub mod lab;
 pub mod signals;
 pub mod stats;
+pub mod workbench;
 
 use crate::replay::CanonicalHasher;
 use crate::scanner::{OrderBlockConfig, OrderBlockDirection, OrderBlockScanner, ScannerBar};
