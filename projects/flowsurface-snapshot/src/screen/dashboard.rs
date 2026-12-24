@@ -61,6 +61,9 @@ use std::{
     vec,
 };
 
+/// Source label that the built-in replay demo fixture is loaded with (see replay.rs).
+const DEMO_FIXTURE_LABEL: &str = "Source: Demo fixture";
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Pane(window::Id, pane::Message),
@@ -2080,7 +2083,10 @@ impl Dashboard {
     /// first chart), the paper journal and the latest research run. Only
     /// collected when the user searches or asks.
     fn assistant_context(&self, main_window: window::Id) -> assistant::Live {
-        let mut live = assistant::Live::default();
+        let mut live = assistant::Live {
+            collected_at: Some(UnixMs::now()),
+            ..Default::default()
+        };
 
         let chart_pane = self
             .focused_pane(main_window)
@@ -2098,6 +2104,9 @@ impl Dashboard {
         {
             let source = match state.feed_source() {
                 FeedSource::Demo => "DEMO data (generated, not real prices)",
+                FeedSource::Replay if self.replay.source_label() == Some(DEMO_FIXTURE_LABEL) => {
+                    "REPLAY data (built-in demo fixture, generated, not real prices)"
+                }
                 FeedSource::Replay => "REPLAY data",
                 FeedSource::Paper => "PAPER data",
                 FeedSource::Live { connected: true } => "live data",
@@ -2131,7 +2140,13 @@ impl Dashboard {
             live.items.extend(assistant::chart_context(&info, &bars));
             if let data::chart::Basis::Time(timeframe) = kline.basis() {
                 let label = format!("{} {timeframe}", info.ticker);
-                match assistant::similar_input(label, ticker.instrument_id(), timeframe, &bars) {
+                match assistant::similar_input(
+                    label,
+                    info.source,
+                    ticker.instrument_id(),
+                    timeframe,
+                    &bars,
+                ) {
                     Ok(input) => live.similar = input,
                     Err(error) => live
                         .notes
@@ -2154,9 +2169,8 @@ impl Dashboard {
             ));
         }
 
-        if let Some(run) = self.research_lab.latest_run() {
-            live.items.push(assistant::research_context(&run));
-        }
+        // The run is turned into text on the search thread, not here.
+        live.research = self.research_lab.latest_run();
         live
     }
 

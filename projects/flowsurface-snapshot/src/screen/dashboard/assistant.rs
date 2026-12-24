@@ -11,12 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use data::assistant::claude::{self, Answer, LiveContext, MAX_QUESTION_CHARS, Question};
-use data::assistant::knowledge::{Knowledge, Passage, SourceKind};
+use data::assistant::knowledge::{self, Knowledge, Passage, SourceKind};
 use data::journal::{self, EpisodeExcursion, JournalAnnotations, TradeEpisode};
 use data::paper::PaperPositionSide;
 use data::research::similar::{self, SimilarReport, SimilarSpec};
@@ -44,6 +44,22 @@ const SIMILAR_MIN_BARS: usize = 500;
 /// similarity result.
 const RUN_SEED: u64 = 42;
 const SIMILAR_MATCH_ROWS: usize = 20;
+const SHORT_SECTION_LINES: usize = 12;
+/// Report sections the verdict depends on. They stay when the report is cut.
+const KEEP_SECTIONS: [&str; 8] = [
+    "## Data",
+    "## Costs and sizing",
+    "## Holdout",
+    "## Picked strategy",
+    "## Combination",
+    "## Factor analysis",
+    "## Parameter stability",
+    "## Notes and warnings",
+];
+/// Long per-strategy sections. They are shortened first when the report is cut.
+const SHORTEN_SECTIONS: [&str; 2] = ["## Python strategies", "## Results"];
+const FOLDER_MISSING_TEXT: &str =
+    "The strategy folder does not exist. Check the path under Settings.";
 const FOLDERS_FILE: &str = "assistant/folders.json";
 const BODY_HEIGHT: f32 = 340.0;
 const SEND_NOTE: &str = "Ask Claude sends your question and the sources listed below to Anthropic. Nothing is sent by Find sources.";
@@ -58,10 +74,14 @@ const ORDERS_TEXT: &str = "The assistant cannot place orders.";
 /// What the dashboard collects from the app for one search or ask.
 #[derive(Debug, Clone, Default)]
 pub struct Live {
-    /// Text the app writes about the chart, the paper journal and the latest research run.
+    /// Text the app writes about the chart and the paper journal.
     pub items: Vec<LiveContext>,
     /// Bars of the focused chart, when there are enough of them to compare.
     pub similar: Option<SimilarInput>,
+    /// The latest finished research run. It is turned into text off the UI thread.
+    pub research: Option<Arc<LabRun>>,
+    /// When the app collected the items above.
+    pub collected_at: Option<UnixMs>,
     /// Things the app could not add, shown under the search.
     pub notes: Vec<String>,
 }
@@ -70,6 +90,8 @@ pub struct Live {
 pub struct SimilarInput {
     /// Chart name used in the similarity text, for example "BTCUSDT 1h".
     pub label: String,
+    /// Where the bars come from, with the same wording as the chart text.
+    pub source: &'static str,
     pub dataset: Arc<ResearchDataset>,
 }
 
@@ -133,12 +155,24 @@ pub struct Search {
     /// Set when this search built the index.
     index: Option<Indexed>,
     notes: Vec<String>,
+    collected_at: Option<UnixMs>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Indexed {
     knowledge: Arc<Knowledge>,
     folder: String,
+    /// The files the index was built from, to tell when they changed.
+    stamp: knowledge::Stamp,
+}
+
+/// An answer, with the question and source list it was made from. Its
+/// citation numbers refer to `sources`, whatever the panel shows now.
+#[derive(Debug, Clone)]
+struct ShownAnswer {
+    question: String,
+    sources: Vec<SourceRow>,
+    answer: Answer,
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +188,7 @@ pub enum Message {
     KeyChanged(SecretText),
     SaveKey,
     RemoveKey,
-    KeysLoaded(KeyState),
+    KeysLoaded((KeyState, Option<String>)),
     KeySaved(Result<(), String>),
     KeyRemoved(Result<(), String>),
     ToggleSource(usize),
@@ -197,13 +231,13 @@ enum Work {
 pub struct AssistantPanel {
     question: String,
     strategy_folder: String,
+    folder_error: Option<String>,
     settings_open: bool,
     key_input: SecretText,
     keys: Option<KeyState>,
     key_error: Option<String>,
-    knowledge: Option<Arc<Knowledge>>,
-    /// The strategy folder the current index was built from.
-    indexed_folder: Option<String>,
+    /// The index and the strategy folder it was built from.
+    index: Option<Indexed>,
     index_error: Option<String>,
     generation: u64,
     work: Option<Work>,
@@ -213,10 +247,14 @@ pub struct AssistantPanel {
     found: Option<Question>,
     /// Documents waiting for the second press. Cleared by any edit and by sending.
     preview: Option<Question>,
+    /// When the live app data in the preview was collected.
+    preview_at: Option<UnixMs>,
+    /// The question that was sent and whose answer has not come back yet.
+    asking: Option<Question>,
     sources: Vec<SourceRow>,
     expanded: BTreeSet<usize>,
     notes: Vec<String>,
-    answer: Option<Answer>,
+    answer: Option<ShownAnswer>,
     error: Option<String>,
 }
 
@@ -405,14 +443,30 @@ pub fn chart_context(info: &ChartInfo, bars: &[ChartBar]) -> Option<LiveContext>
 }
 
 /// Similarity input for the chart, when the chart has enough closed bars.
-/// `bars` must be closed bars only, oldest first.
+/// `bars` must be closed bars only, oldest first. A gap between consecutive
+/// bars makes the stretches on either side incomparable, so only the bars
+/// after the last gap are used. A gap that leaves too few bars is an error,
+/// so the panel can say why the check was skipped.
 pub fn similar_input(
     label: String,
+    source: &'static str,
     instrument: InstrumentId,
     timeframe: Timeframe,
     bars: &[ChartBar],
 ) -> Result<Option<SimilarInput>, String> {
+    let step = timeframe.to_milliseconds();
+    let after_gap = bars
+        .windows(2)
+        .rposition(|pair| pair[1].time.as_u64().saturating_sub(pair[0].time.as_u64()) > step)
+        .map_or(0, |index| index + 1);
+    let bars = &bars[after_gap..];
     if bars.len() < SIMILAR_MIN_BARS {
+        if after_gap > 0 {
+            return Err(format!(
+                "the saved bars have a gap, and only {} bars come after the last one, {SIMILAR_MIN_BARS} are needed",
+                bars.len()
+            ));
+        }
         return Ok(None);
     }
     let research: Vec<ResearchBar> = bars
@@ -423,6 +477,7 @@ pub fn similar_input(
         ResearchDataset::new(instrument, timeframe, research).map_err(|error| error.to_string())?;
     Ok(Some(SimilarInput {
         label,
+        source,
         dataset: Arc::new(dataset),
     }))
 }
@@ -551,20 +606,136 @@ fn trade_row(
     )
 }
 
-/// Text for the latest finished research run, cut at [`RESEARCH_CHARS`].
+/// Text for the latest finished research run. Cut with [`fit_research`].
 pub fn research_context(run: &LabRun) -> LiveContext {
     LiveContext {
         title: format!("Latest research run: {} {}", run.pair, run.timeframe),
-        text: cut_on_lines(&workbench::render_markdown(run), RESEARCH_CHARS),
+        text: fit_research(&workbench::render_markdown(run), RESEARCH_CHARS),
     }
+}
+
+/// Keeps the research text within `max_chars`. The top of the report and the
+/// verdict sections stay whole. Long per-strategy sections are shortened first,
+/// then the other sections are left out with a note that names them.
+pub fn fit_research(markdown: &str, max_chars: usize) -> String {
+    if markdown.chars().count() <= max_chars {
+        return markdown.to_owned();
+    }
+    let sections = report_sections(markdown);
+    let is_shortened = |section: &ReportSection| {
+        section.heading.is_some_and(|heading| {
+            SHORTEN_SECTIONS
+                .iter()
+                .any(|name| heading.starts_with(name))
+        })
+    };
+    let is_kept = |section: &ReportSection| {
+        section
+            .heading
+            .is_none_or(|heading| KEEP_SECTIONS.iter().any(|name| heading.starts_with(name)))
+    };
+
+    let shortened: String = sections
+        .iter()
+        .map(|section| {
+            if is_shortened(section) {
+                section.shortened()
+            } else {
+                section.full()
+            }
+        })
+        .collect();
+    if shortened.chars().count() <= max_chars {
+        return shortened;
+    }
+
+    let mut kept = String::new();
+    let mut left_out = Vec::new();
+    for section in &sections {
+        if is_kept(section) {
+            kept.push_str(&section.full());
+        } else if is_shortened(section) {
+            kept.push_str(&section.shortened());
+        } else {
+            left_out.push(
+                section
+                    .heading
+                    .unwrap_or_default()
+                    .trim_start_matches("## "),
+            );
+        }
+    }
+    if !left_out.is_empty() {
+        kept.push_str(&format!(
+            "\n[Sections left out to fit {max_chars} characters: {}.]\n",
+            left_out.join(", ")
+        ));
+    }
+    if kept.chars().count() <= max_chars {
+        return kept;
+    }
+    // Last resort. The reserve leaves room for the note that cut_on_lines adds.
+    cut_on_lines(&kept, max_chars.saturating_sub(200))
+}
+
+struct ReportSection<'a> {
+    /// The `## ` line. `None` for the text before the first section.
+    heading: Option<&'a str>,
+    lines: Vec<&'a str>,
+}
+
+impl ReportSection<'_> {
+    fn full(&self) -> String {
+        self.lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn shortened(&self) -> String {
+        let shown = self.lines.len().min(SHORT_SECTION_LINES);
+        let mut out: String = self.lines[..shown]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let hidden = self.lines.len() - shown;
+        if hidden > 0 {
+            out.push_str(&format!(
+                "[{hidden} more lines of this section are not included.]\n"
+            ));
+        }
+        out
+    }
+}
+
+fn report_sections(markdown: &str) -> Vec<ReportSection<'_>> {
+    let mut sections = vec![ReportSection {
+        heading: None,
+        lines: Vec::new(),
+    }];
+    for line in markdown.lines() {
+        if line.starts_with("## ") {
+            sections.push(ReportSection {
+                heading: Some(line),
+                lines: Vec::new(),
+            });
+        }
+        if let Some(section) = sections.last_mut() {
+            section.lines.push(line);
+        }
+    }
+    sections
 }
 
 /// Text for the similarity check. The data layer returns one summary string
 /// and no separate warning list, so the caveats are written here.
-pub fn similar_context(label: &str, spec: SimilarSpec, report: &SimilarReport) -> LiveContext {
+pub fn similar_context(
+    label: &str,
+    source: &str,
+    spec: SimilarSpec,
+    report: &SimilarReport,
+) -> LiveContext {
+    let place = format!("{label}, {source}");
     let mut lines = vec![
         format!(
-            "Similar past setups on {label}: the last closed {}-bar stretch compared with past stretches of the same length, and what the next {} bars did after each.",
+            "Similar past setups on {place}: the last closed {}-bar stretch compared with past stretches of the same length, and what the next {} bars did after each.",
             spec.window, spec.horizon
         ),
         report.summary.clone(),
@@ -584,7 +755,7 @@ pub fn similar_context(label: &str, spec: SimilarSpec, report: &SimilarReport) -
         ));
     }
     LiveContext {
-        title: format!("Similar past setups on {label}"),
+        title: format!("Similar past setups on {place}"),
         text: lines.join("\n"),
     }
 }
@@ -594,9 +765,28 @@ pub fn similar_context(label: &str, spec: SimilarSpec, report: &SimilarReport) -
 fn knowledge_roots(strategy_folder: &str) -> Vec<(PathBuf, SourceKind)> {
     let mut roots = vec![(data::data_path(Some(REPORT_DIR)), SourceKind::Report)];
     if !strategy_folder.is_empty() {
-        roots.push((PathBuf::from(strategy_folder), SourceKind::Strategy));
+        let home = std::env::home_dir();
+        roots.push((
+            expand_home(strategy_folder, home.as_deref()),
+            SourceKind::Strategy,
+        ));
     }
     roots
+}
+
+/// A leading `~/` means the home folder. Other paths are used as typed.
+fn expand_home(folder: &str, home: Option<&Path>) -> PathBuf {
+    match (folder.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(folder),
+    }
+}
+
+/// True when a strategy folder was typed but does not exist.
+fn folder_missing(folder: &str) -> bool {
+    let folder = folder.trim();
+    let home = std::env::home_dir();
+    !folder.is_empty() && !expand_home(folder, home.as_deref()).exists()
 }
 
 fn index_error_text(error: data::assistant::knowledge::KnowledgeError) -> String {
@@ -609,33 +799,46 @@ fn index_error_text(error: data::assistant::knowledge::KnowledgeError) -> String
     }
 }
 
-fn build_index_blocking(
+fn stamp_blocking(
     roots: &[(PathBuf, SourceKind)],
     cancel: &AtomicBool,
-) -> Result<Arc<Knowledge>, String> {
-    Knowledge::build(roots, || cancel.load(Ordering::Acquire))
+) -> Result<knowledge::Stamp, String> {
+    knowledge::stamp(roots, || cancel.load(Ordering::Acquire)).map_err(index_error_text)
+}
+
+fn build_index_blocking(
+    roots: &[(PathBuf, SourceKind)],
+    folder: String,
+    stamp: knowledge::Stamp,
+    cancel: &AtomicBool,
+) -> Result<Indexed, String> {
+    let knowledge = Knowledge::build(roots, || cancel.load(Ordering::Acquire))
         .map(Arc::new)
-        .map_err(index_error_text)
+        .map_err(index_error_text)?;
+    Ok(Indexed {
+        knowledge,
+        folder,
+        stamp,
+    })
 }
 
 struct SearchJob {
     text: String,
     folder: String,
     roots: Vec<(PathBuf, SourceKind)>,
-    existing: Option<Arc<Knowledge>>,
+    existing: Option<Indexed>,
     live: Live,
 }
 
 fn search_blocking(job: SearchJob, cancel: &AtomicBool) -> Result<Search, String> {
+    // The stamp comes from a walk of the files, not their contents. If it
+    // changed, the index is rebuilt, so edited or deleted files are not used.
+    let stamp = stamp_blocking(&job.roots, cancel)?;
     let (knowledge, index) = match job.existing {
-        Some(knowledge) => (knowledge, None),
-        None => {
-            let knowledge = build_index_blocking(&job.roots, cancel)?;
-            let indexed = Indexed {
-                knowledge: Arc::clone(&knowledge),
-                folder: job.folder,
-            };
-            (knowledge, Some(indexed))
+        Some(existing) if existing.stamp == stamp => (existing.knowledge, None),
+        _ => {
+            let indexed = build_index_blocking(&job.roots, job.folder, stamp, cancel)?;
+            (Arc::clone(&indexed.knowledge), Some(indexed))
         }
     };
     let passages: Vec<Passage> = knowledge
@@ -644,8 +847,12 @@ fn search_blocking(job: SearchJob, cancel: &AtomicBool) -> Result<Search, String
         .map(|hit| hit.passage)
         .collect();
 
+    let collected_at = job.live.collected_at;
     let mut live = job.live.items;
     let mut notes = job.live.notes;
+    if let Some(run) = job.live.research {
+        live.push(research_context(&run));
+    }
     if let Some(input) = job.live.similar
         && let Some(end) = input.dataset.bars.len().checked_sub(1)
     {
@@ -653,7 +860,7 @@ fn search_blocking(job: SearchJob, cancel: &AtomicBool) -> Result<Search, String
         match similar::find_similar(&input.dataset, end, spec, RUN_SEED, || {
             cancel.load(Ordering::Acquire)
         }) {
-            Ok(report) => live.push(similar_context(&input.label, spec, &report)),
+            Ok(report) => live.push(similar_context(&input.label, input.source, spec, &report)),
             Err(error) => notes.push(format!("Similar setups were not checked: {error}.")),
         }
     }
@@ -666,6 +873,7 @@ fn search_blocking(job: SearchJob, cancel: &AtomicBool) -> Result<Search, String
         },
         index,
         notes,
+        collected_at,
     })
 }
 
@@ -680,26 +888,34 @@ async fn run_index(
     folder: String,
     cancel: Arc<AtomicBool>,
 ) -> Result<Indexed, String> {
-    let knowledge = tokio::task::spawn_blocking(move || build_index_blocking(&roots, &cancel))
-        .await
-        .map_err(|_| "Indexing stopped unexpectedly. Try again.".to_owned())??;
-    Ok(Indexed { knowledge, folder })
+    tokio::task::spawn_blocking(move || {
+        let stamp = stamp_blocking(&roots, &cancel)?;
+        build_index_blocking(&roots, folder, stamp, &cancel)
+    })
+    .await
+    .map_err(|_| "Indexing stopped unexpectedly. Try again.".to_owned())?
 }
 
 async fn ask_claude(question: Question) -> Result<Answer, String> {
     let saved = tokio::task::spawn_blocking(claude::load_key)
         .await
         .map_err(|_| "Reading the saved key stopped unexpectedly. Try again.".to_owned())?;
-    let client = claude::client(saved).map_err(|error| error.to_string())?;
+    // An unreadable keychain is shown in the panel when it opens; the key from
+    // the environment still works then.
+    let client = claude::client(saved.unwrap_or_default()).map_err(|error| error.to_string())?;
     claude::ask(&client, &question)
         .await
         .map_err(|error| error.to_string())
 }
 
-async fn load_keys() -> KeyState {
-    tokio::task::spawn_blocking(|| KeyState {
-        saved: claude::load_key().is_some(),
-        sdk: claude::client(None).is_ok(),
+async fn load_keys() -> (KeyState, Option<String>) {
+    tokio::task::spawn_blocking(|| {
+        let saved = claude::load_key();
+        let keys = KeyState {
+            saved: matches!(saved, Ok(Some(_))),
+            sdk: claude::client(None).is_ok(),
+        };
+        (keys, saved.err())
     })
     .await
     .unwrap_or_default()
@@ -736,6 +952,11 @@ fn remember_folder(folder: &str) {
     if let Err(error) = written {
         log::warn!("Could not remember the assistant folder: {error}");
     }
+}
+
+/// The error to show under the strategy folder field, if the folder is missing.
+fn folder_error_for(folder: &str) -> Option<String> {
+    folder_missing(folder).then(|| FOLDER_MISSING_TEXT.to_owned())
 }
 
 fn ellipsize(value: &str, max_chars: usize) -> String {
@@ -784,6 +1005,7 @@ impl AssistantPanel {
         {
             self.strategy_folder = folder;
         }
+        self.folder_error = folder_error_for(&self.strategy_folder);
         Task::perform(load_keys(), Message::KeysLoaded)
     }
 
@@ -791,8 +1013,7 @@ impl AssistantPanel {
         match message {
             Message::QuestionChanged(value) => {
                 self.question = value;
-                self.preview = None;
-                self.answer = None;
+                self.clear_preview();
                 self.error = None;
                 Task::none()
             }
@@ -809,7 +1030,13 @@ impl AssistantPanel {
                 Task::none()
             }
             Message::StrategyFolderChanged(value) => {
+                self.folder_error = folder_error_for(&value);
                 self.strategy_folder = value;
+                // Found documents and the preview came from the old folder.
+                self.found = None;
+                self.clear_preview();
+                self.sources.clear();
+                self.expanded.clear();
                 Task::none()
             }
             Message::KeyChanged(value) => {
@@ -818,8 +1045,9 @@ impl AssistantPanel {
             }
             Message::SaveKey => self.save_key(),
             Message::RemoveKey => self.remove_key(),
-            Message::KeysLoaded(state) => {
+            Message::KeysLoaded((state, problem)) => {
                 self.keys = Some(state);
+                self.key_error = problem;
                 Task::none()
             }
             Message::KeySaved(result) => {
@@ -884,9 +1112,24 @@ impl AssistantPanel {
         self.preview.is_some() && self.ask_block_reason().is_none()
     }
 
+    /// What Enter does in the question field. Once a preview is shown, Enter
+    /// does nothing, so only the Send button sends.
+    fn submit_message(&self) -> Option<Message> {
+        match self.preview {
+            Some(_) => None,
+            None => Some(Message::AskPressed),
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview = None;
+        self.preview_at = None;
+    }
+
     fn index_is_current(&self) -> bool {
-        self.knowledge.is_some()
-            && self.indexed_folder.as_deref() == Some(self.strategy_folder.trim())
+        self.index
+            .as_ref()
+            .is_some_and(|index| index.folder == self.strategy_folder.trim())
     }
 
     /// Starts a job and returns its cancel flag and generation. Any older
@@ -918,16 +1161,21 @@ impl AssistantPanel {
         if self.work.is_some() {
             return Task::none();
         }
-        if !cfg!(test) {
-            remember_folder(self.strategy_folder.trim());
-        }
-        self.preview = None;
         let folder = self.strategy_folder.trim().to_owned();
+        if let Some(error) = folder_error_for(&folder) {
+            self.folder_error = Some(error.clone());
+            self.error = Some(error);
+            return Task::none();
+        }
+        if !cfg!(test) {
+            remember_folder(&folder);
+        }
+        self.clear_preview();
         let job = SearchJob {
             text,
             roots: knowledge_roots(&folder),
             existing: if self.index_is_current() {
-                self.knowledge.clone()
+                self.index.clone()
             } else {
                 None
             },
@@ -962,17 +1210,8 @@ impl AssistantPanel {
             ));
             return Task::none();
         }
-        // Same question and the index is current: show the documents from the
-        // last search instead of searching again.
-        if let Some(found) = self.found.as_ref()
-            && found.text == text
-            && self.index_is_current()
-        {
-            self.sources = source_rows(found);
-            self.expanded.clear();
-            self.preview = Some(found.clone());
-            return Task::none();
-        }
+        // Always a fresh search with the live data passed in now, so the
+        // preview shows exactly the documents that Send will send.
         self.search(Purpose::Preview, live)
     }
 
@@ -983,7 +1222,9 @@ impl AssistantPanel {
         let Some(question) = self.preview.take() else {
             return Task::none();
         };
+        self.preview_at = None;
         self.answer = None;
+        self.asking = Some(question.clone());
         let (_, generation) = self.begin(Work::Asking);
         let (task, handle) = Task::perform(ask_claude(question), move |result| {
             Message::AskFinished { generation, result }
@@ -997,6 +1238,7 @@ impl AssistantPanel {
         let Some(work) = self.work else {
             return;
         };
+        self.asking = None;
         if let Some(flag) = self.cancel.take() {
             flag.store(true, Ordering::Release);
         }
@@ -1016,6 +1258,11 @@ impl AssistantPanel {
             return Task::none();
         }
         let folder = self.strategy_folder.trim().to_owned();
+        if let Some(error) = folder_error_for(&folder) {
+            self.folder_error = Some(error.clone());
+            self.error = Some(error);
+            return Task::none();
+        }
         if !cfg!(test) {
             remember_folder(&folder);
         }
@@ -1046,11 +1293,15 @@ impl AssistantPanel {
             }
         };
         // The index is kept even if the question changed meanwhile, since it
-        // was built from the folders, not from the question.
+        // was built from the folders, not from the question. A rebuilt index
+        // makes the earlier documents out of date.
         if let Some(indexed) = search.index {
-            self.knowledge = Some(indexed.knowledge);
-            self.indexed_folder = Some(indexed.folder);
+            self.index = Some(indexed);
             self.index_error = None;
+            self.found = None;
+            self.clear_preview();
+            self.sources.clear();
+            self.expanded.clear();
         }
         self.notes = search.notes;
         if self.question.trim() != search.question.text {
@@ -1064,6 +1315,7 @@ impl AssistantPanel {
         self.expanded.clear();
         if purpose == Purpose::Preview {
             self.preview = Some(search.question.clone());
+            self.preview_at = search.collected_at;
         }
         self.found = Some(search.question);
     }
@@ -1075,9 +1327,13 @@ impl AssistantPanel {
         self.finish_work();
         match result {
             Ok(indexed) => {
-                self.knowledge = Some(indexed.knowledge);
-                self.indexed_folder = Some(indexed.folder);
+                self.index = Some(indexed);
                 self.index_error = None;
+                // Documents from the old index may be gone or changed.
+                self.found = None;
+                self.clear_preview();
+                self.sources.clear();
+                self.expanded.clear();
             }
             Err(message) => self.index_error = Some(message),
         }
@@ -1088,8 +1344,17 @@ impl AssistantPanel {
             return;
         }
         self.finish_work();
+        let asked = self.asking.take();
         match result {
-            Ok(answer) => self.answer = Some(answer),
+            Ok(answer) => {
+                if let Some(question) = asked {
+                    self.answer = Some(ShownAnswer {
+                        question: question.text.clone(),
+                        sources: source_rows(&question),
+                        answer,
+                    });
+                }
+            }
             Err(message) => self.error = Some(message),
         }
     }
@@ -1125,11 +1390,11 @@ impl AssistantPanel {
     }
 
     fn index_summary(&self) -> String {
-        match (&self.knowledge, self.index_is_current()) {
+        match (&self.index, self.index_is_current()) {
             (None, _) => "Not built yet. It is built the first time you search.".to_owned(),
             (Some(_), false) => "The index is out of date. Press Rebuild index.".to_owned(),
-            (Some(knowledge), true) => {
-                let summary = knowledge.summary();
+            (Some(index), true) => {
+                let summary = index.knowledge.summary();
                 format!(
                     "Index: {} files, {} passages, {} skipped.",
                     summary.files,
@@ -1164,11 +1429,7 @@ impl AssistantPanel {
         let question_input =
             text_input("Ask about your research, journal or chart", &self.question)
                 .on_input(Message::QuestionChanged)
-                .on_submit(if self.preview.is_some() {
-                    Message::SendPressed
-                } else {
-                    Message::AskPressed
-                })
+                .on_submit_maybe(self.submit_message())
                 .size(text_size::SMALL)
                 .width(Length::Fill);
 
@@ -1217,9 +1478,17 @@ impl AssistantPanel {
                 "These {} documents, {chars} characters in all, go to Anthropic with your question. The list is below.",
                 question.documents().len()
             )));
+            if let Some(at) = self.preview_at {
+                body = body.push(small(format!(
+                    "The live app data in this list was collected at {}.",
+                    utc_time(at)
+                )));
+            }
         }
 
-        if let Some(answer) = &self.answer {
+        if let Some(shown) = &self.answer {
+            body = body.push(small(format!("Question: {}", shown.question)));
+            let answer = &shown.answer;
             body = body.push(label("Answer"));
             for part in &answer.parts {
                 body = body.push(small(part.text.trim().to_owned()));
@@ -1244,10 +1513,21 @@ impl AssistantPanel {
             if !answer.has_sources() {
                 body = body.push(danger("This answer cites none of your sources."));
             }
+            if !shown.sources.is_empty() {
+                body = body.push(label("Sources for this answer"));
+                for (index, source) in shown.sources.iter().enumerate() {
+                    body = body.push(small(format!("[{}] {}", index + 1, source.title)));
+                    body = body.push(label(&format!(
+                        "{} · {} characters",
+                        source.kind,
+                        source.text.chars().count()
+                    )));
+                }
+            }
         }
 
         if !self.sources.is_empty() {
-            body = body.push(label("Sources"));
+            body = body.push(label("Sources found by the last search"));
             for (index, source) in self.sources.iter().enumerate() {
                 let expanded = self.expanded.contains(&index);
                 body = body.push(small(format!("[{}] {}", index + 1, source.title)));
@@ -1328,18 +1608,19 @@ impl AssistantPanel {
             (!working && self.keys.is_some_and(|keys| keys.saved)).then_some(Message::RemoveKey),
         );
 
-        let mut section = column![
-            label("Strategy folder (optional)"),
-            folder_input,
-            small(self.index_summary()),
-            rebuild,
-            label("Claude API key"),
-            small(self.key_status()),
-            row![key_input, save_key].spacing(6),
-            remove_key,
-        ]
-        .spacing(6)
-        .width(Length::Fill);
+        let mut section = column![label("Strategy folder (optional)"), folder_input]
+            .spacing(6)
+            .width(Length::Fill);
+        if let Some(error) = &self.folder_error {
+            section = section.push(danger(error.clone()));
+        }
+        section = section
+            .push(small(self.index_summary()))
+            .push(rebuild)
+            .push(label("Claude API key"))
+            .push(small(self.key_status()))
+            .push(row![key_input, save_key].spacing(6))
+            .push(remove_key);
         if let Some(error) = &self.index_error {
             section = section.push(danger(error.clone()));
         }
@@ -1405,7 +1686,19 @@ mod tests {
             question,
             index: None,
             notes: Vec::new(),
+            collected_at: None,
         })
+    }
+
+    fn empty_index() -> Indexed {
+        Indexed {
+            knowledge: Arc::new(Knowledge::from_texts(Vec::new())),
+            folder: String::new(),
+            stamp: knowledge::Stamp {
+                files: 0,
+                newest: None,
+            },
+        }
     }
 
     #[test]
@@ -1515,15 +1808,345 @@ mod tests {
     }
 
     #[test]
-    fn a_question_matching_the_last_search_reuses_its_documents() {
+    fn ask_always_searches_again_so_the_preview_is_fresh() {
         let mut panel = panel_with_key();
         panel.question = "edge".to_owned();
-        panel.knowledge = Some(Arc::new(Knowledge::from_texts(Vec::new())));
-        panel.indexed_folder = Some(String::new());
+        panel.index = Some(empty_index());
         panel.found = Some(fixture_question("edge"));
+        panel.preview = Some(fixture_question("edge"));
         let _ = panel.update(Message::AskPressed, Live::default());
-        assert!(panel.work.is_none(), "no new search for the same question");
-        assert_eq!(panel.preview, panel.found);
+        assert!(
+            matches!(panel.work, Some(Work::Searching(Purpose::Preview))),
+            "Ask Claude runs a new search even when the question is the same"
+        );
+        assert!(panel.preview.is_none(), "the old preview is gone");
+
+        let mut fresh = fixture_question("edge");
+        fresh.live = vec![live_item("Chart: BTCUSDT 1h, live data", "Close 200")];
+        let generation = panel.generation;
+        let collected = UnixMs::new(1_700_000_000_000);
+        let _ = panel.update(
+            Message::SearchFinished {
+                generation,
+                result: Ok(Search {
+                    question: fresh,
+                    index: None,
+                    notes: Vec::new(),
+                    collected_at: Some(collected),
+                }),
+            },
+            Live::default(),
+        );
+        let preview = panel.preview.clone().expect("preview");
+        assert_eq!(preview.live[0].text, "Close 200");
+        assert_eq!(panel.preview_at, Some(collected));
+    }
+
+    #[test]
+    fn send_sends_exactly_the_previewed_question() {
+        let mut panel = panel_with_key();
+        panel.question = "edge".to_owned();
+        panel.preview = Some(fixture_question("edge"));
+        let previewed = panel.preview.clone();
+        let _ = panel.update(Message::SendPressed, Live::default());
+        assert_eq!(panel.asking, previewed);
+        assert!(panel.preview.is_none());
+    }
+
+    #[test]
+    fn enter_in_the_question_never_sends_a_previewed_question() {
+        let mut panel = panel_with_key();
+        assert!(matches!(panel.submit_message(), Some(Message::AskPressed)));
+        panel.preview = Some(fixture_question("edge"));
+        assert!(
+            panel.submit_message().is_none(),
+            "only the Send button sends"
+        );
+    }
+
+    #[test]
+    fn an_answer_keeps_its_own_question_and_sources() {
+        let mut panel = panel_with_key();
+        panel.question = "edge".to_owned();
+        panel.preview = Some(fixture_question("edge"));
+        let asked = fixture_question("edge");
+        let _ = panel.update(Message::SendPressed, Live::default());
+        let generation = panel.generation;
+        let answer = Answer {
+            parts: vec![data::assistant::claude::AnswerPart {
+                text: "No edge.".to_owned(),
+                sources: vec![0],
+            }],
+            model: "m".to_owned(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cut_off: false,
+        };
+        let _ = panel.update(
+            Message::AskFinished {
+                generation,
+                result: Ok(answer),
+            },
+            Live::default(),
+        );
+        let shown = panel.answer.clone().expect("answer");
+        assert_eq!(shown.question, "edge");
+        assert_eq!(shown.sources, source_rows(&asked));
+
+        // A later question and search change the panel, not the answer.
+        let _ = panel.update(
+            Message::QuestionChanged("another question".to_owned()),
+            Live::default(),
+        );
+        let _ = panel.update(Message::FindSources, Live::default());
+        let generation = panel.generation;
+        let mut other = fixture_question("another question");
+        other.passages.clear();
+        other.live = vec![live_item("Other", "Something else")];
+        let _ = panel.update(
+            Message::SearchFinished {
+                generation,
+                result: search_result(other),
+            },
+            Live::default(),
+        );
+        let still = panel.answer.clone().expect("answer kept");
+        assert_eq!(still.question, "edge");
+        assert_eq!(still.sources, shown.sources);
+        assert!(!panel.sources.is_empty());
+    }
+
+    #[test]
+    fn folder_change_and_index_rebuild_drop_old_documents() {
+        let mut panel = panel_with_key();
+        panel.found = Some(fixture_question("edge"));
+        panel.preview = Some(fixture_question("edge"));
+        let _ = panel.update(
+            Message::StrategyFolderChanged(String::new()),
+            Live::default(),
+        );
+        assert!(panel.found.is_none() && panel.preview.is_none());
+
+        panel.found = Some(fixture_question("edge"));
+        panel.preview = Some(fixture_question("edge"));
+        let _ = panel.update(Message::RebuildIndex, Live::default());
+        let generation = panel.generation;
+        let _ = panel.update(
+            Message::IndexFinished {
+                generation,
+                result: Ok(empty_index()),
+            },
+            Live::default(),
+        );
+        assert!(panel.found.is_none() && panel.preview.is_none());
+        assert!(panel.index.is_some());
+    }
+
+    #[test]
+    fn a_missing_strategy_folder_is_an_error_next_to_the_field() {
+        let mut panel = panel_with_key();
+        panel.question = "edge".to_owned();
+        let missing =
+            std::env::temp_dir().join(format!("assistant-no-such-folder-{}", std::process::id()));
+        let _ = panel.update(
+            Message::StrategyFolderChanged(missing.display().to_string()),
+            Live::default(),
+        );
+        assert_eq!(panel.folder_error.as_deref(), Some(FOLDER_MISSING_TEXT));
+
+        let _ = panel.update(Message::FindSources, Live::default());
+        assert!(panel.work.is_none(), "nothing is searched");
+        assert_eq!(panel.error.as_deref(), Some(FOLDER_MISSING_TEXT));
+
+        let _ = panel.update(
+            Message::StrategyFolderChanged(std::env::temp_dir().display().to_string()),
+            Live::default(),
+        );
+        assert!(panel.folder_error.is_none());
+    }
+
+    #[test]
+    fn a_leading_tilde_means_the_home_folder() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            expand_home("~/strategies", Some(home)),
+            PathBuf::from("/home/someone/strategies")
+        );
+        assert_eq!(
+            expand_home("/data/strategies", Some(home)),
+            PathBuf::from("/data/strategies")
+        );
+        assert_eq!(
+            expand_home("~/strategies", None),
+            PathBuf::from("~/strategies")
+        );
+    }
+
+    #[test]
+    fn research_cut_shortens_strategy_sections_first() {
+        let mut md = String::from(
+            "# Research run: BTCUSDT 1h\n\nIntro line.\n\n## Data\n- Pair: BTCUSDT\n\n",
+        );
+        md.push_str("## Results\n| Strategy |\n|---|\n");
+        for i in 0..400 {
+            md.push_str(&format!("| row {i} {} |\n", "x".repeat(40)));
+        }
+        md.push_str("\n## Python strategies\n");
+        for i in 0..300 {
+            md.push_str(&format!("line {i} {}\n", "y".repeat(60)));
+        }
+        md.push_str("\n## Walk-forward\nWindows: 3\n");
+        md.push_str("\n## Combination (holdout, equal weight)\nKEEP-COMBINATION\n");
+        md.push_str("\n## Factor analysis (holdout, daily)\nKEEP-FACTORS\n");
+        md.push_str("\n## Parameter stability (built-in grid, in-sample)\nKEEP-STABILITY\n");
+        md.push_str("\n## Notes and warnings\nKEEP-WARNINGS\n");
+        md.push_str("\nPast results do not predict future ones.\n");
+        assert!(md.chars().count() > RESEARCH_CHARS);
+
+        let cut = fit_research(&md, RESEARCH_CHARS);
+        assert!(cut.chars().count() <= RESEARCH_CHARS);
+        assert!(cut.starts_with("# Research run: BTCUSDT 1h"));
+        for kept in [
+            "Intro line.",
+            "KEEP-COMBINATION",
+            "KEEP-FACTORS",
+            "KEEP-STABILITY",
+            "KEEP-WARNINGS",
+            "Windows: 3",
+            "## Results",
+            "## Python strategies",
+        ] {
+            assert!(cut.contains(kept), "missing {kept}");
+        }
+        assert!(!cut.contains("row 399"), "long results table is shortened");
+        assert!(
+            !cut.contains("line 299"),
+            "long strategy section is shortened"
+        );
+        assert!(cut.contains("more lines of this section are not included"));
+    }
+
+    #[test]
+    fn research_cut_keeps_verdict_sections_and_leaves_out_the_rest() {
+        let mut md = String::from("# Research run\n\n## Data\n- Pair\n\n");
+        md.push_str("## Walk-forward\n");
+        for i in 0..2_000 {
+            md.push_str(&format!("window {i} {}\n", "w".repeat(30)));
+        }
+        md.push_str("\n## Combination (holdout, equal weight)\nKEEP-COMBINATION\n");
+        md.push_str("\n## Factor analysis (holdout, daily)\nKEEP-FACTORS\n");
+        md.push_str("\n## Parameter stability (built-in grid, in-sample)\nKEEP-STABILITY\n");
+        md.push_str("\n## Notes and warnings\nKEEP-WARNINGS\n");
+        assert!(md.chars().count() > RESEARCH_CHARS);
+
+        let cut = fit_research(&md, RESEARCH_CHARS);
+        assert!(cut.chars().count() <= RESEARCH_CHARS);
+        for kept in [
+            "KEEP-COMBINATION",
+            "KEEP-FACTORS",
+            "KEEP-STABILITY",
+            "KEEP-WARNINGS",
+        ] {
+            assert!(cut.contains(kept), "missing {kept}");
+        }
+        assert!(!cut.contains("window 1999"));
+        assert!(cut.contains("Sections left out to fit"));
+        assert!(cut.contains("Walk-forward"));
+    }
+
+    #[test]
+    fn similar_setups_say_demo_replay_or_live_in_title_and_body() {
+        let bars: Vec<ChartBar> = (0..600)
+            .map(|i| {
+                bar(
+                    i,
+                    100.0 + ((i as f64) * 0.37).sin() * 5.0 + (i % 7) as f64,
+                    None,
+                )
+            })
+            .collect();
+        for source in [
+            "DEMO data (generated, not real prices)",
+            "REPLAY data (built-in demo fixture, generated, not real prices)",
+            "live data",
+        ] {
+            let input = similar_input(
+                "BTCUSDT 1h".to_owned(),
+                source,
+                test_instrument(),
+                Timeframe::H1,
+                &bars,
+            )
+            .expect("ok")
+            .expect("enough bars");
+            let end = input.dataset.bars.len() - 1;
+            let report = similar::find_similar(
+                &input.dataset,
+                end,
+                SimilarSpec::default(),
+                RUN_SEED,
+                || false,
+            )
+            .expect("report");
+            let context =
+                similar_context(&input.label, input.source, SimilarSpec::default(), &report);
+            assert_eq!(
+                context.title,
+                format!("Similar past setups on BTCUSDT 1h, {source}")
+            );
+            let first_line = context.text.lines().next().expect("first line");
+            assert!(first_line.contains(source), "body: {first_line}");
+        }
+    }
+
+    #[test]
+    fn similar_setups_use_only_the_bars_after_the_last_gap() {
+        let step = Timeframe::H1.to_milliseconds();
+        let gapped = |count: usize, gap_at: usize| -> Vec<ChartBar> {
+            let mut bars: Vec<ChartBar> = (0..count).map(|i| bar(i as i64, 100.0, None)).collect();
+            for item in bars.iter_mut().skip(gap_at) {
+                item.time = UnixMs::new(item.time.as_u64() + step);
+            }
+            bars
+        };
+        let source = "DEMO data (generated, not real prices)";
+
+        let after = similar_input(
+            "BTCUSDT 1h".to_owned(),
+            source,
+            test_instrument(),
+            Timeframe::H1,
+            &gapped(600, 50),
+        )
+        .expect("ok")
+        .expect("550 bars after the gap");
+        assert_eq!(after.dataset.bars.len(), 550);
+        assert_eq!(
+            after.dataset.bars[0].time,
+            UnixMs::new(1_700_000_000_000 + 50 * step + step)
+        );
+
+        let error = similar_input(
+            "BTCUSDT 1h".to_owned(),
+            source,
+            test_instrument(),
+            Timeframe::H1,
+            &gapped(600, 200),
+        )
+        .expect_err("400 bars after the gap is not enough");
+        assert!(error.contains("gap"), "{error}");
+        assert!(error.contains("400 bars"), "{error}");
+
+        let no_gap = similar_input(
+            "BTCUSDT 1h".to_owned(),
+            source,
+            test_instrument(),
+            Timeframe::H1,
+            &gapped(600, 600),
+        )
+        .expect("ok")
+        .expect("all bars");
+        assert_eq!(no_gap.dataset.bars.len(), 600);
     }
 
     #[test]
@@ -1656,9 +2279,15 @@ mod tests {
         let bars: Vec<ChartBar> = (0..499).map(|i| bar(i, 100.0, None)).collect();
         let instrument = test_instrument();
         assert!(
-            similar_input("BTCUSDT 1h".to_owned(), instrument, Timeframe::H1, &bars)
-                .expect("ok")
-                .is_none()
+            similar_input(
+                "BTCUSDT 1h".to_owned(),
+                "live data",
+                instrument,
+                Timeframe::H1,
+                &bars
+            )
+            .expect("ok")
+            .is_none()
         );
     }
 
@@ -1767,15 +2396,19 @@ mod tests {
         let _ = panel.view();
         panel.preview = Some(fixture_question("edge"));
         let _ = panel.view();
-        panel.answer = Some(Answer {
-            parts: vec![data::assistant::claude::AnswerPart {
-                text: "No edge.".to_owned(),
-                sources: vec![0],
-            }],
-            model: "m".to_owned(),
-            input_tokens: 1,
-            output_tokens: 2,
-            cut_off: true,
+        panel.answer = Some(ShownAnswer {
+            question: "edge".to_owned(),
+            sources: source_rows(&fixture_question("edge")),
+            answer: Answer {
+                parts: vec![data::assistant::claude::AnswerPart {
+                    text: "No edge.".to_owned(),
+                    sources: vec![0],
+                }],
+                model: "m".to_owned(),
+                input_tokens: 1,
+                output_tokens: 2,
+                cut_off: true,
+            },
         });
         panel.sources = source_rows(&fixture_question("edge"));
         let _ = panel.view();

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -27,7 +28,24 @@ const SECRET_NAME_PARTS: [&str; 7] = [
     "apikey",
     ".env",
 ];
-const SECRET_KEYS: [&str; 5] = ["api_key", "apikey", "secret", "password", "token"];
+/// Key names whose value is redacted when they appear inside a longer key too.
+const SECRET_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "token",
+    "passphrase",
+    "private_key",
+    "privatekey",
+    "passwd",
+    "mnemonic",
+    "seed_phrase",
+    "chat_id",
+    "access_key",
+];
+/// Short key names that count only as a whole word, so `author` is not `auth`.
+const SECRET_WORDS: &[&str] = &["auth", "pwd"];
 const STOP_WORDS: &[&str] = &[
     "a", "am", "an", "and", "are", "as", "at", "be", "by", "for", "from", "i", "in", "is", "it",
     "me", "my", "of", "on", "or", "our", "the", "this", "to", "was", "we", "with", "you", "your",
@@ -420,6 +438,34 @@ fn build_with_limits(
         skipped: scan.skipped,
     };
     Ok(Knowledge::index(passages, summary))
+}
+
+/// Cheap summary of the files that [`Knowledge::build`] would read: how many,
+/// and the newest modification time. No file content is read. Same walk and
+/// limits as the build, so a change here means the index is out of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub files: usize,
+    pub newest: Option<SystemTime>,
+}
+
+pub fn stamp(
+    roots: &[(PathBuf, SourceKind)],
+    should_cancel: impl FnMut() -> bool,
+) -> Result<Stamp, KnowledgeError> {
+    let mut scan = Scan::new(LIMITS, should_cancel);
+    scan.collect(roots)?;
+    let found = std::mem::take(&mut scan.found);
+    let mut stamp = Stamp {
+        files: found.len(),
+        newest: None,
+    };
+    for path in found.keys() {
+        scan.check()?;
+        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        stamp.newest = stamp.newest.max(modified);
+    }
+    Ok(stamp)
 }
 
 fn extension(path: &Path) -> String {
@@ -831,8 +877,10 @@ fn key_value_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
         }
         let end = run_end(bytes, i, is_token_byte);
         let key = String::from_utf8_lossy(&bytes[i..end]).to_ascii_lowercase();
-        let secret_key = SECRET_KEYS.iter().any(|name| key.contains(*name));
-        match secret_key.then(|| value_span(bytes, end)).flatten() {
+        match is_secret_key(&key)
+            .then(|| value_span(bytes, end))
+            .flatten()
+        {
             Some(span) => {
                 spans.push(span);
                 i = span.1;
@@ -843,30 +891,117 @@ fn key_value_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+fn is_secret_key(key: &str) -> bool {
+    SECRET_KEYS.iter().any(|name| key.contains(name))
+        || SECRET_WORDS.iter().any(|word| has_word(key, word))
+}
+
+/// `word` occurs in `key` and is not part of a longer run of letters.
+fn has_word(key: &str, word: &str) -> bool {
+    key.match_indices(word).any(|(at, _)| {
+        let before = key[..at].chars().next_back();
+        let after = key[at + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphabetic())
+            && !after.is_some_and(|c| c.is_ascii_alphabetic())
+    })
+}
+
 fn is_value_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\'' | b'`')
 }
 
-/// Value after `key =`, `key:` or `"key":`. Returns the byte range of the value alone.
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+/// Value after `key =`, `key:`, `"key":`, or a default argument `"key", "value"`.
+/// Returns the byte range of the value alone.
 fn value_span(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
     let pos = run_end(bytes, from, |b| {
         matches!(b, b'"' | b'\'' | b']' | b'*' | b' ' | b'\t')
     });
-    if !matches!(bytes.get(pos), Some(b'=' | b':')) {
+    match *bytes.get(pos)? {
+        b',' => {
+            // Only a quoted default counts, so a bare variable name is kept.
+            let pos = run_end(bytes, pos + 1, is_blank);
+            quote_at(bytes, pos).and_then(|quote| quoted_span(bytes, quote))
+        }
+        sep @ (b'=' | b':') => {
+            if bytes.get(pos + 1) == Some(&b'=') {
+                return None;
+            }
+            let mut pos = pos + 1;
+            if sep == b':'
+                && let Some(end) = annotation_end(bytes, pos)
+            {
+                pos = end;
+            }
+            let pos = run_end(bytes, pos, |b| matches!(b, b'*' | b' ' | b'\t'));
+            match quote_at(bytes, pos) {
+                Some(quote) => quoted_span(bytes, quote),
+                None => {
+                    let end = run_end(bytes, pos, |b| !is_value_delim(b));
+                    (pos < end).then_some((pos, end))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Skips a type annotation such as ` str` or ` dict[str, int]` before `=`.
+fn annotation_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let start = run_end(bytes, from, is_blank);
+    let mut i = start;
+    let mut depth = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'[' => depth += 1,
+            b']' => depth = depth.checked_sub(1)?,
+            b',' | b' ' | b'\t' | b'|' if depth > 0 => {}
+            b if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') => {}
+            b' ' | b'\t' | b'=' if depth == 0 => break,
+            _ => return None,
+        }
+        i += 1;
+    }
+    if depth != 0 || i == start || !bytes[start].is_ascii_alphabetic() {
         return None;
     }
-    let pos = run_end(bytes, pos + 1, |b| matches!(b, b'*' | b' ' | b'\t'));
-    let (start, end) = match bytes.get(pos) {
-        Some(&quote @ (b'"' | b'\'')) => {
-            let start = pos + 1;
-            let end = bytes[start..]
-                .iter()
-                .position(|&b| b == quote || b == b'\n')
-                .map_or(bytes.len(), |offset| start + offset);
-            (start, end)
-        }
-        Some(_) => (pos, run_end(bytes, pos, |b| !is_value_delim(b))),
-        None => return None,
+    let eq = run_end(bytes, i, is_blank);
+    (bytes.get(eq) == Some(&b'=') && bytes.get(eq + 1) != Some(&b'=')).then_some(eq + 1)
+}
+
+/// Index of the opening quote of a string literal at `pos`, after an optional
+/// prefix of up to two letters from b, r, f and u.
+fn quote_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    let after = run_end(bytes, pos, |b| {
+        matches!(b.to_ascii_lowercase(), b'b' | b'r' | b'f' | b'u')
+    });
+    (after - pos <= 2 && matches!(bytes.get(after), Some(b'"' | b'\''))).then_some(after)
+}
+
+/// Byte range inside a quoted literal (single, double or triple quotes) that
+/// starts at `pos`. `None` for an empty literal.
+fn quoted_span(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let &quote @ (b'"' | b'\'') = bytes.get(pos)? else {
+        return None;
+    };
+    let triple = [quote; 3];
+    let (start, end) = if bytes.get(pos..pos + 3) == Some(triple.as_slice()) {
+        let start = pos + 3;
+        let end = bytes[start..]
+            .windows(3)
+            .position(|window| window == triple.as_slice())
+            .map_or(bytes.len(), |offset| start + offset);
+        (start, end)
+    } else {
+        let start = pos + 1;
+        let end = bytes[start..]
+            .iter()
+            .position(|&b| b == quote || b == b'\n')
+            .map_or(bytes.len(), |offset| start + offset);
+        (start, end)
     };
     (start < end).then_some((start, end))
 }
@@ -1130,6 +1265,135 @@ mod tests {
         );
         assert_eq!(heading[0].title, "plan > api_key = [redacted]");
         assert!(!heading[0].text.contains("fake-key-123"));
+    }
+
+    #[test]
+    fn annotated_assignments_redact_the_value_not_the_type() {
+        assert_eq!(
+            redact("API_KEY: str = \"fake-key-123\""),
+            "API_KEY: str = \"[redacted]\""
+        );
+        assert_eq!(
+            redact("token: Optional[str] = fake-token"),
+            "token: Optional[str] = [redacted]"
+        );
+    }
+
+    #[test]
+    fn string_prefixes_redact_the_literal() {
+        let cases = [
+            ("secret = b\"fake-abc\"", "secret = b\"[redacted]\""),
+            ("token = rb'fake-xyz'", "token = rb'[redacted]'"),
+            ("password = F\"fake-f\"", "password = F\"[redacted]\""),
+            ("api_key = u'fake-u'", "api_key = u'[redacted]'"),
+            ("secret = Br\"fake-mixed\"", "secret = Br\"[redacted]\""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn default_arguments_of_secret_names_are_redacted() {
+        assert_eq!(
+            redact("os.getenv(\"API_SECRET\", \"fake-default\")"),
+            "os.getenv(\"API_SECRET\", \"[redacted]\")"
+        );
+        assert_eq!(
+            redact("os.environ.get(\"API_KEY\", \"x\")"),
+            "os.environ.get(\"API_KEY\", \"[redacted]\")"
+        );
+        assert_eq!(
+            redact("os.getenv(\"API_KEY\", fallback)"),
+            "os.getenv(\"API_KEY\", fallback)"
+        );
+    }
+
+    #[test]
+    fn triple_quoted_values_are_redacted() {
+        assert_eq!(
+            redact("password = \"\"\"fake-triple\"\"\""),
+            "password = \"\"\"[redacted]\"\"\""
+        );
+        assert_eq!(
+            redact("api_key = '''fake-single'''"),
+            "api_key = '''[redacted]'''"
+        );
+    }
+
+    #[test]
+    fn dict_entries_with_secret_names_are_redacted() {
+        assert_eq!(
+            redact("{\"api_secret\": \"fake-dict\"}"),
+            "{\"api_secret\": \"[redacted]\"}"
+        );
+    }
+
+    #[test]
+    fn more_secret_key_names_are_redacted() {
+        let names = [
+            "passphrase",
+            "private_key",
+            "privatekey",
+            "passwd",
+            "pwd",
+            "mnemonic",
+            "seed_phrase",
+            "chat_id",
+            "bot_token",
+            "access_key",
+            "auth",
+        ];
+        for name in names {
+            let input = format!("{name} = fake-value-1");
+            assert_eq!(redact(&input), format!("{name} = [redacted]"), "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_words_that_contain_key_names_are_kept() {
+        for line in [
+            "author: Jane Doe",
+            "key_level = 3",
+            "oauth_flow = fake",
+            "pwdir = fake",
+        ] {
+            assert_eq!(redact(line), line);
+        }
+    }
+
+    #[test]
+    fn zero_x_hex_is_redacted_and_file_hashes_stay() {
+        let sha: String = Sha256::digest(b"flowsurface")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(redact(&format!("0x{sha}")), REDACTED);
+        assert_eq!(redact(&sha), sha);
+    }
+
+    #[test]
+    fn stamp_changes_when_files_are_added_edited_or_removed() {
+        let dir = TempDir::new("stamp");
+        let note = dir.write("note.md", "# Note\nfirst");
+        let before = stamp(&dir.root(), || false).expect("stamp");
+        assert_eq!(before.files, 1);
+        assert_eq!(stamp(&dir.root(), || false).expect("stamp"), before);
+
+        dir.write("more.md", "# More\nsecond");
+        let added = stamp(&dir.root(), || false).expect("stamp");
+        assert_eq!(added.files, 2);
+        assert_ne!(added, before);
+
+        let file = fs::File::options().write(true).open(&note).expect("open");
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("set time");
+        let edited = stamp(&dir.root(), || false).expect("stamp");
+        assert_eq!(edited.files, 2);
+        assert!(edited.newest > added.newest);
+
+        fs::remove_file(&note).expect("remove");
+        assert_eq!(stamp(&dir.root(), || false).expect("stamp").files, 1);
     }
 
     #[test]

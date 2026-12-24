@@ -229,13 +229,14 @@ fn entry() -> Result<keyring::Entry, keyring::Error> {
 }
 
 /// The key saved in the system keychain, if any.
-pub fn load_key() -> Option<String> {
+pub fn load_key() -> Result<Option<String>, String> {
     match entry().and_then(|entry| entry.get_password()) {
-        Ok(key) => Some(key),
-        Err(keyring::Error::NoEntry) => None,
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => {
             log::warn!("Claude API key could not be read from the keychain: {error}");
-            None
+            Err("The system keychain could not be read, so a key saved there cannot be used."
+                .to_owned())
         }
     }
 }
