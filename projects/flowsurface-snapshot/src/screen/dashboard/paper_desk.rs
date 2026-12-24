@@ -1206,20 +1206,23 @@ impl Dashboard {
     fn paper_desk_limits_form(&self) -> Element<'_, DashboardMessage> {
         let limits = &self.paper.desk.limits;
         let mut form = column![].spacing(4);
-        for field in LimitField::ALL {
-            form = form.push(
-                row![
-                    text(field.label())
-                        .size(style::text_size::SMALL)
-                        .width(Length::Fixed(170.0)),
-                    text_input("off", limits.get(field))
-                        .on_input(move |value| wrap(Message::LimitChanged(field, value)))
-                        .size(style::text_size::SMALL)
-                        .width(Length::Fixed(140.0)),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            );
+        for pair in LimitField::ALL.chunks(2) {
+            let mut line = row![].align_y(Alignment::Center).spacing(6);
+            for &field in pair {
+                line = line
+                    .push(
+                        text(field.label())
+                            .size(style::text_size::SMALL)
+                            .width(Length::Fixed(150.0)),
+                    )
+                    .push(
+                        text_input("off", limits.get(field))
+                            .on_input(move |value| wrap(Message::LimitChanged(field, value)))
+                            .size(style::text_size::SMALL)
+                            .width(Length::Fixed(120.0)),
+                    );
+            }
+            form = form.push(line);
         }
         form = form.push(
             checkbox(limits.require_liquidity)

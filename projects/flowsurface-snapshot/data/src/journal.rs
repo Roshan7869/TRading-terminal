@@ -225,7 +225,7 @@ pub struct PerformanceStats {
     pub max_consecutive_losses: u64,
 }
 
-/// Realized-equity point per fill, from [`equity_curve`].
+/// Realized-equity point, from [`equity_curve`].
 pub type EquityPoint = (UnixMs, i64);
 
 // --- Episode construction ---
@@ -472,12 +472,18 @@ pub fn build_episodes(ledger: &PaperLedger) -> Vec<TradeEpisode> {
 
 // --- Equity and drawdown ---
 
-/// Realized-equity curve: one point per `OrderFilled`, equal to
-/// `initial_cash_cents` plus the cumulative `gross - fee` of all fills so far.
-/// Timestamps are the fill timestamps. The starting cash is not included as a point.
+/// Realized-equity curve: the starting cash, then one point per `OrderFilled`
+/// equal to `initial_cash_cents` plus the cumulative `gross - fee` of all fills
+/// so far. Without the first point a loss on the first fill would not count
+/// as drawdown.
 pub fn equity_curve(ledger: &PaperLedger, initial_cash_cents: i64) -> Vec<EquityPoint> {
     let mut realized = 0i64;
-    let mut curve = Vec::new();
+    let mut curve: Vec<EquityPoint> = ledger
+        .entries
+        .first()
+        .map(|entry| (entry.timestamp, initial_cash_cents))
+        .into_iter()
+        .collect();
     for entry in &ledger.entries {
         if let PaperLedgerEventKind::OrderFilled {
             fee_cents,
@@ -1029,7 +1035,8 @@ mod tests {
         round_trip(&mut engine, 5_000, 100.0, 95.0, None);
 
         let curve = equity_curve(engine.ledger(), 10_000_000);
-        assert_eq!(curve.len(), 4);
+        assert_eq!(curve.len(), 5);
+        assert_eq!(curve[0].1, 10_000_000);
         let summary = engine.summary().expect("summary");
         assert_eq!(
             curve.last().map(|p| p.1),

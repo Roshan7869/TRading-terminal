@@ -24,8 +24,8 @@ use data::paper::{
     PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker, PaperConfig,
     PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLabel,
     PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
-    PaperOrderRequest, PaperOrderSide, PaperPersistedJournal, PaperPosition, PaperTicket,
-    PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
+    PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
+    PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
 use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
 use data::scanner::OrderBlockState;
@@ -488,6 +488,9 @@ struct BookTop {
     bid: (Price, Qty),
     ask: (Price, Qty),
 }
+
+/// Tallest the paper drawer may grow before it scrolls.
+const DRAWER_MAX_HEIGHT: f32 = 340.0;
 
 /// Fill rows drawn in the journal; the export has all of them.
 const MAX_FILL_ROWS: usize = 200;
@@ -2721,6 +2724,11 @@ impl Dashboard {
         } else {
             0
         };
+        // Seeding a quote can move the ledger clock past the time read above.
+        let as_of = match self.paper.engine() {
+            Some(engine) if !replay_active => as_of.max(engine.clock()),
+            _ => as_of,
+        };
         if self.paper.kind() == TicketOrderKind::Market
             && let Some(reason) = self.paper.stale_price(ticker.instrument_id(), as_of)
         {
@@ -2851,18 +2859,27 @@ impl Dashboard {
             .live_working_orders()
             .iter()
             .map(|order| {
+                let kind = match order.order_type {
+                    PaperOrderType::Market => "Market",
+                    PaperOrderType::Limit { .. } => "Limit",
+                    PaperOrderType::StopMarket { .. } => "Stop",
+                };
                 let line = format!(
-                    "[{}] #{} {} {:?} {:?} qty {:.8} remaining {:.8} @ {}",
+                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}",
                     order.paper_label,
                     order.order_id,
                     order.instrument,
                     order.side,
-                    order.order_type,
-                    order.submitted_qty.to_f64(),
                     order.remaining_qty.to_f64(),
+                    order.submitted_qty.to_f64(),
                     order
                         .trigger_or_limit_price
                         .map_or_else(|| "market".to_string(), |price| price.to_f64().to_string()),
+                    if order.reduce_only {
+                        " · closes only"
+                    } else {
+                        ""
+                    },
                 );
                 (order.order_id, line)
             })
@@ -2874,14 +2891,24 @@ impl Dashboard {
             .live_positions()
             .iter()
             .map(|position| {
+                let Some(entry) = position
+                    .avg_entry_price
+                    .filter(|_| position.signed_qty_units != 0)
+                else {
+                    return format!(
+                        "[{}] {} flat · realized {}",
+                        position.paper_label,
+                        position.instrument,
+                        paper_desk::format_dollars(position.net_realized_pnl_cents),
+                    );
+                };
                 format!(
-                    "[{}] {} {:?} qty {:.8} (signed {} units) avg {:.8} unrealized {} total {}",
+                    "[{}] {} {:?} {} @ {} · unrealized {} · total {}",
                     position.paper_label,
                     position.instrument,
                     position.side,
                     position.abs_qty.to_f64(),
-                    position.signed_qty_units,
-                    position.avg_entry_price.map_or(0.0, |price| price.to_f64()),
+                    entry.to_f64(),
                     paper_desk::format_dollars(position.unrealized_pnl_cents),
                     paper_desk::format_dollars(position.total_pnl_cents),
                 )
@@ -2974,6 +3001,22 @@ impl Dashboard {
         lines
     }
 
+    /// The drawer content in a bounded, scrollable area, so a long journal or
+    /// the limits form never pushes the charts off a small screen.
+    pub(super) fn orders_drawer_content<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
+        container(
+            scrollable(
+                container(self.orders_drawer_body(kind)).padding(iced::Padding {
+                    right: 14.0,
+                    ..iced::Padding::ZERO
+                }),
+            )
+            .width(Length::Fill),
+        )
+        .max_height(DRAWER_MAX_HEIGHT)
+        .into()
+    }
+
     /// Bottom-drawer content for the Paper orders / Positions / Journal
     /// tabs, rendered from `orders_drawer_render_lines`: the summary,
     /// uninitialized notice, journal header/review status and export
@@ -2982,10 +3025,15 @@ impl Dashboard {
     /// the same ledger-fold helpers that produce the lines
     /// (`paper_working_order_items`, `paper_journal_render_data`), so
     /// the widget tree and the plain-text lines cannot diverge.
-    pub(super) fn orders_drawer_content<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
+    fn orders_drawer_body<'a>(&'a self, kind: DrawerKind) -> Element<'a, Message> {
         let lines = self.orders_drawer_render_lines(kind);
         if !self.paper.is_initialized() {
+            let mut notices = column![].spacing(4);
+            for notice in self.paper_account_notices() {
+                notices = notices.push(text(notice).size(style::text_size::SMALL));
+            }
             let mut body = column![
+                notices,
                 text(lines.first().cloned().unwrap_or_else(|| {
                     "PAPER (simulated) — start a paper session to enter simulated orders. \
                              Nothing is sent to a broker."
@@ -3011,7 +3059,9 @@ impl Dashboard {
         {
             body = body.push(text(summary_line.clone()).size(style::text_size::SMALL));
         }
-        body = body.push(self.paper_desk_risk_view());
+        if kind != DrawerKind::Journal {
+            body = body.push(self.paper_desk_risk_view());
+        }
 
         if kind == DrawerKind::PaperOrders {
             body = body.push(self.paper_ticket_row());
@@ -3105,17 +3155,16 @@ impl Dashboard {
             section = section.push(text("No positions").size(style::text_size::SMALL));
         }
         for (position, line) in positions.iter().zip(self.paper_position_lines()) {
+            let close = (position.signed_qty_units != 0).then(|| {
+                button(text("Close").size(style::text_size::TINY)).on_press(Message::PaperDesk(
+                    paper_desk::Message::ClosePosition(position.instrument),
+                ))
+            });
             section = section.push(
-                row![
-                    text(line).size(style::text_size::SMALL),
-                    button(text("Close").size(style::text_size::TINY)).on_press(
-                        Message::PaperDesk(
-                            paper_desk::Message::ClosePosition(position.instrument,)
-                        )
-                    ),
-                ]
-                .align_y(Alignment::Center)
-                .spacing(6),
+                row![text(line).size(style::text_size::SMALL)]
+                    .push(close)
+                    .align_y(Alignment::Center)
+                    .spacing(6),
             );
         }
         section.into()
@@ -5020,5 +5069,18 @@ mod tests {
         assert!(dash.paper_account_notices().is_empty());
         dash.submit_paper_ticket()
             .expect("fills on a current price");
+
+        // A book newer than the order's own time must not reject the order.
+        let ahead = UnixMs::new(UnixMs::now().as_u64() + 1_000);
+        let level = |price: f64| (Price::from_f64(price), Qty::from_f64(5.0));
+        dash.paper.live.books.insert(
+            btc().instrument_id(),
+            BookTop {
+                received_at: ahead,
+                bid: level(63_999.0),
+                ask: level(64_001.0),
+            },
+        );
+        dash.submit_paper_ticket().expect("fills on the book");
     }
 }

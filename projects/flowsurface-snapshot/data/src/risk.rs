@@ -15,6 +15,11 @@ const CONTRACT_SCALE: f64 = 100_000_000.0;
 const CENT_DIVISOR_NO_CS: i128 = 100_000_000_000_000_000;
 const CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000_000_000;
 
+/// Non-negative cents as plain dollars, for lock details.
+fn dollars(cents: i64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -160,7 +165,11 @@ impl RiskState {
                     reason: RiskLockReason::DailyLoss,
                     locked_at: as_of,
                     until: Some(UnixMs::from_millis(next_midnight)),
-                    detail: format!("daily loss {loss} cents reached limit {max_loss} cents"),
+                    detail: format!(
+                        "loss {} reached the limit of {}",
+                        dollars(loss),
+                        dollars(max_loss)
+                    ),
                 });
             }
         }
@@ -171,7 +180,13 @@ impl RiskState {
                     reason: RiskLockReason::Drawdown,
                     locked_at: as_of,
                     until: None,
-                    detail: format!("drawdown {drawdown} bps reached limit {max_dd} bps"),
+                    detail: format!(
+                        "drawdown {}.{:02}% reached the limit of {}.{:02}%",
+                        drawdown / 100,
+                        drawdown % 100,
+                        max_dd / 100,
+                        max_dd % 100
+                    ),
                 });
             }
         }
