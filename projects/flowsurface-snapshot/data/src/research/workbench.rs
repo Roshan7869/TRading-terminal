@@ -580,6 +580,7 @@ pub fn run_lab(
         &report.candidates,
         &pool[..report.candidates.len()],
         notional,
+        min_trades,
     );
 
     let first_bar = bars[0].time;
@@ -620,17 +621,21 @@ fn family_name(params: &StrategyParams) -> &'static str {
 type FamilySettings = Vec<(String, Option<f64>)>;
 
 /// Groups the built-in grid by family, keeping the order of first appearance.
+/// Settings with fewer than `min_trades` in-sample trades count as not positive.
 fn stability_by_family(
     candidates: &[CandidateReport],
     pool: &[CombinationCandidate],
     notional: f64,
+    min_trades: usize,
 ) -> Vec<FamilyStability> {
     let mut families: Vec<(&'static str, FamilySettings)> = Vec::new();
     for (candidate, entry) in candidates.iter().zip(pool) {
         let family = family_name(&candidate.params);
         let setting = (
             entry.label.clone(),
-            net_bps_per_trade(&entry.in_sample, notional),
+            (entry.in_sample.len() >= min_trades)
+                .then(|| net_bps_per_trade(&entry.in_sample, notional))
+                .flatten(),
         );
         match families.iter_mut().find(|(name, _)| *name == family) {
             Some((_, settings)) => settings.push(setting),
