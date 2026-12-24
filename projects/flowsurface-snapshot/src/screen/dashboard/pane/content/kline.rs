@@ -2097,7 +2097,7 @@ impl KlineChart {
             )
             .map(|(start, _)| start)
             .unwrap_or_else(UnixMs::now),
-            Basis::Tick(_) => UnixMs::now(),
+            Basis::Tick(_) | Basis::Bar(_) => UnixMs::now(),
         };
         self.indicators
             .history_requirement(active_indicators, self.basis, reference_time)
@@ -2337,7 +2337,7 @@ impl KlineChart {
                 timeframe,
                 visible_points,
             ),
-            Basis::Tick(_) => None,
+            Basis::Tick(_) | Basis::Bar(_) => None,
         };
         let study_ranges = self.studies.fetch_ranges(
             self.basis,
@@ -2389,7 +2389,14 @@ impl KlineChart {
             self.drawings.clear_history();
         }
         self.drawings.tools.set_basis(basis);
-        if matches!(basis, Basis::Tick(_)) {
+        // Tick bars anchor drawings by trade position and the other trade-built
+        // bars by bar index, so anchors do not carry across those.
+        if basis_changed
+            && (matches!(previous_basis, Basis::Bar(_)) || matches!(basis, Basis::Bar(_)))
+        {
+            self.drawings.tools.clear_tick_drawings();
+        }
+        if !basis.is_time() {
             let base_ticker = self.data.base_ticker();
             let secondary_tickers = self
                 .data
@@ -2403,7 +2410,11 @@ impl KlineChart {
         }
         let preserve_raw_trades = matches!(
             (previous_basis, basis),
-            (Basis::Time(_), Basis::Time(_)) | (Basis::Tick(_), Basis::Tick(_))
+            (Basis::Time(_), Basis::Time(_))
+                | (
+                    Basis::Tick(_) | Basis::Bar(_),
+                    Basis::Tick(_) | Basis::Bar(_)
+                )
         );
         self.basis = basis;
         self.studies.set_basis(basis);
@@ -2989,8 +3000,8 @@ impl KlineChart {
     }
 
     fn trade_data_setting_lock_reason(&self) -> Option<&'static str> {
-        if matches!(self.basis, Basis::Tick(_)) {
-            return Some("Trade data is required for tick-based charts");
+        if !self.basis.is_time() {
+            return Some("Trade data is required for trade-built charts");
         }
 
         self.consumer_data_requirements()
@@ -3002,8 +3013,7 @@ impl KlineChart {
         let mut requirements = self
             .indicators
             .data_requirements(self.basis, self.data.base_ticker());
-        requirements.trades |=
-            matches!(self.basis, Basis::Tick(_)) || self.studies.requires_trade_data();
+        requirements.trades |= !self.basis.is_time() || self.studies.requires_trade_data();
         requirements
     }
 
@@ -3133,7 +3143,7 @@ impl KlineChart {
                 streams.extend(self.studies.additional_streams(self.basis, &self.data));
                 streams
             }
-            Basis::Tick(_) => vec![StreamKind::Trades {
+            Basis::Tick(_) | Basis::Bar(_) => vec![StreamKind::Trades {
                 ticker_info: self.data.base_ticker(),
             }],
         }
@@ -3408,6 +3418,25 @@ mod tests {
     fn insert_test_kline_and_trades(chart: &mut KlineChart) {
         insert_test_kline(chart);
         insert_test_trades(chart);
+    }
+
+    #[test]
+    fn volume_bar_chart_needs_only_trades_and_builds_from_live_ones() {
+        let size = data::aggr::bars::BarSize::VOLUME_PRESETS[0];
+        let ticker = demo_ticker();
+        let mut chart = KlineChart::new(Basis::Bar(size), &[ticker]);
+        assert_eq!(
+            chart.desired_streams(),
+            vec![StreamKind::Trades {
+                ticker_info: ticker
+            }]
+        );
+        assert!(chart.trade_data_enabled());
+
+        insert_test_trades(&mut chart);
+        let series = chart.data.base_series().expect("base series");
+        assert_eq!(series.basis(), Basis::Bar(size));
+        assert!(series.point_count() > 0);
     }
 
     #[test]

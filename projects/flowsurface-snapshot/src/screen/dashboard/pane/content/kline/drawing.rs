@@ -852,7 +852,7 @@ impl DrawingTools {
         true
     }
 
-    fn clear_tick_drawings(&mut self) {
+    pub(super) fn clear_tick_drawings(&mut self) {
         if self.tick_mode {
             self.drawings.clear();
             self.clear_interaction();

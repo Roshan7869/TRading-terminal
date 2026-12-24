@@ -247,7 +247,7 @@ fn volume_profile_controls<'a>(
 ) -> iced::Element<'a, Message> {
     let interval_ms = match basis {
         data::chart::Basis::Time(interval) => interval.to_milliseconds(),
-        data::chart::Basis::Tick(_) => {
+        data::chart::Basis::Tick(_) | data::chart::Basis::Bar(_) => {
             return text("Heatmap studies are not supported for tick-based charts").into();
         }
     };

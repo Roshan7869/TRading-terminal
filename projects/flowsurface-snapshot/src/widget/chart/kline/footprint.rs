@@ -520,7 +520,7 @@ fn footprint_bar_is_closed(series: &KlineSeries, index: usize) -> bool {
                 .saturating_add(timeframe.to_milliseconds())
                 <= UnixMs::now().as_u64()
         }
-        Basis::Tick(count) => point.bar_delta_summary().event_count >= u64::from(count.0),
+        Basis::Tick(_) | Basis::Bar(_) => series.trade_bar_is_full(index),
     }
 }
 

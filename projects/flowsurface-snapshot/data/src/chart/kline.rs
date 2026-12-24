@@ -1321,7 +1321,7 @@ impl ChartOptions {
     pub fn set_trade_data_requested(&mut self, enabled: bool, basis: Basis) -> bool {
         let mut changed = self.trade_data_requested != enabled;
         self.trade_data_requested = enabled;
-        if !matches!(basis, Basis::Tick(_)) {
+        if basis.is_time() {
             changed |= self.footprint.visible != enabled;
             self.footprint = self.footprint.with_visible(enabled);
         }

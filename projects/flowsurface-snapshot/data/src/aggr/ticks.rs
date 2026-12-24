@@ -1,4 +1,4 @@
-use crate::aggr;
+use crate::aggr::bars::{BarRule, BarSize};
 use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
 use crate::chart::kline::poc::NPoc;
 use exchange::unit::Qty;
@@ -8,6 +8,8 @@ use exchange::{Kline, Trade, Volume};
 #[derive(Debug, Clone)]
 pub struct TickAccumulation {
     pub tick_count: usize,
+    /// Arrival ordinal of the bar's first trade within the series.
+    pub first_trade: usize,
     pub kline: Kline,
     pub footprint: KlineTrades,
 }
@@ -28,6 +30,7 @@ impl TickAccumulation {
 
         Self {
             tick_count: 1,
+            first_trade: 0,
             kline,
             footprint,
         }
@@ -56,8 +59,38 @@ impl TickAccumulation {
             .max_cluster_qty(cluster_kind, highest, lowest)
     }
 
-    pub fn is_full(&self, interval: aggr::TickCount) -> bool {
-        self.tick_count >= interval.0 as usize
+    /// Whether the bar is complete. `min_tick` is the instrument's price tick,
+    /// which only range bars read.
+    pub fn is_full(&self, rule: BarRule, min_tick: PriceStep) -> bool {
+        match rule {
+            BarRule::Ticks(count) => self.tick_count >= count.0 as usize,
+            BarRule::Sized(BarSize::Volume(size)) => {
+                self.footprint.bar_delta_summary().total_qty.units >= size.units()
+            }
+            BarRule::Sized(BarSize::Delta(size)) => {
+                let delta = self.footprint.bar_delta_summary().delta.units;
+                delta.unsigned_abs() >= size.units().unsigned_abs()
+            }
+            BarRule::Sized(BarSize::Range(ticks)) => {
+                self.kline.high.units.saturating_sub(self.kline.low.units)
+                    >= range_units(ticks.get(), min_tick)
+            }
+        }
+    }
+
+    /// Whether `trade` belongs to this bar rather than the next one.
+    fn accepts(&self, trade: &Trade, rule: BarRule, min_tick: PriceStep) -> bool {
+        if self.is_full(rule, min_tick) {
+            return false;
+        }
+        match rule {
+            BarRule::Sized(BarSize::Range(ticks)) => {
+                let high = self.kline.high.max(trade.price).units;
+                let low = self.kline.low.min(trade.price).units;
+                high.saturating_sub(low) <= range_units(ticks.get(), min_tick)
+            }
+            _ => true,
+        }
     }
 
     pub fn poc_price(&self) -> Option<Price> {
@@ -73,19 +106,31 @@ impl TickAccumulation {
     }
 }
 
+fn range_units(ticks: u32, min_tick: PriceStep) -> i64 {
+    i64::from(ticks).saturating_mul(min_tick.units)
+}
+
 #[derive(Debug, Clone)]
 pub struct TickAggr {
     pub datapoints: Vec<TickAccumulation>,
-    pub interval: aggr::TickCount,
+    pub rule: BarRule,
     pub tick_size: PriceStep,
+    /// Instrument price tick; `tick_size` is the footprint row step.
+    min_tick: PriceStep,
 }
 
 impl TickAggr {
-    pub fn new(interval: aggr::TickCount, tick_size: PriceStep, raw_trades: &[Trade]) -> Self {
+    pub fn new(
+        rule: impl Into<BarRule>,
+        tick_size: PriceStep,
+        min_tick: PriceStep,
+        raw_trades: &[Trade],
+    ) -> Self {
         let mut tick_aggr = Self {
             datapoints: Vec::new(),
-            interval,
+            rule: rule.into(),
             tick_size,
+            min_tick,
         };
 
         if !raw_trades.is_empty() {
@@ -102,25 +147,53 @@ impl TickAggr {
         }
     }
 
+    pub fn is_bar_full(&self, index: usize) -> bool {
+        self.datapoints
+            .get(index)
+            .is_some_and(|bar| bar.is_full(self.rule, self.min_tick))
+    }
+
+    /// Arrival ordinal of the first trade in bar `index`; the trade count of
+    /// the series once `index` is past the last bar.
+    pub fn first_trade(&self, index: usize) -> usize {
+        self.datapoints.get(index).map_or_else(
+            || {
+                self.datapoints
+                    .last()
+                    .map_or(0, |bar| bar.first_trade + bar.tick_count)
+            },
+            |bar| bar.first_trade,
+        )
+    }
+
+    /// Bar holding the trade with this arrival ordinal.
+    pub fn bar_of_trade(&self, ordinal: usize) -> usize {
+        self.datapoints
+            .partition_point(|bar| bar.first_trade <= ordinal)
+            .saturating_sub(1)
+    }
+
     pub fn insert_trades(&mut self, buffer: &[Trade]) -> Option<usize> {
         if buffer.is_empty() {
             return None;
         }
-        let first_updated = match self.datapoints.last() {
-            Some(last) if !last.is_full(self.interval) => self.datapoints.len() - 1,
+        let first_updated = match self.datapoints.len().checked_sub(1) {
+            Some(last) if !self.is_bar_full(last) => last,
             _ => self.datapoints.len(),
         };
 
         for trade in buffer {
+            let (rule, min_tick) = (self.rule, self.min_tick);
             if let Some(last) = self
                 .datapoints
                 .last_mut()
-                .filter(|last| !last.is_full(self.interval))
+                .filter(|last| last.accepts(trade, rule, min_tick))
             {
                 last.update_with_trade(trade, self.tick_size);
             } else {
-                self.datapoints
-                    .push(TickAccumulation::new(trade, self.tick_size));
+                let mut bar = TickAccumulation::new(trade, self.tick_size);
+                bar.first_trade = self.first_trade(self.datapoints.len());
+                self.datapoints.push(bar);
             }
         }
         for point in &mut self.datapoints[first_updated..] {
@@ -152,3 +225,6 @@ impl TickAggr {
         max_cluster_qty
     }
 }
+
+#[cfg(test)]
+mod tests;

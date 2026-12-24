@@ -147,7 +147,7 @@ impl TpoView<'_> {
         if selected_profile.is_some() {
             let snap_timeframe = match self.context.coordinates.basis {
                 Basis::Time(timeframe) => timeframe,
-                Basis::Tick(_) => return None,
+                Basis::Tick(_) | Basis::Bar(_) => return None,
             };
             let selected_index = selected_profile.and_then(|start| {
                 self.object
@@ -223,7 +223,7 @@ impl TpoView<'_> {
         let left_profile = self.object.profiles.get(pair_index)?;
         let snap_timeframe = match self.context.coordinates.basis {
             Basis::Time(timeframe) => timeframe,
-            Basis::Tick(_) => return None,
+            Basis::Tick(_) | Basis::Bar(_) => return None,
         };
         let period_ms = snap_timeframe.to_milliseconds().max(1);
         let raw_time = scene.time_from_plot_x_f32(cursor.x - scene.layout.regions.plot.x)?;

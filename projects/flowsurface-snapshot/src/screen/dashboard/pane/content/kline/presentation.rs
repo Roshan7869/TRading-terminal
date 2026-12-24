@@ -322,7 +322,7 @@ fn unavailable_indicator_message(
         }
         IndicatorUnsupportedReason::IncompleteHistory => {
             format!(
-                "{name} requires complete history from its anchor; tick charts currently contain live data only."
+                "{name} requires complete history from its anchor; trade-built charts currently contain live data only."
             )
         }
         IndicatorUnsupportedReason::SourceNotSupported => {
@@ -333,6 +333,7 @@ fn unavailable_indicator_message(
                 format!("{name} is not available on {timeframe} timeframe.")
             }
             Basis::Tick(_) => format!("{name} is not available for tick charts."),
+            Basis::Bar(_) => format!("{name} is not available for {basis} bars."),
         },
         IndicatorUnsupportedReason::InsufficientData {
             available,

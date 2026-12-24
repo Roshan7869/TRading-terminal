@@ -131,9 +131,8 @@ impl BigTradesObject {
                         .add(*entry, x_unit);
                 }
             }
-            (Basis::Tick(tick_count), XAxis::Tick { .. }) => {
+            (Basis::Tick(_) | Basis::Bar(_), XAxis::Tick { .. }) => {
                 let point_count = series.point_count();
-                let tick_count = usize::from(tick_count.0).max(1);
                 let start_bar = context
                     .coordinates
                     .bar_index_at_or_before_unit(scene, 0, scene.x.min_unit)
@@ -143,10 +142,10 @@ impl BigTradesObject {
                     .bar_index_at_or_before_unit(scene, 0, scene.x.max_unit)
                     .unwrap_or_else(|| point_count.saturating_sub(1))
                     .min(point_count.saturating_sub(1));
-                let lo = start_bar.saturating_mul(tick_count);
-                let hi = end_bar.saturating_add(1).saturating_mul(tick_count);
+                let lo = series.trade_bar_first_trade(start_bar);
+                let hi = series.trade_bar_first_trade(end_bar.saturating_add(1));
                 for entry in series.big_trades_in_index_range(lo, hi) {
-                    let bar_index = entry.index / tick_count;
+                    let bar_index = series.trade_bar_of_trade(entry.index);
                     let from_latest =
                         point_count.saturating_sub(1).saturating_sub(bar_index) as u64;
                     let x_unit = scene

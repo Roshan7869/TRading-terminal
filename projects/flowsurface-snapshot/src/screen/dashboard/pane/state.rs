@@ -1070,7 +1070,7 @@ impl State {
 
             match kind {
                 ContentKind::CandlestickChart => {
-                    let tickers = if matches!(derived_plan.basis, Some(Basis::Tick(_))) {
+                    let tickers = if derived_plan.basis.is_some_and(|basis| !basis.is_time()) {
                         vec![tickers[0]]
                     } else {
                         tickers.to_vec()
@@ -1802,7 +1802,7 @@ impl State {
                                                 Basis::Time(tf) => {
                                                     *push_freq = exchange::PushFrequency::Custom(tf)
                                                 }
-                                                Basis::Tick(_) => {
+                                                Basis::Tick(_) | Basis::Bar(_) => {
                                                     *push_freq =
                                                         exchange::PushFrequency::ServerDefault
                                                 }
@@ -1864,7 +1864,7 @@ impl State {
                                 return self.change_scanner_ticker(sel);
                             }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
-                                if matches!(c.basis(), Basis::Tick(_)) {
+                                if !c.basis().is_time() {
                                     return None;
                                 }
 
