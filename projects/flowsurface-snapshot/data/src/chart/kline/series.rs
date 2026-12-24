@@ -247,8 +247,7 @@ impl RecurringProfileProjection {
     }
 }
 
-#[derive(Default)]
-#[derive(Clone)]
+#[derive(Default, Clone)]
 struct VisibleTradeProfileRow {
     buy_qty: Qty,
     sell_qty: Qty,
