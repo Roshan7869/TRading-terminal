@@ -21,6 +21,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 const PUBLIC_BASE: &str = "https://public.bybit.com";
@@ -565,6 +566,23 @@ async fn recent_trades(
     Ok(trades)
 }
 
+/// The day most recently read to its end, with the time from which it holds no
+/// more trades. Paging asks for the same day again and again, so this lets a
+/// call skip a day it has already served instead of parsing it again.
+static DAY_EXHAUSTED: Mutex<Option<(PathBuf, NaiveDate, u64)>> = Mutex::new(None);
+
+fn exhausted_from(dir: &Path, day: NaiveDate) -> Option<u64> {
+    let slot = DAY_EXHAUSTED.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_ref()
+        .filter(|(cached_dir, cached_day, _)| cached_dir == dir && *cached_day == day)
+        .map(|(_, _, from_ms)| *from_ms)
+}
+
+fn remember_exhausted(dir: &Path, day: NaiveDate, from_ms: u64) {
+    let mut slot = DAY_EXHAUSTED.lock().unwrap_or_else(PoisonError::into_inner);
+    *slot = Some((dir.to_path_buf(), day, from_ms));
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
     /// A UTC day that is over, read from its published file.
@@ -635,6 +653,10 @@ pub(super) async fn fetch_trades(
                 return recent_trades(hub, ticker_info, market, &symbol, qty_norm, cursor).await;
             }
             Source::Day(day) => {
+                if exhausted_from(&dir, day).is_some_and(|from_ms| cursor >= from_ms) {
+                    cursor = next_utc_midnight(cursor);
+                    continue;
+                }
                 match load_day(
                     &client,
                     &dir,
@@ -647,8 +669,18 @@ pub(super) async fn fetch_trades(
                 )
                 .await?
                 {
-                    DayFile::Trades(trades) if !trades.is_empty() => return Ok(trades),
-                    DayFile::Trades(_) => cursor = next_utc_midnight(cursor),
+                    DayFile::Trades(trades) if !trades.is_empty() => {
+                        // The rest of the file was returned, so nothing in this
+                        // day follows its last trade.
+                        if let Some(last) = trades.last() {
+                            remember_exhausted(&dir, day, last.time.as_u64().saturating_add(1));
+                        }
+                        return Ok(trades);
+                    }
+                    DayFile::Trades(_) => {
+                        remember_exhausted(&dir, day, cursor);
+                        cursor = next_utc_midnight(cursor);
+                    }
                     DayFile::Missing => {
                         return recent_trades(hub, ticker_info, market, &symbol, qty_norm, cursor)
                             .await;
@@ -941,6 +973,27 @@ mod tests {
         assert_eq!(
             next_utc_midnight(ms("2025-06-01T12:00:00Z")),
             ms("2025-06-02T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_day_read_to_its_end_is_not_parsed_again_for_later_cursors() {
+        let dir = PathBuf::from("/tmp/bybit-test-exhausted-day");
+        let day = NaiveDate::from_ymd_opt(2020, 1, 2).expect("date");
+        assert_eq!(exhausted_from(&dir, day), None);
+
+        // The served trades ended at 1_577_923_200_500; the next cursor is one ms on.
+        remember_exhausted(&dir, day, 1_577_923_200_501);
+        let skip = |cursor: u64| exhausted_from(&dir, day).is_some_and(|from| cursor >= from);
+        assert!(skip(1_577_923_200_501));
+        assert!(!skip(1_577_923_200_500));
+
+        // Another day, or another folder, is not known to be exhausted.
+        let next_day = day.succ_opt().expect("next day");
+        assert_eq!(exhausted_from(&dir, next_day), None);
+        assert_eq!(
+            exhausted_from(&PathBuf::from("/tmp/bybit-test-other"), day),
+            None
         );
     }
 
