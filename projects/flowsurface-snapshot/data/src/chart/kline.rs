@@ -52,6 +52,10 @@ pub use studies::tpo::{
     TpoProfileSettings, TpoProfileStatus, TpoRow, TradeTpoCache,
     build_tpo_profile_with_source_timeframe, build_tpo_profiles_with_source_timeframe,
 };
+pub use studies::tpo_merge::{
+    TPO_MERGE_CHOICES, TpoMergeCache, merge_sessions as merge_tpo_sessions,
+    normalized_merge_sessions,
+};
 pub use studies::volume_profile::{
     AnchoredProfileDistribution, DeltaProfile, DeltaProfileLevel, ProfileCoverage,
     ProfileDistribution, ProfileGap, ProfileLevel, ProfileValueArea, RecurringKlineProfileIndex,

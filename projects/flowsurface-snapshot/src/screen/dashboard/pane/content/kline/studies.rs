@@ -318,12 +318,18 @@ impl StudyState {
             None => ProfileBarSource::Empty,
         };
         let chart = if let Some(study) = tpo_study {
-            chart.with_study_object(StudyObject::Tpo(TpoObject::new(
-                study.id(),
-                self.profiles.profiles(),
-                self.profiles.edits(),
-                tpo_colors,
-            )))
+            chart.with_study_object(StudyObject::Tpo(
+                TpoObject::new(
+                    study.id(),
+                    self.profiles.profiles(),
+                    self.profiles.edits(),
+                    tpo_colors,
+                )
+                .with_layout(
+                    study.tpo_split_periods().unwrap_or(false),
+                    study.tpo_merge_sessions().unwrap_or(1) > 1,
+                ),
+            ))
         } else {
             chart
         };

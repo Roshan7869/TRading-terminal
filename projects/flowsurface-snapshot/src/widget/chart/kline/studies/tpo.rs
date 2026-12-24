@@ -73,6 +73,10 @@ pub struct TpoObject<'a> {
     profiles: &'a [TpoProfile],
     edits: &'a TpoBoundaryEdits,
     colors: Option<TpoColorConfig>,
+    /// Draw each letter period in its own time-ordered column.
+    split_periods: bool,
+    /// The profiles are composites: drawn read-only, without boundary edits.
+    composite: bool,
 }
 
 #[derive(Default)]
@@ -100,7 +104,15 @@ impl<'a> TpoObject<'a> {
             profiles,
             edits,
             colors,
+            split_periods: false,
+            composite: false,
         }
+    }
+
+    pub fn with_layout(mut self, split_periods: bool, composite: bool) -> Self {
+        self.split_periods = split_periods;
+        self.composite = composite;
+        self
     }
 
     fn view<'b>(&'b self, context: LayerContext<'b>) -> TpoView<'b> {
@@ -250,7 +262,10 @@ impl TpoView<'_> {
 
     fn tpo_profile_geometries(&self, selected_profile: Option<UnixMs>) -> Vec<TpoProfileGeometry> {
         let scene = self.context.scene;
-        if self.object.profiles.is_empty() || !self.context.coordinates.basis.is_time() {
+        if self.object.profiles.is_empty()
+            || self.object.composite
+            || !self.context.coordinates.basis.is_time()
+        {
             return Vec::new();
         }
         if self.object.colors.is_none() {
@@ -399,6 +414,7 @@ impl TpoView<'_> {
             .flatten();
         let line_width = pixels.quantized_stroke_width(1.0).0;
 
+        let split_periods = self.object.split_periods;
         frame.with_clip(plot, |frame| {
             for profile in self.object.profiles {
                 let Some(start_unit) = scene.x.axis.unit_from_time_f32(profile.start) else {
@@ -498,7 +514,12 @@ impl TpoView<'_> {
                     } else {
                         0.18
                     };
-                    for (column_index, period_index) in row.periods.iter().enumerate() {
+                    for (stack_index, period_index) in row.periods.iter().enumerate() {
+                        let column_index = if split_periods {
+                            usize::from(*period_index)
+                        } else {
+                            stack_index
+                        };
                         if usize::from(*period_index) >= profile.period_count {
                             continue;
                         }
@@ -588,7 +609,12 @@ impl TpoView<'_> {
                     if !y.is_finite() {
                         continue;
                     }
-                    for (column_index, period_index) in row.periods.iter().enumerate() {
+                    for (stack_index, period_index) in row.periods.iter().enumerate() {
+                        let column_index = if split_periods {
+                            usize::from(*period_index)
+                        } else {
+                            stack_index
+                        };
                         if usize::from(*period_index) >= profile.period_count {
                             continue;
                         }
