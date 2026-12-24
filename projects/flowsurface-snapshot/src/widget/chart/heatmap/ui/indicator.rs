@@ -95,14 +95,12 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
                 format!("Spread ({unit})")
             }
             HeatmapPanel::OrderFlowImbalance => "OFI (best bid/ask)".to_owned(),
-            HeatmapPanel::MultiLevelOfi => format!(
-                "OFI {} equal-weighted",
-                self.indicators.config().ofi_levels
-            ),
-            HeatmapPanel::DepthImbalance => format!(
-                "Depth imbalance ({}%)",
-                self.indicators.config().distance
-            ),
+            HeatmapPanel::MultiLevelOfi => {
+                format!("OFI {} equal-weighted", self.indicators.config().ofi_levels)
+            }
+            HeatmapPanel::DepthImbalance => {
+                format!("Depth imbalance ({}%)", self.indicators.config().distance)
+            }
             HeatmapPanel::PriceImpact => "Impact (ticks per OFI, 60 buckets)".to_owned(),
             HeatmapPanel::Depth => format!("Depth ({}%)", self.indicators.config().distance),
         };

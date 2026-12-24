@@ -230,9 +230,7 @@ impl Panel {
                             | HeatmapPanel::OrderFlowImbalance
                             | HeatmapPanel::MultiLevelOfi
                             | HeatmapPanel::DepthImbalance
-                            | HeatmapPanel::PriceImpact => {
-                                RectXLayout::IndicatorPair
-                            }
+                            | HeatmapPanel::PriceImpact => RectXLayout::IndicatorPair,
                         };
 
                         instances.push(RectInstance {

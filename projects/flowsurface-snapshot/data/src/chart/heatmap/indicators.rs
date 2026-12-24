@@ -95,7 +95,7 @@ impl HeatmapPanel {
     /// Whether a sample measures change within its own bucket. Such a value
     /// must not be carried into later buckets the way a book state is.
     pub fn is_flow(self) -> bool {
-        !matches!(self, Self::Spread | Self::Depth)
+        matches!(self, Self::OrderFlowImbalance | Self::MultiLevelOfi)
     }
 
     fn weight_index(self) -> usize {
@@ -1071,7 +1071,10 @@ mod order_flow_tests {
     fn layouts_saved_with_three_panel_weights_still_load() {
         let config: HeatmapIndicatorConfig =
             serde_json::from_str(r#"{"panel_weights":[60.0,20.0,20.0]}"#).expect("old layout");
-        assert_eq!(config.panel_weights, [60.0, 20.0, 20.0, 15.0, 15.0, 15.0, 15.0]);
+        assert_eq!(
+            config.panel_weights,
+            [60.0, 20.0, 20.0, 15.0, 15.0, 15.0, 15.0]
+        );
     }
 }
 
@@ -1124,9 +1127,11 @@ mod liquidity_panel_tests {
         let mut indicators =
             HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
         let kind = HeatmapPanel::DepthImbalance;
-        // 10 bps of 10000.5 is 10.0005: the bids stop 0.5 past it.
+        // Only the 10000 bid and the 10001 ask lie within 10 bps of the 10000.5 mid.
         indicators.ingest_depth_imbalance(&book(3.0), UnixMs::new(1_000), INTERVAL);
         assert_eq!(at(&indicators, kind, 1_000), Some(0.5));
+        // A book state holds until the next one, unlike a flow sample.
+        assert_eq!(at(&indicators, kind, 1_250), Some(0.5));
         let mut shallow = book(3.0);
         shallow.bids.remove(&Price::from_f64(9_990.0));
         indicators.ingest_depth_imbalance(&shallow, UnixMs::new(1_100), INTERVAL);

@@ -108,27 +108,28 @@ pub fn heatmap_shader_cfg_view<'a>(
             .style(style::inspector_control)
     };
 
-    let liquidity_toggle = |label: &'static str,
-                            checked: bool,
-                            note: &'static str,
-                            apply: fn(heatmap::Config, bool) -> heatmap::Config| {
-        row![
-            checkbox(checked)
-                .label(label)
-                .on_toggle(move |value| Message::VisualConfigChanged {
-                    config: VisualConfig::Heatmap(apply(cfg, value)),
-                    sync_all: false,
+    let liquidity_toggle =
+        |label: &'static str,
+         checked: bool,
+         note: &'static str,
+         apply: fn(heatmap::Config, bool) -> heatmap::Config| {
+            row![
+                checkbox(checked).label(label).on_toggle(move |value| {
+                    Message::VisualConfigChanged {
+                        config: VisualConfig::Heatmap(apply(cfg, value)),
+                        sync_all: false,
+                    }
                 }),
-            space::horizontal(),
-            tooltip(
-                button("i").style(style::button::info),
-                Some(note),
-                TooltipPosition::Left,
-            )
-        ]
-        .align_y(iced::Alignment::Center)
-        .spacing(4)
-    };
+                space::horizontal(),
+                tooltip(
+                    button("i").style(style::button::info),
+                    Some(note),
+                    TooltipPosition::Left,
+                )
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(4)
+        };
     let mut liquidity_controls = column![
         liquidity_toggle(
             "Walls",
@@ -257,10 +258,9 @@ pub fn heatmap_shader_cfg_view<'a>(
                     }
                     Some(levels.into())
                 }
-                HeatmapIndicator::DepthImbalance => Some(distance_control(
-                    distance_input,
-                    input_width,
-                )),
+                HeatmapIndicator::DepthImbalance => {
+                    Some(distance_control(distance_input, input_width))
+                }
                 HeatmapIndicator::VolumeProfile => indicators
                     .volume_profile
                     .map(|kind| volume_profile_controls(kind, basis)),

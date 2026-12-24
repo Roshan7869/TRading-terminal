@@ -19,12 +19,12 @@ use data::chart::heatmap::indicators::{
     DepthDistance, DepthReplayResult, DepthSource, HeatmapIndicator, HeatmapIndicatorConfig,
     HeatmapIndicators, HeatmapPanel, HeatmapReplay,
 };
-use data::panel::ladder::{GroupedDepth, Side};
-use data::panel::liquidity::LiquidityTracker;
 use data::chart::{
     Basis,
     heatmap::{DepthSnapshotUpdate, HeatmapDataPoint, HistoricalDepth},
 };
+use data::panel::ladder::{GroupedDepth, Side};
+use data::panel::liquidity::LiquidityTracker;
 use data::snapshot::HeatmapSnapshot;
 use enum_map::EnumMap;
 use exchange::depth::Depth;
@@ -551,17 +551,19 @@ impl HeatmapShader {
         self.last_depth_level_count = depth.bids.len() + depth.asks.len();
 
         if !self.analytics_paused {
+            // Books either side of a missing span are not consecutive: measure nothing across it.
+            if gap_start.is_some() {
+                self.indicators.interrupt_order_flow();
+                self.liquidity.reset();
+            }
             self.indicators.ingest_order_flow(
                 depth,
                 update_t,
                 self.depth_history.aggr_time,
                 Price::min_tick_units(self.ticker_info.min_ticksize),
             );
-            self.indicators.ingest_depth_imbalance(
-                depth,
-                update_t,
-                self.depth_history.aggr_time,
-            );
+            self.indicators
+                .ingest_depth_imbalance(depth, update_t, self.depth_history.aggr_time);
             self.track_liquidity(depth, update_t);
             self.indicators.ingest(
                 HeatmapPanel::Spread,
@@ -669,8 +671,7 @@ impl HeatmapShader {
         let [bids, asks] = &mut self.liquidity_book;
         bids.regroup_from_raw(&depth.bids, Side::Bid, self.step);
         asks.regroup_from_raw(&depth.asks, Side::Ask, self.step);
-        self.liquidity
-            .on_book(&bids.orders, &asks.orders, update_t);
+        self.liquidity.on_book(&bids.orders, &asks.orders, update_t);
     }
 
     pub fn indicator_config(&self) -> &HeatmapIndicatorConfig {

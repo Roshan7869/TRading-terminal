@@ -99,12 +99,7 @@ pub fn ladder_cfg_view<'a>(cfg: ladder::Config) -> InspectorContent<'a, Message>
             window.to_string(),
             window,
             Some(cfg.pull_window),
-            move |pull_window| {
-                changed(ladder::Config {
-                    pull_window,
-                    ..cfg
-                })
-            },
+            move |pull_window| changed(ladder::Config { pull_window, ..cfg }),
         ));
     }
 

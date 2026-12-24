@@ -6,9 +6,7 @@ use crate::widget::chart::heatmap::ui;
 use crate::widget::chart::heatmap::view;
 
 use data::panel::ladder::Side;
-use data::panel::liquidity::{
-    ICEBERG_CAVEAT, IcebergCandidate, LiquidityTracker, Wall, WallState,
-};
+use data::panel::liquidity::{ICEBERG_CAVEAT, IcebergCandidate, LiquidityTracker, Wall, WallState};
 use data::util::abbr_large_numbers;
 use exchange::UnixMs;
 use exchange::unit::{MinTicksize, Qty};
@@ -336,9 +334,8 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
         // Walls and candidates are few and bounded, so they are not cached.
         let markers = self.draw_markers(renderer, theme, bounds, cursor);
-        let base = |markers: Option<canvas::Geometry>| {
-            markers.into_iter().chain([scale_labels]).collect()
-        };
+        let base =
+            |markers: Option<canvas::Geometry>| markers.into_iter().chain([scale_labels]).collect();
 
         let Some(pos) = cursor.position_over(bounds) else {
             return base(markers);
@@ -506,7 +503,9 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
             }
         });
 
-        std::iter::once(tooltip).chain(base(markers)).collect::<Vec<_>>()
+        std::iter::once(tooltip)
+            .chain(base(markers))
+            .collect::<Vec<_>>()
     }
 
     fn mouse_interaction(
@@ -657,7 +656,7 @@ impl<'a> OverlayCanvas<'a> {
                 let x = point.x.clamp(0.0, bounds.width);
                 label(
                     &mut frame,
-                    format!("ICE {}", iceberg.score),
+                    format!("Iceberg candidate {}", iceberg.score),
                     Point::new(x, point.y),
                     side_color(iceberg.is_bid),
                     Alignment::Start.into(),
@@ -673,9 +672,7 @@ impl<'a> OverlayCanvas<'a> {
 
         if !info.is_empty() {
             let chars = info.iter().map(|line| line.chars().count()).max();
-            let width = chars.unwrap_or(0) as f32
-                * style::text_size::TINY
-                * MARKER_INFO_CHAR_WIDTH
+            let width = chars.unwrap_or(0) as f32 * style::text_size::TINY * MARKER_INFO_CHAR_WIDTH
                 + 2.0 * MARKER_INFO_PADDING;
             let height = info.len() as f32 * MARKER_INFO_LINE_HEIGHT + 2.0 * MARKER_INFO_PADDING;
             frame.fill_rectangle(
@@ -703,11 +700,7 @@ impl<'a> OverlayCanvas<'a> {
 
     fn wall_info(&self, wall: &Wall) -> Vec<String> {
         let quantity = |qty: Qty| abbr_large_numbers(qty.to_f64());
-        let side = if wall.is_bid {
-            Side::Bid
-        } else {
-            Side::Ask
-        };
+        let side = if wall.is_bid { Side::Bid } else { Side::Ask };
         vec![
             format!(
                 "{} wall {}  {}",

@@ -113,10 +113,8 @@ impl BucketFlow {
     pub fn add(&mut self, previous: &LevelBook, next: &LevelBook) {
         let common = previous.levels.min(next.levels);
         for level in 0..common {
-            let ((bid, bid_qty), (old_bid, old_bid_qty)) =
-                (next.bids[level], previous.bids[level]);
-            let ((ask, ask_qty), (old_ask, old_ask_qty)) =
-                (next.asks[level], previous.asks[level]);
+            let ((bid, bid_qty), (old_bid, old_bid_qty)) = (next.bids[level], previous.bids[level]);
+            let ((ask, ask_qty), (old_ask, old_ask_qty)) = (next.asks[level], previous.asks[level]);
             let (q, old_q) = (i128::from(bid_qty.units), i128::from(old_bid_qty.units));
             let bid_flow = match bid.cmp(&old_bid) {
                 std::cmp::Ordering::Greater => q,

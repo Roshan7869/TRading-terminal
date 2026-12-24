@@ -343,14 +343,17 @@ impl LiquidityTracker {
     }
 
     pub fn icebergs(&self) -> impl Iterator<Item = IcebergCandidate> + '_ {
-        self.episodes.iter().enumerate().flat_map(|(side, episodes)| {
-            episodes
-                .iter()
-                .filter(|(_, episode)| episode.is_candidate())
-                .map(move |(price, episode)| {
-                    Self::candidate(side == Side::Bid.idx(), *price, episode)
-                })
-        })
+        self.episodes
+            .iter()
+            .enumerate()
+            .flat_map(|(side, episodes)| {
+                episodes
+                    .iter()
+                    .filter(|(_, episode)| episode.is_candidate())
+                    .map(move |(price, episode)| {
+                        Self::candidate(side == Side::Bid.idx(), *price, episode)
+                    })
+            })
     }
 
     fn candidate(is_bid: bool, price: Price, episode: &Episode) -> IcebergCandidate {
@@ -782,9 +785,11 @@ impl LiquidityTracker {
             !(pending.decreases.is_empty() && pending.trades.is_empty())
         });
 
-        while self.ended_walls.front().is_some_and(|wall| {
-            time.saturating_diff(wall.last_seen) > ENDED_WALL_RETENTION_MS
-        }) {
+        while self
+            .ended_walls
+            .front()
+            .is_some_and(|wall| time.saturating_diff(wall.last_seen) > ENDED_WALL_RETENTION_MS)
+        {
             self.ended_walls.pop_front();
         }
 
@@ -910,9 +915,9 @@ pub fn liquidity_summary(
         BandSide {
             near: near_sum.map(Qty::from_units),
             far: (reach >= far).then(|| Qty::from_units(far_sum)),
-            concentration: near_sum.filter(|sum| *sum > 0).map(|sum| {
-                largest.iter().map(|units| *units as f64).sum::<f64>() / sum as f64
-            }),
+            concentration: near_sum
+                .filter(|sum| *sum > 0)
+                .map(|sum| largest.iter().map(|units| *units as f64).sum::<f64>() / sum as f64),
         }
     };
 

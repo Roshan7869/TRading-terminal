@@ -764,8 +764,6 @@ fn panel_colors(kind: HeatmapPanel, theme: &Theme) -> [iced::Color; 2] {
         | HeatmapPanel::OrderFlowImbalance
         | HeatmapPanel::MultiLevelOfi
         | HeatmapPanel::DepthImbalance
-        | HeatmapPanel::PriceImpact => {
-            [palette.success.strong.color, palette.danger.strong.color]
-        }
+        | HeatmapPanel::PriceImpact => [palette.success.strong.color, palette.danger.strong.color],
     }
 }

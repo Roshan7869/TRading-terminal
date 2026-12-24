@@ -1,10 +1,10 @@
 use crate::style;
-use data::panel::liquidity::{
-    self, BandSide, ICEBERG_CAVEAT, LevelFlow, LiquiditySummary, LiquidityTracker,
-};
 use data::panel::ladder::{
     BookChangeStatus, ChaseTracker, Config, GroupedDepth, InferredBookChange, InferredBookTracker,
     Side, TradeStore,
+};
+use data::panel::liquidity::{
+    self, BandSide, ICEBERG_CAVEAT, LevelFlow, LiquiditySummary, LiquidityTracker,
 };
 use data::snapshot::LadderSnapshot;
 use exchange::Trade;
@@ -251,8 +251,10 @@ impl Ladder {
         for note in self.liquidity_notes() {
             footer = footer.push(small(note));
         }
-        let delta_row =
-            iced::widget::column![container(footer).width(iced::Length::Fill).padding([0, 8]), delta_row];
+        let delta_row = iced::widget::column![
+            container(footer).width(iced::Length::Fill).padding([0, 8]),
+            delta_row
+        ];
 
         if let Some(notice) = self.book_change_notice() {
             let status = self.book_changes.status();
@@ -495,10 +497,8 @@ impl Ladder {
         }
 
         self.regroup_from_depth(depth);
-        let step = self.step;
         let bids = &self.orderbook[Side::Bid.idx()].orders;
         let asks = &self.orderbook[Side::Ask.idx()].orders;
-        let _ = step;
         if is_snapshot {
             self.book_changes.resync_from_snapshot(bids, asks);
         } else if step_changed {
@@ -856,7 +856,15 @@ impl canvas::Program<Message> for Ladder {
                                 ask_change,
                                 &cols,
                             );
-                            self.draw_liquidity(frame, visible_row.y, price, qty, false, &cols, inferred_delta_color);
+                            self.draw_liquidity(
+                                frame,
+                                visible_row.y,
+                                price,
+                                qty,
+                                false,
+                                &cols,
+                                inferred_delta_color,
+                            );
                         }
                         DomRow::Bid { price, qty } => {
                             let (bid_change, ask_change) = self.row_book_changes(price);
@@ -879,7 +887,15 @@ impl canvas::Program<Message> for Ladder {
                                 ask_change,
                                 &cols,
                             );
-                            self.draw_liquidity(frame, visible_row.y, price, qty, true, &cols, inferred_delta_color);
+                            self.draw_liquidity(
+                                frame,
+                                visible_row.y,
+                                price,
+                                qty,
+                                true,
+                                &cols,
+                                inferred_delta_color,
+                            );
                         }
                         DomRow::Spread => {
                             if let Some(spread) = self.raw_price_spread {
@@ -1966,11 +1982,11 @@ mod tests {
         ladder.insert_depth(&book(5.0), UnixMs::from_millis(300));
         assert_eq!(
             ladder.liquidity_labels(Side::Bid, price),
-            vec!["+4 ~-1".to_owned(), "~-1".to_owned()]
+            vec!["+4.00 ~-1.00".to_owned(), "~-1.00".to_owned()]
         );
         assert_eq!(ladder.row_book_changes(price), (None, None));
         let [near, far] = ladder.summary_lines().expect("summary");
-        assert!(near.starts_with("≤5bp  bid 5 ask 1  bal +0.67"));
+        assert_eq!(near, "≤5bp  bid 5.00 ask 1.00  bal +0.67  top3 100% / 100%");
         // Both sides stop short of 25 bps.
         assert_eq!(far, "5-25bp  bid n/a ask n/a  bal n/a");
         for note in ladder.liquidity_notes() {
