@@ -143,10 +143,12 @@ impl Grouper {
         }
     }
 
+    /// Groups take consecutive sequence numbers and leave from the front, so
+    /// a group's position is its offset from the oldest one.
     fn index_of(&self, seq: u64) -> Option<usize> {
-        self.groups
-            .binary_search_by_key(&seq, |group| group.seq)
-            .ok()
+        let first = self.groups.front()?.seq;
+        let index = usize::try_from(seq.checked_sub(first)?).ok()?;
+        (index < self.groups.len()).then_some(index)
     }
 
     /// Adds one print and returns the group it landed in.
