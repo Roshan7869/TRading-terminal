@@ -5,11 +5,13 @@ use crate::widget::{
 };
 use crate::{style, tooltip};
 use data::chart::heatmap;
+use data::chart::heatmap::flow::OfiLevels;
 use data::chart::heatmap::indicators::{
     DepthDistance, HeatmapIndicator, HeatmapIndicatorConfig, SpreadUnit,
 };
 use data::chart::heatmap::{CLEANUP_THRESHOLD, ProfileKind};
 use data::layout::pane::VisualConfig;
+use data::panel::liquidity::ICEBERG_CAVEAT;
 use data::util::{format_duration_ms, format_with_commas};
 use exchange::adapter::Venue;
 use iced::{
@@ -106,6 +108,66 @@ pub fn heatmap_shader_cfg_view<'a>(
             .style(style::inspector_control)
     };
 
+    let liquidity_toggle = |label: &'static str,
+                            checked: bool,
+                            note: &'static str,
+                            apply: fn(heatmap::Config, bool) -> heatmap::Config| {
+        row![
+            checkbox(checked)
+                .label(label)
+                .on_toggle(move |value| Message::VisualConfigChanged {
+                    config: VisualConfig::Heatmap(apply(cfg, value)),
+                    sync_all: false,
+                }),
+            space::horizontal(),
+            tooltip(
+                button("i").style(style::button::info),
+                Some(note),
+                TooltipPosition::Left,
+            )
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(4)
+    };
+    let mut liquidity_controls = column![
+        liquidity_toggle(
+            "Walls",
+            cfg.show_walls,
+            "Levels far above the median size for 5 s or more.\nHover one for its figures. Withdrawn and pulled are inferred.",
+            |cfg, show_walls| heatmap::Config { show_walls, ..cfg },
+        ),
+        liquidity_toggle(
+            "Iceberg candidates",
+            cfg.show_icebergs,
+            ICEBERG_CAVEAT,
+            |cfg, show_icebergs| heatmap::Config {
+                show_icebergs,
+                ..cfg
+            },
+        ),
+    ]
+    .spacing(8)
+    .padding(8);
+    if cfg.show_walls {
+        liquidity_controls = liquidity_controls.push(classic_slider_row(
+            Some(text("Wall size")),
+            2.0..=20.0,
+            cfg.wall_multiple as f32,
+            move |value| Message::VisualConfigChanged {
+                config: VisualConfig::Heatmap(heatmap::Config {
+                    wall_multiple: value as u32,
+                    ..cfg
+                }),
+                sync_all: false,
+            },
+            |value| format!("{}x median", *value as u32),
+            Some(1.0),
+        ));
+    }
+    let liquidity_controls = container(liquidity_controls)
+        .width(Length::Fill)
+        .style(style::inspector_control);
+
     let mut indicator_controls = column![].spacing(8);
     let input_width = Length::Fixed(80.0);
 
@@ -143,6 +205,30 @@ pub fn heatmap_shader_cfg_view<'a>(
                 ));
         }
 
+        let note = match kind {
+            HeatmapIndicator::MultiLevelOfi => Some(
+                "OFI over several levels, divided by their average size.\nLevels are equal-weighted. Green is buying pressure.",
+            ),
+            HeatmapIndicator::DepthImbalance => Some(
+                "(bid - ask) / (bid + ask) within the Depth distance.\nBlank where the received book stops short.",
+            ),
+            HeatmapIndicator::PriceImpact => Some(
+                "Mid change in ticks per unit of normalised OFI, fitted over\nthe last 60 closed buckets. Blank under 20 samples.",
+            ),
+            _ => None,
+        };
+        if let Some(note) = note
+            && enabled
+        {
+            checkbox_row = checkbox_row
+                .push(iced::widget::space::horizontal())
+                .push(tooltip(
+                    button("i").style(style::button::info),
+                    Some(note),
+                    TooltipPosition::Left,
+                ));
+        }
+
         let mut controls = column![checkbox_row];
         if let Some(reason) = unsupported_reason {
             controls = controls.push(
@@ -152,7 +238,29 @@ pub fn heatmap_shader_cfg_view<'a>(
         }
         if enabled {
             let settings: Option<iced::Element<'_, Message>> = match kind {
-                HeatmapIndicator::Volume | HeatmapIndicator::OrderFlowImbalance => None,
+                HeatmapIndicator::Volume
+                | HeatmapIndicator::OrderFlowImbalance
+                | HeatmapIndicator::PriceImpact => None,
+                HeatmapIndicator::MultiLevelOfi => {
+                    let mut levels = column![].spacing(4);
+                    for option in OfiLevels::ALL {
+                        levels = levels.push(radio(
+                            option.to_string(),
+                            option,
+                            Some(indicators.ofi_levels),
+                            |levels| {
+                                Message::HeatmapIndicator(HeatmapIndicatorMessage::OfiLevels(
+                                    levels,
+                                ))
+                            },
+                        ));
+                    }
+                    Some(levels.into())
+                }
+                HeatmapIndicator::DepthImbalance => Some(distance_control(
+                    distance_input,
+                    input_width,
+                )),
                 HeatmapIndicator::VolumeProfile => indicators
                     .volume_profile
                     .map(|kind| volume_profile_controls(kind, basis)),
@@ -180,41 +288,7 @@ pub fn heatmap_shader_cfg_view<'a>(
                     .into(),
                 ),
 
-                HeatmapIndicator::Depth => Some(
-                    container(
-                        row![
-                            text("Distance (%)"),
-                            space::horizontal(),
-                            text_input("0.01-10", distance_input)
-                                .width(input_width)
-                                .style(move |theme, status| {
-                                    style::validated_text_input(
-                                        theme,
-                                        status,
-                                        DepthDistance::from_percent(distance_input).is_some(),
-                                    )
-                                })
-                                .on_input(|value| {
-                                    Message::HeatmapIndicator(
-                                        HeatmapIndicatorMessage::DistanceEdited(value),
-                                    )
-                                })
-                                .on_submit_maybe(DepthDistance::from_percent(distance_input).map(
-                                    |_| {
-                                        Message::HeatmapIndicator(
-                                            HeatmapIndicatorMessage::DistanceSubmitted,
-                                        )
-                                    }
-                                )),
-                        ]
-                        .align_y(iced::Alignment::Center)
-                        .spacing(8),
-                    )
-                    .width(Length::Fill)
-                    .padding(8)
-                    .style(style::inspector_slider_container)
-                    .into(),
-                ),
+                HeatmapIndicator::Depth => Some(distance_control(distance_input, input_width)),
             };
 
             if let Some(settings) = settings {
@@ -232,6 +306,7 @@ pub fn heatmap_shader_cfg_view<'a>(
     let mut content = InspectorContent::new(vec![
         InspectorSection::titled("Size filter", size_filters).with_modal_container(),
         InspectorSection::titled("Trade visualization", trade_viz_column).with_modal_container(),
+        InspectorSection::titled("Liquidity", liquidity_controls).with_modal_container(),
         InspectorSection::titled("Indicators", indicator_controls).with_modal_container(),
     ]);
     content.set_footer(row![
@@ -239,6 +314,36 @@ pub fn heatmap_shader_cfg_view<'a>(
         sync_all_button(VisualConfig::Heatmap(cfg))
     ]);
     content
+}
+
+fn distance_control<'a>(distance_input: &'a str, width: Length) -> iced::Element<'a, Message> {
+    container(
+        row![
+            text("Distance (%)"),
+            space::horizontal(),
+            text_input("0.01-10", distance_input)
+                .width(width)
+                .style(move |theme, status| {
+                    style::validated_text_input(
+                        theme,
+                        status,
+                        DepthDistance::from_percent(distance_input).is_some(),
+                    )
+                })
+                .on_input(|value| {
+                    Message::HeatmapIndicator(HeatmapIndicatorMessage::DistanceEdited(value))
+                })
+                .on_submit_maybe(DepthDistance::from_percent(distance_input).map(|_| {
+                    Message::HeatmapIndicator(HeatmapIndicatorMessage::DistanceSubmitted)
+                })),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(8)
+    .style(style::inspector_slider_container)
+    .into()
 }
 
 fn volume_profile_controls<'a>(

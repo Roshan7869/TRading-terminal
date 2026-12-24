@@ -1,3 +1,4 @@
+pub mod flow;
 pub mod indicators;
 
 use super::Basis;
@@ -20,6 +21,19 @@ pub struct Config {
     pub order_size_filter: f32,
     pub trade_size_scale: Option<i32>,
     pub coalescing: Option<CoalesceKind>,
+    /// Draw large resting levels and how they ended.
+    #[serde(default)]
+    pub show_walls: bool,
+    /// Draw iceberg candidates.
+    #[serde(default)]
+    pub show_icebergs: bool,
+    /// A wall displays at least this many times the median visible level.
+    #[serde(default = "default_wall_multiple")]
+    pub wall_multiple: u32,
+}
+
+const fn default_wall_multiple() -> u32 {
+    crate::panel::liquidity::DEFAULT_WALL_MULTIPLE
 }
 
 impl Default for Config {
@@ -29,6 +43,9 @@ impl Default for Config {
             order_size_filter: 0.0,
             trade_size_scale: Some(100),
             coalescing: Some(CoalesceKind::Average(0.15)),
+            show_walls: false,
+            show_icebergs: false,
+            wall_multiple: default_wall_multiple(),
         }
     }
 }
@@ -987,5 +1004,20 @@ mod tests {
         ));
         assert_eq!(run.qty_sum, Qty::from_f64(6.0));
         assert_eq!(run.run_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn configs_saved_without_liquidity_settings_still_load() {
+        let config: Config = serde_json::from_str(
+            r#"{"trade_size_filter":0.0,"order_size_filter":0.0,"trade_size_scale":100,"coalescing":null}"#,
+        )
+        .expect("old config");
+        assert!(!config.show_walls && !config.show_icebergs);
+        assert_eq!(config.wall_multiple, 5);
     }
 }

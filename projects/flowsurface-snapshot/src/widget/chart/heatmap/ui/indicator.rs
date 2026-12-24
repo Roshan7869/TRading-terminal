@@ -60,12 +60,22 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
                 vec![("Bid", Some(bid)), ("Ask", Some(ask))]
             }
             (Some(IndicatorValues::OrderFlowImbalance(value)), _) => vec![("OFI", Some(value))],
-            (None, HeatmapPanel::OrderFlowImbalance) => vec![("OFI", None)],
+            (Some(IndicatorValues::MultiLevelOfi(value)), _) => vec![("OFI", Some(value))],
+            (Some(IndicatorValues::DepthImbalance(value)), _) => vec![("Bal", Some(value))],
+            (Some(IndicatorValues::PriceImpact(value)), _) => vec![("Impact", Some(value))],
+            (None, HeatmapPanel::OrderFlowImbalance | HeatmapPanel::MultiLevelOfi) => {
+                vec![("OFI", None)]
+            }
+            (None, HeatmapPanel::DepthImbalance) => vec![("Bal", None)],
+            (None, HeatmapPanel::PriceImpact) => vec![("Impact", None)],
             (None, HeatmapPanel::Spread) => vec![("Spread", None)],
             (None, HeatmapPanel::Depth) => vec![("Bid", None), ("Ask", None)],
         };
         let mut colors = chart::heatmap::panel_colors(self.kind, theme);
-        if matches!(values, Some(IndicatorValues::OrderFlowImbalance(value)) if value < 0.0) {
+        if values
+            .and_then(IndicatorValues::signed)
+            .is_some_and(|value| value < 0.0)
+        {
             colors.reverse();
         }
 
@@ -85,6 +95,15 @@ impl canvas::Program<Message> for IndicatorCanvas<'_> {
                 format!("Spread ({unit})")
             }
             HeatmapPanel::OrderFlowImbalance => "OFI (best bid/ask)".to_owned(),
+            HeatmapPanel::MultiLevelOfi => format!(
+                "OFI {} equal-weighted",
+                self.indicators.config().ofi_levels
+            ),
+            HeatmapPanel::DepthImbalance => format!(
+                "Depth imbalance ({}%)",
+                self.indicators.config().distance
+            ),
+            HeatmapPanel::PriceImpact => "Impact (ticks per OFI, 60 buckets)".to_owned(),
             HeatmapPanel::Depth => format!("Depth ({}%)", self.indicators.config().distance),
         };
 

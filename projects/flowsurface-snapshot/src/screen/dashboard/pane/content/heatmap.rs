@@ -19,6 +19,8 @@ use data::chart::heatmap::indicators::{
     DepthDistance, DepthReplayResult, DepthSource, HeatmapIndicator, HeatmapIndicatorConfig,
     HeatmapIndicators, HeatmapPanel, HeatmapReplay,
 };
+use data::panel::ladder::{GroupedDepth, Side};
+use data::panel::liquidity::LiquidityTracker;
 use data::chart::{
     Basis,
     heatmap::{DepthSnapshotUpdate, HeatmapDataPoint, HistoricalDepth},
@@ -110,6 +112,8 @@ pub struct HeatmapShader {
     replay: BackgroundJob<HeatmapReplay, HistoricalDepth, DepthReplayResult>,
     replay_requested: Option<HeatmapReplay>,
     analytics_paused: bool,
+    liquidity: LiquidityTracker,
+    liquidity_book: [GroupedDepth; 2],
     last_depth_level_count: usize,
     snapshot: Arc<HeatmapSnapshot>,
 }
@@ -172,7 +176,12 @@ impl HeatmapShader {
             rebuild_policy: view::RebuildPolicy::Idle,
             anchor: view::Anchor::default(),
             config: config.unwrap_or_default(),
+            liquidity: LiquidityTracker::default(),
+            liquidity_book: [GroupedDepth::new(), GroupedDepth::new()],
         };
+        chart
+            .liquidity
+            .set_wall_multiple(chart.config.wall_multiple);
         chart.refresh_snapshot();
         chart
     }
@@ -196,6 +205,7 @@ impl HeatmapShader {
         if self.analytics_paused != paused {
             self.analytics_paused = paused;
             self.indicators.interrupt_order_flow();
+            self.liquidity.reset();
             if paused {
                 self.replay.cancel();
             }
@@ -207,6 +217,7 @@ impl HeatmapShader {
     pub fn resync_depth_snapshot(&mut self, depth: &Depth, update_t: UnixMs) {
         self.analytics_paused = false;
         self.indicators.interrupt_order_flow();
+        self.liquidity.reset();
         self.insert_depth(depth, update_t);
     }
 
@@ -223,6 +234,7 @@ impl HeatmapShader {
         self.replay_requested = None;
         self.analytics_paused = false;
         self.indicators.interrupt_order_flow();
+        self.liquidity.clear();
         self.last_depth_level_count = 0;
         self.data_gen = 1;
         self.canvas_invalidation.mark_all();
@@ -457,6 +469,12 @@ impl HeatmapShader {
             volume_strip_max_qty: self.instances.volume_strip_scale_max_qty,
             depth_profile_max_qty: self.instances.depth_profile_scale_max_qty,
             volume_profile_max_qty: self.instances.volume_profile_scale_max_qty,
+            liquidity: &self.liquidity,
+            show_walls: self.config.show_walls,
+            show_icebergs: self.config.show_icebergs,
+            interval_ms: aggr_time,
+            price_precision: self.ticker_info.min_ticksize,
+            latest_bucket,
         };
 
         let chart = HeatmapShaderWidget::new(
@@ -533,8 +551,18 @@ impl HeatmapShader {
         self.last_depth_level_count = depth.bids.len() + depth.asks.len();
 
         if !self.analytics_paused {
-            self.indicators
-                .ingest_order_flow(depth, update_t, self.depth_history.aggr_time);
+            self.indicators.ingest_order_flow(
+                depth,
+                update_t,
+                self.depth_history.aggr_time,
+                Price::min_tick_units(self.ticker_info.min_ticksize),
+            );
+            self.indicators.ingest_depth_imbalance(
+                depth,
+                update_t,
+                self.depth_history.aggr_time,
+            );
+            self.track_liquidity(depth, update_t);
             self.indicators.ingest(
                 HeatmapPanel::Spread,
                 depth,
@@ -620,11 +648,29 @@ impl HeatmapShader {
 
         self.trades
             .ingest_trades_bucket(rounded_t, buffer, self.step);
+        if self.tracks_liquidity() && !self.analytics_paused {
+            self.liquidity.on_trades(buffer, self.step);
+        }
 
         self.canvas_invalidation.mark_overlay_tooltip();
         self.canvas_invalidation.mark_overlay_scale_labels();
         self.try_rebuild_instances();
         self.refresh_snapshot();
+    }
+
+    fn tracks_liquidity(&self) -> bool {
+        self.config.show_walls || self.config.show_icebergs
+    }
+
+    fn track_liquidity(&mut self, depth: &Depth, update_t: UnixMs) {
+        if !self.tracks_liquidity() {
+            return;
+        }
+        let [bids, asks] = &mut self.liquidity_book;
+        bids.regroup_from_raw(&depth.bids, Side::Bid, self.step);
+        asks.regroup_from_raw(&depth.asks, Side::Ask, self.step);
+        self.liquidity
+            .on_book(&bids.orders, &asks.orders, update_t);
     }
 
     pub fn indicator_config(&self) -> &HeatmapIndicatorConfig {
@@ -645,6 +691,11 @@ impl HeatmapShader {
             if (previous.is_enabled(kind.into()) && !config.is_enabled(kind.into()))
                 || (kind == HeatmapPanel::Spread && previous.spread_unit != config.spread_unit)
                 || (kind == HeatmapPanel::Depth && previous.distance != config.distance)
+                || (kind == HeatmapPanel::DepthImbalance && previous.distance != config.distance)
+                || (matches!(
+                    kind,
+                    HeatmapPanel::MultiLevelOfi | HeatmapPanel::PriceImpact
+                ) && previous.ofi_levels != config.ofi_levels)
             {
                 self.indicator_panels[kind] = Default::default();
             }
@@ -738,6 +789,7 @@ impl HeatmapShader {
         match message {
             HeatmapIndicatorMessage::SpreadUnit(unit) => config.spread_unit = unit,
             HeatmapIndicatorMessage::VolumeProfile(kind) => config.volume_profile = Some(kind),
+            HeatmapIndicatorMessage::OfiLevels(levels) => config.ofi_levels = levels,
             HeatmapIndicatorMessage::Enabled(kind, enabled) => config.set_enabled(kind, enabled),
             HeatmapIndicatorMessage::DistanceEdited(value) => {
                 self.depth_distance_input = value;
@@ -764,7 +816,13 @@ impl HeatmapShader {
         }
 
         let prev = self.config;
+        let was_tracking = self.tracks_liquidity();
         self.config = config;
+        self.liquidity.set_wall_multiple(config.wall_multiple);
+        // Nothing was measured while switched off, so start over.
+        if !was_tracking || !self.tracks_liquidity() {
+            self.liquidity.clear();
+        }
 
         let order_filter_changed =
             prev.order_size_filter.to_bits() != self.config.order_size_filter.to_bits();

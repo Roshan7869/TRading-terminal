@@ -1,7 +1,9 @@
+use super::flow::{BucketFlow, LevelBook, OfiLevels, PriceImpact};
 use super::{HistoricalDepth, ProfileKind};
 use crate::chart::value::{
     PanelValueLabelMode, PanelValueLabelPolicy, PanelValuePrecision, PanelValueScale,
 };
+use crate::panel::liquidity::{balance, liquidity_summary};
 use enum_map::{Enum, EnumMap};
 use exchange::{
     TickerInfo, Timeframe, UnixMs,
@@ -16,8 +18,8 @@ use std::{
 };
 
 const MIN_PANEL_RATIO: f32 = 0.08;
-const PANEL_SLOTS: usize = 4;
-const DEFAULT_PANEL_WEIGHTS: [f32; PANEL_SLOTS] = [70.0, 15.0, 15.0, 15.0];
+const PANEL_SLOTS: usize = 7;
+const DEFAULT_PANEL_WEIGHTS: [f32; PANEL_SLOTS] = [70.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeatmapIndicator {
@@ -26,15 +28,21 @@ pub enum HeatmapIndicator {
     Depth,
     VolumeProfile,
     OrderFlowImbalance,
+    MultiLevelOfi,
+    DepthImbalance,
+    PriceImpact,
 }
 
 impl HeatmapIndicator {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Volume,
         Self::VolumeProfile,
         Self::Spread,
         Self::Depth,
         Self::OrderFlowImbalance,
+        Self::MultiLevelOfi,
+        Self::DepthImbalance,
+        Self::PriceImpact,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -44,6 +52,9 @@ impl HeatmapIndicator {
             Self::Depth => "Depth",
             Self::VolumeProfile => "Volume Profile",
             Self::OrderFlowImbalance => "Order Flow Imbalance (OFI)",
+            Self::MultiLevelOfi => "Multi-level OFI (normalised)",
+            Self::DepthImbalance => "Depth-band imbalance",
+            Self::PriceImpact => "Price impact of OFI",
         }
     }
 
@@ -53,10 +64,10 @@ impl HeatmapIndicator {
         }
         match self {
             Self::Spread => Some("Spread unavailable.\nDepth prices may be server-aggregated."),
-            Self::OrderFlowImbalance => {
+            Self::OrderFlowImbalance | Self::MultiLevelOfi | Self::PriceImpact => {
                 Some("OFI unavailable.\nDepth prices may be server-aggregated.")
             }
-            Self::Volume | Self::Depth | Self::VolumeProfile => None,
+            Self::Volume | Self::Depth | Self::VolumeProfile | Self::DepthImbalance => None,
         }
     }
 }
@@ -66,15 +77,25 @@ pub enum HeatmapPanel {
     Spread,
     Depth,
     OrderFlowImbalance,
+    MultiLevelOfi,
+    DepthImbalance,
+    PriceImpact,
 }
 
 impl HeatmapPanel {
-    pub const ALL: [Self; 3] = [Self::Spread, Self::Depth, Self::OrderFlowImbalance];
+    pub const ALL: [Self; 6] = [
+        Self::Spread,
+        Self::Depth,
+        Self::OrderFlowImbalance,
+        Self::MultiLevelOfi,
+        Self::DepthImbalance,
+        Self::PriceImpact,
+    ];
 
     /// Whether a sample measures change within its own bucket. Such a value
     /// must not be carried into later buckets the way a book state is.
     pub fn is_flow(self) -> bool {
-        self == Self::OrderFlowImbalance
+        !matches!(self, Self::Spread | Self::Depth)
     }
 
     fn weight_index(self) -> usize {
@@ -82,6 +103,9 @@ impl HeatmapPanel {
             Self::Spread => 1,
             Self::Depth => 2,
             Self::OrderFlowImbalance => 3,
+            Self::MultiLevelOfi => 4,
+            Self::DepthImbalance => 5,
+            Self::PriceImpact => 6,
         }
     }
 
@@ -98,13 +122,18 @@ impl HeatmapPanel {
             Self::Depth | Self::OrderFlowImbalance => {
                 PanelValuePrecision::FixedPower10(Power10::new(-Qty::QTY_SCALE as i8))
             }
+            Self::MultiLevelOfi | Self::DepthImbalance | Self::PriceImpact => {
+                PanelValuePrecision::FixedStep(0.001)
+            }
         };
         PanelValueScale::new(Some(precision), Some(ticker))
     }
 
     pub fn value_label_policy(self) -> PanelValueLabelPolicy {
         let mode = match self {
-            Self::Spread => PanelValueLabelMode::Compact,
+            Self::Spread | Self::MultiLevelOfi | Self::DepthImbalance | Self::PriceImpact => {
+                PanelValueLabelMode::Compact
+            }
             Self::Depth | Self::OrderFlowImbalance => PanelValueLabelMode::Abbreviated,
         };
         PanelValueLabelPolicy {
@@ -121,6 +150,9 @@ impl From<HeatmapPanel> for HeatmapIndicator {
             HeatmapPanel::Spread => Self::Spread,
             HeatmapPanel::Depth => Self::Depth,
             HeatmapPanel::OrderFlowImbalance => Self::OrderFlowImbalance,
+            HeatmapPanel::MultiLevelOfi => Self::MultiLevelOfi,
+            HeatmapPanel::DepthImbalance => Self::DepthImbalance,
+            HeatmapPanel::PriceImpact => Self::PriceImpact,
         }
     }
 }
@@ -206,6 +238,11 @@ pub struct HeatmapIndicatorConfig {
     pub depth: bool,
     pub distance: DepthDistance,
     pub order_flow_imbalance: bool,
+    pub multi_level_ofi: bool,
+    /// Levels used by the multi-level OFI and its price impact.
+    pub ofi_levels: OfiLevels,
+    pub depth_imbalance: bool,
+    pub price_impact: bool,
     #[serde(deserialize_with = "deserialize_panel_weights")]
     panel_weights: [f32; PANEL_SLOTS],
 }
@@ -220,6 +257,10 @@ impl Default for HeatmapIndicatorConfig {
             depth: false,
             distance: DepthDistance::default(),
             order_flow_imbalance: false,
+            multi_level_ofi: false,
+            ofi_levels: OfiLevels::default(),
+            depth_imbalance: false,
+            price_impact: false,
             panel_weights: DEFAULT_PANEL_WEIGHTS,
         }
     }
@@ -236,6 +277,9 @@ impl HeatmapIndicatorConfig {
             HeatmapIndicator::Spread => self.spread,
             HeatmapIndicator::Depth => self.depth,
             HeatmapIndicator::OrderFlowImbalance => self.order_flow_imbalance,
+            HeatmapIndicator::MultiLevelOfi => self.multi_level_ofi,
+            HeatmapIndicator::DepthImbalance => self.depth_imbalance,
+            HeatmapIndicator::PriceImpact => self.price_impact,
             HeatmapIndicator::VolumeProfile => self.volume_profile.is_some(),
         }
     }
@@ -246,6 +290,9 @@ impl HeatmapIndicatorConfig {
             HeatmapIndicator::Spread => self.spread = enabled,
             HeatmapIndicator::Depth => self.depth = enabled,
             HeatmapIndicator::OrderFlowImbalance => self.order_flow_imbalance = enabled,
+            HeatmapIndicator::MultiLevelOfi => self.multi_level_ofi = enabled,
+            HeatmapIndicator::DepthImbalance => self.depth_imbalance = enabled,
+            HeatmapIndicator::PriceImpact => self.price_impact = enabled,
             HeatmapIndicator::VolumeProfile => {
                 self.volume_profile = enabled.then(|| self.volume_profile.unwrap_or_default());
             }
@@ -351,6 +398,8 @@ enum IndicatorValue {
     },
     /// Signed OFI in quantity units, summed over the bucket.
     OrderFlowImbalance(i64),
+    /// Signed, unitless or in ticks per unit; `None` when it can't be known.
+    Ratio(Option<f64>),
 }
 
 /// Best prices and the sizes resting there.
@@ -485,7 +534,10 @@ impl Sample {
                 IndicatorValue::percentage_depth(depth, (bid, ask), step, distance, source)
             }
             // One book has no flow; see `HeatmapIndicators::ingest_order_flow`.
-            HeatmapPanel::OrderFlowImbalance => None,
+            HeatmapPanel::OrderFlowImbalance
+            | HeatmapPanel::MultiLevelOfi
+            | HeatmapPanel::DepthImbalance
+            | HeatmapPanel::PriceImpact => None,
         });
 
         Self { timestamp, value }
@@ -497,6 +549,22 @@ pub enum IndicatorValues {
     Spread(f64),
     Depth { bid: f64, ask: f64 },
     OrderFlowImbalance(f64),
+    MultiLevelOfi(f64),
+    DepthImbalance(f64),
+    PriceImpact(f64),
+}
+
+impl IndicatorValues {
+    /// The value of a signed series, drawn above or below by its sign.
+    pub fn signed(self) -> Option<f64> {
+        match self {
+            Self::OrderFlowImbalance(value)
+            | Self::MultiLevelOfi(value)
+            | Self::DepthImbalance(value)
+            | Self::PriceImpact(value) => Some(value),
+            Self::Spread(_) | Self::Depth { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -560,6 +628,10 @@ pub struct HeatmapIndicators {
     venue: Venue,
     samples: EnumMap<HeatmapPanel, BTreeMap<UnixMs, Sample>>,
     last_quotes: Option<BestQuotes>,
+    last_levels: Option<LevelBook>,
+    /// The open multi-level bucket, keyed by its start.
+    bucket_flow: Option<(UnixMs, BucketFlow)>,
+    impact: PriceImpact,
     revision: u64,
 }
 
@@ -571,6 +643,9 @@ impl HeatmapIndicators {
             revision: 0,
             samples: EnumMap::default(),
             last_quotes: None,
+            last_levels: None,
+            bucket_flow: None,
+            impact: PriceImpact::default(),
         }
     }
 
@@ -609,12 +684,19 @@ impl HeatmapIndicators {
         let values_changed = depth_changed
             || self.config.spread != config.spread
             || self.config.spread_unit != config.spread_unit;
+        let levels_changed = self.config.ofi_levels != config.ofi_levels;
+        if levels_changed {
+            self.samples[HeatmapPanel::MultiLevelOfi].clear();
+            self.samples[HeatmapPanel::PriceImpact].clear();
+            self.bucket_flow = None;
+            self.impact = PriceImpact::default();
+        }
         if depth_changed {
             self.samples[HeatmapPanel::Depth].clear();
         }
 
         self.config = config;
-        if values_changed {
+        if values_changed || levels_changed {
             self.revision = self.revision.wrapping_add(1);
         }
 
@@ -670,13 +752,20 @@ impl HeatmapIndicators {
     ///
     /// Books arrive as periodic snapshots, so changes that cancel out between
     /// two of them are not seen.
-    pub fn ingest_order_flow(&mut self, depth: &Depth, timestamp: UnixMs, interval: Timeframe) {
+    pub fn ingest_order_flow(
+        &mut self,
+        depth: &Depth,
+        timestamp: UnixMs,
+        interval: Timeframe,
+        tick_units: i64,
+    ) {
         if HeatmapIndicator::OrderFlowImbalance
             .unsupported_reason(self.venue)
             .is_some()
         {
             return;
         }
+        self.ingest_level_flow(depth, timestamp, interval, tick_units);
         let quotes = BestQuotes::from_depth(depth);
         let previous = std::mem::replace(&mut self.last_quotes, quotes);
         let (Some(quotes), Some(previous)) = (quotes, previous) else {
@@ -699,9 +788,69 @@ impl HeatmapIndicators {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn ingest_level_flow(
+        &mut self,
+        depth: &Depth,
+        timestamp: UnixMs,
+        interval: Timeframe,
+        tick_units: i64,
+    ) {
+        let book = LevelBook::from_depth(depth);
+        let previous = std::mem::replace(&mut self.last_levels, book);
+        let (Some(book), Some(previous)) = (book, previous) else {
+            return;
+        };
+
+        let time = timestamp.floor_to(interval);
+        let levels = self.config.ofi_levels;
+        if self.bucket_flow.is_none_or(|(open, _)| open != time) {
+            // Only closed buckets enter the regression.
+            if let Some((_, closed)) = self.bucket_flow.take() {
+                self.impact.push(
+                    closed
+                        .normalized(levels)
+                        .map(|ofi| (ofi, closed.mid_change_ticks(tick_units))),
+                );
+            }
+            self.bucket_flow = Some((time, BucketFlow::new(&previous)));
+            let value = Some(IndicatorValue::Ratio(self.impact.slope()));
+            self.samples[HeatmapPanel::PriceImpact].insert(time, Sample { timestamp, value });
+        }
+        let Some((_, flow)) = &mut self.bucket_flow else {
+            return;
+        };
+        flow.add(&previous, &book);
+        let value = Some(IndicatorValue::Ratio(flow.normalized(levels)));
+        self.samples[HeatmapPanel::MultiLevelOfi].insert(time, Sample { timestamp, value });
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Imbalance of the depth within the configured distance of mid, `None`
+    /// where the received book does not reach it.
+    pub fn ingest_depth_imbalance(
+        &mut self,
+        depth: &Depth,
+        timestamp: UnixMs,
+        interval: Timeframe,
+    ) {
+        let bps = f64::from(self.config.distance) as u32;
+        let imbalance = liquidity_summary(&depth.bids, &depth.asks, bps, bps)
+            .and_then(|summary| balance(summary.bid.near, summary.ask.near));
+        self.samples[HeatmapPanel::DepthImbalance].insert(
+            timestamp.floor_to(interval),
+            Sample {
+                timestamp,
+                value: Some(IndicatorValue::Ratio(imbalance)),
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Forgets the last book, so no flow is measured across missing data.
     pub fn interrupt_order_flow(&mut self) {
         self.last_quotes = None;
+        self.last_levels = None;
+        self.bucket_flow = None;
     }
 
     pub fn prune_before(&mut self, cutoff: UnixMs) {
@@ -750,7 +899,7 @@ impl HeatmapIndicators {
                 .map(|(_, sample)| sample);
             (
                 time,
-                sample.and_then(|sample| self.project(sample, min_ticksize)),
+                sample.and_then(|sample| self.project(kind, sample, min_ticksize)),
             )
         })
     }
@@ -768,7 +917,7 @@ impl HeatmapIndicators {
             .filter(|(bucket, _)| {
                 !kind.is_flow() || time.as_u64() - bucket.as_u64() < interval_ms.max(1)
             })
-            .and_then(|(_, sample)| self.project(sample, min_ticksize))
+            .and_then(|(_, sample)| self.project(kind, sample, min_ticksize))
     }
 
     pub fn depth_coverage_at(&self, time: UnixMs) -> Option<DepthCoverage> {
@@ -777,12 +926,24 @@ impl HeatmapIndicators {
             .next_back()?;
         match sample.value? {
             IndicatorValue::Depth { coverage, .. } => Some(coverage),
-            IndicatorValue::Spread { .. } | IndicatorValue::OrderFlowImbalance(_) => None,
+            IndicatorValue::Spread { .. }
+            | IndicatorValue::OrderFlowImbalance(_)
+            | IndicatorValue::Ratio(_) => None,
         }
     }
 
-    fn project(&self, sample: &Sample, min_ticksize: MinTicksize) -> Option<IndicatorValues> {
+    fn project(
+        &self,
+        kind: HeatmapPanel,
+        sample: &Sample,
+        min_ticksize: MinTicksize,
+    ) -> Option<IndicatorValues> {
         match sample.value? {
+            IndicatorValue::Ratio(value) => value.map(match kind {
+                HeatmapPanel::DepthImbalance => IndicatorValues::DepthImbalance,
+                HeatmapPanel::PriceImpact => IndicatorValues::PriceImpact,
+                _ => IndicatorValues::MultiLevelOfi,
+            }),
             IndicatorValue::Spread { bid, ask } => {
                 let gap = (ask.units - bid.units) as f64;
                 Some(IndicatorValues::Spread(match self.config.spread_unit {
@@ -871,6 +1032,7 @@ mod order_flow_tests {
                 &book((100.0, bid_qty), (101.0, 4.0)),
                 UnixMs::new(time),
                 INTERVAL,
+                Price::min_tick_units(MinTicksize::new(0)),
             );
         };
         push(&mut indicators, 1_000, 5.0);
@@ -909,6 +1071,76 @@ mod order_flow_tests {
     fn layouts_saved_with_three_panel_weights_still_load() {
         let config: HeatmapIndicatorConfig =
             serde_json::from_str(r#"{"panel_weights":[60.0,20.0,20.0]}"#).expect("old layout");
-        assert_eq!(config.panel_weights, [60.0, 20.0, 20.0, 15.0]);
+        assert_eq!(config.panel_weights, [60.0, 20.0, 20.0, 15.0, 15.0, 15.0, 15.0]);
+    }
+}
+
+#[cfg(test)]
+mod liquidity_panel_tests {
+    use super::*;
+
+    const INTERVAL: Timeframe = Timeframe::MS100;
+
+    fn book(bid_qty: f64) -> Depth {
+        let level = |price, qty| (Price::from_f64(price), Qty::from_f64(qty));
+        Depth {
+            bids: BTreeMap::from([level(9_990.0, 1.0), level(10_000.0, bid_qty)]),
+            asks: BTreeMap::from([level(10_001.0, 1.0), level(10_012.0, 1.0)]),
+        }
+    }
+
+    fn at(indicators: &HeatmapIndicators, kind: HeatmapPanel, time: u64) -> Option<f64> {
+        indicators
+            .value_at(kind, MinTicksize::new(0), UnixMs::new(time), 100)
+            .and_then(IndicatorValues::signed)
+    }
+
+    #[test]
+    fn multi_level_ofi_skips_the_first_book_after_a_gap() {
+        let config = HeatmapIndicatorConfig {
+            ofi_levels: OfiLevels::One,
+            ..Default::default()
+        };
+        let mut indicators = HeatmapIndicators::new(config, Venue::Binance);
+        let tick = Price::min_tick_units(MinTicksize::new(0));
+        let push = |indicators: &mut HeatmapIndicators, time, qty| {
+            indicators.ingest_order_flow(&book(qty), UnixMs::new(time), INTERVAL, tick);
+        };
+        push(&mut indicators, 1_000, 1.0);
+        push(&mut indicators, 1_100, 3.0);
+        indicators.interrupt_order_flow();
+        push(&mut indicators, 1_200, 50.0);
+
+        let kind = HeatmapPanel::MultiLevelOfi;
+        // +2 over an average size of (3 + 1) / 2.
+        assert_eq!(at(&indicators, kind, 1_100), Some(1.0));
+        assert_eq!(at(&indicators, kind, 1_200), None);
+        // Too few closed buckets for an impact estimate.
+        assert_eq!(at(&indicators, HeatmapPanel::PriceImpact, 1_100), None);
+    }
+
+    #[test]
+    fn depth_imbalance_is_unknown_where_the_book_stops_short() {
+        let mut indicators =
+            HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
+        let kind = HeatmapPanel::DepthImbalance;
+        // 10 bps of 10000.5 is 10.0005: the bids stop 0.5 past it.
+        indicators.ingest_depth_imbalance(&book(3.0), UnixMs::new(1_000), INTERVAL);
+        assert_eq!(at(&indicators, kind, 1_000), Some(0.5));
+        let mut shallow = book(3.0);
+        shallow.bids.remove(&Price::from_f64(9_990.0));
+        indicators.ingest_depth_imbalance(&shallow, UnixMs::new(1_100), INTERVAL);
+        assert_eq!(at(&indicators, kind, 1_100), None);
+    }
+
+    #[test]
+    fn layouts_without_the_new_panels_still_load() {
+        let config: HeatmapIndicatorConfig = serde_json::from_str(
+            r#"{"order_flow_imbalance":true,"panel_weights":[70.0,15.0,15.0,15.0]}"#,
+        )
+        .expect("old layout");
+        assert!(config.order_flow_imbalance);
+        assert!(!config.multi_level_ofi && !config.depth_imbalance && !config.price_impact);
+        assert_eq!(config.ofi_levels, OfiLevels::Ten);
     }
 }

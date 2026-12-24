@@ -175,7 +175,12 @@ impl Panel {
                 let values = match values {
                     Some(IndicatorValues::Spread(value)) => [value, 0.0],
                     Some(IndicatorValues::Depth { bid, ask }) => [bid, ask],
-                    Some(IndicatorValues::OrderFlowImbalance(value)) => [value, 0.0],
+                    Some(
+                        value @ (IndicatorValues::OrderFlowImbalance(_)
+                        | IndicatorValues::MultiLevelOfi(_)
+                        | IndicatorValues::DepthImbalance(_)
+                        | IndicatorValues::PriceImpact(_)),
+                    ) => [value.signed().unwrap_or_default(), 0.0],
                     None => continue,
                 };
 
@@ -221,7 +226,11 @@ impl Panel {
                     if heights.iter().any(|height| *height > 0.0) {
                         let layout = match kind {
                             HeatmapPanel::Spread => RectXLayout::PixelBar,
-                            HeatmapPanel::Depth | HeatmapPanel::OrderFlowImbalance => {
+                            HeatmapPanel::Depth
+                            | HeatmapPanel::OrderFlowImbalance
+                            | HeatmapPanel::MultiLevelOfi
+                            | HeatmapPanel::DepthImbalance
+                            | HeatmapPanel::PriceImpact => {
                                 RectXLayout::IndicatorPair
                             }
                         };

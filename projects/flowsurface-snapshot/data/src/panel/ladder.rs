@@ -1,4 +1,5 @@
 use crate::chart::kline::footprint::{KlineTrades, saturating_qty_add};
+use crate::panel::liquidity::{DEFAULT_FAR_BPS, DEFAULT_NEAR_BPS, PullWindow};
 use crate::util::ok_or_default;
 use exchange::{
     Trade, UnixMs,
@@ -29,6 +30,28 @@ pub struct Config {
     pub trade_retention: Duration,
     #[serde(deserialize_with = "ok_or_default", default)]
     pub min_trade_qty: Qty,
+    /// Added and pulled quantity per price over `pull_window`.
+    #[serde(default)]
+    pub show_pull_stack: bool,
+    #[serde(deserialize_with = "ok_or_default", default)]
+    pub pull_window: PullWindow,
+    /// Near and far depth, balance and concentration.
+    #[serde(default)]
+    pub show_liquidity_summary: bool,
+    #[serde(default = "default_near_bps")]
+    pub near_bps: u32,
+    #[serde(default = "default_far_bps")]
+    pub far_bps: u32,
+    #[serde(default)]
+    pub show_icebergs: bool,
+}
+
+const fn default_near_bps() -> u32 {
+    DEFAULT_NEAR_BPS
+}
+
+const fn default_far_bps() -> u32 {
+    DEFAULT_FAR_BPS
 }
 
 impl Default for Config {
@@ -39,6 +62,12 @@ impl Default for Config {
             show_book_changes: true,
             trade_retention: Duration::from_millis(TRADE_RETENTION_MS),
             min_trade_qty: Qty::ZERO,
+            show_pull_stack: false,
+            pull_window: PullWindow::default(),
+            show_liquidity_summary: false,
+            near_bps: DEFAULT_NEAR_BPS,
+            far_bps: DEFAULT_FAR_BPS,
+            show_icebergs: false,
         }
     }
 }
@@ -807,6 +836,10 @@ mod tests {
         let legacy_json = r#"{"show_spread":true,"show_chase_tracker":false,"show_book_changes":false,"trade_retention":{"secs":300,"nanos":0}}"#;
         let legacy: Config = serde_json::from_str(legacy_json).expect("legacy config");
         assert_eq!(legacy.min_trade_qty, Qty::ZERO);
+        assert!(!legacy.show_pull_stack && !legacy.show_liquidity_summary);
+        assert!(!legacy.show_icebergs);
+        assert_eq!((legacy.near_bps, legacy.far_bps), (5, 25));
+        assert_eq!(legacy.pull_window, PullWindow::Secs15);
 
         let updated = Config {
             min_trade_qty: Qty::from_f64(12.5),

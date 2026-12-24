@@ -8,10 +8,13 @@ use crate::{
 };
 use data::layout::pane::VisualConfig;
 use data::panel::ladder;
+use data::panel::liquidity::{ICEBERG_CAVEAT, PullWindow};
 use exchange::unit::qty::Qty;
 use iced::{
     Alignment,
-    widget::{button, checkbox, column, row, space, text, tooltip::Position as TooltipPosition},
+    widget::{
+        button, checkbox, column, radio, row, space, text, tooltip::Position as TooltipPosition,
+    },
 };
 use std::time::Duration;
 
@@ -78,6 +81,113 @@ pub fn ladder_cfg_view<'a>(cfg: ladder::Config) -> InspectorContent<'a, Message>
         .spacing(8)
     };
 
+    let changed = |config: ladder::Config| Message::VisualConfigChanged {
+        config: VisualConfig::Ladder(config),
+        sync_all: false,
+    };
+    let info = |note: &'static str| {
+        tooltip(
+            button("i").style(style::button::info),
+            Some(note),
+            TooltipPosition::Left,
+        )
+    };
+
+    let mut pull_windows = row![].spacing(12);
+    for window in PullWindow::ALL {
+        pull_windows = pull_windows.push(radio(
+            window.to_string(),
+            window,
+            Some(cfg.pull_window),
+            move |pull_window| {
+                changed(ladder::Config {
+                    pull_window,
+                    ..cfg
+                })
+            },
+        ));
+    }
+
+    let mut liquidity = column![
+        row![
+            checkbox(cfg.show_pull_stack)
+                .label("Pulling and stacking")
+                .on_toggle(move |show_pull_stack| changed(ladder::Config {
+                    show_pull_stack,
+                    ..cfg
+                })),
+            info(
+                "Displayed quantity added and removed per price over the window.\nRemoved without a matching trade is marked ~ as pulled (inferred)."
+            )
+        ]
+        .align_y(Alignment::Center)
+        .spacing(4),
+    ]
+    .spacing(8);
+    if cfg.show_pull_stack {
+        liquidity = liquidity.push(pull_windows);
+    }
+    liquidity = liquidity
+        .push(
+            row![
+                checkbox(cfg.show_icebergs)
+                    .label("Iceberg candidates")
+                    .on_toggle(move |show_icebergs| changed(ladder::Config {
+                        show_icebergs,
+                        ..cfg
+                    })),
+                info(ICEBERG_CAVEAT)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(4),
+        )
+        .push(
+            row![
+                checkbox(cfg.show_liquidity_summary)
+                    .label("Near and far liquidity")
+                    .on_toggle(move |show_liquidity_summary| changed(ladder::Config {
+                        show_liquidity_summary,
+                        ..cfg
+                    })),
+                info(
+                    "Depth near mid and in the next band, balance (bid-ask)/(bid+ask),\nand the near share held by the three largest levels.\nn/a where the received book stops short."
+                )
+            ]
+            .align_y(Alignment::Center)
+            .spacing(4),
+        );
+    if cfg.show_liquidity_summary {
+        liquidity = liquidity
+            .push(classic_slider_row(
+                Some(text("Near")),
+                1.0..=50.0,
+                cfg.near_bps as f32,
+                move |value| {
+                    let near_bps = value as u32;
+                    changed(ladder::Config {
+                        near_bps,
+                        far_bps: cfg.far_bps.max(near_bps + 1),
+                        ..cfg
+                    })
+                },
+                |value| format!("{} bp", *value as u32),
+                Some(1.0),
+            ))
+            .push(classic_slider_row(
+                Some(text("Far")),
+                2.0..=200.0,
+                cfg.far_bps as f32,
+                move |value| {
+                    changed(ladder::Config {
+                        far_bps: (value as u32).max(cfg.near_bps + 1),
+                        ..cfg
+                    })
+                },
+                |value| format!("{} bp", *value as u32),
+                Some(1.0),
+            ));
+    }
+
     let min_trade_qty = cfg.min_trade_qty.to_f32_lossy().max(0.0);
     let min_trade_slider = classic_slider_row(
         Some(text("Min trade qty")),
@@ -128,6 +238,7 @@ pub fn ladder_cfg_view<'a>(cfg: ladder::Config) -> InspectorContent<'a, Message>
 
     let mut content = InspectorContent::new(vec![
         InspectorSection::titled("Display Options", display_options).with_modal_container(),
+        InspectorSection::titled("Liquidity", liquidity).with_modal_container(),
         InspectorSection::titled("Size filter", min_trade_slider).with_modal_container(),
         InspectorSection::titled("History", retention_slider).with_modal_container(),
     ]);
