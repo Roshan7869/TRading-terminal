@@ -6130,7 +6130,8 @@ mod tests {
             133.5,
             123.5,
             124.0,
-            Volume::TotalOnly(Qty::from_f64(10.0)),
+            // Live volume is quote value by default: about 10 BTC.
+            Volume::TotalOnly(Qty::from_f64(640_000.0)),
             btc.min_ticksize,
         );
         let _ = dash.ingest_live_kline(

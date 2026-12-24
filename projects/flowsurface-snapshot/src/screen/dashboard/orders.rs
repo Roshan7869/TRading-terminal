@@ -33,8 +33,8 @@ use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
 use exchange::funding::{FundingSettlement, supports_funding};
 use exchange::{
-    InstrumentId, Kline, TickerInfo, Timeframe, Trade, UnixMs,
-    unit::{Price, Qty},
+    InstrumentId, Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs, Volume,
+    unit::{Price, Qty, qty::volume_size_unit},
 };
 use iced::{
     Alignment, Element, Length,
@@ -580,6 +580,39 @@ impl Default for PaperSession {
             live: LiveFeed::default(),
             autosave: Autosave::default(),
             desk: DeskState::default(),
+        }
+    }
+}
+
+/// Turns feed quantities into order quantities. Live feeds report the value in
+/// the quote currency or the coin amount, depending on a setting, while orders
+/// are in coins, or in contracts where the instrument has a contract size.
+#[derive(Debug, Clone, Copy)]
+struct FeedUnits {
+    in_quote: bool,
+    contract_size: f64,
+}
+
+impl FeedUnits {
+    fn new(ticker: &TickerInfo, demo: bool, unit: SizeUnit) -> Self {
+        Self {
+            // Demo data is generated in order quantities.
+            in_quote: !demo && unit == SizeUnit::Quote,
+            contract_size: ticker
+                .contract_size
+                .filter(|_| !demo)
+                .map_or(1.0, |size| size.as_f64()),
+        }
+    }
+
+    fn order_qty(self, qty: Qty, price: Price) -> Qty {
+        let per_unit = if self.in_quote { price.to_f64() } else { 1.0 } * self.contract_size;
+        if per_unit == 1.0 {
+            qty
+        } else if per_unit > 0.0 {
+            Qty::from_f64(qty.to_f64() / per_unit)
+        } else {
+            Qty::ZERO
         }
     }
 }
@@ -2803,6 +2836,13 @@ impl Dashboard {
             return;
         }
         let instrument = ticker.instrument_id();
+        let volume = self
+            .feed_units(&ticker)
+            .order_qty(kline.volume.total(), kline.close);
+        let kline = Kline {
+            volume: Volume::TotalOnly(volume),
+            ..kline
+        };
         let scanner = self.paper_scanner_snapshot(instrument);
         let result =
             self.paper
@@ -2822,7 +2862,23 @@ impl Dashboard {
         }
         let instrument = ticker.instrument_id();
         let mut paper = std::mem::take(&mut self.paper);
-        let result = paper.on_live_trades(instrument, trades, received_at, || {
+        let resting = paper
+            .live_working_orders()
+            .iter()
+            .any(|order| order.instrument == instrument);
+        if !resting {
+            self.paper = paper;
+            return;
+        }
+        let units = self.feed_units(&ticker);
+        let trades: Vec<Trade> = trades
+            .iter()
+            .map(|trade| Trade {
+                qty: units.order_qty(trade.qty, trade.price),
+                ..*trade
+            })
+            .collect();
+        let result = paper.on_live_trades(instrument, &trades, received_at, || {
             self.paper_scanner_snapshot(instrument)
         });
         self.paper = paper;
@@ -2886,22 +2942,28 @@ impl Dashboard {
             return;
         }
         let instrument = ticker.instrument_id();
+        let units = self.feed_units(&ticker);
         let top = BookTop {
             received_at,
-            bid: (bid, bid_qty),
-            ask: (ask, ask_qty),
+            bid: (bid, units.order_qty(bid_qty, bid)),
+            ask: (ask, units.order_qty(ask_qty, ask)),
         };
         let mut paper = std::mem::take(&mut self.paper);
         // A book grouped by the venue cannot tell the size at one price.
         if !grouped && let Some(engine) = paper.engine.as_mut() {
             engine.observe_queue_book(instrument, book_time, received_at, |side, price| {
-                displayed_at(depth, side, price)
+                displayed_at(depth, side, price).map(|qty| units.order_qty(qty, price))
             });
         }
         let result =
             paper.on_live_book(instrument, top, || self.paper_scanner_snapshot(instrument));
         self.paper = paper;
         self.finish_live_paper_update(result);
+    }
+
+    fn feed_units(&self, ticker: &TickerInfo) -> FeedUnits {
+        let demo = self.active_dispatch_source == Some(super::demo::FeedSource::Demo);
+        FeedUnits::new(ticker, demo, volume_size_unit())
     }
 
     /// Demo prices reach only a practice account and live prices only the live
@@ -5482,5 +5544,28 @@ mod tests {
         let err = dash.submit_paper_ticket().unwrap_err();
         assert!(err.contains("coin-margined"), "{err}");
         assert!(dash.paper.live_working_orders().is_empty());
+    }
+
+    #[test]
+    fn feed_sizes_become_order_quantities() {
+        let ticker = |contract_size| {
+            let ticker =
+                exchange::Ticker::new("BTC-USDT-SWAP", exchange::adapter::Exchange::OkexLinear);
+            TickerInfo::new(ticker, 0.1, 0.01, contract_size)
+        };
+        let convert = |contract_size, demo, unit, qty| {
+            FeedUnits::new(&ticker(contract_size), demo, unit)
+                .order_qty(Qty::from_f64(qty), Price::from_f64(50_000.0))
+                .to_f64()
+        };
+        assert_eq!(convert(None, false, SizeUnit::Quote, 100_000.0), 2.0);
+        assert_eq!(convert(None, false, SizeUnit::Base, 2.0), 2.0);
+        // 0.01 BTC per contract.
+        assert_eq!(
+            convert(Some(0.01), false, SizeUnit::Quote, 100_000.0),
+            200.0
+        );
+        assert_eq!(convert(Some(0.01), false, SizeUnit::Base, 2.0), 200.0);
+        assert_eq!(convert(Some(0.01), true, SizeUnit::Quote, 2.0), 2.0);
     }
 }
