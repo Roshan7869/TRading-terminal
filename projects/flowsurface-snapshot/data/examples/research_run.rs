@@ -1,22 +1,26 @@
-//! Run the offline research lab on a candle file or folder and print the results.
+//! Run the offline research lab on one candle file and print the common table.
 //!
-//! `research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--out report.json]`
+//! `research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N]
+//!   [--signals DIR] [--report-dir DIR] [--out run.json]`
+//!
+//! Progress steps go to stderr; the table and verdicts go to stdout.
 
-use flowsurface_data::research::dataset_io::{
-    CandleFile, DataMarket, LoadedCandles, default_run_config, expectancy_bps, load_candles,
-    scan_candle_dir, strategy_label, verdict,
-};
-use flowsurface_data::research::{ResearchReport, run_research};
-use std::path::PathBuf;
+use flowsurface_data::research::CostModel;
+use flowsurface_data::research::dataset_io::{CandleFile, DataMarket, scan_candle_dir};
+use flowsurface_data::research::workbench::{LabJob, LabRun, RowSource, run_lab, save_run};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
-const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--out report.json]";
+const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--signals DIR] [--report-dir DIR] [--out run.json]";
 
 struct Args {
     path: PathBuf,
     pair: Option<String>,
     timeframe: String,
     seed: u64,
+    signals: Option<PathBuf>,
+    report_dir: Option<PathBuf>,
     out: Option<PathBuf>,
 }
 
@@ -26,6 +30,8 @@ fn parse_args() -> Result<Args, String> {
     let mut pair = None;
     let mut timeframe = "1h".to_owned();
     let mut seed = 42;
+    let mut signals = None;
+    let mut report_dir = None;
     let mut out = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -33,6 +39,8 @@ fn parse_args() -> Result<Args, String> {
             "--pair" => pair = Some(value()?.to_ascii_uppercase()),
             "--tf" => timeframe = value()?.to_ascii_lowercase(),
             "--seed" => seed = value()?.parse().map_err(|_| "--seed needs a number")?,
+            "--signals" => signals = Some(PathBuf::from(value()?)),
+            "--report-dir" => report_dir = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             _ if path.is_none() && !arg.starts_with("--") => path = Some(PathBuf::from(&arg)),
             _ => return Err(format!("unknown argument '{arg}'\n{USAGE}")),
@@ -43,6 +51,8 @@ fn parse_args() -> Result<Args, String> {
         pair,
         timeframe,
         seed,
+        signals,
+        report_dir,
         out,
     })
 }
@@ -87,110 +97,178 @@ fn choose(files: Vec<CandleFile>, args: &Args) -> Result<CandleFile, String> {
     }
 }
 
-fn date(time: exchange::UnixMs) -> String {
-    time.format_utc("%Y-%m-%d %H:%M UTC")
-        .map_or_else(|| time.as_u64().to_string(), |d| d.to_string())
+/// A single file is looked up in its own folder, so it gets the same metadata
+/// (pair, timeframe, funding file) as a folder scan.
+fn resolve(args: &Args) -> Result<CandleFile, String> {
+    if args.path.is_dir() {
+        let files = scan_candle_dir(&args.path).map_err(|e| e.to_string())?;
+        return choose(files, args);
+    }
+    let folder = args
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = args.path.file_name();
+    scan_candle_dir(folder)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|f| f.path.file_name() == name)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a candle file the lab can read",
+                args.path.display()
+            )
+        })
 }
 
-fn print_quality(loaded: &LoadedCandles) {
-    let q = &loaded.quality;
-    let bars = &loaded.dataset.bars;
-    println!("File: {}", loaded.source);
-    println!("SHA-256: {}", loaded.source_sha256);
+fn num(value: Option<f64>, decimals: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
+        _ => "n/a".to_owned(),
+    }
+}
+
+fn print_run(run: &LabRun) {
+    let report = &run.report;
+    let q = &run.quality;
+    println!("File: {}", run.source);
+    println!("SHA-256: {}", run.source_sha256);
     println!(
         "Bars kept: {} of {} rows, {} to {}",
         q.bars_kept,
         q.rows_read,
-        date(bars[0].time),
-        date(bars[bars.len() - 1].time)
+        run.first_bar
+            .format_utc("%Y-%m-%d %H:%M UTC")
+            .unwrap_or_default(),
+        run.last_bar
+            .format_utc("%Y-%m-%d %H:%M UTC")
+            .unwrap_or_default()
     );
     println!(
-        "Gaps: {} ({} bars missing). Duplicates dropped: {}, conflicting: {}.",
+        "Gaps: {} ({} bars missing). Duplicates dropped: {}, conflicting: {}. Funding events: {}.",
         q.gaps.len(),
         q.missing_bars,
         q.duplicates_dropped,
-        q.conflicting_duplicates
+        q.conflicting_duplicates,
+        run.funding_events
     );
     println!(
-        "Invalid dropped: {}, out of order: {}, off grid: {}, zero volume: {}, volume capped: {}, unfinished last bar dropped: {}.",
-        q.invalid_dropped,
-        q.out_of_order,
-        q.off_grid,
-        q.zero_volume_bars,
-        q.volume_capped,
-        if q.incomplete_last_dropped {
-            "yes"
-        } else {
-            "no"
-        }
-    );
-}
-
-fn print_results(report: &ResearchReport) {
-    let notional = report.run_config.position_notional;
-    println!(
-        "Costs per side: {} bps fee and {} bps slippage, plus {} bps a day funding placeholder. Position size {notional}.",
+        "Costs per side: {} bps fee, {} bps slippage. Position {}. Holdout {} to {} ({} bars). * marks the in-sample pick.",
         report.costs.fee_bps_per_side,
         report.costs.slippage_bps_per_side,
-        report.costs.funding_bps_per_day,
-    );
-    println!(
-        "Holdout: {} to {} ({} bars). * marks the in-sample pick.",
-        date(report.holdout_window.start),
-        date(report.holdout_window.end),
+        report.run_config.position_notional,
+        report
+            .holdout_window
+            .start
+            .format_utc("%Y-%m-%d")
+            .unwrap_or_default(),
+        report
+            .holdout_window
+            .end
+            .format_utc("%Y-%m-%d")
+            .unwrap_or_default(),
         report.holdout_window.bar_count
     );
     println!(
-        "  {:<48} {:>7} {:>9} {:>11} {:>8} {:>9} {:>11}  Verdict",
-        "Strategy", "Trades", "Net bps", "Total PnL", "Max DD", "Random p", "Corrected p"
+        "  {:<46} {:<8} {:>6} {:>9} {:>9} {:>11} {:>7} {:>8} {:>10}  Verdict",
+        "Strategy",
+        "Source",
+        "Trades",
+        "Net bps",
+        "CI low",
+        "Total PnL",
+        "Max DD",
+        "Random p",
+        "Corr. p"
     );
-    for c in &report.candidates {
-        let m = &c.holdout_metrics;
+    let picked_at = report.selected_candidate_index;
+    let mut builtin = 0usize;
+    for row in &run.rows {
+        let star = if row.source == RowSource::BuiltIn {
+            let mark = if builtin == picked_at { '*' } else { ' ' };
+            builtin += 1;
+            mark
+        } else {
+            ' '
+        };
+        let source = match row.source {
+            RowSource::BuiltIn => "built-in",
+            RowSource::Python => "python",
+        };
         println!(
-            "{} {:<48} {:>7} {:>9.2} {:>11.2} {:>7.1}% {:>9.4} {:>11.4}  {}",
-            if c.candidate_index == report.selected_candidate_index {
-                '*'
-            } else {
-                ' '
-            },
-            strategy_label(&c.params),
-            m.trade_count,
-            expectancy_bps(m.net_expectancy, notional),
-            m.total_net_pnl,
-            m.max_drawdown_pct * 100.0,
-            c.random_entry_baseline.empirical_p_value,
-            c.multiple_test.adjusted_p_value,
-            verdict(c)
+            "{star} {:<46} {:<8} {:>6} {:>9} {:>9} {:>11.2} {:>6.1}% {:>8.4} {:>10.4}  {}",
+            row.label,
+            source,
+            row.trades,
+            num(row.net_bps_per_trade, 2),
+            num(row.ci_lower_bps, 2),
+            row.total_net_pnl,
+            row.max_drawdown_pct * 100.0,
+            row.random_p,
+            row.corrected_p,
+            row.verdict.label()
         );
+    }
+    println!();
+    println!(
+        "Picked in sample: {}",
+        run.rows
+            .iter()
+            .filter(|r| r.source == RowSource::BuiltIn)
+            .nth(picked_at)
+            .map_or("n/a", |r| r.label.as_str())
+    );
+    println!(
+        "Picked verdict: {}",
+        run.rows
+            .iter()
+            .filter(|r| r.source == RowSource::BuiltIn)
+            .nth(picked_at)
+            .map_or("n/a", |r| r.verdict.label())
+    );
+    for reason in &run.picked.verdict.reasons {
+        println!("  - {reason}");
+    }
+    match &run.walk_forward {
+        Some(w) => println!(
+            "Walk-forward: {} windows, out-of-sample {} bps per trade, positive windows {}.",
+            w.windows.len(),
+            num(w.oos_expectancy_bps, 2),
+            num(w.positive_window_share.map(|s| s * 100.0), 1)
+        ),
+        None => println!("Walk-forward: not run."),
+    }
+    for item in &run.skipped {
+        println!("Skipped: {} ({})", item.file, item.reason);
     }
     println!("Past results do not predict future ones.");
 }
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let path = if args.path.is_dir() {
-        let files = scan_candle_dir(&args.path).map_err(|e| e.to_string())?;
-        choose(files, &args)?.path
-    } else {
-        args.path.clone()
+    let candles = resolve(&args)?;
+    let job = LabJob {
+        candles,
+        signals_dir: args.signals.clone(),
+        // Same fee, slippage and funding placeholder as the default research run.
+        costs: CostModel::new(5.0, 5.0, 1.0, 0.0).map_err(|e| e.to_string())?,
+        seed: args.seed,
     };
-    let started = std::time::Instant::now();
-    let loaded = load_candles(&path, None).map_err(|e| e.to_string())?;
-    let load_time = started.elapsed();
-    print_quality(&loaded);
-    let started = std::time::Instant::now();
-    let config = default_run_config(&loaded.dataset, args.seed);
-    let report = run_research(&loaded.dataset, &config).map_err(|e| e.to_string())?;
-    print_results(&report);
-    println!(
-        "Loaded in {:.2} s, researched in {:.2} s.",
-        load_time.as_secs_f64(),
-        started.elapsed().as_secs_f64()
-    );
+    let started = Instant::now();
+    let run = run_lab(&job, |step| eprintln!("  {step}"), || false).map_err(|e| e.to_string())?;
+    let elapsed = started.elapsed();
+    print_run(&run);
+    println!("Researched in {:.2} s.", elapsed.as_secs_f64());
+    if let Some(dir) = &args.report_dir {
+        let (markdown, json) = save_run(&run, dir).map_err(|e| e.to_string())?;
+        println!("Report written to {}", markdown.display());
+        println!("JSON written to {}", json.display());
+    }
     if let Some(out) = &args.out {
-        let json = report.to_json_pretty().map_err(|e| e.to_string())?;
-        std::fs::write(out, json).map_err(|e| format!("could not write {}: {e}", out.display()))?;
-        println!("Report written to {}", out.display());
+        let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+        std::fs::write(out, text).map_err(|e| format!("could not write {}: {e}", out.display()))?;
+        println!("Run JSON written to {}", out.display());
     }
     Ok(())
 }

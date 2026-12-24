@@ -2,13 +2,29 @@
 //! built-in candidates and any exported Python strategies on the same untouched
 //! holdout, and collect the evidence in one report.
 
-use super::dataset_io::{CandleFile, DataQuality, DatasetIoError};
-use super::lab::{LabReport, WalkForwardReport};
-use super::signals::{ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport};
-use super::{CostModel, ResearchError, ResearchReport};
-use exchange::UnixMs;
+use super::dataset_io::{
+    CandleFile, DataQuality, DatasetIoError, FundingPoint, default_run_config, expectancy_bps,
+    load_candles, load_funding, strategy_label,
+};
+use super::lab::{
+    LabConfig, LabInput, LabReport, TableRow, Verdict, WalkForwardReport, WalkForwardSpec,
+    build_lab_report, walk_forward,
+};
+use super::signals::{
+    ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet,
+    evaluate_signals_holdout,
+};
+use super::stats::{
+    BootstrapKind, ConfidenceInterval, StatsError, bootstrap_mean_ci, default_mean_block,
+};
+use super::{
+    CostModel, MultipleTestCorrectionMethod, ResearchDataset, ResearchError, ResearchReport,
+    ResearchRunConfig, SimulatedTrade, StrategyParams, apply_multiple_test_correction,
+    run_research_interruptible,
+};
+use exchange::{Timeframe, UnixMs};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct LabJob {
@@ -46,6 +62,19 @@ pub enum RowVerdict {
     NoEdge,
     /// Every gate passed. Still only evidence from past data.
     Passed,
+}
+
+impl RowVerdict {
+    /// Plain-English label for tables and reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LooksAhead => "Uses future data",
+            Self::Unchecked => "Not checked for future data",
+            Self::TooFewTrades => "Too few trades",
+            Self::NoEdge => "No edge shown",
+            Self::Passed => "Passed every check",
+        }
+    }
 }
 
 /// One line of the results table. All figures are holdout only, after costs.
@@ -98,4 +127,1247 @@ pub struct LabRun {
     pub walk_forward: Option<WalkForwardReport>,
     pub python: Vec<SignalRun>,
     pub skipped: Vec<SkippedFile>,
+}
+
+/// Significance level for the corrected p-value.
+const ALPHA: f64 = 0.05;
+/// Python strategies get at least this many matched random baselines, so the
+/// smallest reachable p-value survives Holm correction over a few dozen rows.
+const MIN_PYTHON_BASELINE_TRIALS: usize = 1_000;
+/// Signal files read per run; more are listed as skipped.
+const MAX_SIGNAL_FILES: usize = 200;
+/// Above this many bars walk-forward is skipped (for example 5m data of two years).
+const WALK_FORWARD_MAX_BARS: usize = 500_000;
+const WALK_FORWARD_TRAIN_DAYS: usize = 365;
+const WALK_FORWARD_TEST_DAYS: usize = 30;
+
+/// Runs the whole lab on one candle file: built-in search, Python exports,
+/// walk-forward, and one verdict per row after a common multiple-test correction.
+///
+/// `progress` receives short plain-English steps. `should_cancel` is checked
+/// between steps and inside every long computation.
+pub fn run_lab(
+    job: &LabJob,
+    mut progress: impl FnMut(&str),
+    mut should_cancel: impl FnMut() -> bool,
+) -> Result<LabRun, WorkbenchError> {
+    let mut skipped = Vec::new();
+    let lab_defaults = LabConfig::default();
+    let min_trades = lab_defaults.min_trades;
+
+    progress("Reading candles");
+    checkpoint(&mut should_cancel)?;
+    let loaded = load_candles(&job.candles.path, None)?;
+    let dataset = &loaded.dataset;
+    let bars = &dataset.bars;
+
+    let funding: Vec<FundingPoint> = match &job.candles.funding_path {
+        None => Vec::new(),
+        Some(path) => {
+            progress("Reading funding");
+            load_funding(path).unwrap_or_else(|error| {
+                skipped.push(SkippedFile {
+                    file: file_label(path),
+                    reason: error.to_string(),
+                });
+                Vec::new()
+            })
+        }
+    };
+    let funding_pairs: Vec<(UnixMs, f64)> = funding.iter().map(|p| (p.time, p.rate)).collect();
+
+    let mut config = default_run_config(dataset, job.seed);
+    config.costs = job.costs;
+    progress(&format!(
+        "Testing {} built-in strategies",
+        config.candidate_grid.len()
+    ));
+    let report = run_research_interruptible(dataset, &config, &mut should_cancel)?.report;
+    let picked_candidate = report.selected_candidate().ok_or_else(|| {
+        ResearchError::ReportIntegrityViolation("no in-sample selected candidate".to_owned())
+    })?;
+    let picked_index = report.selected_candidate_index;
+    let notional = config.position_notional;
+
+    let mut python: Vec<(String, SignalHoldoutReport)> = Vec::new();
+    if let Some(dir) = &job.signals_dir {
+        progress("Reading signal files");
+        let (paths, listing) = list_signal_files(dir)?;
+        skipped.extend(listing);
+        let mut other = 0usize;
+        let mut sets = Vec::new();
+        for path in paths {
+            checkpoint(&mut should_cancel)?;
+            let file = file_label(&path);
+            match SignalSet::load(&path) {
+                Ok(set) if same_market(&set, &job.candles, dataset.timeframe) => {
+                    sets.push((file, set));
+                }
+                Ok(_) => other += 1,
+                Err(error) => skipped.push(SkippedFile {
+                    file,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        if other > 0 {
+            skipped.push(SkippedFile {
+                file: "other pairs or timeframes".to_owned(),
+                reason: format!(
+                    "{other} {} for other pairs or timeframes",
+                    if other == 1 { "file is" } else { "files are" }
+                ),
+            });
+        }
+
+        let trials = if sets.is_empty() {
+            config.random_baseline_trials
+        } else {
+            config
+                .random_baseline_trials
+                .max(MIN_PYTHON_BASELINE_TRIALS)
+        };
+        for (file, set) in sets {
+            checkpoint(&mut should_cancel)?;
+            progress(&format!("Replaying {}", set.header().strategy));
+            let result = evaluate_signals_holdout(
+                dataset,
+                &set,
+                config.costs,
+                config.initial_capital,
+                config.position_notional,
+                &config.holdout,
+                &config.calendar,
+                ExitModel::StrategyRules,
+                job.seed,
+                trials,
+                &mut should_cancel,
+            );
+            match result {
+                Ok(holdout) => python.push((file, holdout)),
+                Err(SignalError::Research(ResearchError::Cancelled)) => {
+                    return Err(ResearchError::Cancelled.into());
+                }
+                Err(error) => skipped.push(SkippedFile {
+                    file,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+    }
+
+    // One common trial list: every row's holdout trades, so DSR, PBO and SPA
+    // count every strategy tried.
+    let builtin_trades: Vec<Vec<SimulatedTrade>> = report
+        .candidates
+        .iter()
+        .map(|c| c.holdout_metrics.trades.clone())
+        .collect();
+    let mut trials = builtin_trades.clone();
+    trials.extend(python.iter().map(|(_, h)| h.holdout.trades.clone()));
+
+    // Holm over the raw random-entry p-values of every row.
+    let raw: Vec<f64> = report
+        .candidates
+        .iter()
+        .map(|c| c.random_entry_baseline.empirical_p_value)
+        .chain(python.iter().map(|(_, h)| h.baseline.empirical_p_value))
+        .collect();
+    let corrected =
+        apply_multiple_test_correction(&raw, MultipleTestCorrectionMethod::HolmBonferroni);
+
+    let window = report.holdout_window;
+    let lab_config = LabConfig {
+        window_start: Some(window.start),
+        window_end: Some(window.end),
+        ..lab_defaults
+    };
+    let judge = Judge {
+        dataset,
+        costs: job.costs,
+        notional,
+        capital: config.initial_capital,
+        seed: job.seed,
+        trials: &trials,
+        funding: &funding_pairs,
+        config: lab_config,
+    };
+
+    // Walk-forward first, so the long run is not interrupted by a skip message.
+    let candles_name = file_label(&job.candles.path);
+    let walk_forward_report = if bars.len() > WALK_FORWARD_MAX_BARS {
+        skipped.push(SkippedFile {
+            file: candles_name,
+            reason: format!(
+                "walk-forward skipped: {} bars is more than the {WALK_FORWARD_MAX_BARS} bar limit",
+                bars.len()
+            ),
+        });
+        None
+    } else {
+        progress("Walk-forward test");
+        run_walk_forward(dataset, &config, &mut should_cancel)?
+    };
+
+    progress(&format!(
+        "Judging {}",
+        strategy_label(&picked_candidate.params)
+    ));
+    let picked = judge.run(&picked_candidate.holdout_metrics.trades, &mut should_cancel)?;
+
+    let mut rows = Vec::with_capacity(raw.len());
+    for (index, candidate) in report.candidates.iter().enumerate() {
+        checkpoint(&mut should_cancel)?;
+        let metrics = &candidate.holdout_metrics;
+        let p = corrected[index];
+        let label = strategy_label(&candidate.params);
+        let mut lab = (index == picked_index).then(|| picked.clone());
+        let mut ci = match &lab {
+            Some(l) => ci_from_lab(l),
+            None => bootstrap_lower(
+                &trade_returns_bps(&metrics.trades, notional),
+                job.seed,
+                &mut should_cancel,
+            )?,
+        };
+        // Only rows that could pass are worth a full report.
+        let quick = p < ALPHA
+            && metrics.net_expectancy > 0.0
+            && ci.is_some_and(|v| v > 0.0)
+            && metrics.trade_count >= min_trades;
+        if lab.is_none() && quick {
+            progress(&format!("Judging {label}"));
+            let built = judge.run(&metrics.trades, &mut should_cancel)?;
+            ci = ci_from_lab(&built);
+            lab = Some(built);
+        }
+        let passed = p < ALPHA
+            && metrics.net_expectancy > 0.0
+            && ci.is_some_and(|v| v > 0.0)
+            && lab
+                .as_ref()
+                .is_some_and(|l| l.verdict.verdict == Verdict::Pass);
+        let verdict = if metrics.trade_count < min_trades {
+            RowVerdict::TooFewTrades
+        } else if passed {
+            RowVerdict::Passed
+        } else {
+            RowVerdict::NoEdge
+        };
+        rows.push(ResultRow {
+            label,
+            source: RowSource::BuiltIn,
+            lookahead: None,
+            trades: metrics.trade_count,
+            net_bps_per_trade: (metrics.trade_count > 0)
+                .then(|| expectancy_bps(metrics.net_expectancy, notional)),
+            ci_lower_bps: ci,
+            total_net_pnl: metrics.total_net_pnl,
+            max_drawdown_pct: metrics.max_drawdown_pct,
+            random_p: candidate.random_entry_baseline.empirical_p_value,
+            corrected_p: p,
+            verdict,
+        });
+    }
+
+    let mut python_runs = Vec::with_capacity(python.len());
+    for (offset, (file, holdout)) in python.into_iter().enumerate() {
+        checkpoint(&mut should_cancel)?;
+        progress(&format!("Judging {}", holdout.strategy));
+        let lab = judge.run(&holdout.holdout.trades, &mut should_cancel)?;
+        let p = corrected[report.candidates.len() + offset];
+        let ci = ci_from_lab(&lab);
+        let metrics = &holdout.holdout;
+        let passed = p < ALPHA
+            && metrics.net_expectancy > 0.0
+            && ci.is_some_and(|v| v > 0.0)
+            && lab.verdict.verdict == Verdict::Pass;
+        let verdict = match holdout.lookahead {
+            LookaheadStatus::Biased => RowVerdict::LooksAhead,
+            LookaheadStatus::Unchecked => RowVerdict::Unchecked,
+            LookaheadStatus::Clean if metrics.trade_count < min_trades => RowVerdict::TooFewTrades,
+            LookaheadStatus::Clean if passed => RowVerdict::Passed,
+            LookaheadStatus::Clean => RowVerdict::NoEdge,
+        };
+        rows.push(ResultRow {
+            label: format!("{} ({file})", holdout.strategy),
+            source: RowSource::Python,
+            lookahead: Some(holdout.lookahead),
+            trades: metrics.trade_count,
+            net_bps_per_trade: (metrics.trade_count > 0)
+                .then(|| expectancy_bps(metrics.net_expectancy, notional)),
+            ci_lower_bps: ci,
+            total_net_pnl: metrics.total_net_pnl,
+            max_drawdown_pct: metrics.max_drawdown_pct,
+            random_p: holdout.baseline.empirical_p_value,
+            corrected_p: p,
+            verdict,
+        });
+        python_runs.push(SignalRun {
+            file,
+            exit_model: holdout.exit_model,
+            holdout,
+            lab,
+        });
+    }
+
+    let first_bar = bars[0].time;
+    let last_bar = bars[bars.len() - 1].time;
+    Ok(LabRun {
+        pair: job.candles.pair.clone(),
+        timeframe: dataset.timeframe.to_string(),
+        source: loaded.source.clone(),
+        source_sha256: loaded.source_sha256.clone(),
+        quality: loaded.quality.clone(),
+        first_bar,
+        last_bar,
+        funding_events: funding.len(),
+        rows,
+        report,
+        picked,
+        walk_forward: walk_forward_report,
+        python: python_runs,
+        skipped,
+    })
+}
+
+/// Shared settings for every full [`LabReport`] of one run.
+struct Judge<'a> {
+    dataset: &'a ResearchDataset,
+    costs: CostModel,
+    notional: f64,
+    capital: f64,
+    seed: u64,
+    trials: &'a [Vec<SimulatedTrade>],
+    funding: &'a [(UnixMs, f64)],
+    config: LabConfig,
+}
+
+impl Judge<'_> {
+    fn run(
+        &self,
+        trades: &[SimulatedTrade],
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<LabReport, WorkbenchError> {
+        let input = LabInput {
+            dataset: self.dataset,
+            trades,
+            candidate_trades: self.trials,
+            costs: self.costs,
+            position_notional: self.notional,
+            initial_capital: self.capital,
+            funding: self.funding,
+            seed: self.seed,
+        };
+        Ok(build_lab_report(&input, &self.config, should_cancel)?)
+    }
+}
+
+fn checkpoint(should_cancel: &mut impl FnMut() -> bool) -> Result<(), WorkbenchError> {
+    if should_cancel() {
+        Err(ResearchError::Cancelled.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Every `*.jsonl` directly in `dir`, sorted. Symlinks are listed as skipped.
+fn list_signal_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<SkippedFile>), WorkbenchError> {
+    let io = |error: std::io::Error| DatasetIoError::Io {
+        path: dir.to_path_buf(),
+        reason: error.to_string(),
+    };
+    let mut paths = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let file = file_label(&path);
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => skipped.push(SkippedFile {
+                file,
+                reason: "symbolic links are not read".to_owned(),
+            }),
+            Ok(kind) if kind.is_file() => paths.push(path),
+            Ok(_) => {}
+            Err(error) => skipped.push(SkippedFile {
+                file,
+                reason: error.to_string(),
+            }),
+        }
+    }
+    paths.sort();
+    if paths.len() > MAX_SIGNAL_FILES {
+        let extra = paths.len() - MAX_SIGNAL_FILES;
+        paths.truncate(MAX_SIGNAL_FILES);
+        skipped.push(SkippedFile {
+            file: "signals folder".to_owned(),
+            reason: format!(
+                "{extra} more files beyond the limit of {MAX_SIGNAL_FILES} were not read"
+            ),
+        });
+    }
+    Ok((paths, skipped))
+}
+
+/// Pair and timeframe must match the candles. `BTC/USDT:USDT` matches `BTCUSDT`.
+fn same_market(set: &SignalSet, candles: &CandleFile, timeframe: Timeframe) -> bool {
+    let header = set.header();
+    let key = |text: &str| {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    key(header.pair.split(':').next().unwrap_or_default()) == key(&candles.symbol)
+        && header
+            .timeframe
+            .eq_ignore_ascii_case(&timeframe.to_string())
+}
+
+fn hold_length(params: &StrategyParams) -> usize {
+    match *params {
+        StrategyParams::MovingAverageCrossover { hold_bars, .. }
+        | StrategyParams::MomentumBreakout { hold_bars, .. }
+        | StrategyParams::MeanReversionZScore { hold_bars, .. }
+        | StrategyParams::OrderBlockSignal { hold_bars, .. } => hold_bars,
+    }
+}
+
+/// Train about a year, test and step one month, purge the longest hold.
+/// `None` when the data is too short for one window.
+fn run_walk_forward(
+    dataset: &ResearchDataset,
+    config: &ResearchRunConfig,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Option<WalkForwardReport>, WorkbenchError> {
+    let bar_ms = dataset.timeframe.to_milliseconds().max(1);
+    let per_day = usize::try_from(86_400_000 / bar_ms).unwrap_or(1).max(1);
+    let spec = WalkForwardSpec {
+        train_bars: per_day * WALK_FORWARD_TRAIN_DAYS,
+        test_bars: per_day * WALK_FORWARD_TEST_DAYS,
+        step_bars: per_day * WALK_FORWARD_TEST_DAYS,
+        purge_bars: config
+            .candidate_grid
+            .iter()
+            .map(hold_length)
+            .max()
+            .unwrap_or(0),
+        anchored: false,
+    };
+    if dataset.bars.len() < spec.train_bars + spec.purge_bars + spec.test_bars {
+        return Ok(None);
+    }
+    Ok(Some(walk_forward(dataset, config, &spec, should_cancel)?))
+}
+
+fn trade_returns_bps(trades: &[SimulatedTrade], notional: f64) -> Vec<f64> {
+    trades
+        .iter()
+        .map(|t| t.net_pnl / notional * 10_000.0)
+        .collect()
+}
+
+fn ci_from_lab(lab: &LabReport) -> Option<f64> {
+    lab.expectancy_ci.as_ref().map(|ci| ci.lower_bps)
+}
+
+fn interval_lower(
+    result: Result<ConfidenceInterval, StatsError>,
+) -> Result<Option<f64>, WorkbenchError> {
+    match result {
+        Ok(ci) => Ok(Some(ci.lower)),
+        Err(StatsError::Cancelled) => Err(ResearchError::Cancelled.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Lower bound of net expectancy in bps: the smaller of the iid and the
+/// stationary bootstrap bounds, as `build_lab_report` does.
+fn bootstrap_lower(
+    bps: &[f64],
+    seed: u64,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Option<f64>, WorkbenchError> {
+    let defaults = LabConfig::default();
+    let mean_block = default_mean_block(bps.len());
+    let iid = interval_lower(bootstrap_mean_ci(
+        bps,
+        BootstrapKind::Iid,
+        defaults.bootstrap_resamples,
+        defaults.ci_level,
+        seed,
+        should_cancel,
+    ))?;
+    let stationary = interval_lower(bootstrap_mean_ci(
+        bps,
+        BootstrapKind::Stationary { mean_block },
+        defaults.bootstrap_resamples,
+        defaults.ci_level,
+        seed,
+        should_cancel,
+    ))?;
+    Ok(iid.zip(stationary).map(|(a, b)| a.min(b)))
+}
+
+/// Writes the run as plain English Markdown. Undefined values print as "n/a".
+pub fn render_markdown(run: &LabRun) -> String {
+    let mut md = String::new();
+    macro_rules! line {
+        () => {
+            md.push('\n')
+        };
+        ($($arg:tt)*) => {{
+            md.push_str(&format!($($arg)*));
+            md.push('\n');
+        }};
+    }
+
+    let report = &run.report;
+    let config = &report.run_config;
+    let quality = &run.quality;
+    let notional = config.position_notional;
+    let picked_row = run
+        .rows
+        .iter()
+        .filter(|r| r.source == RowSource::BuiltIn)
+        .nth(report.selected_candidate_index);
+    let python_rows: Vec<&ResultRow> = run
+        .rows
+        .iter()
+        .filter(|r| r.source == RowSource::Python)
+        .collect();
+
+    line!(
+        "# Research run: {} {}",
+        cell(&run.pair),
+        cell(&run.timeframe)
+    );
+    line!();
+    line!(
+        "Results use the chronological holdout only, after costs. A pass is evidence from past data, not a promise."
+    );
+    line!();
+
+    line!("## Data");
+    line!("- Pair: {}", cell(&run.pair));
+    line!("- Timeframe: {}", cell(&run.timeframe));
+    line!("- File: {}", cell(&run.source));
+    line!("- SHA-256 of the file: {}", cell(&run.source_sha256));
+    line!("- Dataset hash: {}", cell(report.dataset_hash.as_str()));
+    line!(
+        "- Period: {} to {}",
+        when(run.first_bar),
+        when(run.last_bar)
+    );
+    line!(
+        "- Bars kept: {} of {} rows read",
+        quality.bars_kept,
+        quality.rows_read
+    );
+    line!(
+        "- Gaps: {} ({} bars missing)",
+        quality.gaps.len(),
+        quality.missing_bars
+    );
+    line!(
+        "- Dropped or changed: {} duplicates, {} conflicting duplicates, {} invalid, {} out of order, {} off grid, {} zero volume, {} with capped volume",
+        quality.duplicates_dropped,
+        quality.conflicting_duplicates,
+        quality.invalid_dropped,
+        quality.out_of_order,
+        quality.off_grid,
+        quality.zero_volume_bars,
+        quality.volume_capped
+    );
+    line!(
+        "- Unfinished last bar dropped: {}",
+        if quality.incomplete_last_dropped {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    line!("- Funding events loaded: {}", run.funding_events);
+    line!();
+
+    line!("## Costs and sizing");
+    line!(
+        "- Fee: {} bps per side",
+        num(Some(report.costs.fee_bps_per_side), 2)
+    );
+    line!(
+        "- Slippage: {} bps per side",
+        num(Some(report.costs.slippage_bps_per_side), 2)
+    );
+    line!(
+        "- Funding placeholder: {} bps per day",
+        num(Some(report.costs.funding_bps_per_day), 2)
+    );
+    line!(
+        "- Fixed fee: {} per trade",
+        num(Some(report.costs.fixed_fee_per_trade), 2)
+    );
+    line!("- Position notional: {}", num(Some(notional), 2));
+    line!(
+        "- Initial capital: {}",
+        num(Some(config.initial_capital), 2)
+    );
+    line!("- Trading calendar: {}", cell(&report.calendar.id));
+    line!(
+        "- Seed: {}",
+        report.seed.map_or("n/a".to_owned(), |s| s.to_string())
+    );
+    line!();
+
+    line!("## Holdout");
+    line!(
+        "- In-sample (used to pick): {} to {}, {} bars",
+        when(report.in_sample_window.start),
+        when(report.in_sample_window.end),
+        report.in_sample_window.bar_count
+    );
+    line!(
+        "- Holdout (judged here): {} to {}, {} bars",
+        when(report.holdout_window.start),
+        when(report.holdout_window.end),
+        report.holdout_window.bar_count
+    );
+    line!();
+
+    line!("## Results");
+    line!(
+        "Holm correction over all {} rows. Sorted as in the run: built-in strategies first, then Python.",
+        run.rows.len()
+    );
+    line!();
+    line!(
+        "| Strategy | Source | Trades | Net bps per trade | 95% CI lower (bps) | Total net PnL | Max drawdown | Random p | Corrected p | Verdict |"
+    );
+    line!("|---|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    for (index, row) in run.rows.iter().enumerate() {
+        let mark = if row.source == RowSource::BuiltIn && index == report.selected_candidate_index {
+            " (picked in sample)"
+        } else {
+            ""
+        };
+        let source = match row.source {
+            RowSource::BuiltIn => "Built-in",
+            RowSource::Python => "Python",
+        };
+        line!(
+            "| {}{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            cell(&row.label),
+            mark,
+            source,
+            row.trades,
+            num(row.net_bps_per_trade, 2),
+            num(row.ci_lower_bps, 2),
+            num(Some(row.total_net_pnl), 2),
+            pct(row.max_drawdown_pct),
+            num(Some(row.random_p), 4),
+            num(Some(row.corrected_p), 4),
+            row.verdict.label()
+        );
+    }
+    line!();
+
+    line!("## Picked strategy");
+    line!("Chosen on in-sample data by the built-in search, then judged on the holdout.");
+    line!();
+    if let Some(row) = picked_row {
+        line!("- Strategy: {}", cell(&row.label));
+        line!("- Verdict: {}", row.verdict.label());
+        line!("- Holdout trades: {}", row.trades);
+    } else {
+        line!("- No picked strategy.");
+    }
+    line!("- Reasons:");
+    push_items(&mut md, &run.picked.verdict.reasons);
+    line!();
+
+    line!("## Python strategies");
+    if run.python.is_empty() {
+        line!("None were loaded for this pair and timeframe.");
+    }
+    for (signal, row) in run.python.iter().zip(python_rows.iter()) {
+        let holdout = &signal.holdout;
+        line!();
+        line!("### {} ({})", cell(&holdout.strategy), cell(&signal.file));
+        line!("- Verdict: {}", row.verdict.label());
+        line!(
+            "- Look-ahead check: {}",
+            match holdout.lookahead {
+                LookaheadStatus::Clean => "clean",
+                LookaheadStatus::Biased => "biased, the strategy reads future candles",
+                LookaheadStatus::Unchecked => "not checked",
+            }
+        );
+        line!(
+            "- Holdout trades: {} ({} long, {} short)",
+            holdout.holdout.trade_count,
+            holdout.long_trades,
+            holdout.short_trades
+        );
+        line!("- Net bps per trade: {}", num(row.net_bps_per_trade, 2));
+        line!("- Reasons:");
+        push_items(&mut md, &signal.lab.verdict.reasons);
+    }
+    line!();
+
+    line!("## Cost sensitivity (picked strategy)");
+    match &run.picked.costs {
+        Some(costs) => {
+            line!(
+                "- Break-even: {} bps per side (fee plus slippage, funding and fixed fees held). n/a means the trades lose before execution costs.",
+                num(costs.break_even_bps_per_side, 2)
+            );
+            line!();
+            line!("| Cost multiplier | Net bps per trade | Total net PnL |");
+            line!("|---:|---:|---:|");
+            for point in &costs.points {
+                line!(
+                    "| {} | {} | {} |",
+                    num(Some(point.multiplier), 2),
+                    num(Some(point.net_expectancy_bps), 2),
+                    num(Some(point.total_net_pnl), 2)
+                );
+            }
+        }
+        None => line!("- n/a, no trades to test."),
+    }
+    line!();
+
+    line!("## Actual funding effect (picked strategy)");
+    match &run.picked.funding {
+        None => line!("No funding series was loaded, so the constant funding model was used."),
+        Some(funding) => {
+            line!(
+                "- Funding events in the series: {}",
+                funding.events_in_series
+            );
+            line!("- Events charged to the trades: {}", funding.events_used);
+            line!(
+                "- Net bps per trade with the constant model: {}",
+                num(funding.constant_model_expectancy_bps, 2)
+            );
+            line!(
+                "- Net bps per trade with actual funding: {}",
+                num(funding.actual_expectancy_bps, 2)
+            );
+            line!(
+                "- Total actual funding (positive means paid): {}",
+                num(Some(funding.total_actual_funding), 2)
+            );
+            line!(
+                "- Funding series covers the window: {}",
+                if funding.covers_window { "yes" } else { "no" }
+            );
+        }
+    }
+    line!();
+
+    line!("## Regimes (picked strategy)");
+    line!("Labels use only bars before each entry.");
+    line!();
+    let mut regimes = String::new();
+    regime_table(&mut regimes, "Trend", &run.picked.trend_table);
+    regime_table(&mut regimes, "Volatility", &run.picked.volatility_table);
+    regime_table(&mut regimes, "Session", &run.picked.session_table);
+    regime_table(&mut regimes, "Direction", &run.picked.direction_table);
+    md.push_str(&regimes);
+
+    line!("## Benchmark: buy and hold");
+    match &run.picked.benchmark {
+        Some(b) => {
+            line!(
+                "- Buy and hold net PnL over the window: {}",
+                num(Some(b.buy_and_hold_net_pnl), 2)
+            );
+            line!(
+                "- Strategy minus buy and hold: {}",
+                num(Some(b.strategy_minus_benchmark), 2)
+            );
+            line!("- Correlation of daily returns: {}", num(b.correlation, 3));
+        }
+        None => line!("n/a"),
+    }
+    line!();
+
+    line!("## Walk-forward");
+    match &run.walk_forward {
+        Some(w) => {
+            line!("- Windows: {}", w.windows.len());
+            line!(
+                "- Out-of-sample expectancy: {} bps per trade",
+                num(w.oos_expectancy_bps, 2)
+            );
+            line!(
+                "- Share of test windows with a profit: {}",
+                pct_opt(w.positive_window_share)
+            );
+            line!(
+                "- Choice changes between windows: {}",
+                pct_opt(w.choice_change_rate)
+            );
+            line!(
+                "- Out-of-sample over in-sample efficiency: {}",
+                num(w.efficiency, 3)
+            );
+        }
+        None => line!("Not run. See the skipped files, or the data was too short for one window."),
+    }
+    line!();
+
+    line!("## Not modelled");
+    let mut not_modelled = std::collections::BTreeSet::new();
+    for signal in &run.python {
+        for item in &signal.holdout.not_modelled {
+            not_modelled.insert(format!(
+                "{}: {}",
+                cell(&signal.holdout.strategy),
+                cell(item)
+            ));
+        }
+    }
+    if not_modelled.is_empty() {
+        line!("Nothing was listed by the exported strategies.");
+    }
+    for item in &not_modelled {
+        line!("- {item}");
+    }
+    line!();
+
+    line!("## Notes and warnings");
+    push_items(&mut md, &run.picked.notes);
+    push_items(&mut md, &run.picked.warnings);
+    line!();
+
+    line!("## Skipped files");
+    if run.skipped.is_empty() {
+        line!("None.");
+    } else {
+        line!("| File | Reason |");
+        line!("|---|---|");
+        for item in &run.skipped {
+            line!("| {} | {} |", cell(&item.file), cell(&item.reason));
+        }
+    }
+    line!();
+
+    line!("Past results do not predict future ones.");
+    md
+}
+
+fn push_items(md: &mut String, items: &[String]) {
+    if items.is_empty() {
+        md.push_str("- None\n");
+    }
+    for item in items {
+        md.push_str(&format!("- {}\n", cell(item)));
+    }
+}
+
+fn regime_table(out: &mut String, title: &str, rows: &[TableRow]) {
+    out.push_str(&format!("### {title}\n\n"));
+    out.push_str("| Label | Trades | Net bps per trade | Win rate | Total net PnL |\n");
+    out.push_str("|---|---:|---:|---:|---:|\n");
+    for row in rows {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            cell(&row.label),
+            row.trades,
+            num(row.net_expectancy_bps, 2),
+            pct_opt(row.win_rate),
+            num(Some(row.total_net_pnl), 2)
+        ));
+    }
+    out.push('\n');
+}
+
+/// Escapes table separators and line breaks in text that came from files.
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn num(value: Option<f64>, decimals: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
+        _ => "n/a".to_owned(),
+    }
+}
+
+fn pct(value: f64) -> String {
+    if value.is_finite() {
+        format!("{:.1}%", value * 100.0)
+    } else {
+        "n/a".to_owned()
+    }
+}
+
+fn pct_opt(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_owned(), pct)
+}
+
+fn when(time: UnixMs) -> String {
+    time.format_utc("%Y-%m-%d %H:%M UTC")
+        .unwrap_or_else(|| "n/a".to_owned())
+}
+
+/// Writes `<pair>-<timeframe>-<hash12>-<seed>.md` and `.json` into `dir`,
+/// through a temporary file and a rename so a crash never leaves a half file.
+pub fn save_run(run: &LabRun, dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let symbol: String = run
+        .pair
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let symbol = if symbol.is_empty() {
+        "unknown".to_owned()
+    } else {
+        symbol
+    };
+    let hash = run.report.dataset_hash.as_str();
+    let short = &hash[..hash.len().min(12)];
+    let stem = format!(
+        "{symbol}-{}-{short}-{}",
+        run.timeframe,
+        run.report.seed.unwrap_or_default()
+    );
+    let markdown = dir.join(format!("{stem}.md"));
+    let json = dir.join(format!("{stem}.json"));
+    let json_text = serde_json::to_string_pretty(run)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    write_atomic(&markdown, render_markdown(run).as_bytes())?;
+    write_atomic(&json, json_text.as_bytes())?;
+    Ok((markdown, json))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let temp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::research::dataset_io::DataMarket;
+    use crate::research::signals::SIGNAL_SCHEMA;
+    use std::sync::OnceLock;
+
+    const START_MS: i64 = 1_704_067_200_000;
+    const HOUR_MS: i64 = 3_600_000;
+    const BARS: usize = 6_000;
+    /// A planted entry every 6 bars. The price jumps 1% on the bar right after
+    /// each entry, so the trade (held 4 bars) captures the jump. Trend-following
+    /// rows mostly miss a single jump, which keeps the deflated Sharpe honest.
+    const SPACING: usize = 6;
+    const HOLD: usize = 4;
+    const JUMP: f64 = 0.01;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn uniform(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn gauss(&mut self) -> f64 {
+            let u = self.uniform().max(1e-12);
+            let v = self.uniform();
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        }
+    }
+
+    fn planted(index: usize) -> bool {
+        index >= 100 && index.is_multiple_of(SPACING) && index + HOLD + 1 < BARS
+    }
+
+    /// Hourly random walk in CSV form. With `edge`, each planted entry is followed
+    /// by a 1% jump, so the signals genuinely precede moves.
+    fn candle_csv(edge: bool) -> String {
+        let mut rng = Rng(7);
+        let mut text = String::from("date,open,high,low,close,volume\n");
+        let mut open = 1000.0_f64;
+        for k in 0..BARS {
+            // The jumps alone would be an uptrend of several percent a day, which
+            // trend-following rows would profit from. Offset them on the two bars of
+            // each cycle that no trade holds (the signal bar and the exit bar), so the
+            // series has no net drift and each trade keeps the full jump.
+            let jump = edge && k >= 1 && planted(k - 1);
+            let outside_trades = k % SPACING == 0 || k % SPACING == SPACING - 1;
+            let offset = if edge && outside_trades {
+                -JUMP / 2.0
+            } else {
+                0.0
+            };
+            let ret = 0.004 * rng.gauss() + offset + if jump { JUMP } else { 0.0 };
+            let close = round2(open * ret.exp());
+            let high = round2(open.max(close) * 1.001);
+            let low = round2(open.min(close) * 0.999);
+            text.push_str(&format!(
+                "{},{open:.2},{high:.2},{low:.2},{close:.2},10\n",
+                START_MS + k as i64 * HOUR_MS
+            ));
+            open = close;
+        }
+        text
+    }
+
+    fn round2(value: f64) -> f64 {
+        (value * 100.0).round() / 100.0
+    }
+
+    fn header(strategy: &str, pair: &str, status: &str) -> String {
+        serde_json::json!({
+            "schema": SIGNAL_SCHEMA,
+            "strategy": strategy,
+            "strategy_sha256": "0".repeat(64),
+            "algotrading_revision": "test",
+            "pair": pair,
+            "timeframe": "1h",
+            "stoploss": -0.99,
+            "lookahead": {"status": status},
+            "not_modelled": ["order book depth"]
+        })
+        .to_string()
+    }
+
+    /// Entry on each planted bar, exit `HOLD` bars later: the trade enters on the
+    /// next open and rides the drift.
+    fn planted_signals(strategy: &str, pair: &str, status: &str) -> String {
+        let mut text = header(strategy, pair, status);
+        text.push('\n');
+        for index in (100..BARS).filter(|&i| planted(i)) {
+            let entry = START_MS + index as i64 * HOUR_MS;
+            let exit = START_MS + (index as i64 + HOLD as i64) * HOUR_MS;
+            text.push_str(&format!(
+                "{{\"t\":{entry},\"side\":\"long\",\"kind\":\"entry\",\"tag\":\"planted\"}}\n"
+            ));
+            text.push_str(&format!(
+                "{{\"t\":{exit},\"side\":\"long\",\"kind\":\"exit\",\"tag\":\"\"}}\n"
+            ));
+        }
+        text
+    }
+
+    fn fixture(label: &str) -> LabJob {
+        let dir = std::env::temp_dir().join(format!("workbench-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let signals = dir.join("signals");
+        std::fs::create_dir_all(&signals).unwrap();
+        let csv = dir.join("BTC_USDT_USDT-1h-futures.csv");
+        std::fs::write(&csv, candle_csv(true)).unwrap();
+        std::fs::write(
+            signals.join("clean.jsonl"),
+            planted_signals("Planted|Edge", "BTC/USDT:USDT", "clean"),
+        )
+        .unwrap();
+        std::fs::write(
+            signals.join("biased.jsonl"),
+            planted_signals("PlantedLeaky", "BTC/USDT:USDT", "biased"),
+        )
+        .unwrap();
+        std::fs::write(
+            signals.join("sol.jsonl"),
+            planted_signals("SolEdge", "SOL/USDT:USDT", "clean"),
+        )
+        .unwrap();
+        std::fs::write(signals.join("broken.jsonl"), "this is not json\n").unwrap();
+        LabJob {
+            candles: CandleFile {
+                path: csv,
+                pair: "BTC/USDT:USDT".to_owned(),
+                symbol: "BTCUSDT".to_owned(),
+                timeframe: Timeframe::H1,
+                market: DataMarket::LinearPerp,
+                size_bytes: 0,
+                funding_path: None,
+            },
+            signals_dir: Some(signals),
+            costs: CostModel::new(5.0, 5.0, 1.0, 0.0).unwrap(),
+            seed: 42,
+        }
+    }
+
+    fn run_once(job: &LabJob) -> LabRun {
+        run_lab(job, |_| {}, || false).unwrap()
+    }
+
+    fn shared() -> &'static (LabRun, LabJob) {
+        static RUN: OnceLock<(LabRun, LabJob)> = OnceLock::new();
+        RUN.get_or_init(|| {
+            let job = fixture("shared");
+            let run = run_once(&job);
+            (run, job)
+        })
+    }
+
+    fn row<'a>(run: &'a LabRun, needle: &str) -> &'a ResultRow {
+        run.rows
+            .iter()
+            .find(|r| r.label.contains(needle))
+            .unwrap_or_else(|| panic!("no row containing {needle}"))
+    }
+
+    #[test]
+    fn verdict_labels_are_plain_english() {
+        assert_eq!(RowVerdict::LooksAhead.label(), "Uses future data");
+        assert_eq!(RowVerdict::Unchecked.label(), "Not checked for future data");
+        assert_eq!(RowVerdict::TooFewTrades.label(), "Too few trades");
+        assert_eq!(RowVerdict::NoEdge.label(), "No edge shown");
+        assert_eq!(RowVerdict::Passed.label(), "Passed every check");
+    }
+
+    #[test]
+    fn biased_strategy_is_never_passed_however_good_its_numbers() {
+        let (run, _) = shared();
+        let biased = row(run, "PlantedLeaky");
+        assert_eq!(biased.verdict, RowVerdict::LooksAhead);
+        assert_eq!(biased.lookahead, Some(LookaheadStatus::Biased));
+        assert!(
+            biased.net_bps_per_trade.unwrap_or(0.0) > 0.0,
+            "the fixture should give the biased file excellent numbers"
+        );
+    }
+
+    #[test]
+    fn corrected_p_uses_every_row_and_never_drops_below_raw() {
+        let (run, _) = shared();
+        assert_eq!(
+            run.rows.len(),
+            run.report.candidates.len() + run.python.len()
+        );
+        let raw: Vec<f64> = run.rows.iter().map(|r| r.random_p).collect();
+        let expected =
+            apply_multiple_test_correction(&raw, MultipleTestCorrectionMethod::HolmBonferroni);
+        for (index, r) in run.rows.iter().enumerate() {
+            assert!(
+                r.corrected_p >= r.random_p,
+                "{} corrected below raw",
+                r.label
+            );
+            assert!(
+                (r.corrected_p - expected[index]).abs() < 1e-12,
+                "{}",
+                r.label
+            );
+        }
+    }
+
+    #[test]
+    fn other_pair_and_malformed_files_are_skipped() {
+        let (run, _) = shared();
+        assert!(
+            run.skipped
+                .iter()
+                .any(|s| s.reason == "1 file is for other pairs or timeframes"),
+            "{:?}",
+            run.skipped
+        );
+        assert!(run.skipped.iter().any(|s| s.file == "broken.jsonl"));
+        assert!(run.python.iter().all(|p| p.file != "sol.jsonl"));
+        assert_eq!(run.python.len(), 2);
+    }
+
+    #[test]
+    fn cancel_stops_the_run() {
+        let job = fixture("cancel");
+        let at_once = run_lab(&job, |_| {}, || true);
+        assert!(matches!(
+            at_once,
+            Err(WorkbenchError::Research(ResearchError::Cancelled))
+        ));
+        let mut calls = 0usize;
+        let midway = run_lab(
+            &job,
+            |_| {},
+            || {
+                calls += 1;
+                calls > 40
+            },
+        );
+        assert!(matches!(
+            midway,
+            Err(WorkbenchError::Research(ResearchError::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn same_seed_gives_the_same_run() {
+        let (run, job) = shared();
+        let again = run_once(job);
+        assert_eq!(
+            serde_json::to_string(run).unwrap(),
+            serde_json::to_string(&again).unwrap()
+        );
+    }
+
+    #[test]
+    fn planted_edge_in_clean_signals_can_pass() {
+        let (run, _) = shared();
+        let clean = run
+            .python
+            .iter()
+            .find(|p| p.file == "clean.jsonl")
+            .expect("clean file loaded");
+        assert!(clean.holdout.holdout.trade_count >= 30);
+        assert_eq!(
+            row(run, "Planted|Edge").verdict,
+            RowVerdict::Passed,
+            "{:?}",
+            clean.lab.verdict.reasons
+        );
+        assert_eq!(clean.lab.verdict.verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn markdown_has_no_nan_and_escapes_pipes() {
+        let (run, _) = shared();
+        let md = render_markdown(run);
+        assert!(!md.contains("NaN"));
+        assert!(md.contains("Planted\\|Edge"));
+        assert!(md.contains("Past results do not predict future ones."));
+        assert!(!md.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn save_run_writes_both_files_with_the_expected_names() {
+        let (run, _) = shared();
+        let dir = std::env::temp_dir().join(format!("workbench-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (md, json) = save_run(run, &dir).unwrap();
+        let hash = run.report.dataset_hash.as_str();
+        let stem = format!("BTCUSDT-1h-{}-42", &hash[..12]);
+        assert_eq!(
+            md.file_name().unwrap().to_str().unwrap(),
+            format!("{stem}.md")
+        );
+        assert_eq!(
+            json.file_name().unwrap().to_str().unwrap(),
+            format!("{stem}.json")
+        );
+        assert!(std::fs::read_to_string(&json).unwrap().contains("\"rows\""));
+    }
 }
