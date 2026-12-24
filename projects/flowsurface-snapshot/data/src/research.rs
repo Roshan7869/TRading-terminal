@@ -2030,15 +2030,15 @@ where
                 let slow = prefix[end] - prefix[end - slow_period];
                 (fast * slow_period as i128).cmp(&(slow * fast_period as i128))
             };
-            for i in slow_period..n {
+            for (i, signal) in signals.iter_mut().enumerate().skip(slow_period) {
                 if (i - slow_period) & 63 == 0 && should_cancel() {
                     return Err(ResearchError::Cancelled);
                 }
                 let (previous, now) = (compare(i), compare(i + 1));
                 if previous.is_le() && now.is_gt() {
-                    signals[i] = Some(TradeDirection::Long);
+                    *signal = Some(TradeDirection::Long);
                 } else if previous.is_ge() && now.is_lt() {
-                    signals[i] = Some(TradeDirection::Short);
+                    *signal = Some(TradeDirection::Short);
                 }
             }
         }
@@ -2195,7 +2195,7 @@ where
         let mut cursor = 0usize;
         let max_start = holdout_bars.len() - 1;
 
-        for trade_slot in 0..target_trades {
+        for (trade_slot, &direction) in sides.iter().enumerate() {
             if cursor >= max_start {
                 break;
             }
@@ -2206,7 +2206,6 @@ where
             let entry_idx = (cursor + offset).min(max_start - 1);
             let hold = hold_lengths[rng.gen_range_usize(hold_lengths.len())];
             let exit_idx = (entry_idx + hold - 1).min(max_start);
-            let direction = sides[trade_slot];
 
             trades.push(execute_trade(
                 &holdout_bars[entry_idx],
