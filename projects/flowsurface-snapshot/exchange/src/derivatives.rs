@@ -1259,3 +1259,14 @@ mod tests {
         assert!(matches!(err, AdapterError::InvalidRequest(msg) if msg.contains("not supported")));
     }
 }
+
+/// One update from a venue's all-market liquidation feed.
+#[derive(Debug, Clone)]
+pub enum LiquidationEvent {
+    /// The feed connected; carries the local arrival time.
+    Connected(UnixMs),
+    /// The feed dropped; a reconnect follows after backoff.
+    Disconnected(String),
+    /// Liquidations received in one message. Never empty.
+    Liquidations(Vec<Liquidation>),
+}

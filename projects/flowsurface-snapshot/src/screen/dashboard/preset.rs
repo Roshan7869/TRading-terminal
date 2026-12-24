@@ -475,6 +475,8 @@ mod tests {
             kinds,
             vec![
                 DrawerKind::Alerts,
+                DrawerKind::MarketScan,
+                DrawerKind::Options,
                 DrawerKind::Replay,
                 DrawerKind::PaperOrders,
                 DrawerKind::Positions,
