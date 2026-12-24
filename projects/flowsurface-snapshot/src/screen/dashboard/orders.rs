@@ -2030,9 +2030,8 @@ impl PaperSession {
     /// Strict M5.5 review/export completeness: structural validity
     /// plus, for every fill, a valid scanner snapshot link and a
     /// replay position link (ambiguous tie-breaks are already
-    /// enforced structurally and re-checked per row). Enforced by
-    /// the production `PaperExportJournal` handler via
-    /// `export_validated_journal_csv`.
+    /// enforced structurally and re-checked per row). Drives the
+    /// review line on screen and `REVIEW_STATUS` in the journal CSV.
     pub fn validate_journal_review(&self) -> Result<Vec<JournalRow>, String> {
         let rows = self.validate_journal_structure()?;
         for row in &rows {
@@ -2266,11 +2265,12 @@ impl PaperSession {
         Ok(out)
     }
 
-    /// Strict M5.5 CSV export: enforces `validate_journal_review()` before
-    /// generating CSV, rejecting any fill with missing scanner snapshot,
-    /// missing replay position, missing tie-break, or label/fee errors.
+    /// CSV export behind the journal button. Label, fee, P&L and tie-break
+    /// errors reject it. A fill without a scanner snapshot or replay position,
+    /// which is normal for live trading, is exported and flagged `MISSING`
+    /// with a failed `REVIEW_STATUS`.
     pub fn export_validated_journal_csv(&mut self) -> Result<String, String> {
-        let _ = self.validate_journal_review()?;
+        self.validate_journal_structure()?;
         self.export_journal_csv()
     }
 }
@@ -3272,6 +3272,9 @@ impl Dashboard {
         self.paper.desk.cached_rows(self.paper.render_key(), || {
             let review_line = match self.paper.validate_journal_review() {
                 Ok(rows) => format!("PAPER REVIEW: OK ({} verified fills)", rows.len()),
+                Err(err) if self.paper.validate_journal_structure().is_ok() => format!(
+                    "PAPER REVIEW_FAIL: {err} · amounts and fees are verified, only the audit link is missing"
+                ),
                 Err(err) => format!("PAPER REVIEW_FAIL: {err}"),
             };
             let rows = self.paper.journal_rows().map(|rows| {
@@ -4526,7 +4529,7 @@ mod tests {
         let instrument = ticker.instrument_id();
 
         // Negative 1: Unlinked fill (missing scanner snapshot) driven through Dashboard
-        // fails review and strict CSV (but persists structurally), and is explicitly flagged in CSV and drawer UI.
+        // fails review (but persists and exports), and is explicitly flagged in CSV and drawer UI.
         let units = ticker.tick_lot_units();
         let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
             1,
@@ -4574,9 +4577,14 @@ mod tests {
             .validate_journal_review()
             .expect_err("fill with no snapshot must fail");
         assert!(err.contains("snapshot"), "{err}");
-        assert!(no_snap_dash.paper.export_validated_journal_csv().is_err());
+        assert!(
+            no_snap_dash
+                .paper
+                .export_validated_journal_csv()
+                .is_ok_and(|csv| csv.contains("REVIEW_STATUS=FAIL:"))
+        );
         // Structural persistence still succeeds (labels/fees/checksums
-        // are sound); only strict review/export reject the missing
+        // are sound); only the strict review rejects the missing
         // scanner link, before and after a save/reload round-trip.
         let no_snap_json = no_snap_dash
             .paper
@@ -4614,7 +4622,7 @@ mod tests {
         );
 
         // Negative 2: Fill with no replay position driven through Dashboard outside replay
-        // fails review and strict export (but persists structurally), and flags MISSING in CSV and drawer.
+        // fails review (but persists and exports), and flags MISSING in CSV and drawer.
         let mut no_replay_dash = Dashboard::blank();
         no_replay_dash
             .init_paper_session(
@@ -4638,7 +4646,12 @@ mod tests {
             .validate_journal_review()
             .expect_err("fill with no replay link must fail");
         assert!(err.contains("replay"), "{err}");
-        assert!(no_replay_dash.paper.export_validated_journal_csv().is_err());
+        assert!(
+            no_replay_dash
+                .paper
+                .export_validated_journal_csv()
+                .is_ok_and(|csv| csv.contains("REVIEW_STATUS=FAIL:"))
+        );
         // No-replay (live-path) fills still persist structurally so the
         // shutdown save in main.rs is not dropped; review keeps failing.
         let no_replay_json = no_replay_dash

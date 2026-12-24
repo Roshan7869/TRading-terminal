@@ -1155,6 +1155,16 @@ impl Dashboard {
         Ok(())
     }
 
+    /// Write the fill journal to a CSV file. It also stays on screen.
+    pub(super) fn export_paper_journal(&mut self) -> Result<(), String> {
+        let csv = self.paper.export_validated_journal_csv()?;
+        let name = format!("paper-journal-{}.csv", UnixMs::now().as_u64());
+        let path = data::data_path(Some(&name));
+        write_csv(&path, &csv)?;
+        self.paper.desk.status = Some(format!("Journal CSV written to {}", path.display()));
+        Ok(())
+    }
+
     // --- Views ---
 
     /// Risk section: status, locks, kill switch and the collapsible limits form.

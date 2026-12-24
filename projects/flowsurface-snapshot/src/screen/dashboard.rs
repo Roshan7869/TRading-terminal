@@ -1516,7 +1516,7 @@ impl Dashboard {
                 }
             }
             Message::PaperExportJournal => {
-                if let Err(err) = self.paper.export_validated_journal_csv() {
+                if let Err(err) = self.export_paper_journal() {
                     self.paper.set_error(err);
                 }
             }
