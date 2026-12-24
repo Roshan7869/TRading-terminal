@@ -7,19 +7,21 @@ use super::dataset_io::{
     expectancy_bps, load_candles, load_funding, strategy_label,
 };
 use super::lab::{
-    LabConfig, LabInput, LabReport, TableRow, Verdict, WalkForwardReport, WalkForwardSpec,
-    build_lab_report, walk_forward, with_actual_funding,
+    Combination, CombinationCandidate, FactorAnalysis, FamilyStability, LabConfig, LabInput,
+    LabReport, MAX_MEMBERS, TableRow, Verdict, WalkForwardReport, WalkForwardSpec,
+    build_combination, build_lab_report, factors_of, family_stability, net_bps_per_trade,
+    walk_forward, with_actual_funding,
 };
 use super::signals::{
-    ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet,
+    ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet, evaluate_signals,
     evaluate_signals_holdout,
 };
 use super::stats::{
     BootstrapKind, ConfidenceInterval, StatsError, bootstrap_mean_ci, default_mean_block,
 };
 use super::{
-    CostModel, MultipleTestCorrectionMethod, PerformanceMetrics, ResearchDataset, ResearchError,
-    ResearchReport, ResearchRunConfig, SimulatedTrade, StrategyParams,
+    CandidateReport, CostModel, MultipleTestCorrectionMethod, PerformanceMetrics, ResearchDataset,
+    ResearchError, ResearchReport, ResearchRunConfig, SimulatedTrade, StrategyParams,
     apply_multiple_test_correction, run_research_interruptible, summarize_trades,
 };
 use exchange::{Timeframe, UnixMs};
@@ -128,6 +130,14 @@ pub struct LabRun {
     /// Full evidence for the built-in candidate picked on in-sample data.
     pub picked: LabReport,
     pub walk_forward: Option<WalkForwardReport>,
+    /// Equal-weight combination of up to eight strategies picked in sample.
+    pub combination: Option<Combination>,
+    /// Why there is no combination, or how the one above was made.
+    pub combination_note: String,
+    /// Factor analysis of the picked built-in strategy, holdout only.
+    pub picked_factors: FactorAnalysis,
+    /// One entry per built-in strategy family, in-sample only.
+    pub parameter_stability: Vec<FamilyStability>,
     pub python: Vec<SignalRun>,
     pub skipped: Vec<SkippedFile>,
 }
@@ -259,6 +269,26 @@ pub fn run_lab(
     let picked_index = report.selected_candidate_index;
     let notional = config.position_notional;
 
+    // Built-in candidates first, then each Python file on its own. Members are
+    // chosen from this pool, so a file is never hidden by a twin it shares
+    // holdout trades with.
+    let funded = |trades: &[SimulatedTrade]| {
+        with_actual_funding(dataset, trades, config.costs, notional, &funding_pairs)
+    };
+    let mut pool: Vec<CombinationCandidate> = report
+        .candidates
+        .iter()
+        .map(|c| CombinationCandidate {
+            label: strategy_label(&c.params),
+            eligible: true,
+            in_sample: c
+                .in_sample_metrics
+                .as_ref()
+                .map_or_else(Vec::new, |m| funded(&m.trades)),
+            holdout: funded(&c.holdout_metrics.trades),
+        })
+        .collect();
+
     let names: Vec<String> = sets
         .iter()
         .map(|(_, set)| set.header().strategy.clone())
@@ -288,6 +318,33 @@ pub fn run_lab(
                 } else {
                     holdout.strategy.clone()
                 };
+                // Only a clean file can be judged on its in-sample trades.
+                let in_sample = if holdout.lookahead == LookaheadStatus::Clean {
+                    match evaluate_signals(
+                        dataset,
+                        &set,
+                        config.costs,
+                        config.initial_capital,
+                        config.position_notional,
+                        report.in_sample_window,
+                        ExitModel::StrategyRules,
+                        &mut should_cancel,
+                    ) {
+                        Ok(trades) => Some(trades),
+                        Err(SignalError::Research(ResearchError::Cancelled)) => {
+                            return Err(ResearchError::Cancelled.into());
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                pool.push(CombinationCandidate {
+                    label: label.clone(),
+                    eligible: in_sample.is_some(),
+                    in_sample: in_sample.as_deref().map_or_else(Vec::new, funded),
+                    holdout: funded(&holdout.holdout.trades),
+                });
                 let twin = python.iter_mut().find(|run| {
                     !holdout.holdout.trades.is_empty()
                         && run.holdout.lookahead == holdout.lookahead
@@ -488,6 +545,43 @@ pub fn run_lab(
         });
     }
 
+    checkpoint(&mut should_cancel)?;
+    progress("Building the combination");
+    let (combination, combination_note) = match build_combination(
+        dataset,
+        report.holdout_window,
+        notional,
+        config.initial_capital,
+        min_trades,
+        &pool,
+    ) {
+        Ok(built) => {
+            let note = format!(
+                "Built from {} strategies picked on in-sample results.",
+                built.members.len()
+            );
+            (Some(built), note)
+        }
+        Err(reason) => (None, reason),
+    };
+
+    checkpoint(&mut should_cancel)?;
+    progress("Factor analysis of the picked strategy");
+    let picked_factors = factors_of(
+        dataset,
+        report.holdout_window,
+        notional,
+        &pool[picked_index].holdout,
+    );
+
+    checkpoint(&mut should_cancel)?;
+    progress("Checking parameter stability");
+    let parameter_stability = stability_by_family(
+        &report.candidates,
+        &pool[..report.candidates.len()],
+        notional,
+    );
+
     let first_bar = bars[0].time;
     let last_bar = bars[bars.len() - 1].time;
     Ok(LabRun {
@@ -503,9 +597,50 @@ pub fn run_lab(
         report,
         picked,
         walk_forward: walk_forward_report,
+        combination,
+        combination_note,
+        picked_factors,
+        parameter_stability,
         python: python_runs,
         skipped,
     })
+}
+
+/// Family name for the parameter-stability table.
+fn family_name(params: &StrategyParams) -> &'static str {
+    match params {
+        StrategyParams::MovingAverageCrossover { .. } => "Average crossover",
+        StrategyParams::MomentumBreakout { .. } => "Momentum breakout",
+        StrategyParams::MeanReversionZScore { .. } => "Mean reversion",
+        StrategyParams::OrderBlockSignal { .. } => "Order block",
+    }
+}
+
+/// Each setting's label and in-sample net bps per trade.
+type FamilySettings = Vec<(String, Option<f64>)>;
+
+/// Groups the built-in grid by family, keeping the order of first appearance.
+fn stability_by_family(
+    candidates: &[CandidateReport],
+    pool: &[CombinationCandidate],
+    notional: f64,
+) -> Vec<FamilyStability> {
+    let mut families: Vec<(&'static str, FamilySettings)> = Vec::new();
+    for (candidate, entry) in candidates.iter().zip(pool) {
+        let family = family_name(&candidate.params);
+        let setting = (
+            entry.label.clone(),
+            net_bps_per_trade(&entry.in_sample, notional),
+        );
+        match families.iter_mut().find(|(name, _)| *name == family) {
+            Some((_, settings)) => settings.push(setting),
+            None => families.push((family, vec![setting])),
+        }
+    }
+    families
+        .iter()
+        .map(|(family, settings)| family_stability(family, settings))
+        .collect()
 }
 
 /// One Python strategy after its holdout replay.
@@ -1038,6 +1173,129 @@ pub fn render_markdown(run: &LabRun) -> String {
     }
     line!();
 
+    line!("## Combination (holdout, equal weight)");
+    line!(
+        "Members are picked on in-sample results only: a clean look-ahead check, enough in-sample trades, one per identical trade list, at most {MAX_MEMBERS}. Figures below are holdout only, after costs and funding."
+    );
+    line!();
+    line!("{}", cell(&run.combination_note));
+    line!();
+    if let Some(combination) = &run.combination {
+        line!("| Strategy | In-sample net bps per trade | Holdout trades |");
+        line!("|---|---:|---:|");
+        for member in &combination.members {
+            line!(
+                "| {} | {} | {} |",
+                cell(&member.label),
+                num(member.in_sample_bps, 2),
+                member.holdout_trades
+            );
+        }
+        line!();
+        line!(
+            "Correlation of daily net PnL (1 means the same days move together, below 0 means they offset):"
+        );
+        line!();
+        let header: Vec<String> = (1..=combination.members.len())
+            .map(|n| n.to_string())
+            .collect();
+        line!("| Strategy | {} |", header.join(" | "));
+        line!("|---|{}|", vec!["---:"; header.len()].join("|"));
+        for (index, (member, row)) in combination
+            .members
+            .iter()
+            .zip(&combination.correlation.values)
+            .enumerate()
+        {
+            let cells: Vec<String> = row.iter().map(|v| num(*v, 2)).collect();
+            line!(
+                "| {} {} | {} |",
+                index + 1,
+                cell(&member.label),
+                cells.join(" | ")
+            );
+        }
+        line!();
+        match &combination.highest_pair {
+            Some(pair) => line!(
+                "- Highest correlation: {} and {} at {}",
+                cell(&pair.first),
+                cell(&pair.second),
+                num(Some(pair.correlation), 2)
+            ),
+            None => line!("- Highest correlation: n/a"),
+        }
+        line!(
+            "- Equal-weight portfolio net PnL over the holdout: {}",
+            num(Some(combination.portfolio.total_net_pnl), 2)
+        );
+        line!(
+            "- Equal-weight portfolio maximum drawdown: {} of starting capital",
+            pct(combination.portfolio.max_drawdown_pct)
+        );
+        line!(
+            "- Days in the portfolio: {}",
+            combination.portfolio.points.len()
+        );
+    }
+    line!();
+
+    line!("## Factor analysis (holdout, daily)");
+    line!(
+        "Daily net return on the market's daily return and on the change in realised volatility, using only the day before for volatility. Alpha is the return left after those factors, in bps per day. An alpha t-value below 2 in absolute size is weak evidence of a real excess return. Needs 60 days."
+    );
+    line!();
+    line!(
+        "| Strategy | Days | Alpha (bps per day) | Alpha t | Market beta | Volatility change (per bp) | R squared |"
+    );
+    line!("|---|---:|---:|---:|---:|---:|---:|");
+    let mut factor_rows: Vec<(String, &FactorAnalysis)> =
+        vec![("Picked built-in strategy".to_owned(), &run.picked_factors)];
+    if let Some(combination) = &run.combination {
+        factor_rows.extend(
+            combination
+                .members
+                .iter()
+                .map(|m| (m.label.clone(), &m.factors)),
+        );
+    }
+    for (label, factors) in factor_rows {
+        line!(
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            cell(&label),
+            factors.days,
+            num(factors.alpha_bps_per_day, 2),
+            num(factors.alpha_t, 2),
+            num(factors.market_beta, 3),
+            num(factors.volatility_change_coefficient, 4),
+            num(factors.r_squared, 3)
+        );
+    }
+    line!();
+
+    line!("## Parameter stability (built-in grid, in-sample)");
+    line!(
+        "A plateau means the family's median setting is positive and at least 60% of its settings are positive. An isolated peak means one setting is positive without that. No positive settings means none is. Judged in sample only."
+    );
+    line!();
+    line!(
+        "| Family | Settings | Best setting | Best bps per trade | Median bps per trade | Positive share | Reading |"
+    );
+    line!("|---|---:|---|---:|---:|---:|---|");
+    for family in &run.parameter_stability {
+        line!(
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            cell(&family.family),
+            family.settings,
+            cell(family.best_label.as_deref().unwrap_or("n/a")),
+            num(family.best_in_sample_bps, 2),
+            num(family.median_in_sample_bps, 2),
+            pct_opt(family.positive_share),
+            family.verdict.label()
+        );
+    }
+    line!();
+
     line!("## Not modelled");
     let mut not_modelled = std::collections::BTreeSet::new();
     for signal in &run.python {
@@ -1372,6 +1630,35 @@ mod tests {
         // The biased twin has the same trades but must keep its own verdict.
         assert_eq!(row(run, "PlantedLeaky").verdict, RowVerdict::LooksAhead);
         assert!(run.rows.iter().all(|r| r.label != "PlantedCopy"));
+    }
+
+    #[test]
+    fn combination_and_stability_leave_out_the_leaky_file() {
+        let (run, _) = shared();
+        let combination = run
+            .combination
+            .as_ref()
+            .unwrap_or_else(|| panic!("no combination: {}", run.combination_note));
+        let labels: Vec<&str> = combination
+            .members
+            .iter()
+            .map(|m| m.label.as_str())
+            .collect();
+        assert!(labels.len() >= 2, "{labels:?}");
+        assert!(
+            !labels.iter().any(|l| l.contains("PlantedLeaky")),
+            "{labels:?}"
+        );
+        assert!(
+            run.parameter_stability
+                .iter()
+                .any(|f| f.family == "Average crossover")
+        );
+        let json = serde_json::to_string(run).unwrap();
+        assert!(!json.contains("NaN") && !json.contains("Infinity"));
+        let text = render_markdown(run);
+        assert!(text.contains("## Combination") && text.contains("## Parameter stability"));
+        assert!(!text.contains("NaN"));
     }
 
     #[test]

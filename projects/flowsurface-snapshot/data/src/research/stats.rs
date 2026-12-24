@@ -855,6 +855,111 @@ pub fn ols(y: &[f64], x: &[f64]) -> Option<OlsResult> {
     })
 }
 
+/// OLS of several regressors with an intercept, classical standard errors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegressionFit {
+    pub intercept: f64,
+    pub intercept_t: Option<f64>,
+    pub slopes: Vec<f64>,
+    pub slope_t: Vec<Option<f64>>,
+    pub r_squared: Option<f64>,
+    pub n: usize,
+}
+
+/// `y` on an intercept and `regressors`. `None` when there are too few rows,
+/// a regressor is constant or collinear, or an input is not finite. A perfect
+/// fit keeps its coefficients but has no t-values.
+pub fn ols_with_intercept(y: &[f64], regressors: &[&[f64]]) -> Option<RegressionFit> {
+    let n = y.len();
+    let k = regressors.len() + 1;
+    if n <= k + 1
+        || regressors.iter().any(|r| r.len() != n)
+        || y.iter()
+            .chain(regressors.iter().flat_map(|r| r.iter()))
+            .any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let ones = vec![1.0; n];
+    let mut columns: Vec<&[f64]> = vec![ones.as_slice()];
+    columns.extend(regressors.iter().copied());
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, z)| x * z).sum::<f64>();
+    let xtx: Vec<Vec<f64>> = (0..k)
+        .map(|i| (0..k).map(|j| dot(columns[i], columns[j])).collect())
+        .collect();
+    let xty: Vec<f64> = columns.iter().map(|c| dot(c, y)).collect();
+    let inverse = invert(&xtx)?;
+    let beta: Vec<f64> = (0..k)
+        .map(|i| (0..k).map(|j| inverse[i][j] * xty[j]).sum())
+        .collect();
+    let rss: f64 = (0..n)
+        .map(|t| {
+            let fitted: f64 = (0..k).map(|i| beta[i] * columns[i][t]).sum();
+            (y[t] - fitted).powi(2)
+        })
+        .sum();
+    let mean_y = y.iter().sum::<f64>() / n as f64;
+    let tss: f64 = y.iter().map(|v| (v - mean_y).powi(2)).sum();
+    let exact = rss <= tss * 1e-20;
+    let sigma2 = rss / (n - k) as f64;
+    let t_value = |i: usize| {
+        let se = (sigma2 * inverse[i][i]).sqrt();
+        (!exact && se > 0.0 && se.is_finite()).then(|| beta[i] / se)
+    };
+    Some(RegressionFit {
+        intercept: beta[0],
+        intercept_t: t_value(0),
+        slopes: beta[1..].to_vec(),
+        slope_t: (1..k).map(t_value).collect(),
+        r_squared: (tss > 0.0).then(|| (1.0 - rss / tss).clamp(0.0, 1.0)),
+        n,
+    })
+}
+
+/// Gauss-Jordan inverse with partial pivoting. `None` for a singular matrix.
+fn invert(matrix: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let k = matrix.len();
+    let scale = matrix
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let mut a: Vec<Vec<f64>> = matrix
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut augmented = row.clone();
+            augmented.extend((0..k).map(|j| f64::from(u8::from(i == j))));
+            augmented
+        })
+        .collect();
+    for col in 0..k {
+        let pivot = (col..k).max_by(|&p, &q| a[p][col].abs().total_cmp(&a[q][col].abs()))?;
+        if a[pivot][col].abs() <= FLAT_TOLERANCE * scale {
+            return None;
+        }
+        a.swap(col, pivot);
+        let divisor = a[col][col];
+        for value in &mut a[col] {
+            *value /= divisor;
+        }
+        for row in 0..k {
+            if row != col {
+                let factor = a[row][col];
+                if factor != 0.0 {
+                    let pivot_row = a[col].clone();
+                    for (value, p) in a[row].iter_mut().zip(&pivot_row) {
+                        *value -= factor * p;
+                    }
+                }
+            }
+        }
+    }
+    Some(a.into_iter().map(|row| row[k..].to_vec()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     //! Reference constants were computed independently with numpy/scipy 1.18.
@@ -865,6 +970,44 @@ mod tests {
             (actual - expected).abs() <= tol,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn regression_with_intercept_recovers_exact_coefficients() {
+        let x1: Vec<f64> = (0..30).map(|i| i as f64).collect();
+        let x2: Vec<f64> = (0..30).map(|i| ((i * i) % 7) as f64).collect();
+        let y: Vec<f64> = x1
+            .iter()
+            .zip(&x2)
+            .map(|(a, b)| 1.0 + 2.0 * a - 3.0 * b)
+            .collect();
+        let fit = ols_with_intercept(&y, &[&x1, &x2]).unwrap();
+        close(fit.intercept, 1.0, 1e-9);
+        close(fit.slopes[0], 2.0, 1e-9);
+        close(fit.slopes[1], -3.0, 1e-9);
+        assert_eq!(fit.intercept_t, None, "a perfect fit has no standard error");
+        close(fit.r_squared.unwrap(), 1.0, 1e-9);
+        assert_eq!(fit.n, 30);
+        let doubled: Vec<f64> = x1.iter().map(|a| 2.0 * a).collect();
+        assert!(ols_with_intercept(&y, &[&x1, &doubled]).is_none());
+        assert!(ols_with_intercept(&y[..4], &[&x1[..4], &x2[..4]]).is_none());
+    }
+
+    #[test]
+    fn regression_with_noise_reports_t_values_and_r_squared() {
+        let mut rng = SplitMix64::new(5);
+        let noise = |r: &mut SplitMix64| {
+            let u = ((r.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+            (u - 0.5) * 0.2
+        };
+        let x: Vec<f64> = (0..200).map(|i| (i % 17) as f64).collect();
+        let y: Vec<f64> = x.iter().map(|a| 4.0 + 0.5 * a + noise(&mut rng)).collect();
+        let fit = ols_with_intercept(&y, &[&x]).unwrap();
+        close(fit.intercept, 4.0, 0.05);
+        close(fit.slopes[0], 0.5, 0.01);
+        assert!(fit.intercept_t.unwrap().abs() > 100.0);
+        assert!(fit.slope_t[0].unwrap() > 100.0);
+        assert!(fit.r_squared.unwrap() > 0.99 && fit.r_squared.unwrap() <= 1.0);
     }
 
     fn never() -> impl FnMut() -> bool {
