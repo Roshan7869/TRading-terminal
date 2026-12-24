@@ -138,8 +138,8 @@ const ALPHA: f64 = 0.05;
 /// `1 / (trials + 1)`, so trials must grow with the number of strategies or
 /// nothing could survive the correction, however strong.
 const BASELINE_TRIALS_PER_STRATEGY: usize = 40;
-/// Signal files read per run; more are listed as skipped.
-const MAX_SIGNAL_FILES: usize = 200;
+/// Signal files for the chosen market read per run; more are listed as skipped.
+const MAX_SIGNAL_FILES: usize = 500;
 /// Above this many bars walk-forward is skipped (for example 5m data of two years).
 const WALK_FORWARD_MAX_BARS: usize = 500_000;
 const WALK_FORWARD_TRAIN_DAYS: usize = 365;
@@ -188,19 +188,50 @@ pub fn run_lab(
         let (paths, listing) = list_signal_files(dir)?;
         skipped.extend(listing);
         let mut other = 0usize;
+        let mut beyond = 0usize;
         for path in paths {
             checkpoint(&mut should_cancel)?;
+            // The first line names the market, so exports for other pairs are
+            // set aside without reading them. An unreadable first line goes to
+            // the full loader, which reports the reason.
+            if let Some((pair, timeframe)) = SignalSet::peek_market(&path)
+                && !same_market(&pair, &timeframe, &job.candles, dataset.timeframe)
+            {
+                other += 1;
+                continue;
+            }
+            if sets.len() == MAX_SIGNAL_FILES {
+                beyond += 1;
+                continue;
+            }
             let file = file_label(&path);
             match SignalSet::load(&path) {
-                Ok(set) if same_market(&set, &job.candles, dataset.timeframe) => {
-                    sets.push((file, set));
+                Ok(set) => {
+                    let header = set.header();
+                    if same_market(
+                        &header.pair,
+                        &header.timeframe,
+                        &job.candles,
+                        dataset.timeframe,
+                    ) {
+                        sets.push((file, set));
+                    } else {
+                        other += 1;
+                    }
                 }
-                Ok(_) => other += 1,
                 Err(error) => skipped.push(SkippedFile {
                     file,
                     reason: error.to_string(),
                 }),
             }
+        }
+        if beyond > 0 {
+            skipped.push(SkippedFile {
+                file: "signals folder".to_owned(),
+                reason: format!(
+                    "{beyond} more files beyond the limit of {MAX_SIGNAL_FILES} were not read"
+                ),
+            });
         }
         if other > 0 {
             skipped.push(SkippedFile {
@@ -585,34 +616,26 @@ fn list_signal_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<SkippedFile>), Wor
         }
     }
     paths.sort();
-    if paths.len() > MAX_SIGNAL_FILES {
-        let extra = paths.len() - MAX_SIGNAL_FILES;
-        paths.truncate(MAX_SIGNAL_FILES);
-        skipped.push(SkippedFile {
-            file: "signals folder".to_owned(),
-            reason: format!(
-                "{extra} more files beyond the limit of {MAX_SIGNAL_FILES} were not read"
-            ),
-        });
-    }
     Ok((paths, skipped))
 }
 
 /// Pair, market and timeframe must match the candles. `BTC/USDT:USDT` matches
 /// the `BTCUSDT` perpetual, `BTC/USDT` the spot pair.
-fn same_market(set: &SignalSet, candles: &CandleFile, timeframe: Timeframe) -> bool {
-    let header = set.header();
+fn same_market(
+    pair: &str,
+    signal_timeframe: &str,
+    candles: &CandleFile,
+    timeframe: Timeframe,
+) -> bool {
     let key = |text: &str| {
         text.chars()
             .filter(char::is_ascii_alphanumeric)
             .collect::<String>()
             .to_ascii_uppercase()
     };
-    header.pair.contains(':') == (candles.market == DataMarket::LinearPerp)
-        && key(header.pair.split(':').next().unwrap_or_default()) == key(&candles.symbol)
-        && header
-            .timeframe
-            .eq_ignore_ascii_case(&timeframe.to_string())
+    pair.contains(':') == (candles.market == DataMarket::LinearPerp)
+        && key(pair.split(':').next().unwrap_or_default()) == key(&candles.symbol)
+        && signal_timeframe.eq_ignore_ascii_case(&timeframe.to_string())
 }
 
 fn hold_length(params: &StrategyParams) -> usize {
@@ -1238,6 +1261,24 @@ mod tests {
             "not_modelled": ["order book depth"]
         })
         .to_string()
+    }
+
+    #[test]
+    fn exports_for_other_markets_are_set_aside_from_their_first_line() {
+        let path = std::env::temp_dir().join(format!("peek-{}.jsonl", std::process::id()));
+        // Only the header is valid: a full load would report the second line.
+        std::fs::write(
+            &path,
+            "{\"pair\": \"ETH/USDT:USDT\", \"timeframe\": \"1h\"}\nnot json\n",
+        )
+        .unwrap();
+        assert_eq!(
+            SignalSet::peek_market(&path),
+            Some(("ETH/USDT:USDT".to_owned(), "1h".to_owned()))
+        );
+        std::fs::write(&path, "not json\n").unwrap();
+        assert_eq!(SignalSet::peek_market(&path), None);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Entry on each planted bar, exit `HOLD` bars later: the trade enters on the

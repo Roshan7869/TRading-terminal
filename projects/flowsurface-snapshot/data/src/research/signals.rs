@@ -180,6 +180,24 @@ impl SignalSet {
         Self::from_reader(BufReader::new(file))
     }
 
+    /// Pair and timeframe from the first line alone. `None` when that line cannot
+    /// be read; use [`SignalSet::load`] to learn why.
+    pub fn peek_market(path: &Path) -> Option<(String, String)> {
+        #[derive(Deserialize)]
+        struct Market {
+            pair: String,
+            timeframe: String,
+        }
+        let file = open_bounded(path, MAX_FILE_BYTES).ok()?;
+        let mut line = Vec::new();
+        BufReader::new(file)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        let market: Market = serde_json::from_slice(&line).ok()?;
+        Some((market.pair, market.timeframe))
+    }
+
     pub fn from_reader(reader: impl BufRead) -> Result<Self, SignalError> {
         let mut reader = reader.take(MAX_FILE_BYTES + 1);
         let mut header: Option<ParsedHeader> = None;
