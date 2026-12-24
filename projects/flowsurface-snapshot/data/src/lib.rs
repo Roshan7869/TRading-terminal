@@ -364,12 +364,17 @@ pub fn load_boot_settings() -> BootSettings {
     // Non-destructive on purpose: reading boot settings happens before the
     // layout loader classifies the file, and a corrupt file must stay in
     // place for that classification (and its preserved backup copy).
-    let path = data_path(Some(SAVED_STATE_PATH));
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<State>(&contents).ok())
-        .map(|state| state.boot)
-        .unwrap_or_default()
+    match probe_saved_state() {
+        SavedStateProbe::Missing => BootSettings::default(),
+        SavedStateProbe::Present => {
+            read_from_file(SAVED_STATE_PATH).map_or_else(|_| BootSettings::default(), |s| s.boot)
+        }
+        // The layout loader rolls back to the same copy.
+        SavedStateProbe::Corrupt(_) | SavedStateProbe::Unreadable(_) => {
+            read_from_file(LAST_GOOD_STATE_PATH)
+                .map_or_else(|_| BootSettings::default(), |s| s.boot)
+        }
+    }
 }
 
 pub fn cleanup_old_market_data() -> usize {

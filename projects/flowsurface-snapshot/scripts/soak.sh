@@ -13,13 +13,16 @@
 #   2  report failed   the perf report could not be written
 #   3  not enough data the run did not collect enough input or frames to judge
 #   other              the app crashed; its data dir is kept for the logs
+# A run that ends without a report (window closed early, failed start) is not a
+# result: the script exits with 65 and keeps the data dir.
 #
-# Script-level errors use 64 (bad usage) and 66 (binary not found), which the
+# Script-level errors use 64 (bad usage), 65 (no report) and 66 (binary not found), which the
 # app never returns.
 
 set -euo pipefail
 
 readonly EXIT_USAGE=64
+readonly EXIT_NO_REPORT=65
 readonly EXIT_NO_BINARY=66
 readonly REPORT_NAME="perf-report.json"
 
@@ -123,7 +126,10 @@ if [ -f "$report" ]; then
     cat -- "$CALLER_DIR/$REPORT_NAME"
     echo
 else
-    echo "warning: no $REPORT_NAME was produced in $DATA_DIR" >&2
+    KEEP_DATA=1
+    echo "Incomplete run: the app exited with code $code without a report." >&2
+    echo "Logs and data are kept at: $DATA_DIR" >&2
+    exit "$EXIT_NO_REPORT"
 fi
 
 echo "Exit code $code: $(describe_exit_code "$code")"

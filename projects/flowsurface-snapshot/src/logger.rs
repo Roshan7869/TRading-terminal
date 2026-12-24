@@ -198,8 +198,13 @@ impl Logger {
     }
 
     fn truncate(&mut self) {
-        if let Ok(file) = open_append(&self.path)
-            && file.set_len(0).is_ok()
+        // Windows refuses to truncate through an append-only handle.
+        let cleared = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.path);
+        if cleared.is_ok()
+            && let Ok(file) = open_append(&self.path)
         {
             self.file = Some(file);
             self.current_size = 0;
@@ -380,5 +385,19 @@ mod tests {
         logger.write_all(b"next").expect("write after oversized");
         assert_eq!(fs::read(&previous).expect("read previous"), big);
         assert_eq!(fs::read(&path).expect("read current"), b"next");
+    }
+
+    #[test]
+    fn failed_rename_clears_the_log_and_keeps_writing() {
+        let dir = TempDir::new("fallback");
+        let path = dir.0.join("flowsurface.log");
+        // A directory in the way makes the rename fail.
+        fs::create_dir(dir.0.join(PREVIOUS_LOG_FILE_NAME)).expect("block the rename");
+        let mut logger = Logger::new(&path, 16).expect("open logger");
+
+        logger.write_all(b"0123456789").expect("first write");
+        logger.write_all(b"abcdefghij").expect("second write");
+
+        assert_eq!(fs::read(&path).expect("read current"), b"abcdefghij");
     }
 }

@@ -338,7 +338,7 @@ impl Flowsurface {
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
                 let task = self.map_dashboard_task(task, None);
-                if !self.inhibit_saves && self.autosave.is_due(now) {
+                if !self.inhibit_saves && !self.perf.is_soak() && self.autosave.is_due(now) {
                     return Task::batch([task, self.collect_specs(Message::AutosaveRequested)]);
                 }
                 return task;
@@ -1256,6 +1256,10 @@ impl Flowsurface {
     }
 
     fn save_state_to_disk(&mut self, windows: &HashMap<window::Id, WindowSpec>) {
+        if self.perf.is_soak() {
+            // The demo workspace of a soak run must not replace the user's own.
+            return;
+        }
         if self.inhibit_saves {
             // Recovery without a verified backup: never overwrite the
             // original corrupt file (or a prior backup) with the blank

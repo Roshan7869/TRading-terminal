@@ -1772,9 +1772,13 @@ mod tests {
             "FLOWSURFACE_TRUNCATED_ROLLBACK_CHILD",
             "truncated-rollback-complete",
             |dir| {
-                let good = good_state_text();
+                let good =
+                    good_state_text().replace("\"antialiasing\":true", "\"antialiasing\":false");
                 let restored = boot_good_then(dir, &good[..good.len() / 2]);
                 assert_rolled_back(&restored);
+
+                std::fs::write(dir.join(data::LAST_GOOD_STATE_PATH), &good).unwrap();
+                assert!(!data::load_boot_settings().antialiasing);
             },
         );
     }

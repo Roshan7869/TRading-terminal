@@ -1,18 +1,16 @@
 //! Connects the application loop to [`data::perf`].
 //!
 //! Input-to-paint runs from the moment an input event reaches the application
-//! to the moment control returns after the first later frame was presented.
+//! to the start of the frame after the one that shows it, which is when that
+//! frame is known to be presented.
 //! It covers message handling, layout, drawing and the present call. It does
-//! not cover the time before the window system delivers the event, or the time
-//! the display takes to show the frame.
+//! not cover the time before the window system delivers the event, the widgets'
+//! first pass over the event, or the time the display takes to show the frame.
 
 use data::perf::{Outcome, PerfMonitor, Report, resident_memory_bytes};
 use iced::{Event, Subscription, event, keyboard, mouse, window};
 use std::{
-    sync::{
-        LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -24,48 +22,63 @@ const MEMORY_INTERVAL: Duration = Duration::from_secs(10);
 pub const SOAK_ENV: &str = "FLOWSURFACE_SOAK_SECS";
 pub const SOAK_REPORT_FILE: &str = "perf-report.json";
 
-static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-/// Oldest input not painted yet, in microseconds since [`EPOCH`]. 0 is none.
-/// An atomic instead of a message: a message per mouse move would rebuild the
-/// whole view and slow down what is being measured.
-static PENDING_INPUT_US: AtomicU64 = AtomicU64::new(0);
+/// Shared with the subscription filter instead of using messages: a message
+/// per mouse move would rebuild the whole view and slow down what is measured.
+static TRACKER: Mutex<LatencyTracker> = Mutex::new(LatencyTracker {
+    waiting: None,
+    painting: None,
+    finished: Vec::new(),
+});
 
-fn micros_since_epoch(at: Instant) -> u64 {
-    (at.saturating_duration_since(*EPOCH).as_micros() as u64).max(1)
+struct LatencyTracker {
+    /// Oldest input that no frame has picked up yet.
+    waiting: Option<(window::Id, Instant)>,
+    /// Input shown by the frame that is being drawn and presented now.
+    painting: Option<(window::Id, Instant)>,
+    finished: Vec<Duration>,
 }
 
-fn note_input(at: Instant) {
-    let _ = PENDING_INPUT_US.compare_exchange(
-        0,
-        micros_since_epoch(at),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
-}
-
-/// Takes the pending input if the frame that started at `frame_start` could
-/// already show it.
-fn take_input_painted_by(frame_start: Instant) -> Option<u64> {
-    let pending = PENDING_INPUT_US.load(Ordering::Relaxed);
-    if pending == 0 || pending > micros_since_epoch(frame_start) {
-        return None;
+impl LatencyTracker {
+    fn input(&mut self, window: window::Id, at: Instant) {
+        self.waiting.get_or_insert((window, at));
     }
-    PENDING_INPUT_US.store(0, Ordering::Relaxed);
-    Some(pending)
+
+    /// Frames are drawn one after another on one thread, so the start of a
+    /// window's next frame proves that its previous one was presented.
+    fn frame_started(&mut self, window: window::Id, at: Instant) {
+        if let Some((_, input)) = self.painting.take_if(|(id, _)| *id == window) {
+            self.finished.push(at.saturating_duration_since(input));
+        }
+        if self.painting.is_none() {
+            self.painting = self
+                .waiting
+                .take_if(|(id, input)| *id == window && *input <= at);
+        }
+    }
 }
 
-/// Watches input without ever producing a message.
+/// Watches input and frames without ever producing a message.
 pub fn input_subscription<M: Send + 'static>() -> Subscription<M> {
-    event::listen_with(|event, _status, _window: window::Id| {
-        if matches!(
-            event,
+    event::listen_raw(|event, _status, window| {
+        let Ok(mut tracker) = TRACKER.lock() else {
+            return None;
+        };
+        match event {
+            Event::Window(window::Event::RedrawRequested(at)) => tracker.frame_started(window, at),
             Event::Mouse(
                 mouse::Event::CursorMoved { .. }
-                    | mouse::Event::ButtonPressed(_)
-                    | mouse::Event::WheelScrolled { .. }
-            ) | Event::Keyboard(keyboard::Event::KeyPressed { .. })
-        ) {
-            note_input(Instant::now());
+                | mouse::Event::ButtonPressed(_)
+                | mouse::Event::WheelScrolled { .. },
+            )
+            | Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                tracker.input(window, Instant::now());
+            }
+            // A closed window paints nothing any more.
+            Event::Window(window::Event::Closed) => {
+                tracker.waiting.take_if(|(id, _)| *id == window);
+                tracker.painting.take_if(|(id, _)| *id == window);
+            }
+            _ => {}
         }
         None
     })
@@ -88,7 +101,6 @@ pub struct Perf {
 
 impl Perf {
     pub fn new(soak: Option<Duration>) -> Self {
-        LazyLock::force(&EPOCH);
         let now = Instant::now();
         Self {
             monitor: PerfMonitor::default(),
@@ -108,14 +120,14 @@ impl Perf {
         self.monitor.record_update(duration);
     }
 
-    /// Call when the frame that started at `frame_start` has been presented.
+    /// Call once per frame with the time the frame started.
     pub fn on_frame(&mut self, frame_start: Instant) -> TickOutcome {
         let now = Instant::now();
 
-        if let Some(input_us) = take_input_painted_by(frame_start) {
-            self.monitor.record_input_to_paint(Duration::from_micros(
-                micros_since_epoch(now).saturating_sub(input_us),
-            ));
+        if let Ok(mut tracker) = TRACKER.lock() {
+            for latency in tracker.finished.drain(..) {
+                self.monitor.record_input_to_paint(latency);
+            }
         }
         if let Some(previous) = self.last_frame.replace(frame_start)
             && frame_start > previous
@@ -195,22 +207,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_is_matched_to_the_first_frame_that_can_show_it() {
-        LazyLock::force(&EPOCH);
-        std::thread::sleep(Duration::from_millis(2));
-        let frame_before = Instant::now();
-        std::thread::sleep(Duration::from_millis(2));
-        let first = Instant::now();
-        note_input(first);
-        note_input(first + Duration::from_millis(1));
+    fn latency_ends_when_the_frame_showing_the_input_was_presented() {
+        let mut tracker = LatencyTracker {
+            waiting: None,
+            painting: None,
+            finished: Vec::new(),
+        };
+        let (window, other) = (window::Id::unique(), window::Id::unique());
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
 
-        assert_eq!(take_input_painted_by(frame_before), None);
-        // The oldest waiting input is kept, so a burst is not under-reported.
-        let frame_after = first + Duration::from_millis(5);
-        assert_eq!(
-            take_input_painted_by(frame_after),
-            Some(micros_since_epoch(first))
-        );
-        assert_eq!(take_input_painted_by(frame_after), None);
+        tracker.input(window, at(10));
+        // The oldest waiting input counts, so a burst is not under-reported.
+        tracker.input(window, at(12));
+        // This frame started before the input and cannot show it.
+        tracker.frame_started(window, at(5));
+        // Another window's frames say nothing about this one.
+        tracker.frame_started(other, at(15));
+        tracker.frame_started(window, at(20));
+        assert!(tracker.finished.is_empty());
+
+        tracker.frame_started(window, at(36));
+        assert_eq!(tracker.finished, [Duration::from_millis(26)]);
+
+        tracker.frame_started(window, at(52));
+        assert_eq!(tracker.finished.len(), 1);
     }
 }
