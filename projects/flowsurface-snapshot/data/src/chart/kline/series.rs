@@ -2033,7 +2033,11 @@ impl BarVwapMoments {
             return;
         }
         let q = trade.qty.to_f64();
+<<<<<< claude/project-thread-g2jxet
+        if q <= 0.0 {
+=======
         if q.is_nan() || q <= 0.0 {
+>>>>>> main
             return;
         }
         let p = trade.price.to_f64();
