@@ -6,10 +6,11 @@ use crate::{
 };
 
 use super::{AdapterError, HttpHub, RequestPort};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 pub mod fetch;
 pub mod stream;
+mod trades;
 
 const WS_DOMAIN: &str = "stream.bybit.com";
 const FETCH_DOMAIN: &str = "https://api.bybit.com";
@@ -142,6 +143,22 @@ impl BybitHandle {
             .await
     }
 
+    pub async fn fetch_trades(
+        &self,
+        ticker: TickerInfo,
+        from_time: UnixMs,
+        data_path: Option<PathBuf>,
+    ) -> Result<Vec<crate::Trade>, AdapterError> {
+        self.request_port
+            .request(move |reply| BybitCommand::Trades {
+                ticker,
+                from_time,
+                data_path,
+                reply,
+            })
+            .await
+    }
+
     pub fn connect_depth_stream(
         self,
         ticker_info: TickerInfo,
@@ -222,6 +239,17 @@ impl super::FetchCommandHandler<MarketKind> for Worker {
     ) -> futures::future::BoxFuture<'_, Result<Vec<OpenInterest>, AdapterError>> {
         Box::pin(async move {
             fetch::fetch_historical_oi(&mut self.hub, ticker_info, range, timeframe).await
+        })
+    }
+
+    fn fetch_trades(
+        &mut self,
+        ticker_info: TickerInfo,
+        from_time: UnixMs,
+        data_path: Option<PathBuf>,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<crate::Trade>, AdapterError>> {
+        Box::pin(async move {
+            trades::fetch_trades(&mut self.hub, ticker_info, from_time, data_path).await
         })
     }
 }
