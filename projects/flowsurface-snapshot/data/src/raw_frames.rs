@@ -41,6 +41,10 @@ const KIND_FRAME: u8 = 2;
 const KIND_DROPPED: u8 = 3;
 /// kind, body length, then after the body a checksum.
 const RECORD_OVERHEAD: usize = 1 + 4 + 4;
+/// Limits on one session record, so a damaged or hostile file cannot make a
+/// reader hold an unbounded description.
+const MAX_SESSION_STREAMS: usize = 4096;
+const MAX_SESSION_STREAM_BYTES: usize = 256 * 1024;
 
 /// Larger frames are counted as dropped.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -436,8 +440,12 @@ impl Writer {
     fn write_block(&mut self) -> io::Result<u64> {
         if self.file.is_none() {
             // The block may refer to sessions described only in the old file,
-            // which the reader reports as unknown.
-            self.open_file()?;
+            // which the reader reports as unknown. Pruning may free the space
+            // that a failed open could not get.
+            if let Err(error) = self.open_file() {
+                self.prune();
+                return Err(error);
+            }
         }
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&self.block)?;
@@ -476,12 +484,12 @@ impl Writer {
                 self.sequence
             );
             let path = self.dir.join(name);
-            let mut file = match File::options().write(true).create_new(true).open(&path) {
+            let file = match File::options().write(true).create_new(true).open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             };
-            file.write_all(FILE_MAGIC)?;
+            let file = start_file(&path, file)?;
             self.shared
                 .counters
                 .files_created
@@ -559,6 +567,17 @@ impl Writer {
             }
         }
     }
+}
+
+/// Writes the file magic. A file whose header cannot be written, as on a full
+/// disk, is removed so that retries do not leave empty files behind.
+fn start_file(path: &Path, mut file: File) -> io::Result<File> {
+    if let Err(error) = file.write_all(FILE_MAGIC) {
+        drop(file);
+        remove(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 fn remove(path: &Path) -> bool {
@@ -755,10 +774,17 @@ impl Reader {
                     let host_len = le_u32(body.get(8..12)?) as usize;
                     let rest = body.get(12..)?;
                     let host = String::from_utf8_lossy(rest.get(..host_len)?).into_owned();
-                    let streams = String::from_utf8_lossy(&rest[host_len..])
+                    let stream_bytes = &rest[host_len..];
+                    let streams: Vec<String> = String::from_utf8_lossy(stream_bytes)
                         .lines()
                         .map(str::to_string)
                         .collect();
+                    if streams.len() > MAX_SESSION_STREAMS
+                        || stream_bytes.len() > MAX_SESSION_STREAM_BYTES
+                    {
+                        self.pending.push_back(Entry::Corrupt);
+                        continue;
+                    }
                     self.sessions
                         .insert(id, Arc::new(Session { id, host, streams }));
                 }
@@ -940,6 +966,63 @@ mod tests {
         assert_eq!(*arrival, UnixMs::new(1_001));
         assert_eq!(read.id, session.id);
         assert_eq!(read.host, "stream.example.test");
+    }
+
+    /// One session record exactly as `parse_records` reads it.
+    fn session_record(id: u64, host: &str, streams: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&(host.len() as u32).to_le_bytes());
+        body.extend_from_slice(host.as_bytes());
+        body.extend_from_slice(streams.as_bytes());
+        let mut record = vec![KIND_SESSION];
+        record.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        record.extend_from_slice(&body);
+        let crc = checksum(&record);
+        record.extend_from_slice(&crc.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn oversized_session_record_is_rejected_not_registered() {
+        let dir = TempDir::new("session-limits");
+        let path = write_blocks(&dir.0, &[b"frame"]);
+        let mut reader = Reader::open(&path).expect("open");
+        let host = "stream.example.test";
+        let many = "BTCUSDT trades\n".repeat(MAX_SESSION_STREAMS + 1);
+        let huge = "x".repeat(MAX_SESSION_STREAM_BYTES + 1);
+
+        reader
+            .parse_records(&session_record(1, host, "BTCUSDT trades\n"))
+            .expect("parses");
+        reader
+            .parse_records(&session_record(2, host, &many))
+            .expect("parses");
+        reader
+            .parse_records(&session_record(3, host, &huge))
+            .expect("parses");
+
+        assert_eq!(reader.sessions.get(&1).map(|s| s.streams.len()), Some(1));
+        assert!(!reader.sessions.contains_key(&2));
+        assert!(!reader.sessions.contains_key(&3));
+        let corrupt = reader
+            .pending
+            .iter()
+            .filter(|entry| **entry == Entry::Corrupt)
+            .count();
+        assert_eq!(corrupt, 2);
+    }
+
+    #[test]
+    fn failed_header_write_removes_the_new_file() {
+        let dir = TempDir::new("header-fail");
+        let path = dir.0.join("raw-0000000000001-000001.fsraw");
+        fs::write(&path, b"").expect("create");
+        // A handle that cannot be written, standing in for a full disk.
+        let read_only = File::open(&path).expect("open");
+
+        assert!(start_file(&path, read_only).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
