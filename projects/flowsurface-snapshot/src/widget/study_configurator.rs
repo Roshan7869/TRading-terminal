@@ -5,8 +5,10 @@ use crate::{
         inspector::{self, InspectorSection},
     },
 };
+use data::chart::kline::studies::analysis::NodeSettings;
 use data::chart::kline::{
-    KlineStudy, MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
+    ClusterSettings, KlineStudy, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
+    MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
     MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_TPO_VALUE_AREA_PERCENT,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource,
     TpoAnchor, TpoColorConfig, VolumeProfileColorConfig, VolumeProfileSchedule,
@@ -104,8 +106,67 @@ fn volume_profile_color_section<'a>(
                 on_change(colors.with_show_poc(all).with_show_npoc(show))
             }),
         ));
+        sections = sections.push(crate::widget::inspector::modal_container(
+            checkbox(colors.show_developing)
+                .label("Developing POC and value area")
+                .spacing(8)
+                .text_size(crate::style::text_size::SECTION)
+                .on_toggle(move |show| on_change(colors.with_show_developing(show)))
+                .width(Length::Fill),
+        ));
     }
+    sections = sections.push(volume_nodes_section(colors, on_change));
     sections.extend(controls).into()
+}
+
+const NODE_HVN_PERCENT_CHOICES: [u8; 5] = [40, 50, 60, 70, 80];
+const NODE_LVN_PERCENT_CHOICES: [u8; 5] = [15, 25, 35, 45, 55];
+
+fn volume_nodes_section<'a>(
+    colors: VolumeProfileColorConfig,
+    on_change: impl Fn(VolumeProfileColorConfig) -> KlineStudy + Copy + 'a,
+) -> Element<'a, KlineStudy> {
+    let nodes = colors.nodes;
+    let toggle = checkbox(nodes.enabled)
+        .label("HVN/LVN volume nodes")
+        .spacing(8)
+        .text_size(crate::style::text_size::SECTION)
+        .on_toggle(move |enabled| on_change(colors.with_nodes(NodeSettings { enabled, ..nodes })))
+        .width(Length::Fill);
+    let mut controls = column![toggle].spacing(8);
+    if nodes.enabled {
+        let hvn = pick_list(
+            NODE_HVN_PERCENT_CHOICES,
+            Some(nodes.hvn_percent),
+            move |hvn_percent| {
+                on_change(colors.with_nodes(NodeSettings {
+                    hvn_percent,
+                    ..nodes
+                }))
+            },
+        );
+        let lvn = pick_list(
+            NODE_LVN_PERCENT_CHOICES,
+            Some(nodes.lvn_percent),
+            move |lvn_percent| {
+                on_change(colors.with_nodes(NodeSettings {
+                    lvn_percent,
+                    ..nodes
+                }))
+            },
+        );
+        controls = controls.push(
+            container(
+                column![
+                    study_setting("HVN, % of peak volume", hvn),
+                    study_setting("LVN, % of the lower neighbouring node", lvn),
+                ]
+                .spacing(8),
+            )
+            .padding(iced::Padding::default().left(24)),
+        );
+    }
+    crate::widget::inspector::modal_container(controls)
 }
 
 pub fn poc_line_controls<'a, M: Clone + 'a>(
@@ -221,6 +282,7 @@ fn big_trades_threshold_slider<'a>(
     buy_color: ThemeColor,
     sell_color: ThemeColor,
     visible: bool,
+    cluster: ClusterSettings,
 ) -> Element<'a, KlineStudy> {
     classic_slider_row(
         Some(text("Size filter")),
@@ -232,6 +294,7 @@ fn big_trades_threshold_slider<'a>(
             buy_color,
             sell_color,
             visible,
+            cluster,
         },
         |step| big_trades_threshold_label(big_trades_threshold_at_step(*step as usize)),
         Some(1),
@@ -353,7 +416,9 @@ fn kline_study_config_view<'a>(
             buy_color,
             sell_color,
             visible,
+            cluster,
         } => {
+            let cluster = *cluster;
             let threshold = *threshold;
             let radius_scale = *radius_scale;
             let buy_color = *buy_color;
@@ -367,13 +432,67 @@ fn kline_study_config_view<'a>(
                         buy_color,
                         sell_color,
                         visible,
+                        cluster,
                     );
+                    let on_cluster_change = move |cluster| KlineStudy::BigTrades {
+                        threshold,
+                        radius_scale,
+                        buy_color,
+                        sell_color,
+                        visible,
+                        cluster,
+                    };
+                    let mut cluster_controls = column![
+                        checkbox(cluster.enabled)
+                            .label("Cluster nearby trades")
+                            .on_toggle(move |enabled| on_cluster_change(ClusterSettings {
+                                enabled,
+                                ..cluster
+                            })),
+                    ]
+                    .spacing(8);
+                    if cluster.enabled {
+                        cluster_controls = cluster_controls
+                            .push(classic_slider_row(
+                                Some(crate::widget::text::body("Within")),
+                                50..=MAX_CLUSTER_WINDOW_MS,
+                                cluster.window_ms,
+                                move |window_ms| {
+                                    on_cluster_change(ClusterSettings {
+                                        window_ms,
+                                        ..cluster
+                                    })
+                                },
+                                |value| format!("{value} ms"),
+                                Some(50),
+                            ))
+                            .push(classic_slider_row(
+                                Some(crate::widget::text::body("Price reach")),
+                                0..=MAX_CLUSTER_TICKS,
+                                cluster.ticks,
+                                move |ticks| {
+                                    on_cluster_change(ClusterSettings { ticks, ..cluster })
+                                },
+                                |value| format!("{value} ticks"),
+                                Some(1),
+                            ))
+                            .push(
+                                checkbox(cluster.pie)
+                                    .label("Pie for buy and sell in one spot")
+                                    .on_toggle(move |pie| {
+                                        on_cluster_change(ClusterSettings { pie, ..cluster })
+                                    }),
+                            );
+                    }
+                    let cluster_section = study_setting("Clustering", cluster_controls);
+
                     let on_radius_change = move |radius_scale| KlineStudy::BigTrades {
                         threshold,
                         radius_scale,
                         buy_color,
                         sell_color,
                         visible,
+                        cluster,
                     };
                     let mut radius_controls = column![
                         checkbox(radius_scale.is_some())
@@ -393,7 +512,7 @@ fn kline_study_config_view<'a>(
                     }
                     let radius_section = study_setting("Visualization", radius_controls);
 
-                    column![slider, radius_section]
+                    column![slider, radius_section, cluster_section]
                         .spacing(inspector::MODAL_SECTION_SPACING)
                         .into()
                 }
@@ -407,6 +526,7 @@ fn kline_study_config_view<'a>(
                         buy_color,
                         sell_color,
                         visible,
+                        cluster,
                     },
                 ),
                 inspector::InspectorTab::Source => column![].into(),

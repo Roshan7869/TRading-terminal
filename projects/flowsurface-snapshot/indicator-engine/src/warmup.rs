@@ -62,7 +62,7 @@ fn anchored_arguments<'a>(
     program: &'a HirProgram,
     registry: &IntrinsicRegistry,
 ) -> impl Iterator<Item = &'a [ExprId]> {
-    let avwap = registry.find("ta.avwap").map(|(id, _)| id);
+    let anchored = ["ta.avwap", "ta.avwap_stdev"].map(|name| registry.find(name).map(|(id, _)| id));
     program
         .expressions
         .iter()
@@ -71,7 +71,7 @@ fn anchored_arguments<'a>(
                 intrinsic,
                 arguments,
                 ..
-            } if Some(*intrinsic) == avwap => Some(arguments.as_slice()),
+            } if anchored.contains(&Some(*intrinsic)) => Some(arguments.as_slice()),
             _ => None,
         })
 }

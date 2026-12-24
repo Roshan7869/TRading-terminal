@@ -700,8 +700,12 @@ fn trade_line(engine: &PaperEngine, episode: &TradeEpisode) -> String {
         .filter(|tags| !tags.is_empty())
         .unwrap_or_else(|| "none".to_owned());
     let setup = episode.setup.as_deref().unwrap_or(UNTAGGED_SETUP);
+    let funding = match episode.funding_cents {
+        0 => String::new(),
+        cents => format!(" (after {})", super::orders::funding_text(cents)),
+    };
     format!(
-        "{} {} {side} qty {} in {} out {exit} net {net} MAE {mae} MFE {mfe} setup {setup} mistakes {mistakes}",
+        "{} {} {side} qty {} in {} out {exit} net {net}{funding} MAE {mae} MFE {mfe} setup {setup} mistakes {mistakes}",
         utc_minute(episode.open_time),
         episode.instrument,
         format_qty_units(episode.entry_qty.units),
@@ -1272,9 +1276,11 @@ impl Dashboard {
         };
         let desk = &self.paper.desk;
         let s = &cache.overall;
-        let mut section =
-            column![text("Performance (closed trades, net of fees)").size(style::text_size::SMALL)]
-                .spacing(4);
+        let mut section = column![
+            text("Performance (closed trades, net of fees and funding)")
+                .size(style::text_size::SMALL)
+        ]
+        .spacing(4);
 
         let mut grouping_row = row![].spacing(6).align_y(Alignment::Center);
         for grouping in Grouping::ALL {

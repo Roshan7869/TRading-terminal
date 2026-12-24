@@ -100,6 +100,7 @@ impl Default for Pane {
 pub struct Settings {
     pub tick_multiply: Option<exchange::TickMultiplier>,
     pub visual_config: Option<VisualConfig>,
+    #[serde(deserialize_with = "crate::util::ok_or_default")]
     pub selected_basis: Option<Basis>,
 }
 
@@ -253,7 +254,7 @@ impl PaneSetup {
                 ContentKind::CandlestickChart => {
                     let current = current_basis.and_then(|b| match b {
                         Basis::Time(tf) if exchange.supports_kline_timeframe(tf) => Some(b),
-                        Basis::Tick(_) => Some(b),
+                        Basis::Tick(_) | Basis::Bar(_) => Some(b),
                         _ => None,
                     });
 

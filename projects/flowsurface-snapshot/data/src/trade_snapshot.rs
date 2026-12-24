@@ -238,6 +238,7 @@ mod tests {
             avg_exit_price: close_ms.map(|_| Price::from_units(10_100)),
             gross_pnl_cents: 0,
             fees_cents: 0,
+            funding_cents: 0,
             net_pnl_cents: 0,
             fill_count: 2,
             setup: None,

@@ -1,0 +1,46 @@
+language(1)
+indicator("Rolling VWAP", id = "core.rolling-vwap", sourceable = true, max_bars_back = 500,
+    description = "Volume-weighted average price of the last N bars, with volume-weighted standard deviation bands.")
+display(view = "primary_overlay", layer_name = "Rolling VWAP")
+length = input.int(20, "Period", min = 2, max = 500)
+source_name = input.string("Hlc3", "Price source", options = ["Open", "High", "Low", "Close", "Hlc3", "Ohlc4"])
+show_first = input.bool(true, "1 standard deviation bands", group = "bands")
+show_second = input.bool(true, "2 standard deviation bands", group = "bands")
+show_third = input.bool(true, "3 standard deviation bands", group = "bands")
+price = switch source_name {
+    "Open" => chart.open,
+    "High" => chart.high,
+    "Low" => chart.low,
+    "Close" => chart.close,
+    "Hlc3" => chart.hlc3,
+    default => chart.ohlc4
+}
+
+volume = ta.sma(chart.volume, length)
+turnover = ta.sma(price * chart.volume, length)
+value = select(volume > 0, turnover / volume, na)
+
+// The deviation is summed from the window itself: subtracting squared averages loses precision at large prices.
+squares = 0.0
+weight = 0.0
+for back = 0 to length - 1 {
+    past_price = price[back]
+    past_volume = chart.volume[back]
+    distance = past_price - value
+    squares := squares + past_volume * distance * distance
+    weight := weight + past_volume
+}
+deviation = select(weight > 0, math.sqrt(squares / weight), na)
+
+plot(value, id = "value", title = "VWAP", precision = "instrument", color_slot = "main", width = 1.2)
+plot(select(show_first, value + deviation, na), id = "upper_1", title = "Upper 1", precision = "instrument", color_slot = "first", layer_title = "+1", width = 0.9)
+plot(select(show_first, value - deviation, na), id = "lower_1", title = "Lower 1", precision = "instrument", color_slot = "first", layer_title = "-1", width = 0.9)
+plot(select(show_second, value + 2 * deviation, na), id = "upper_2", title = "Upper 2", precision = "instrument", color_slot = "second", layer_title = "+2", width = 0.8)
+plot(select(show_second, value - 2 * deviation, na), id = "lower_2", title = "Lower 2", precision = "instrument", color_slot = "second", layer_title = "-2", width = 0.8)
+plot(select(show_third, value + 3 * deviation, na), id = "upper_3", title = "Upper 3", precision = "instrument", color_slot = "third", layer_title = "+3", width = 0.8)
+plot(select(show_third, value - 3 * deviation, na), id = "lower_3", title = "Lower 3", precision = "instrument", color_slot = "third", layer_title = "-3", width = 0.8)
+
+style("main", title = "VWAP", role = "primary")
+style("first", title = "1 sd", role = "primary", shade = "soft")
+style("second", title = "2 sd", role = "secondary")
+style("third", title = "3 sd", role = "warning", shade = "soft")

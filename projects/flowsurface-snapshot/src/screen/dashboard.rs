@@ -4,6 +4,7 @@ pub mod pane;
 mod paper_desk;
 pub mod preset;
 pub mod replay;
+mod tape_links;
 mod trade_snapshots;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
@@ -18,6 +19,7 @@ use crate::{
         fetcher::{self, FetchSpec, FetchedData},
         stream::ResolvedStream,
     },
+    market_intel::{self, MarketIntel},
     screen::tickers_table::TickersTable,
     style,
     theme::ThemeState,
@@ -114,6 +116,14 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
+    /// Input from a market intelligence drawer, handled by the app.
+    Intel(market_intel::Message),
+    /// Published funding for a paper position, asked for at the given time.
+    PaperFunding(
+        exchange::InstrumentId,
+        UnixMs,
+        Result<Vec<exchange::funding::FundingSettlement>, String>,
+    ),
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
 }
@@ -127,6 +137,8 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerKind {
     Alerts,
+    MarketScan,
+    Options,
     Replay,
     PaperOrders,
     Positions,
@@ -135,8 +147,10 @@ pub enum DrawerKind {
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Alerts,
+        Self::MarketScan,
+        Self::Options,
         Self::Replay,
         Self::PaperOrders,
         Self::Positions,
@@ -667,9 +681,20 @@ impl Dashboard {
                 DrawerKind::Alerts => DrawerSurface {
                     kind,
                     title: "Alerts",
-                    availability: "Unavailable — no alert engine is wired in this build",
-                    detail: "Nothing is being monitored for alerts. Alerts will appear \
-                             here once an alert engine is connected.",
+                    availability: "Status is shown in the drawer",
+                    detail: "Metric alert rules and their history.",
+                },
+                DrawerKind::MarketScan => DrawerSurface {
+                    kind,
+                    title: "Market scan",
+                    availability: "Status is shown in the drawer",
+                    detail: "Perpetual contracts ranked across venues.",
+                },
+                DrawerKind::Options => DrawerSurface {
+                    kind,
+                    title: "Options gamma",
+                    availability: "Status is shown in the drawer",
+                    detail: "BTC and ETH options exposure from Deribit.",
                 },
                 DrawerKind::Replay if self.replay_is_active() => DrawerSurface {
                     kind,
@@ -884,6 +909,7 @@ pub enum Event {
     },
     IndicatorCatalog(manifest::Message),
     OpenDemoWorkspace,
+    Intel(market_intel::Message),
 }
 
 impl Dashboard {
@@ -1384,6 +1410,14 @@ impl Dashboard {
             Message::OpenDemo => {
                 return (Task::none(), Some(Event::OpenDemoWorkspace));
             }
+            Message::Intel(message) => {
+                if matches!(message, market_intel::Message::AlertFromRow(_))
+                    && self.drawer_open != Some(DrawerKind::Alerts)
+                {
+                    self.toggle_drawer(DrawerKind::Alerts);
+                }
+                return (Task::none(), Some(Event::Intel(message)));
+            }
             Message::ToggleDrawer(kind) => {
                 self.toggle_drawer(kind);
                 if kind == DrawerKind::Replay {
@@ -1484,6 +1518,9 @@ impl Dashboard {
                 if let Err(err) = self.paper.export_validated_journal_csv() {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperFunding(instrument, asked_at, result) => {
+                self.on_paper_funding(instrument, asked_at, result);
             }
             Message::PaperDesk(message) => {
                 self.paper_desk_update(message);
@@ -1855,6 +1892,7 @@ impl Dashboard {
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
         workspace_name: &'a str,
+        intel: &'a MarketIntel,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
             let is_focused = self.focus == Some((main_window.id, id));
@@ -1885,13 +1923,37 @@ impl Dashboard {
         column![
             self.workspace_top_row(main_window, workspace_name),
             pane_grid,
-            self.workspace_drawer()
+            self.workspace_drawer(main_window.id, intel)
         ]
         .spacing(6)
         .into()
     }
 
-    fn workspace_drawer<'a>(&'a self) -> Element<'a, Message> {
+    /// Series of an open live time chart of `ticker` on `timeframe`.
+    pub fn live_kline_series(
+        &self,
+        ticker: exchange::Ticker,
+        timeframe: exchange::Timeframe,
+    ) -> Option<&data::chart::kline::series::KlineSeries> {
+        self.iter_all_pane_states()
+            .filter(|state| state.feed_source().is_live_mode())
+            .find_map(|state| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } if chart.base_ticker_info().ticker == ticker
+                    && chart.basis() == data::chart::Basis::Time(timeframe) =>
+                {
+                    chart.series().first()
+                }
+                _ => None,
+            })
+    }
+
+    fn workspace_drawer<'a>(
+        &'a self,
+        main_window: window::Id,
+        intel: &'a MarketIntel,
+    ) -> Element<'a, Message> {
         let open = self.drawer_open;
         let mut tabs = row![].align_y(Alignment::Center).spacing(6);
         for surface in self.drawer_surfaces() {
@@ -1916,15 +1978,13 @@ impl Dashboard {
             ) {
                 drawer = drawer.push(self.orders_drawer_content(kind));
             } else {
-                let surface = self
-                    .drawer_surfaces()
-                    .into_iter()
-                    .find(|surface| surface.kind == kind)
-                    .expect("open drawer kind always has a surface");
-                drawer = drawer.push(
-                    text(format!("{}: {}", surface.availability, surface.detail))
-                        .size(crate::style::text_size::SMALL),
-                );
+                let focused = self
+                    .focus
+                    .and_then(|(window, pane)| self.get_pane(main_window, window, pane))
+                    .and_then(pane::State::stream_pair)
+                    .map(|info| info.ticker);
+                drawer =
+                    drawer.push(market_intel::drawer(intel, kind, focused).map(Message::Intel));
             }
         }
 
@@ -2520,7 +2580,7 @@ impl Dashboard {
             && dispatch_source != Some(FeedSource::Replay)
             && let StreamKind::Depth { ticker_info, .. } = stream
         {
-            self.on_paper_live_depth(*ticker_info, &depth, meta.arrival_time);
+            self.on_paper_live_depth(*ticker_info, update_t, &depth, meta.arrival_time);
         }
 
         for pane_uuid in painted_demo_panes {
@@ -2543,6 +2603,7 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2553,14 +2614,22 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
             });
+
+        if accepted
+            && dispatch_source != Some(FeedSource::Replay)
+            && let StreamKind::Trades { ticker_info } = stream
+        {
+            self.on_paper_live_trades(*ticker_info, buffer, meta.arrival_time);
+        }
 
         for pane_uuid in painted_demo_panes {
             self.demo.request_paint(pane_uuid);
@@ -2946,6 +3015,7 @@ impl Dashboard {
         }
         self.tick_replay_wall_clock(now);
         self.autosave_paper_journal(now);
+        tasks.extend(self.poll_paper_funding(now, &data_sources.api_http));
         let snapshot_dir = self.trade_snapshot_dir();
         self.update_trade_snapshots(now, snapshot_dir.as_deref());
         self.research.pump_once();
@@ -3360,6 +3430,18 @@ impl Dashboard {
                 self.apply_scanner_zone_highlight(main_window, window, pane, highlight);
                 (Task::none(), None)
             }
+            Some(pane::Effect::TapeJump {
+                instrument,
+                time,
+                price,
+            }) => (
+                self.jump_linked_charts(main_window, window, pane, instrument, time, price),
+                None,
+            ),
+            Some(pane::Effect::ShowOnTape { instrument, time }) => (
+                self.scroll_linked_tapes(main_window, window, pane, instrument, time),
+                None,
+            ),
             Some(pane::Effect::FocusWidget(id)) => (iced::widget::operation::focus(id), None),
             Some(pane::Effect::OpenNetworkSettings) => {
                 (Task::none(), Some(Event::OpenNetworkSettings))

@@ -249,9 +249,7 @@ impl Dashboard {
         if !self.paper.is_live_account() {
             return None;
         }
-        Self::default_paper_journal_path()
-            .parent()
-            .map(|dir| dir.join(SNAPSHOT_DIR_NAME))
+        Some(self.paper.journal_path()?.with_file_name(SNAPSHOT_DIR_NAME))
     }
 
     /// Called about once a second. Does nothing unless the ledger changed or a
@@ -523,6 +521,7 @@ mod tests {
             avg_exit_price: close_ms.map(|_| Price::from_units(641_000_000_000)),
             gross_pnl_cents: 0,
             fees_cents: 0,
+            funding_cents: 0,
             net_pnl_cents: 0,
             fill_count: 2,
             setup: None,

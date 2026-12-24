@@ -131,6 +131,9 @@ pub enum BootOrigin {
         /// backup that must not be overwritten) — saving is then inhibited
         /// and no preservation claim may be made.
         backup_path: Option<std::path::PathBuf>,
+        /// The workspace was restored from the last good copy instead of
+        /// starting blank.
+        rolled_back: bool,
     },
 }
 
@@ -167,6 +170,29 @@ impl BootOrigin {
             Self::Corrupt {
                 error,
                 backup_path: Some(backup_path),
+                rolled_back: true,
+            } => Some(format!(
+                "saved layout could not be loaded ({error}); a verified copy of the \
+                 original saved-state file is preserved at {} — the workspace was \
+                 rolled back to the last good copy",
+                backup_path.display()
+            )),
+            Self::Corrupt {
+                error,
+                backup_path: None,
+                rolled_back: true,
+            } => Some(format!(
+                "saved layout could not be loaded ({error}); no verified backup copy \
+                 could be made — the original saved-state file at {} was left in \
+                 place and any prior backup was not overwritten, so saving is \
+                 inhibited until the original file is backed up manually; the \
+                 workspace was rolled back to the last good copy",
+                data::data_path(Some(data::SAVED_STATE_PATH)).display()
+            )),
+            Self::Corrupt {
+                error,
+                backup_path: Some(backup_path),
+                ..
             } => Some(format!(
                 "saved layout could not be loaded ({error}); a verified copy of the \
                  original saved-state file is preserved at {} — started with a blank \
@@ -176,6 +202,7 @@ impl BootOrigin {
             Self::Corrupt {
                 error,
                 backup_path: None,
+                ..
             } => Some(format!(
                 "saved layout could not be loaded ({error}); no verified backup copy \
                  could be made — the original saved-state file at {} was left in \
@@ -447,23 +474,42 @@ fn corrupt_state(error: String) -> SavedState {
         Err(backup_error) => (None, format!("{error}; backup unverified: {backup_error}")),
     };
 
+    let last_good = data::read_from_file(data::LAST_GOOD_STATE_PATH)
+        .ok()
+        .filter(|state| !state.layout_manager.layouts.is_empty());
+    let rolled_back = last_good.is_some();
+    let workspace = if rolled_back {
+        "Rolling back to the last good copy"
+    } else {
+        "Starting with a blank recovery workspace"
+    };
+
     match &backup_path {
         Some(path) => log::error!(
-            "Saved layout could not be loaded ({error}). Starting with a blank \
-             recovery workspace; a verified copy is preserved at {}.",
+            "Saved layout could not be loaded ({error}). {workspace}; a verified \
+             copy is preserved at {}.",
             path.display()
         ),
         None => log::error!(
-            "Saved layout could not be loaded ({error}). Starting with a blank \
-             recovery workspace; no verified backup copy exists, so saving is \
-             inhibited and the original file was left in place."
+            "Saved layout could not be loaded ({error}). {workspace}; no verified \
+             backup copy exists, so saving is inhibited and the original file was \
+             left in place."
         ),
     }
 
-    SavedState {
-        boot_origin: BootOrigin::Corrupt { error, backup_path },
-        layout_manager: LayoutManager::recovery_blank(),
-        ..SavedState::default()
+    let boot_origin = BootOrigin::Corrupt {
+        error,
+        backup_path,
+        rolled_back,
+    };
+
+    match last_good {
+        Some(state) => restore_state(state, boot_origin),
+        None => SavedState {
+            boot_origin,
+            layout_manager: LayoutManager::recovery_blank(),
+            ..SavedState::default()
+        },
     }
 }
 
@@ -479,108 +525,108 @@ pub fn load_saved_state() -> SavedState {
         data::SavedStateProbe::Present => match data::read_from_file(data::SAVED_STATE_PATH) {
             Err(e) => corrupt_state(e.to_string()),
             Ok(state) => {
-                let mut de_layouts = vec![];
-
-                for layout in &state.layout_manager.layouts {
-                    let mut popout_windows = Vec::new();
-
-                    for (pane, window_spec) in &layout.dashboard.popout {
-                        let configuration = configuration(pane.clone());
-                        popout_windows.push((configuration, *window_spec));
-                    }
-
-                    let layout_id = Uuid::new_v4();
-
-                    let dashboard = Dashboard::from_config(
-                        configuration(layout.dashboard.pane.clone()),
-                        popout_windows,
-                        layout.dashboard.chart_settings,
-                    );
-
-                    de_layouts.push((layout.name.clone(), layout_id, dashboard));
-                }
-
+                data::store_last_good_saved_state();
                 let boot_origin = if state.layout_manager.layouts.is_empty() {
                     BootOrigin::RestoredEmpty
                 } else {
                     BootOrigin::Restored
                 };
-
-                let layout_manager = {
-                    let mut layouts = Vec::with_capacity(de_layouts.len());
-
-                    for (name, layout_id, dashboard) in de_layouts {
-                        let id = LayoutId {
-                            unique: layout_id,
-                            name,
-                        };
-                        layouts.push(Layout { id, dashboard });
-                    }
-
-                    let restored_empty = layouts.is_empty();
-                    if restored_empty {
-                        log::error!(
-                            "Saved state contained no layouts. Starting with a default layout."
-                        );
-                    }
-
-                    let active_layout =
-                        state
-                            .layout_manager
-                            .active_layout
-                            .as_ref()
-                            .and_then(|target_name| {
-                                layouts
-                                    .iter()
-                                    .find(|layout| layout.id.name == *target_name)
-                                    .map(|layout| layout.id.clone())
-                            });
-                    let mut layout_manager = LayoutManager::from_config(
-                        layouts,
-                        active_layout,
-                        state.layout_manager.chart_presets.clone(),
-                    );
-                    // Existing users keep their saved layout untouched and are
-                    // offered the Orderflow preset as a new workspace instead.
-                    layout_manager.set_offer_orderflow_preset(boot_origin.offers_new_workspace());
-                    layout_manager
-                };
-
-                // Hydrate secrets from keychain into the network config
-                let mut network = state.network.clone();
-                if network.server_auth_token.is_none()
-                    && let Some(ref url) = network.server_url
-                {
-                    network.server_auth_token = data::config::auth::load_server_token(url);
-                }
-                exchange::unit::qty::set_preferred_currency(state.size_in_quote_ccy);
-                crate::connector::fetcher::set_trade_fetch_mode(
-                    state.network.trade_fetch_mode.clone(),
-                );
-
-                if let Some(proxy) = network.proxy.as_mut()
-                    && proxy.auth().is_none()
-                    && let Some(auth) = data::config::auth::load_proxy_auth(proxy)
-                {
-                    proxy.set_auth(Some(auth));
-                }
-
-                SavedState {
-                    boot_origin,
-                    theme: state.selected_theme,
-                    custom_theme: state.custom_theme,
-                    layout_manager,
-                    main_window: state.main_window,
-                    timezone: state.timezone,
-                    sidebar: state.sidebar,
-                    scale_factor: state.scale_factor,
-                    audio_cfg: state.audio_cfg,
-                    volume_size_unit: state.size_in_quote_ccy,
-                    network,
-                    cache_market_metadata: state.cache_market_metadata,
-                }
+                restore_state(state, boot_origin)
             }
         },
+    }
+}
+
+/// Build the runtime state from a parsed saved state.
+fn restore_state(state: data::State, boot_origin: BootOrigin) -> SavedState {
+    let mut de_layouts = vec![];
+
+    for layout in &state.layout_manager.layouts {
+        let mut popout_windows = Vec::new();
+
+        for (pane, window_spec) in &layout.dashboard.popout {
+            let configuration = configuration(pane.clone());
+            popout_windows.push((configuration, *window_spec));
+        }
+
+        let layout_id = Uuid::new_v4();
+
+        let dashboard = Dashboard::from_config(
+            configuration(layout.dashboard.pane.clone()),
+            popout_windows,
+            layout.dashboard.chart_settings,
+        );
+
+        de_layouts.push((layout.name.clone(), layout_id, dashboard));
+    }
+
+    let layout_manager = {
+        let mut layouts = Vec::with_capacity(de_layouts.len());
+
+        for (name, layout_id, dashboard) in de_layouts {
+            let id = LayoutId {
+                unique: layout_id,
+                name,
+            };
+            layouts.push(Layout { id, dashboard });
+        }
+
+        let restored_empty = layouts.is_empty();
+        if restored_empty {
+            log::error!("Saved state contained no layouts. Starting with a default layout.");
+        }
+
+        let active_layout = state
+            .layout_manager
+            .active_layout
+            .as_ref()
+            .and_then(|target_name| {
+                layouts
+                    .iter()
+                    .find(|layout| layout.id.name == *target_name)
+                    .map(|layout| layout.id.clone())
+            });
+        let mut layout_manager = LayoutManager::from_config(
+            layouts,
+            active_layout,
+            state.layout_manager.chart_presets.clone(),
+        );
+        // Existing users keep their saved layout untouched and are
+        // offered the Orderflow preset as a new workspace instead.
+        layout_manager.set_offer_orderflow_preset(boot_origin.offers_new_workspace());
+        layout_manager
+    };
+
+    // Hydrate secrets from keychain into the network config
+    let mut network = state.network.clone();
+    if network.server_auth_token.is_none()
+        && let Some(ref url) = network.server_url
+    {
+        network.server_auth_token = data::config::auth::load_server_token(url);
+    }
+    exchange::unit::qty::set_preferred_currency(state.size_in_quote_ccy);
+    crate::connector::fetcher::set_trade_fetch_mode(state.network.trade_fetch_mode.clone());
+
+    if let Some(proxy) = network.proxy.as_mut()
+        && proxy.auth().is_none()
+        && let Some(auth) = data::config::auth::load_proxy_auth(proxy)
+    {
+        proxy.set_auth(Some(auth));
+    }
+
+    SavedState {
+        boot_origin,
+        theme: state.selected_theme,
+        custom_theme: state.custom_theme,
+        layout_manager,
+        main_window: state.main_window,
+        timezone: state.timezone,
+        sidebar: state.sidebar,
+        scale_factor: state.scale_factor,
+        audio_cfg: state.audio_cfg,
+        volume_size_unit: state.size_in_quote_ccy,
+        network,
+        cache_market_metadata: state.cache_market_metadata,
     }
 }
 
@@ -1622,6 +1668,164 @@ mod tests {
                 assert_eq!(summary.feed_source, FeedSource::Live { connected: false });
                 assert!(summary.source.contains("LIVE (DISCONNECTED)"));
                 assert!(!summary.source.contains("DEMO"));
+            },
+        );
+    }
+
+    const ROLLBACK_LAYOUT: &str = "Rollback Workspace";
+
+    /// Saved-state text with a trailing newline, so that a re-serialised copy
+    /// would differ from the source.
+    fn good_state_text() -> String {
+        let id = LayoutId {
+            unique: Uuid::new_v4(),
+            name: ROLLBACK_LAYOUT.to_string(),
+        };
+        let manager = LayoutManager::from_config(
+            vec![Layout {
+                id: id.clone(),
+                dashboard: Dashboard::orderflow(),
+            }],
+            Some(id),
+            Vec::new(),
+        );
+        format!("{}\n", serialize_saved_state(&manager))
+    }
+
+    fn assert_rolled_back(restored: &SavedState) {
+        assert!(matches!(
+            restored.boot_origin,
+            BootOrigin::Corrupt {
+                rolled_back: true,
+                ..
+            }
+        ));
+        assert_eq!(restored.layout_manager.layouts.len(), 1);
+        assert_eq!(restored.layout_manager.layouts[0].id.name, ROLLBACK_LAYOUT);
+        assert!(!restored.boot_origin.offers_new_workspace());
+        let message = restored.boot_origin.recovery_error().unwrap();
+        assert!(
+            message.contains("rolled back to the last good copy"),
+            "{message}"
+        );
+    }
+
+    /// Boot once from a good state, replace it with `corrupt`, boot again.
+    fn boot_good_then(dir: &std::path::Path, corrupt: &str) -> SavedState {
+        let good = good_state_text();
+        std::fs::write(dir.join(data::SAVED_STATE_PATH), &good).unwrap();
+        assert_eq!(load_saved_state().boot_origin, BootOrigin::Restored);
+        std::fs::write(dir.join(data::SAVED_STATE_PATH), corrupt).unwrap();
+        let restored = load_saved_state();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(data::LAST_GOOD_STATE_PATH)).unwrap(),
+            good,
+            "a corrupt file must not refresh the last good copy"
+        );
+        restored
+    }
+
+    #[test]
+    fn normal_boot_stores_identical_last_good_copy() {
+        run_isolated_state_test(
+            "layout::tests::normal_boot_stores_identical_last_good_copy",
+            "FLOWSURFACE_LAST_GOOD_COPY_CHILD",
+            "last-good-copy-complete",
+            |dir| {
+                let good = good_state_text();
+                std::fs::write(dir.join(data::SAVED_STATE_PATH), &good).unwrap();
+                let _ = load_saved_state();
+                let last_good = dir.join(data::LAST_GOOD_STATE_PATH);
+                assert_eq!(std::fs::read_to_string(&last_good).unwrap(), good);
+
+                // A state without layouts must not replace the copy.
+                std::fs::write(dir.join(data::SAVED_STATE_PATH), "{}").unwrap();
+                assert_eq!(load_saved_state().boot_origin, BootOrigin::RestoredEmpty);
+                assert_eq!(std::fs::read_to_string(&last_good).unwrap(), good);
+            },
+        );
+    }
+
+    #[test]
+    fn corrupt_state_rolls_back_to_last_good() {
+        run_isolated_state_test(
+            "layout::tests::corrupt_state_rolls_back_to_last_good",
+            "FLOWSURFACE_ROLLBACK_CHILD",
+            "rollback-complete",
+            |dir| {
+                let corrupt = "{ this is not saved state";
+                let restored = boot_good_then(dir, corrupt);
+                assert_rolled_back(&restored);
+                assert!(restored.boot_origin.can_save());
+                assert_eq!(
+                    std::fs::read_to_string(data::saved_state_backup_path()).unwrap(),
+                    corrupt
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn truncated_state_rolls_back_to_last_good() {
+        run_isolated_state_test(
+            "layout::tests::truncated_state_rolls_back_to_last_good",
+            "FLOWSURFACE_TRUNCATED_ROLLBACK_CHILD",
+            "truncated-rollback-complete",
+            |dir| {
+                let good =
+                    good_state_text().replace("\"antialiasing\":true", "\"antialiasing\":false");
+                let restored = boot_good_then(dir, &good[..good.len() / 2]);
+                assert_rolled_back(&restored);
+
+                std::fs::write(dir.join(data::LAST_GOOD_STATE_PATH), &good).unwrap();
+                assert!(!data::load_boot_settings().antialiasing);
+            },
+        );
+    }
+
+    #[test]
+    fn corrupt_last_good_gives_blank_recovery() {
+        run_isolated_state_test(
+            "layout::tests::corrupt_last_good_gives_blank_recovery",
+            "FLOWSURFACE_CORRUPT_LAST_GOOD_CHILD",
+            "corrupt-last-good-complete",
+            |dir| {
+                std::fs::write(dir.join(data::SAVED_STATE_PATH), "{ corrupt").unwrap();
+                std::fs::write(dir.join(data::LAST_GOOD_STATE_PATH), "{ also").unwrap();
+                let restored = load_saved_state();
+                assert!(matches!(
+                    restored.boot_origin,
+                    BootOrigin::Corrupt {
+                        backup_path: Some(_),
+                        rolled_back: false,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    pane_kinds(&restored.layout_manager.layouts[0].dashboard),
+                    vec![ContentKind::Starter; 5]
+                );
+                let message = restored.boot_origin.recovery_error().unwrap();
+                assert!(message.contains("blank recovery workspace"), "{message}");
+            },
+        );
+    }
+
+    #[test]
+    fn unverified_backup_inhibits_saves_even_when_rolled_back() {
+        run_isolated_state_test(
+            "layout::tests::unverified_backup_inhibits_saves_even_when_rolled_back",
+            "FLOWSURFACE_UNBACKED_ROLLBACK_CHILD",
+            "unbacked-rollback-complete",
+            |dir| {
+                std::fs::write(data::saved_state_backup_path(), "prior backup").unwrap();
+                let restored = boot_good_then(dir, "{ corrupt");
+                assert_rolled_back(&restored);
+                assert!(restored.boot_origin.saves_inhibited());
+                assert_eq!(
+                    std::fs::read_to_string(data::saved_state_backup_path()).unwrap(),
+                    "prior backup"
+                );
             },
         );
     }

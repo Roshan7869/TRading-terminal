@@ -1,10 +1,4 @@
 //! Settled funding history for perpetual contracts, read from public REST endpoints.
-//!
-//! Endpoints used (documentation URLs are listed in the report, not here):
-//! - Binance USDS-M / COIN-M `fundingRate`
-//! - Bybit v5 `market/funding/history`
-//! - OKX v5 `public/funding-rate-history`
-//! - Hyperliquid `info` with `type = fundingHistory`
 
 use std::time::Duration;
 

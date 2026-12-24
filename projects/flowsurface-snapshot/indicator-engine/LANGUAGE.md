@@ -495,6 +495,7 @@ follow the scheduling rules above.
 | `ta.highestbars(source, length)` / `ta.lowestbars(source, length)` | Nonnegative bars-back offset as a float; ties select the oldest extreme in the window |
 | `ta.tr(high, low, close)` | True range using previous valid close; first valid bar returns `high - low` |
 | `ta.avwap(source, volume, anchor)` | Anchored volume-weighted mean; `anchor` is a simple string: `Day`, `Week`, or `Month`, case-insensitive |
+| `ta.avwap_stdev(source, volume, anchor)` | Volume-weighted population standard deviation around `ta.avwap`, with the same anchors; samples with no volume are skipped |
 
 `length`, `left`, and `right` require simple positive integers. Finite-window
 statistics, including `stdev`, `dev`, and extreme offsets, need the full window
@@ -504,7 +505,7 @@ and return `na` if any sample is missing. EMA, RMA, and cumulative sums return
 `previous_when` stores the current source, including `na`, on a true condition;
 false or missing conditions leave the stored value unchanged.
 
-AVWAP resets at UTC midnight for days, Monday midnight for weeks, or the first
+AVWAP and its deviation reset at UTC midnight for days, Monday midnight for weeks, or the first
 day of the month. Unknown anchors return `na`. Missing source/volume samples
 leave the totals unchanged and may still return the accumulated mean. It returns
 `na` until accumulated volume exceeds floating-point epsilon. Non-finite sums
@@ -516,6 +517,7 @@ state; other non-finite numeric results also become `na`.
 | Signature | Result and behavior |
 | --- | --- |
 | `math.abs(value)` | Numeric absolute value; `na` for missing input |
+| `math.sqrt(value)` | Square root; `na` for missing or negative input |
 | `math.min(left, right, ...)` / `math.max(left, right, ...)` | At least two numeric arguments; `na` if any argument is missing |
 | `na(value)` | Boolean missingness test for any kind |
 | `nz(source, replacement)` | Numeric source or replacement when missing; replacement is simple and required |

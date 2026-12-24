@@ -21,17 +21,19 @@ use super::{
 use crate::{style, window};
 use data::layout::pane::LinkGroup;
 use data::paper::{
-    PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker, PaperConfig,
-    PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLabel,
-    PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
+    FundingCharge, PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker,
+    PaperConfig, PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome,
+    PaperLabel, PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
     PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
     PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
 use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
 use data::scanner::OrderBlockState;
+use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
+use exchange::funding::{FundingSettlement, supports_funding};
 use exchange::{
-    InstrumentId, Kline, TickerInfo, Timeframe, UnixMs,
+    InstrumentId, Kline, TickerInfo, Timeframe, Trade, UnixMs,
     unit::{Price, Qty},
 };
 use iced::{
@@ -508,7 +510,21 @@ struct LiveFeed {
     books: BTreeMap<InstrumentId, BookTop>,
     /// Receive time of the last book quote given to the engine.
     last_book_quote: BTreeMap<InstrumentId, UnixMs>,
+    funding: BTreeMap<InstrumentId, FundingCheck>,
 }
+
+/// Progress of looking up published funding for one instrument.
+#[derive(Debug, Clone, Default)]
+struct FundingCheck {
+    /// Settlements up to here are in the ledger or known not to exist.
+    checked_through: UnixMs,
+    next_request: Option<std::time::Instant>,
+    error: Option<String>,
+}
+
+const FUNDING_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// A venue may publish a settlement late, so the latest hour stays open.
+const FUNDING_PUBLISH_DELAY_MS: u64 = 3_600_000;
 
 /// Without a price for this long, an instrument is treated as not streaming.
 const STALE_PRICE_MS: u64 = 60_000;
@@ -566,6 +582,43 @@ impl Default for PaperSession {
             desk: DeskState::default(),
         }
     }
+}
+
+/// Whether settled funding can be looked up for `instrument`.
+fn charges_funding(instrument: &InstrumentId) -> bool {
+    instrument.market_kind != MarketKind::Spot && supports_funding(instrument.venue)
+}
+
+pub(super) fn funding_text(paid_cents: i64) -> String {
+    if paid_cents < 0 {
+        format!(
+            "funding received {}",
+            paper_desk::format_dollars(-paid_cents)
+        )
+    } else {
+        format!("funding paid {}", paper_desk::format_dollars(paid_cents))
+    }
+}
+
+/// Size shown at `price`, or `None` beyond the last level of a partial book.
+fn displayed_at(depth: &Depth, side: PaperOrderSide, price: Price) -> Option<Qty> {
+    let (level, visible) = match side {
+        PaperOrderSide::Buy => (
+            depth.bids.get(&price),
+            depth
+                .bids
+                .first_key_value()
+                .is_some_and(|(p, _)| price >= *p),
+        ),
+        PaperOrderSide::Sell => (
+            depth.asks.get(&price),
+            depth
+                .asks
+                .last_key_value()
+                .is_some_and(|(p, _)| price <= *p),
+        ),
+    };
+    visible.then(|| level.copied().unwrap_or(Qty::ZERO))
 }
 
 impl LiveFeed {
@@ -1132,6 +1185,118 @@ impl PaperSession {
             .into_iter()
             .filter_map(|instrument| self.stale_price(instrument, now))
             .collect()
+    }
+
+    /// Where the journal is kept, if it is saved at all.
+    pub(super) fn journal_path(&self) -> Option<&std::path::Path> {
+        self.autosave.path.as_deref()
+    }
+
+    /// Instruments whose published funding should be looked up now, with the
+    /// time to look from. Works for settlements missed while the app was closed.
+    fn due_funding(&mut self, now: std::time::Instant) -> Vec<(InstrumentId, UnixMs)> {
+        if !self.live.wall_clock {
+            return Vec::new();
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return Vec::new();
+        };
+        let mut due = Vec::new();
+        for position in engine.live_positions() {
+            let instrument = position.instrument;
+            if !charges_funding(&instrument) {
+                continue;
+            }
+            let check = self.live.funding.entry(instrument).or_default();
+            if check.next_request.is_some_and(|at| now < at) {
+                continue;
+            }
+            if let Some(since) = engine.funding_missing_since(&instrument, check.checked_through) {
+                check.next_request = Some(now + FUNDING_POLL_INTERVAL);
+                due.push((instrument, since));
+            }
+        }
+        due
+    }
+
+    /// Charges the settlements a lookup started at `asked_at` returned.
+    fn on_funding(
+        &mut self,
+        instrument: InstrumentId,
+        asked_at: UnixMs,
+        result: Result<Vec<FundingSettlement>, String>,
+    ) {
+        let applied = result.and_then(|settlements| {
+            let charges: Vec<_> = settlements
+                .iter()
+                .map(|s| FundingCharge {
+                    settled_at: s.settled_at,
+                    rate_e10: s.rate_e10,
+                    mark_price: s.mark_price,
+                })
+                .collect();
+            self.engine_mut()?
+                .apply_funding(instrument, &charges, UnixMs::now())
+                .map_err(|err| err.to_string())
+        });
+        let check = self.live.funding.entry(instrument).or_default();
+        match applied {
+            Ok(_) => {
+                let through = asked_at.as_u64().saturating_sub(FUNDING_PUBLISH_DELAY_MS);
+                check.checked_through = check.checked_through.max(UnixMs::from_millis(through));
+                check.error = None;
+            }
+            Err(err) => {
+                log::warn!("Paper funding for {instrument} not updated: {err}");
+                check.error = Some(err);
+            }
+        }
+    }
+
+    /// Held perpetuals whose funding is missing from the account, and why.
+    fn funding_gaps(&self) -> Vec<String> {
+        if !self.live.wall_clock {
+            return Vec::new();
+        }
+        self.live_positions()
+            .iter()
+            .filter(|p| p.instrument.market_kind != MarketKind::Spot)
+            .filter_map(|p| {
+                let instrument = p.instrument;
+                if !charges_funding(&instrument) {
+                    return (p.signed_qty_units != 0).then(|| {
+                        format!(
+                            "Funding is not charged for {instrument}: {} history is not supported.",
+                            instrument.venue
+                        )
+                    });
+                }
+                let error = self.live.funding.get(&instrument)?.error.as_ref()?;
+                Some(format!(
+                    "Funding for {instrument} is not up to date, retrying: {error}"
+                ))
+            })
+            .collect()
+    }
+
+    /// Lets live trades work through the queue ahead of resting limit orders.
+    fn on_live_trades(
+        &mut self,
+        instrument: InstrumentId,
+        trades: &[Trade],
+        received_at: UnixMs,
+        scanner: impl FnOnce() -> Option<ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        let Some(engine) = self.engine.as_mut() else {
+            return Ok(0);
+        };
+        let fills = engine
+            .on_trade_prints(instrument, trades, received_at)
+            .map_err(|err| err.to_string())?;
+        if fills.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.observe_new_fills_with_position(scanner().as_ref(), None))
     }
 
     /// Feeds a live kline update. Only price action that is new since the
@@ -1769,6 +1934,10 @@ impl PaperSession {
                 .checked_add(row.net_realized_pnl_cents)
                 .ok_or_else(|| "journal net pnl overflow".to_string())?;
         }
+        // Funding belongs to a position, not to a fill.
+        total_net_pnl_cents = total_net_pnl_cents
+            .checked_sub(summary.total_funding_cents)
+            .ok_or_else(|| "journal net pnl overflow".to_string())?;
         if total_fees_cents != summary.total_fees_cents
             || total_gross_pnl_cents != summary.gross_realized_pnl_cents
             || total_net_pnl_cents != summary.net_realized_pnl_cents
@@ -2022,6 +2191,31 @@ impl PaperSession {
                 position.total_pnl_cents,
                 position.transport.label(),
             ));
+        }
+        for entry in &engine.ledger().entries {
+            if let PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at,
+                signed_qty_units,
+                mark_price,
+                notional_cents,
+                funding_cents,
+                ..
+            } = &entry.kind
+            {
+                out.push_str(&format!(
+                    "FUNDING,{},,,{},{},{},{},{:.8},{:.8},{notional_cents},0,0,{signed_qty_units},0,{},{},,,,,,,,,,,,,,,,,OK\n",
+                    entry.index,
+                    csv_escape(entry.paper_label.as_str()),
+                    settled_at.as_u64(),
+                    csv_escape(&instrument.to_string()),
+                    if *signed_qty_units > 0 { "Long" } else { "Short" },
+                    Qty::from_units(signed_qty_units.abs()).to_f64(),
+                    mark_price.to_f64(),
+                    -funding_cents,
+                    entry.transport.label(),
+                ));
+            }
         }
         self.last_export = Some(out.clone());
         self.error = None;
@@ -2317,13 +2511,14 @@ impl Dashboard {
         let mut notices = Vec::new();
         if self.paper_accounts.parked_live.is_some() {
             notices.push(
-                "PRACTICE account for replay or demo data. Your live-data account is untouched."
+                "PRACTICE account for replay or demo data, without funding. Your live-data account is untouched."
                     .to_owned(),
             );
         }
         if let Some(err) = self.paper.save_error() {
             notices.push(err.to_owned());
         }
+        notices.extend(self.paper.funding_gaps());
         for missing in self.paper.unwatched_instruments(self.paper_action_time()) {
             notices.push(format!(
                 "Warning: {missing}. Its stop, target and orders are not checked until a chart or ladder for it is open."
@@ -2604,10 +2799,66 @@ impl Dashboard {
         self.finish_live_paper_update(result);
     }
 
+    /// Forward live trades into the simulated paper session.
+    pub(super) fn on_paper_live_trades(
+        &mut self,
+        ticker: TickerInfo,
+        trades: &[Trade],
+        received_at: UnixMs,
+    ) {
+        if !self.paper.is_initialized() || !self.accepts_paper_prices() {
+            return;
+        }
+        let instrument = ticker.instrument_id();
+        let mut paper = std::mem::take(&mut self.paper);
+        let result = paper.on_live_trades(instrument, trades, received_at, || {
+            self.paper_scanner_snapshot(instrument)
+        });
+        self.paper = paper;
+        self.finish_live_paper_update(result);
+    }
+
+    /// Looks up published funding for the live account's perpetuals.
+    pub(super) fn poll_paper_funding(
+        &mut self,
+        now: std::time::Instant,
+        client: &reqwest::Client,
+    ) -> Vec<iced::Task<Message>> {
+        let asked_at = UnixMs::now();
+        self.paper
+            .due_funding(now)
+            .into_iter()
+            .map(|(instrument, since)| {
+                let client = client.clone();
+                iced::Task::perform(
+                    async move {
+                        exchange::funding::fetch_settled_funding(&client, instrument.ticker, since)
+                            .await
+                            .map_err(|err| err.to_string())
+                    },
+                    move |result| Message::PaperFunding(instrument, asked_at, result),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn on_paper_funding(
+        &mut self,
+        instrument: InstrumentId,
+        asked_at: UnixMs,
+        result: Result<Vec<FundingSettlement>, String>,
+    ) {
+        // A practice account may have taken over since; the live one asks again.
+        if self.paper.is_live_account() && self.paper.is_initialized() {
+            self.paper.on_funding(instrument, asked_at, result);
+        }
+    }
+
     /// Forward the live top of book into the simulated paper session.
     pub(super) fn on_paper_live_depth(
         &mut self,
         ticker: TickerInfo,
+        book_time: UnixMs,
         depth: &Depth,
         received_at: UnixMs,
     ) {
@@ -2629,6 +2880,11 @@ impl Dashboard {
             ask: (ask, ask_qty),
         };
         let mut paper = std::mem::take(&mut self.paper);
+        if let Some(engine) = paper.engine.as_mut() {
+            engine.observe_queue_book(instrument, book_time, received_at, |side, price| {
+                displayed_at(depth, side, price)
+            });
+        }
         let result =
             paper.on_live_book(instrument, top, || self.paper_scanner_snapshot(instrument));
         self.paper = paper;
@@ -2839,13 +3095,14 @@ impl Dashboard {
     fn paper_summary_line(&self) -> Option<String> {
         let summary = self.paper.live_summary()?;
         Some(format!(
-            "{} [{}] · account {} · cash {} · equity {} · fees {} · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
+            "{} [{}] · account {} · cash {} · equity {} · fees {} · {} · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
             summary.paper_label,
             summary.transport.label(),
             summary.account_id,
             paper_desk::format_dollars(summary.cash_balance_cents),
             paper_desk::format_dollars(summary.equity_cents),
             paper_desk::format_dollars(summary.total_fees_cents),
+            funding_text(summary.total_funding_cents),
             summary.working_order_count,
             summary.fill_count,
             summary.ledger_event_count,
@@ -2865,7 +3122,7 @@ impl Dashboard {
                     PaperOrderType::StopMarket { .. } => "Stop",
                 };
                 let line = format!(
-                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}",
+                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}{}",
                     order.paper_label,
                     order.order_id,
                     order.instrument,
@@ -2880,6 +3137,13 @@ impl Dashboard {
                     } else {
                         ""
                     },
+                    self.paper
+                        .engine()
+                        .and_then(|engine| engine.queue_ahead(order.order_id))
+                        .map_or_else(String::new, |ahead| format!(
+                            " · about {} ahead in queue",
+                            ahead.to_f64()
+                        )),
                 );
                 (order.order_id, line)
             })
@@ -2903,13 +3167,18 @@ impl Dashboard {
                     );
                 };
                 format!(
-                    "[{}] {} {:?} {} @ {} · unrealized {} · total {}",
+                    "[{}] {} {:?} {} @ {} · unrealized {}{} · total {}",
                     position.paper_label,
                     position.instrument,
                     position.side,
                     position.abs_qty.to_f64(),
                     entry.to_f64(),
                     paper_desk::format_dollars(position.unrealized_pnl_cents),
+                    if position.funding_paid_cents == 0 {
+                        String::new()
+                    } else {
+                        format!(" · {}", funding_text(position.funding_paid_cents))
+                    },
                     paper_desk::format_dollars(position.total_pnl_cents),
                 )
             })
@@ -5082,5 +5351,102 @@ mod tests {
             },
         );
         dash.submit_paper_ticket().expect("fills on the book");
+    }
+
+    fn live_session_long_one(ticker: TickerInfo, opened: UnixMs) -> PaperSession {
+        let mut session = PaperSession::default();
+        session
+            .init(PaperConfig::new(10_000_000, 0).unwrap(), opened)
+            .unwrap();
+        session.live.wall_clock = true;
+        let price = Price::from_f64(50_000.0);
+        let quote = PaperMarketQuote::mid_or_mark(ticker.instrument_id(), opened, price, price);
+        session.on_market_quote(quote, None, None).unwrap();
+        session
+            .submit_order(
+                PaperOrderRequest::market(
+                    ticker.instrument_id(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                ),
+                opened,
+                None,
+                None,
+            )
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn funding_is_looked_up_charged_and_retried() {
+        let hour = 3_600_000;
+        let now = UnixMs::now();
+        let opened = UnixMs::from_millis(now.as_u64() - 3 * hour);
+        let ticker = TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let instrument = ticker.instrument_id();
+        let mut session = live_session_long_one(ticker, opened);
+        let start = std::time::Instant::now();
+
+        assert_eq!(session.due_funding(start), [(instrument, opened)]);
+        assert!(session.due_funding(start).is_empty(), "asked just now");
+
+        session.on_funding(instrument, now, Err("offline".to_owned()));
+        assert!(session.funding_gaps()[0].contains("offline"));
+
+        let retry = start + FUNDING_POLL_INTERVAL;
+        assert_eq!(session.due_funding(retry), [(instrument, opened)]);
+        let settled = UnixMs::from_millis(now.as_u64() - 2 * hour);
+        session.on_funding(
+            instrument,
+            now,
+            Ok(vec![FundingSettlement {
+                settled_at: settled,
+                rate_e10: 1_000_000,
+                mark_price: None,
+            }]),
+        );
+        assert!(session.funding_gaps().is_empty());
+        assert_eq!(session.live_summary().unwrap().total_funding_cents, 500);
+        session.validate_journal_structure().unwrap();
+
+        let csv = session.export_journal_csv().unwrap();
+        let columns = |prefix: &str| {
+            let line = csv.lines().find(|line| line.starts_with(prefix)).unwrap();
+            line.matches(',').count()
+        };
+        assert_eq!(columns("FUNDING,"), columns("RECORD_TYPE,"));
+
+        // The last hour stays open for late settlements.
+        let through = UnixMs::from_millis(now.as_u64() - hour);
+        assert_eq!(
+            session.due_funding(retry + FUNDING_POLL_INTERVAL),
+            [(instrument, through)]
+        );
+        session.live.wall_clock = false;
+        assert!(
+            session
+                .due_funding(retry + 9 * FUNDING_POLL_INTERVAL)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_price_beyond_the_visible_book_has_no_known_size() {
+        let level = |p: f64, q: f64| (Price::from_f64(p), Qty::from_f64(q));
+        let depth = Depth {
+            bids: [level(98.0, 3.0), level(100.0, 2.0)].into_iter().collect(),
+            asks: [level(101.0, 4.0), level(103.0, 5.0)].into_iter().collect(),
+        };
+        let shown = |side, p| displayed_at(&depth, side, Price::from_f64(p)).map(|q| q.to_f64());
+        assert_eq!(shown(PaperOrderSide::Buy, 100.0), Some(2.0));
+        assert_eq!(shown(PaperOrderSide::Buy, 99.0), Some(0.0));
+        assert_eq!(shown(PaperOrderSide::Buy, 97.0), None);
+        assert_eq!(shown(PaperOrderSide::Sell, 102.0), Some(0.0));
+        assert_eq!(shown(PaperOrderSide::Sell, 104.0), None);
     }
 }

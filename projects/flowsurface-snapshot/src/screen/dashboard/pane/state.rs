@@ -82,6 +82,17 @@ pub enum Effect {
     /// selected zone at its current exact bounds — `None` clears —
     /// to the linked chart panes in the source pane's link group.
     ScannerZoneSelected(Option<ZoneHighlight>),
+    /// A tape print was clicked: show it on linked charts.
+    TapeJump {
+        instrument: exchange::InstrumentId,
+        time: exchange::UnixMs,
+        price: exchange::unit::Price,
+    },
+    /// A chart bubble was clicked: scroll linked tapes to that time.
+    ShowOnTape {
+        instrument: exchange::InstrumentId,
+        time: exchange::UnixMs,
+    },
     OpenUrl(String),
     OpenNetworkSettings,
     SharedChartResources(Box<ChartResourcesMessage>),
@@ -1070,7 +1081,7 @@ impl State {
 
             match kind {
                 ContentKind::CandlestickChart => {
-                    let tickers = if matches!(derived_plan.basis, Some(Basis::Tick(_))) {
+                    let tickers = if derived_plan.basis.is_some_and(|basis| !basis.is_time()) {
                         vec![tickers[0]]
                     } else {
                         tickers.to_vec()
@@ -1698,8 +1709,18 @@ impl State {
                 }
             }
             Event::TimeAndSalesInteraction(message) => {
-                if let Content::TimeAndSales(Some(panel)) = &mut self.content {
-                    panel.update(message);
+                if let Content::TimeAndSales(Some(panel)) = &mut self.content
+                    && let Some(content::timesales::Action::Jump {
+                        instrument,
+                        time,
+                        price,
+                    }) = panel.update(message)
+                {
+                    return Some(Effect::TapeJump {
+                        instrument,
+                        time,
+                        price,
+                    });
                 }
             }
             Event::ScannerInteraction(message) => {
@@ -1802,7 +1823,7 @@ impl State {
                                                 Basis::Time(tf) => {
                                                     *push_freq = exchange::PushFrequency::Custom(tf)
                                                 }
-                                                Basis::Tick(_) => {
+                                                Basis::Tick(_) | Basis::Bar(_) => {
                                                     *push_freq =
                                                         exchange::PushFrequency::ServerDefault
                                                 }
@@ -1864,7 +1885,7 @@ impl State {
                                 return self.change_scanner_ticker(sel);
                             }
                             if let Content::Kline { chart: Some(c), .. } = &mut self.content {
-                                if matches!(c.basis(), Basis::Tick(_)) {
+                                if !c.basis().is_time() {
                                     return None;
                                 }
 
@@ -2711,6 +2732,9 @@ impl State {
             Some(KlineAction::OpenNetworkSettings) => Some(Effect::OpenNetworkSettings),
             Some(KlineAction::OpenUrl(url)) => Some(Effect::OpenUrl(url)),
             Some(KlineAction::FocusWidget(id)) => Some(Effect::FocusWidget(id)),
+            Some(KlineAction::ShowOnTape { instrument, time }) => {
+                Some(Effect::ShowOnTape { instrument, time })
+            }
             Some(KlineAction::SharedChartResources(message)) => {
                 Some(Effect::SharedChartResources(message))
             }
