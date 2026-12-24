@@ -27,6 +27,7 @@ pub use chart::kline::indicators::{
 };
 pub use config::ScaleFactor;
 pub use config::network::{Network, TradeFetchMode};
+pub use config::recording::RecordingSettings;
 pub use config::sidebar::{self, Sidebar};
 pub use config::state::{BootSettings, Layouts, State};
 pub use config::theme::Theme;

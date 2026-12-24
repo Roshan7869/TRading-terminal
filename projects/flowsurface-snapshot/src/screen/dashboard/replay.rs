@@ -458,7 +458,7 @@ fn import_jsonl_files_blocking_with_limits(
     })
 }
 
-fn import_jsonl_files_blocking(paths: &[PathBuf]) -> Result<ReplayImportBundle, String> {
+pub(super) fn import_jsonl_files_blocking(paths: &[PathBuf]) -> Result<ReplayImportBundle, String> {
     import_jsonl_files_blocking_with_limits(
         paths,
         MAX_REPLAY_IMPORT_FILES,
@@ -1484,7 +1484,7 @@ impl Dashboard {
         let Some(player) = self.replay.player.as_ref() else {
             let mut body = column![
                 row![
-                    text("Unavailable — no replay recording is loaded in this build.")
+                    text("Unavailable — no replay loaded. Load a recording from the list above or import a JSONL path.")
                         .size(style::text_size::SMALL),
                     button(text("Load demo fixture").size(style::text_size::SMALL))
                         .on_press(Message::ReplayLoadDemoFixture),

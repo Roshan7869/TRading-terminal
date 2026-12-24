@@ -7,6 +7,7 @@ mod layout;
 mod logger;
 mod modal;
 mod notify;
+mod recording;
 mod screen;
 mod style;
 mod theme;
@@ -99,6 +100,7 @@ struct Flowsurface {
     notifications: Notifications,
     window_scale_factors: window::WindowScaleFactors,
     network: Deferred<data::Network>,
+    recording: recording::RecordingControl,
     boot_recovery_error: Option<String>,
     /// Corrupt saved state without a verified backup copy: every save of
     /// the saved state is inhibited so the original file stays untouched.
@@ -130,6 +132,7 @@ enum Message {
     Layouts(modal::layout_manager::Message),
     SharedChartResources(manifest::Message),
     AudioStream(modal::audio::Message),
+    Recording(recording::Message),
 }
 
 impl Flowsurface {
@@ -165,6 +168,7 @@ impl Flowsurface {
             boot,
         );
         let network = Deferred::new(saved_state.network);
+        let recording = recording::RecordingControl::new(saved_state.recording);
 
         let boot_recovery_error = saved_state.boot_origin.recovery_error();
         let inhibit_saves = saved_state.boot_origin.saves_inhibited();
@@ -184,6 +188,7 @@ impl Flowsurface {
             notifications: Notifications::new(),
             network_editor: NetworkEditor::new(&network),
             network,
+            recording,
         };
 
         for diagnostic in data::chart::kline::indicators::catalog().diagnostics() {
@@ -256,6 +261,7 @@ impl Flowsurface {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MarketWsEvent(event) => {
+                self.recording.submit(&event);
                 let main_window_id = self.main_window.id;
                 if self.layout_manager.active_layout_id().is_none() {
                     return Task::none();
@@ -309,7 +315,8 @@ impl Flowsurface {
                 let task = self
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
-                return self.map_dashboard_task(task, None);
+                let recording = self.recording.tick(now).map(Message::Recording);
+                return Task::batch([self.map_dashboard_task(task, None), recording]);
             }
             Message::WindowEvent(event) => return self.handle_window_event(event),
             Message::WindowScaleFactorUpdated {
@@ -319,8 +326,21 @@ impl Flowsurface {
                 self.window_scale_factors.set(window, scale_factor);
             }
             Message::ExitRequested(windows) => {
+                self.recording.shutdown();
                 self.save_state_to_disk(&windows);
                 return iced::exit();
+            }
+            Message::Recording(message) => {
+                let persist = matches!(
+                    message,
+                    recording::Message::ToggleRecording | recording::Message::ToggleRawFrames
+                );
+                let task = self.recording.update(message).map(Message::Recording);
+                return if persist {
+                    task.chain(self.save_now())
+                } else {
+                    task
+                };
             }
             Message::SaveStateRequested(windows) => {
                 self.save_state_to_disk(&windows);
@@ -464,6 +484,9 @@ impl Flowsurface {
                         return self.update(Message::Layouts(
                             modal::layout_manager::Message::OpenDemoWorkspace,
                         ));
+                    }
+                    Some(dashboard::Event::Recording(message)) => {
+                        self.update(Message::Recording(message))
                     }
                     None => Task::none(),
                 };
@@ -748,6 +771,7 @@ impl Flowsurface {
                     &self.theme,
                     self.layout_manager.chart_resources(),
                     workspace_name,
+                    self.recording.view(),
                 )
                 .map(move |msg| Message::Dashboard {
                     layout_id: None,
@@ -1254,6 +1278,7 @@ impl Flowsurface {
             self.network.wanted().for_persistence(),
             *self.settings.volume_size_unit.wanted(),
             self.sidebar.cache_enabled(),
+            *self.recording.settings(),
             *self.settings.boot.wanted(),
         );
 

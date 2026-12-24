@@ -2,6 +2,7 @@ pub mod demo;
 pub mod orders;
 pub mod pane;
 pub mod preset;
+mod recording;
 pub mod replay;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
@@ -112,6 +113,10 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
+    /// Recording controls in the Replay drawer; handled by the app.
+    Recording(crate::recording::Message),
+    /// Import a recording from the list into the replay import path.
+    RecordingLoad(String),
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -676,9 +681,9 @@ impl Dashboard {
                 DrawerKind::Replay => DrawerSurface {
                     kind,
                     title: "Replay",
-                    availability: "Unavailable — no replay recording is loaded in this build",
-                    detail: "Load a recording through the M4.1 ReplayStream/JSONL \
-                             loader to enable transport; no live hookup is wired.",
+                    availability: "Unavailable — no replay loaded; record live data or load a recording below",
+                    detail: "Record live market data, or import a recorded JSONL file, \
+                             to enable the replay transport.",
                 },
                 DrawerKind::PaperOrders if self.paper.is_initialized() => DrawerSurface {
                     kind,
@@ -879,6 +884,7 @@ pub enum Event {
     },
     IndicatorCatalog(manifest::Message),
     OpenDemoWorkspace,
+    Recording(crate::recording::Message),
 }
 
 impl Dashboard {
@@ -1382,7 +1388,20 @@ impl Dashboard {
                 self.toggle_drawer(kind);
                 if kind == DrawerKind::Replay {
                     let _ = self.refresh_streams(main_window.id);
+                    if self.drawer_open_kind() == Some(DrawerKind::Replay) {
+                        return (
+                            Task::none(),
+                            Some(Event::Recording(crate::recording::Message::Refresh)),
+                        );
+                    }
                 }
+            }
+            Message::Recording(message) => {
+                return (Task::none(), Some(Event::Recording(message)));
+            }
+            Message::RecordingLoad(path) => {
+                self.replay.import_path_input = path;
+                return (self.start_replay_jsonl_import(), None);
             }
             Message::ReplayPlay => {
                 self.replay_play();
@@ -1846,6 +1865,7 @@ impl Dashboard {
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
         workspace_name: &'a str,
+        recording: &'a crate::recording::RecordingView,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
             let is_focused = self.focus == Some((main_window.id, id));
@@ -1876,13 +1896,16 @@ impl Dashboard {
         column![
             self.workspace_top_row(main_window, workspace_name),
             pane_grid,
-            self.workspace_drawer()
+            self.workspace_drawer(recording)
         ]
         .spacing(6)
         .into()
     }
 
-    fn workspace_drawer<'a>(&'a self) -> Element<'a, Message> {
+    fn workspace_drawer<'a>(
+        &'a self,
+        recording: &'a crate::recording::RecordingView,
+    ) -> Element<'a, Message> {
         let open = self.drawer_open;
         let mut tabs = row![].align_y(Alignment::Center).spacing(6);
         for surface in self.drawer_surfaces() {
@@ -1898,6 +1921,7 @@ impl Dashboard {
         let mut drawer = column![tabs].spacing(4).padding(4);
         if let Some(kind) = open {
             if kind == DrawerKind::Replay {
+                drawer = drawer.push(recording::recording_panel(recording));
                 drawer = drawer.push(self.replay_drawer_content());
             } else if kind == DrawerKind::Research {
                 drawer = drawer.push(self.research_drawer_content());
