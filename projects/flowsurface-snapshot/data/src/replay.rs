@@ -1864,6 +1864,8 @@ pub enum ReplayError {
     FutureAsOfQuery { clock: UnixMs, requested: UnixMs },
     #[error("scanner reducer error during replay: {0}")]
     Scanner(String),
+    #[error("no recorded event with segment {segment_id} and sequence {sequence}")]
+    UnknownEvent { segment_id: u64, sequence: u64 },
 }
 
 /// Sidecar file holding the bookmarks of the recording at `recording`.
@@ -4519,23 +4521,28 @@ impl ReplayPlayer {
     /// worker scan (via generation bump + stale-result discard) and rebuilding
     /// all production reducers identically to sequential playback to `as_of`.
     pub fn seek(&mut self, as_of: UnixMs) -> Result<usize, ReplayError> {
-        // Cancel any outstanding or pending bounded-worker task first.
-        self.cancel_pending_scan();
-
         let end = self
             .timeline
             .partition_point(|entry| entry.event.event.availability_time <= as_of);
+        self.jump_to(as_of, end)
+    }
+
+    /// Set the clock to `as_of` and rebuild the reducers from the first `end`
+    /// timeline entries. Shared by [`Self::seek`] and `seek_to_event`.
+    fn jump_to(&mut self, as_of: UnixMs, end: usize) -> Result<usize, ReplayError> {
+        // Cancel any outstanding or pending bounded-worker task first.
+        self.cancel_pending_scan();
+
         let initial_hk = history_kind_from_windows(&self.segment_windows, as_of);
         self.clock = as_of;
         self.rebuild_to(end, initial_hk)?;
-        let applied = end;
         if self.state == PlaybackState::Completed && self.cursor < self.timeline.len() {
             self.state = PlaybackState::Paused;
         }
 
         self.schedule_worker_scan();
         self.pump_worker();
-        Ok(applied)
+        Ok(end)
     }
 
     /// Leave the reducers exactly as if the first `end` entries had been
@@ -4567,11 +4574,8 @@ impl ReplayPlayer {
             .iter()
             .all(|(_, kind)| *kind == HistoryKind::FullDepthAndTrades)
         {
-            self.checkpoints.offer(
-                self.cursor,
-                HistoryKind::FullDepthAndTrades,
-                &self.reducers,
-            );
+            self.checkpoints
+                .offer(self.cursor, HistoryKind::FullDepthAndTrades, &self.reducers);
         }
     }
 
@@ -7052,6 +7056,8 @@ mod tests {
         release.wait();
     }
 }
+
+pub mod bookmarks;
 
 #[cfg(test)]
 mod bench_tests;
