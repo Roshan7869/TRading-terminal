@@ -5,7 +5,7 @@ use data::{
     layout::pane::{ContentKind, LinkGroup},
     replay::{
         GapMarker, NormalizedEvent, NormalizedEventPayload, PlaybackState, ReplayCompleteness,
-        ReplayPlayer, ReplayPlayerConfig, ReplayPlayerSnapshot, ReplayRecorder,
+        ReplayError, ReplayPlayer, ReplayPlayerConfig, ReplayPlayerSnapshot, ReplayRecorder,
         ReplayRecorderConfig, ReplaySegment, ReplaySpeed, ReplayStepMode, ReplayStream,
         ReplayWorkerScan, StreamLoadError,
     },
@@ -72,6 +72,7 @@ pub struct ReplayImportBundle {
     pub default_timeframe: Timeframe,
     pub file_count: usize,
     pub source_label: String,
+    pub bookmarks: super::bookmarks::BookmarkImport,
 }
 
 #[derive(Default)]
@@ -94,6 +95,7 @@ pub struct ReplaySession {
     import_generation: u64,
     pending_import_id: Option<u64>,
     source_label: Option<String>,
+    pub(super) bookmarks: super::bookmarks::BookmarkState,
 }
 
 impl ReplaySession {
@@ -217,6 +219,7 @@ impl ReplaySession {
         self.active_failure = None;
         self.pending_import_id = None;
         self.source_label = None;
+        self.bookmarks = self.bookmarks.carry_over();
     }
 }
 
@@ -437,6 +440,7 @@ fn import_jsonl_files_blocking_with_limits(
         raw_segments.push(text);
     }
 
+    let bookmarks = super::bookmarks::import_recording_bookmarks(paths, &raw_segments);
     let load_result = ReplayStream::load_jsonl_segments(&raw_segments);
     let (ticker_info, default_timeframe) = resolve_import_metadata(&load_result)?;
     let source_label = if paths.len() == 1 {
@@ -455,6 +459,7 @@ fn import_jsonl_files_blocking_with_limits(
         default_timeframe,
         file_count: paths.len(),
         source_label,
+        bookmarks,
     })
 }
 
@@ -946,6 +951,19 @@ impl Dashboard {
     }
 
     pub fn replay_seek(&mut self, target: UnixMs) {
+        self.replay_seek_with(|player| player.seek(target));
+    }
+
+    /// Jumps to the recorded event `(segment_id, sequence)`. Bookmarks go
+    /// through here, so they share the seek path above.
+    pub(super) fn replay_seek_to_event(&mut self, segment_id: u64, sequence: u64) {
+        self.replay_seek_with(|player| player.seek_to_event(segment_id, sequence));
+    }
+
+    fn replay_seek_with<T>(
+        &mut self,
+        seek: impl FnOnce(&mut ReplayPlayer) -> Result<T, ReplayError>,
+    ) {
         self.replay.last_wall_tick = None;
         if self.replay.player.is_some() && !self.has_active_replay_targets() {
             if let Some(player) = self.replay.player.as_mut() {
@@ -961,7 +979,7 @@ impl Dashboard {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
-            let res = player.seek(target);
+            let res = seek(player);
             if res.is_ok()
                 && (player.completeness().has_gap_or_damage() || player.has_stream_damage())
             {
@@ -1146,7 +1164,9 @@ impl Dashboard {
             config,
             None,
             Some(bundle.source_label),
-        )
+        )?;
+        self.replay.bookmarks.attach(bundle.bookmarks);
+        Ok(())
     }
 
     pub fn load_replay_stream(
@@ -1310,6 +1330,7 @@ impl Dashboard {
             import_generation,
             pending_import_id: None,
             source_label,
+            bookmarks: self.replay.bookmarks.carry_over(),
         };
 
         self.sync_replay_panes(true);
@@ -1604,6 +1625,10 @@ impl Dashboard {
         }
 
         let mut content = column![transport_row, import_row, status_row].spacing(4);
+        content = content.push(super::bookmarks::bookmark_panel(
+            &self.replay.bookmarks,
+            player.position().is_some(),
+        ));
         if let Some(failure) = &self.replay.active_failure {
             content = content.push(container(
                 text(failure.as_str()).size(style::text_size::SMALL),

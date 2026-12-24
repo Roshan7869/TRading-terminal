@@ -1,3 +1,4 @@
+mod bookmarks;
 pub mod demo;
 pub mod orders;
 pub mod pane;
@@ -91,6 +92,12 @@ pub enum Message {
         result: Result<replay::ReplayImportBundle, String>,
     },
     ReplayExit,
+    ReplayBookmarkLabelChanged(String),
+    ReplayBookmarkAdd,
+    ReplayBookmarkDelete(usize),
+    ReplayBookmarkGoTo(usize),
+    /// Outcome of each save batch; a finished batch may start the next one.
+    ReplayBookmarksSaved(Vec<bookmarks::SaveOutcome>),
     /// Cancel any outstanding bounded-worker replay scan without blocking
     /// the UI thread (generation bump; stale results are discarded on pump).
     ReplayCancelScan,
@@ -1447,6 +1454,24 @@ impl Dashboard {
             Message::ReplayExit => {
                 self.exit_replay_session();
                 let _ = self.refresh_streams(main_window.id);
+            }
+            Message::ReplayBookmarkLabelChanged(label) => {
+                self.replay.bookmarks.label_input = label;
+            }
+            Message::ReplayBookmarkAdd => {
+                let job = self.replay_bookmark_add();
+                return (bookmarks::write_task(job), None);
+            }
+            Message::ReplayBookmarkDelete(index) => {
+                let job = self.replay.bookmarks.delete_bookmark(index);
+                return (bookmarks::write_task(job), None);
+            }
+            Message::ReplayBookmarkGoTo(index) => {
+                self.replay_bookmark_go_to(index);
+            }
+            Message::ReplayBookmarksSaved(outcomes) => {
+                let job = self.replay.bookmarks.finish_save(outcomes);
+                return (bookmarks::write_task(job), None);
             }
             Message::ReplayCancelScan => {
                 // Non-blocking by construction: flag/generation only.
