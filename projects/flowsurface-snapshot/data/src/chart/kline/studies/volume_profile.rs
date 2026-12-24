@@ -466,6 +466,7 @@ fn saturating_qty_from_i128(units: i128) -> Qty {
     Qty::from_units(units.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
 }
 
+#[derive(Clone)]
 pub(crate) struct ProfileAccumulator {
     levels: BTreeMap<Price, (Qty, Qty)>,
     max_qty: Qty,
@@ -544,7 +545,7 @@ impl ProfileAccumulator {
         })
     }
 
-    fn add_kline(&mut self, bar: &Kline) {
+    pub(crate) fn add_kline(&mut self, bar: &Kline) {
         let tick_size = self.price_step;
         let (up_total, down_total) = bar.volume.buy_sell().unwrap_or_else(|| {
             let total = bar.volume.total();

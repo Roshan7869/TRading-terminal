@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod big_trades;
 pub mod tpo;
 pub mod volume_profile;

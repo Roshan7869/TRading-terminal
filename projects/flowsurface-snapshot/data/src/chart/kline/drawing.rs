@@ -1,5 +1,6 @@
 use super::YUnit;
 use super::composition::PanelId;
+use super::studies::analysis::{AnalysisCache, NodeSettings};
 use crate::config::theme::{ThemeAccent, ThemeColorShade};
 use exchange::UnixMs;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,81 @@ pub const MAX_DRAWING_STROKE_WIDTH: f32 = 4.0;
 
 /// Reward distance, as a multiple of the risk, given to a newly placed position.
 pub const DEFAULT_POSITION_REWARD_RATIO: i64 = 2;
+
+pub const MAX_NOTE_CHARS: usize = 200;
+pub const NOTE_WRAP_COLUMNS: usize = 32;
+/// Shown in place of a note that has no text yet, so it stays selectable.
+pub const EMPTY_NOTE_PLACEHOLDER: &str = "Note";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl NoteSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub const fn points(self) -> f32 {
+        match self {
+            Self::Small => 11.0,
+            Self::Medium => 14.0,
+            Self::Large => 20.0,
+        }
+    }
+}
+
+impl std::fmt::Display for NoteSize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        })
+    }
+}
+
+/// Which of the 1, 2 and 3 standard deviation bands of an anchored VWAP are drawn.
+pub type VwapBands = [bool; 3];
+
+/// Limits note text to [`MAX_NOTE_CHARS`], counted in characters.
+pub fn clamp_note(text: &str) -> String {
+    text.chars().take(MAX_NOTE_CHARS).collect()
+}
+
+/// Greedy word wrap of a note. Words longer than a line are split.
+pub fn note_lines(text: &str, columns: usize) -> Vec<String> {
+    let columns = columns.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut length = 0;
+    for word in text.split_whitespace() {
+        let mut word_length = word.chars().count();
+        if length > 0 && length + 1 + word_length > columns {
+            lines.push(std::mem::take(&mut line));
+            length = 0;
+        }
+        if length > 0 {
+            line.push(' ');
+            length += 1;
+        }
+        let mut rest = word.chars();
+        while length + word_length > columns {
+            line.extend(rest.by_ref().take(columns - length));
+            word_length -= columns - length;
+            lines.push(std::mem::take(&mut line));
+            length = 0;
+        }
+        line.extend(rest);
+        length += word_length;
+    }
+    if length > 0 {
+        lines.push(line);
+    }
+    lines
+}
 
 /// Ratios measured back from the end of the move (0) to its start (1).
 const FIB_RETRACEMENT_RATIOS: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
@@ -31,6 +107,10 @@ pub enum DrawingTool {
     LongPosition,
     ShortPosition,
     Measure,
+    TextNote,
+    RangeProfile,
+    AnchoredProfile,
+    AnchoredVwap,
 }
 
 impl DrawingTool {
@@ -54,6 +134,10 @@ impl DrawingTool {
             Self::LongPosition,
             Self::ShortPosition,
             Self::Measure,
+            Self::TextNote,
+            Self::RangeProfile,
+            Self::AnchoredProfile,
+            Self::AnchoredVwap,
         ]
     }
 
@@ -69,6 +153,10 @@ impl DrawingTool {
             Self::LongPosition => "Long position",
             Self::ShortPosition => "Short position",
             Self::Measure => "Measure",
+            Self::TextNote => "Text note",
+            Self::RangeProfile => "Fixed range volume profile",
+            Self::AnchoredProfile => "Anchored volume profile",
+            Self::AnchoredVwap => "Anchored VWAP",
         }
     }
 
@@ -90,6 +178,13 @@ impl DrawingTool {
                 style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
                 style.stroke_width = 1.0;
                 style.fill_color = Some(DrawingColor::accent(ThemeAccent::One, 0.16));
+            }
+            Self::TextNote | Self::AnchoredVwap => {
+                style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
+            }
+            Self::RangeProfile | Self::AnchoredProfile => {
+                style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
+                style.stroke_width = 1.0;
             }
             Self::HorizontalLine | Self::LongPosition | Self::ShortPosition => {
                 style.stroke_color = DrawingColor::accent(ThemeAccent::One, 1.0);
@@ -304,6 +399,8 @@ pub struct DrawingSnapshot<'a> {
     pub selected_drawings: &'a [DrawingId],
     pub drawing_draft: Option<&'a DrawingDraft>,
     pub measure: Option<DrawingMeasure>,
+    /// Cache for the drawings computed from bars.
+    pub analysis: Option<&'a AnalysisCache>,
 }
 
 impl<'a> DrawingSnapshot<'a> {
@@ -322,7 +419,21 @@ impl<'a> DrawingSnapshot<'a> {
             selected_drawings,
             drawing_draft,
             measure,
+            analysis: None,
         }
+    }
+
+    pub const fn with_analysis(mut self, analysis: &'a AnalysisCache) -> Self {
+        self.analysis = Some(analysis);
+        self
+    }
+
+    /// Whether a note's text box is showing, so keyboard shortcuts must stay off.
+    pub fn is_editing_note(&self) -> bool {
+        self.selected_drawings.len() == 1
+            && self.selected_visible_drawings().any(|drawing| {
+                !drawing.locked && matches!(drawing.object, DrawingObject::Text { .. })
+            })
     }
 
     pub fn allows_panning(&self) -> bool {
@@ -416,6 +527,9 @@ pub struct DrawingStyleDefaults {
     pub fib_retracement: DrawingStyle,
     pub parallel_channel: DrawingStyle,
     pub position: DrawingStyle,
+    pub text_note: DrawingStyle,
+    pub volume_profile: DrawingStyle,
+    pub anchored_vwap: DrawingStyle,
 }
 
 impl Default for DrawingStyleDefaults {
@@ -428,6 +542,9 @@ impl Default for DrawingStyleDefaults {
             fib_retracement: DrawingTool::FibRetracement.default_style(),
             parallel_channel: DrawingTool::ParallelChannel.default_style(),
             position: DrawingTool::LongPosition.default_style(),
+            text_note: DrawingTool::TextNote.default_style(),
+            volume_profile: DrawingTool::RangeProfile.default_style(),
+            anchored_vwap: DrawingTool::AnchoredVwap.default_style(),
         }
     }
 }
@@ -442,6 +559,9 @@ impl DrawingStyleDefaults {
             DrawingTool::FibRetracement => self.fib_retracement,
             DrawingTool::ParallelChannel => self.parallel_channel,
             DrawingTool::LongPosition | DrawingTool::ShortPosition => self.position,
+            DrawingTool::TextNote => self.text_note,
+            DrawingTool::RangeProfile | DrawingTool::AnchoredProfile => self.volume_profile,
+            DrawingTool::AnchoredVwap => self.anchored_vwap,
             DrawingTool::Cursor | DrawingTool::Measure => tool.default_style(),
         }
     }
@@ -455,6 +575,9 @@ impl DrawingStyleDefaults {
             DrawingTool::FibRetracement => &mut self.fib_retracement,
             DrawingTool::ParallelChannel => &mut self.parallel_channel,
             DrawingTool::LongPosition | DrawingTool::ShortPosition => &mut self.position,
+            DrawingTool::TextNote => &mut self.text_note,
+            DrawingTool::RangeProfile | DrawingTool::AnchoredProfile => &mut self.volume_profile,
+            DrawingTool::AnchoredVwap => &mut self.anchored_vwap,
             DrawingTool::Cursor | DrawingTool::Measure => return false,
         };
 
@@ -476,6 +599,9 @@ pub struct DrawingSettings {
     pub trendline_extend: LineExtend,
     pub fib_extend_right: bool,
     pub fib_extensions: bool,
+    pub profile_nodes: NodeSettings,
+    pub vwap_bands: VwapBands,
+    pub note_size: NoteSize,
 }
 
 /// How far a trendline is drawn past its two anchors.
@@ -579,6 +705,31 @@ pub enum DrawingObject {
         stop: YUnit,
         target: YUnit,
     },
+    Text {
+        anchor: DrawingAnchor,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        size: NoteSize,
+    },
+    /// Volume profile of the bars between two points in time.
+    RangeProfile {
+        start: DrawingAnchor,
+        end: DrawingAnchor,
+        #[serde(default)]
+        nodes: NodeSettings,
+    },
+    /// Volume profile from one point in time to the latest bar.
+    AnchoredProfile {
+        start: DrawingAnchor,
+        #[serde(default)]
+        nodes: NodeSettings,
+    },
+    AnchoredVwap {
+        start: DrawingAnchor,
+        #[serde(default)]
+        bands: VwapBands,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -627,6 +778,9 @@ enum DraftShape {
     Position {
         long: bool,
     },
+    RangeProfile {
+        nodes: NodeSettings,
+    },
 }
 
 impl DrawingDraft {
@@ -650,10 +804,16 @@ impl DrawingDraft {
             DrawingTool::ParallelChannel => DraftShape::ParallelChannel { base_end: None },
             DrawingTool::LongPosition => DraftShape::Position { long: true },
             DrawingTool::ShortPosition => DraftShape::Position { long: false },
+            DrawingTool::RangeProfile => DraftShape::RangeProfile {
+                nodes: settings.profile_nodes,
+            },
             DrawingTool::Cursor
             | DrawingTool::HorizontalLine
             | DrawingTool::VerticalLine
-            | DrawingTool::Measure => return None,
+            | DrawingTool::Measure
+            | DrawingTool::TextNote
+            | DrawingTool::AnchoredProfile
+            | DrawingTool::AnchoredVwap => return None,
         };
 
         Some(Self {
@@ -682,6 +842,7 @@ impl DrawingDraft {
         let start = self.start;
         let usable = match &mut self.shape {
             DraftShape::Trendline { .. } | DraftShape::Box { .. } => true,
+            DraftShape::RangeProfile { .. } => anchor.x != start.x,
             DraftShape::FibRetracement { .. } | DraftShape::Position { .. } => {
                 anchor.y_unit != start.y_unit
             }
@@ -711,6 +872,11 @@ impl DrawingDraft {
         let Self { start, current, .. } = *self;
 
         match self.shape {
+            DraftShape::RangeProfile { nodes } => DrawingObject::RangeProfile {
+                start,
+                end: current,
+                nodes,
+            },
             DraftShape::Trendline { extend } => DrawingObject::Trendline {
                 start,
                 end: current,
@@ -845,6 +1011,10 @@ impl DrawingObject {
                 DrawingTool::LongPosition
             }
             Self::Position { .. } => DrawingTool::ShortPosition,
+            Self::Text { .. } => DrawingTool::TextNote,
+            Self::RangeProfile { .. } => DrawingTool::RangeProfile,
+            Self::AnchoredProfile { .. } => DrawingTool::AnchoredProfile,
+            Self::AnchoredVwap { .. } => DrawingTool::AnchoredVwap,
         }
     }
 
@@ -866,6 +1036,10 @@ impl DrawingObject {
             Self::ParallelChannel { .. } => "Parallel Channel",
             Self::Position { entry, target, .. } if target.0 >= entry.y_unit.0 => "Long Position",
             Self::Position { .. } => "Short Position",
+            Self::Text { .. } => "Text Note",
+            Self::RangeProfile { .. } => "Range Profile",
+            Self::AnchoredProfile { .. } => "Anchored Profile",
+            Self::AnchoredVwap { .. } => "Anchored VWAP",
         }
     }
 
@@ -875,7 +1049,11 @@ impl DrawingObject {
             | Self::Box { start, .. }
             | Self::FibRetracement { start, .. }
             | Self::ParallelChannel { start, .. }
-            | Self::Position { entry: start, .. } => Some(start.panel_id),
+            | Self::Position { entry: start, .. }
+            | Self::Text { anchor: start, .. }
+            | Self::RangeProfile { start, .. }
+            | Self::AnchoredProfile { start, .. }
+            | Self::AnchoredVwap { start, .. } => Some(start.panel_id),
             Self::HorizontalLine { panel_id, .. } => Some(*panel_id),
             Self::VerticalLine { .. } => None,
         }
@@ -890,6 +1068,10 @@ impl DrawingObject {
                 (start.panel_id == end.panel_id).then_some(start.panel_id)
             }
             Self::Position { entry, .. } => Some(entry.panel_id),
+            Self::Text { anchor: start, .. }
+            | Self::RangeProfile { start, .. }
+            | Self::AnchoredProfile { start, .. }
+            | Self::AnchoredVwap { start, .. } => Some(start.panel_id),
             Self::HorizontalLine { panel_id, .. } => Some(*panel_id),
             Self::VerticalLine { .. } => None,
         }
@@ -958,6 +1140,20 @@ impl DrawingObject {
                 anchors
             }
             Self::VerticalLine { x } => vec![AxisLabelAnchor::X { x: *x }],
+            Self::Text { anchor, .. } => vec![
+                AxisLabelAnchor::X { x: anchor.x },
+                AxisLabelAnchor::Y {
+                    panel_id: anchor.panel_id,
+                    y_unit: anchor.y_unit,
+                },
+            ],
+            Self::RangeProfile { start, end, .. } => vec![
+                AxisLabelAnchor::X { x: start.x },
+                AxisLabelAnchor::X { x: end.x },
+            ],
+            Self::AnchoredProfile { start, .. } | Self::AnchoredVwap { start, .. } => {
+                vec![AxisLabelAnchor::X { x: start.x }]
+            }
             Self::Position {
                 entry,
                 end,
@@ -988,6 +1184,10 @@ impl DrawingObject {
                 start.panel_id == panel_id || end.panel_id == panel_id
             }
             Self::Position { entry, .. } => entry.panel_id == panel_id,
+            Self::Text { anchor: start, .. }
+            | Self::RangeProfile { start, .. }
+            | Self::AnchoredProfile { start, .. }
+            | Self::AnchoredVwap { start, .. } => start.panel_id == panel_id,
             Self::HorizontalLine {
                 panel_id: drawing_panel,
                 ..
@@ -1005,6 +1205,12 @@ impl DrawingObject {
                 start.x.compatible(x) && end.x.compatible(x)
             }
             Self::Position { entry, end, .. } => entry.x.compatible(x) && end.compatible(x),
+            Self::RangeProfile { start, end, .. } => {
+                start.x.compatible(x) && end.x.compatible(x)
+            }
+            Self::Text { anchor: start, .. }
+            | Self::AnchoredProfile { start, .. }
+            | Self::AnchoredVwap { start, .. } => start.x.compatible(x),
             Self::HorizontalLine { x: origin, .. } | Self::VerticalLine { x: origin } => {
                 origin.compatible(x)
             }
@@ -1076,6 +1282,24 @@ impl DrawingObject {
             Self::VerticalLine { x } => Self::VerticalLine {
                 x: x.translated(origin.x, current.x)?,
             },
+            Self::Text { anchor, text, size } => Self::Text {
+                anchor: shift(*anchor)?,
+                text: text.clone(),
+                size: *size,
+            },
+            Self::RangeProfile { start, end, nodes } => Self::RangeProfile {
+                start: shift(*start)?,
+                end: shift(*end)?,
+                nodes: *nodes,
+            },
+            Self::AnchoredProfile { start, nodes } => Self::AnchoredProfile {
+                start: shift(*start)?,
+                nodes: *nodes,
+            },
+            Self::AnchoredVwap { start, bands } => Self::AnchoredVwap {
+                start: shift(*start)?,
+                bands: *bands,
+            },
         })
     }
 
@@ -1113,6 +1337,14 @@ impl DrawingObject {
                 ) => entry.x,
                 (Self::HorizontalLine { x, .. }, DrawingHandleKind::HorizontalLineStart) => *x,
                 (
+                    Self::Text { anchor: start, .. }
+                    | Self::RangeProfile { start, .. }
+                    | Self::AnchoredProfile { start, .. }
+                    | Self::AnchoredVwap { start, .. },
+                    DrawingHandleKind::TrendlineStart,
+                ) => start.x,
+                (Self::RangeProfile { end, .. }, DrawingHandleKind::TrendlineEnd) => end.x,
+                (
                     Self::Box { start, end, .. },
                     DrawingHandleKind::BoxTopLeft | DrawingHandleKind::BoxBottomLeft,
                 ) => start.x.min(end.x),
@@ -1125,6 +1357,31 @@ impl DrawingObject {
             anchor.x = x.translated(origin.x, anchor.x)?;
         }
         match (self, handle) {
+            (
+                Self::Text { .. }
+                | Self::RangeProfile { .. }
+                | Self::AnchoredProfile { .. }
+                | Self::AnchoredVwap { .. },
+                DrawingHandleKind::TrendlineStart | DrawingHandleKind::TrendlineEnd,
+            ) => {
+                let mut edited = self.clone();
+                let point = match (&mut edited, handle) {
+                    (Self::RangeProfile { end, .. }, DrawingHandleKind::TrendlineEnd) => end,
+                    (
+                        Self::Text { anchor: start, .. }
+                        | Self::RangeProfile { start, .. }
+                        | Self::AnchoredProfile { start, .. }
+                        | Self::AnchoredVwap { start, .. },
+                        DrawingHandleKind::TrendlineStart,
+                    ) => start,
+                    _ => return None,
+                };
+                *point = DrawingAnchor {
+                    panel_id: point.panel_id,
+                    ..anchor
+                };
+                Some(edited)
+            }
             (
                 Self::Trendline { .. } | Self::FibRetracement { .. } | Self::ParallelChannel { .. },
                 DrawingHandleKind::TrendlineStart | DrawingHandleKind::TrendlineEnd,
@@ -1517,6 +1774,67 @@ mod tests {
                 target: YUnit(1_210),
             })
         );
+    }
+
+    #[test]
+    fn note_lines_wrap_words_and_split_overlong_ones() {
+        assert_eq!(note_lines("", 8), Vec::<String>::new());
+        assert_eq!(note_lines("   ", 8), Vec::<String>::new());
+        assert_eq!(note_lines("buy the dip", 8), ["buy the", "dip"]);
+        assert_eq!(note_lines("abcdefghij k", 4), ["abcd", "efgh", "ij k"]);
+        assert_eq!(clamp_note(&"é".repeat(500)).chars().count(), MAX_NOTE_CHARS);
+    }
+
+    #[test]
+    fn range_profile_needs_two_times_and_its_handles_move_one_end() {
+        let mut draft = DrawingDraft::begin(
+            DrawingTool::RangeProfile,
+            at(10, 1),
+            &DrawingSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(draft.place(at(10, 9)), DraftStep::Pending);
+        assert_eq!(draft.place(at(50, 1)), DraftStep::Ready);
+        let (profile, _) = draft.commit();
+        let moved = profile
+            .handle_dragged(DrawingHandleKind::TrendlineEnd, at(50, 1), at(90, 1))
+            .unwrap();
+        assert_eq!(
+            moved,
+            DrawingObject::RangeProfile {
+                start: at(10, 1),
+                end: at(90, 1),
+                nodes: NodeSettings::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn new_drawings_round_trip_and_old_settings_still_load() {
+        for object in [
+            DrawingObject::Text {
+                anchor: at(1, 2),
+                text: "level".into(),
+                size: NoteSize::Large,
+            },
+            DrawingObject::AnchoredProfile {
+                start: at(1, 2),
+                nodes: NodeSettings::default(),
+            },
+            DrawingObject::AnchoredVwap {
+                start: at(1, 2),
+                bands: [true, false, true],
+            },
+        ] {
+            let json = serde_json::to_string(&object).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DrawingObject>(&json).unwrap(),
+                object
+            );
+        }
+        let old: DrawingSettings =
+            serde_json::from_str(r#"{"style_defaults":{},"box_extend_right":false}"#).unwrap();
+        assert_eq!(old, DrawingSettings::default());
     }
 
     #[test]

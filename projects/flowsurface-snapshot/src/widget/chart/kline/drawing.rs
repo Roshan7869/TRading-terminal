@@ -18,6 +18,8 @@ use iced::theme::palette::Extended;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 
+mod profiles;
+
 const DRAWING_HIT_TOLERANCE_PX: f32 = 7.0;
 const DRAWING_HANDLE_RADIUS_PX: f32 = 4.0;
 const DRAWING_HANDLE_HIT_RADIUS_PX: f32 = 8.0;
@@ -578,6 +580,24 @@ impl DrawingView<'_> {
             .with_color(iced_color(style.stroke_color, palette, generated_accents))
             .with_width(stroke_width);
         match object {
+            DrawingObject::Text { anchor, text, size } => {
+                let color = iced_color(style.stroke_color, palette, generated_accents);
+                self.draw_note(frame, *anchor, text, *size, color, palette);
+            }
+            DrawingObject::RangeProfile { .. } | DrawingObject::AnchoredProfile { .. } => {
+                self.draw_profile(frame, object, style, palette, generated_accents, pixels);
+            }
+            DrawingObject::AnchoredVwap { bands, .. } => {
+                self.draw_vwap(
+                    frame,
+                    object,
+                    *bands,
+                    style,
+                    palette,
+                    generated_accents,
+                    pixels,
+                );
+            }
             DrawingObject::Trendline { start, end, extend } => {
                 let Some((start, end, bounds)) =
                     self.drawing_trendline_geometry(*start, *end, *extend)
@@ -880,6 +900,10 @@ impl DrawingView<'_> {
 
     fn drawing_handle_points(&self, object: &DrawingObject) -> Vec<(DrawingHandleKind, Point)> {
         match object {
+            DrawingObject::Text { .. }
+            | DrawingObject::RangeProfile { .. }
+            | DrawingObject::AnchoredProfile { .. }
+            | DrawingObject::AnchoredVwap { .. } => self.analysis_handle_points(object),
             DrawingObject::Trendline { start, end, .. }
             | DrawingObject::FibRetracement { start, end, .. }
             | DrawingObject::ParallelChannel { start, end, .. } => {
@@ -1295,6 +1319,12 @@ impl DrawingView<'_> {
         let tolerance = DRAWING_HIT_TOLERANCE_PX;
 
         match object {
+            DrawingObject::Text { .. }
+            | DrawingObject::RangeProfile { .. }
+            | DrawingObject::AnchoredProfile { .. }
+            | DrawingObject::AnchoredVwap { .. } => {
+                self.hit_test_analysis_object(object, point, tolerance)
+            }
             DrawingObject::Trendline { start, end, extend } => {
                 let Some((visible_start, visible_end, _)) =
                     self.drawing_trendline_geometry(*start, *end, *extend)

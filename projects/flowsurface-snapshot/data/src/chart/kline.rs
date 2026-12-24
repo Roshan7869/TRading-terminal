@@ -1495,7 +1495,7 @@ pub enum ValuePrecision {
 
 pub use drawing::{
     DrawingAnchor, DrawingColor, DrawingEntity, DrawingObject, DrawingSettings, DrawingStyle,
-    DrawingStyleDefaults, DrawingTool,
+    DrawingStyleDefaults, DrawingTool, NoteSize, VwapBands,
 };
 pub type DrawingConfig = DrawingEntity;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

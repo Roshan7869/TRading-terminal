@@ -6,6 +6,7 @@ use crate::widget::chart::kline::painting::PixelGeometry;
 use crate::widget::chart::kline::scene::Scene;
 use crate::widget::resolve_theme_color;
 use data::chart::Basis;
+use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::footprint::ClusterKind;
 use data::chart::kline::poc::{NPoc, PocFillAt};
 use data::chart::kline::{
@@ -118,6 +119,7 @@ pub struct VolumeProfileObject<'a> {
     studies: Vec<KlineStudy>,
     profile_bars: ProfileBarSource<'a>,
     recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
+    analysis: &'a AnalysisCache,
 }
 
 impl<'a> VolumeProfileObject<'a> {
@@ -125,11 +127,13 @@ impl<'a> VolumeProfileObject<'a> {
         studies: Vec<KlineStudy>,
         profile_bars: ProfileBarSource<'a>,
         recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
+        analysis: &'a AnalysisCache,
     ) -> Self {
         Self {
             studies,
             profile_bars,
             recurring_profiles,
+            analysis,
         }
     }
 

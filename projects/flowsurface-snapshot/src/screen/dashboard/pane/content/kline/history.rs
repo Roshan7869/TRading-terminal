@@ -1,4 +1,5 @@
 use super::drawing::{DrawingEditState, DrawingTools, DrawingUpdate};
+use crate::widget::chart::kline::drawing::DrawingId;
 use std::collections::VecDeque;
 
 const HISTORY_LIMIT: usize = 100;
@@ -13,6 +14,8 @@ pub(super) struct DrawingHistory {
     undo: VecDeque<DrawingEdit>,
     redo: Vec<DrawingEdit>,
     pending_drawing: Option<DrawingEditState>,
+    /// Note whose typing the newest undo entry covers.
+    typing: Option<DrawingId>,
 }
 
 impl DrawingHistory {
@@ -44,7 +47,28 @@ impl DrawingHistory {
         }
     }
 
+    /// Records a keystroke in a note, folding consecutive ones into one undo step.
+    pub(super) fn record_typing(
+        &mut self,
+        id: DrawingId,
+        before: DrawingEditState,
+        tools: &DrawingTools,
+    ) {
+        let after = tools.edit_state();
+        if self.typing == Some(id)
+            && let Some(entry) = self.undo.back_mut()
+            && entry.after == before
+        {
+            entry.after = after;
+            self.redo.clear();
+            return;
+        }
+        self.record(before, after);
+        self.typing = Some(id);
+    }
+
     pub(super) fn record(&mut self, before: DrawingEditState, after: DrawingEditState) {
+        self.typing = None;
         self.pending_drawing = None;
         self.redo.clear();
         if self.undo.len() == HISTORY_LIMIT {
@@ -77,9 +101,11 @@ impl DrawingHistory {
         self.undo.clear();
         self.redo.clear();
         self.pending_drawing = None;
+        self.typing = None;
     }
 
     pub(super) fn pop_undo(&mut self) -> Option<DrawingEdit> {
+        self.typing = None;
         self.undo.pop_back()
     }
 
