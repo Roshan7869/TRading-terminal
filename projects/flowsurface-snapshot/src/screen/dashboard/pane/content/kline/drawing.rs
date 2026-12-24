@@ -2687,7 +2687,7 @@ mod tests {
 
         let message = Event::Tools(DrawingMessage::SetTrendlineExtend(LineExtend::Ray));
         assert_eq!(
-            state.update(message, &mut settings),
+            state.update(message.clone(), &mut settings),
             DrawingUpdate::AtomicEdit
         );
         assert_eq!(state.update(message, &mut settings), DrawingUpdate::None);
