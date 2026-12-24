@@ -191,6 +191,24 @@ impl InferredBookTracker {
         self.ask_changes.clear();
     }
 
+    /// [`Self::derive_update`] when only the levels at the given grouped
+    /// prices can differ from the previous update.
+    pub fn derive_changed(
+        &mut self,
+        grouped_bids: &BTreeMap<Price, Qty>,
+        grouped_asks: &BTreeMap<Price, Qty>,
+        changed_bids: &[Price],
+        changed_asks: &[Price],
+    ) -> bool {
+        if self.status != BookChangeStatus::Active {
+            return false;
+        }
+
+        self.bid_changes = diff_changed_levels(&mut self.prev_bids, grouped_bids, changed_bids);
+        self.ask_changes = diff_changed_levels(&mut self.prev_asks, grouped_asks, changed_asks);
+        true
+    }
+
     /// Derives inferred net level changes for a contiguous synced depth update.
     /// Returns `false` without deriving changes if not `Active`.
     pub fn derive_update(
@@ -208,6 +226,26 @@ impl InferredBookTracker {
         self.prev_asks = grouped_asks.clone();
         true
     }
+}
+
+/// [`diff_side_levels`] restricted to `changed`, updating `prev` in place.
+fn diff_changed_levels(
+    prev: &mut BTreeMap<Price, Qty>,
+    curr: &BTreeMap<Price, Qty>,
+    changed: &[Price],
+) -> BTreeMap<Price, InferredBookChange> {
+    let mut changes = BTreeMap::new();
+    for &price in changed {
+        let previous = match curr.get(&price) {
+            Some(&qty) => prev.insert(price, qty),
+            None => prev.remove(&price),
+        };
+        let new_qty = curr.get(&price).copied().unwrap_or(Qty::ZERO);
+        if let Some(change) = InferredBookChange::new(previous.unwrap_or(Qty::ZERO), new_qty) {
+            changes.insert(price, change);
+        }
+    }
+    changes
 }
 
 fn diff_side_levels(
@@ -259,7 +297,7 @@ impl Side {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GroupedDepth {
     pub orders: BTreeMap<Price, Qty>,
     pub chase: ChaseTracker,
@@ -285,6 +323,47 @@ impl GroupedDepth {
         }
     }
 
+    /// Bring the groups touched by a delta up to date. Equivalent to
+    /// [`Self::regroup_from_raw`] on `levels`, provided `self` was grouped
+    /// from the book as it was before the raw prices in `changed` changed.
+    /// Returns the touched group prices.
+    pub fn regroup_changed(
+        &mut self,
+        levels: &BTreeMap<Price, Qty>,
+        changed: impl IntoIterator<Item = Price>,
+        side: Side,
+        step: PriceStep,
+    ) -> Vec<Price> {
+        let mut groups: Vec<Price> = changed
+            .into_iter()
+            .map(|price| price.round_to_side_step(side.is_bid(), step))
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        // Bids round down and asks round up, so a group covers `step` raw
+        // units starting (bids) or ending (asks) at its own price.
+        let span = step.units.max(1) - 1;
+        for &group in &groups {
+            let (low, high) = if side.is_bid() {
+                (group.units, group.units.saturating_add(span))
+            } else {
+                (group.units.saturating_sub(span), group.units)
+            };
+            let total = levels
+                .range(Price::from_units(low)..=Price::from_units(high))
+                .filter(|(_, qty)| qty.units >= 0)
+                .fold(None, |total, (_, qty)| {
+                    Some(saturating_qty_add(total.unwrap_or_default(), *qty))
+                });
+            match total {
+                Some(total) => self.orders.insert(group, total),
+                None => self.orders.remove(&group),
+            };
+        }
+        groups
+    }
+
     pub fn best_price(&self, side: Side) -> Option<Price> {
         match side {
             Side::Bid => self.orders.last_key_value().map(|(p, _)| *p),
@@ -293,7 +372,7 @@ impl GroupedDepth {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TradeStore {
     pub raw: VecDeque<Trade>,
     pub grouped: KlineTrades,
@@ -440,7 +519,7 @@ enum ChaseProgress {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ChaseTracker {
     /// Last known best price (raw ungrouped)
     last_best: Option<Price>,

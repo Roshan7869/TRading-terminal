@@ -16,6 +16,7 @@ pub trait DataPoint {
     fn clear_trades(&mut self);
 }
 
+#[derive(Clone)]
 pub struct TimeSeries<D: DataPoint> {
     pub datapoints: BTreeMap<UnixMs, D>,
     pub interval: Timeframe,

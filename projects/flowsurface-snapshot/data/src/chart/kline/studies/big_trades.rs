@@ -96,6 +96,7 @@ pub struct BigTradeEntry {
     pub is_sell: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct BigTradesCache {
     threshold: u64,
     entries: Vec<BigTradeEntry>,

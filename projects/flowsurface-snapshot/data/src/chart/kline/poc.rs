@@ -45,6 +45,7 @@ pub(crate) trait PocProfile {
 }
 
 #[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct NakedPocIndex<K> {
     by_price: BTreeMap<Price, BTreeSet<K>>,
 }
@@ -95,6 +96,7 @@ impl<K: Ord> NakedPocIndex<K> {
 }
 
 #[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct PocLineTracker {
     naked_pocs: NakedPocIndex<UnixMs>,
     poc_lines_by_end: BTreeMap<UnixMs, BTreeSet<UnixMs>>,
