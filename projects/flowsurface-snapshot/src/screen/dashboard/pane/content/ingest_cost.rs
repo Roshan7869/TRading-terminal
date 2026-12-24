@@ -5,6 +5,7 @@
 //! `cargo test --release -p flowsurface ingest_cost -- --ignored --nocapture`
 
 use super::{
+    heatmap::HeatmapShader,
     kline::{DataUpdate, KlineChart},
     ladder::Ladder,
     timesales::TimeAndSales,
@@ -100,6 +101,24 @@ fn ingest_cost_with_a_large_history() {
         ladder.insert_depth(&depth, UnixMs::new(now + n));
     }));
 
+    let mut heatmap = HeatmapShader::new(
+        Basis::Time(Timeframe::MS100),
+        PriceStep::from(MinTicksize::new(-1)),
+        info,
+        None,
+        Default::default(),
+    );
+    for n in 0..5_000 {
+        heatmap.insert_depth(&depth, UnixMs::new(now - 500_000 + n * 100));
+    }
+    medians.push(median_update_time("heatmap depth, 2x1000 levels", |n| {
+        heatmap.insert_depth(&depth, UnixMs::new(now + n * 100));
+    }));
+    medians.push(median_update_time("heatmap trades", |n| {
+        let at = UnixMs::new(now + UPDATES * 100 + n);
+        heatmap.insert_trades(&[trade(at, n)], at);
+    }));
+
     let bars = 5_000u64;
     let first = UnixMs::new(now - (bars - 1) * 60_000).floor_to(Timeframe::M1);
     let klines: Vec<Kline> = (0..bars)
@@ -146,6 +165,10 @@ fn ingest_cost_with_a_large_history() {
             ticker_info: &info,
             kline: &last,
         });
+    }));
+
+    medians.push(median_update_time("chart upkeep, 5000 bars", |_| {
+        let _ = chart.invalidate(Some(Instant::now()));
     }));
 
     assert!(
