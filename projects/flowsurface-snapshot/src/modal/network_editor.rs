@@ -553,7 +553,7 @@ impl FetchForm {
 
         if self.draft_active {
             let exchange_radio = container(radio(
-                "Exchange (Binance only)",
+                "Exchange (Binance, OKX)",
                 FetchModeTag::Exchange,
                 selected_tag,
                 FetchMsg::SelectFetchMode,

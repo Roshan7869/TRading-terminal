@@ -522,6 +522,25 @@ pub(super) async fn fetch_historical_oi(
     Ok(open_interest)
 }
 
+const INTRADAY_PAGE_LIMIT: usize = 1000;
+
+/// A full page may stop part way through its last millisecond, and the caller
+/// resumes one millisecond after the last trade it got. Dropping that
+/// millisecond makes the next page return all of it, once. A page that is one
+/// single millisecond is kept, as nothing else would advance.
+fn trim_cut_millisecond<T>(page: &mut Vec<T>, limit: usize, time: impl Fn(&T) -> u64) {
+    if page.len() < limit {
+        return;
+    }
+    let Some(last) = page.last().map(&time) else {
+        return;
+    };
+    let keep = page.partition_point(|item| time(item) < last);
+    if keep > 0 {
+        page.truncate(keep);
+    }
+}
+
 async fn fetch_intraday_trades(
     hub: &mut HttpHub<BinanceLimiter>,
     ticker_info: TickerInfo,
@@ -536,10 +555,11 @@ async fn fetch_intraday_trades(
         MarketKind::InversePerps => (format!("{INVERSE_PERP_DOMAIN}/dapi/v1/aggTrades"), 20),
     };
 
-    let mut url = format!("{base_url}?symbol={symbol_str}&limit=1000");
+    let mut url = format!("{base_url}?symbol={symbol_str}&limit={INTRADAY_PAGE_LIMIT}");
     url.push_str(&format!("&startTime={}", from.as_u64()));
 
-    let de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+    let mut de_trades: Vec<DeTrade> = hub.get_json(&url, weight).await?;
+    trim_cut_millisecond(&mut de_trades, INTRADAY_PAGE_LIMIT, |trade| trade.time);
 
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,
@@ -689,8 +709,13 @@ pub(super) async fn fetch_trades(
 
     match get_hist_trades_with_client(&client, ticker_info, from_date, data_path).await {
         Ok(mut trades) => {
+            // The day file starts at midnight; earlier trades were already
+            // delivered by the previous page.
+            trades.retain(|trade| trade.time >= from_time);
             if let Some(latest_trade) = trades.last().copied() {
-                match fetch_intraday_trades(hub, ticker_info, latest_trade.time).await {
+                // The file holds all of its last millisecond.
+                let resume = latest_trade.time.saturating_add(1);
+                match fetch_intraday_trades(hub, ticker_info, resume).await {
                     Ok(intraday_trades) => {
                         trades.extend(intraday_trades);
                     }
@@ -698,9 +723,11 @@ pub(super) async fn fetch_trades(
                         log::error!("Failed to fetch intraday trades: {}", e);
                     }
                 }
+                Ok(trades)
+            } else {
+                // Nothing left in this day file at or after `from_time`.
+                fetch_intraday_trades(hub, ticker_info, from_time).await
             }
-
-            Ok(trades)
         }
         Err(e) => {
             log::warn!(
@@ -709,5 +736,36 @@ pub(super) async fn fetch_trades(
             );
             fetch_intraday_trades(hub, ticker_info, from_time).await
         }
+    }
+}
+
+#[cfg(test)]
+mod trade_page_tests {
+    use super::trim_cut_millisecond;
+
+    #[test]
+    fn a_full_page_gives_back_its_cut_millisecond() {
+        let history: Vec<u64> = vec![1, 2, 3, 3, 3, 4, 5, 5, 6];
+        let mut from = 0;
+        let mut seen = Vec::new();
+        loop {
+            let mut page: Vec<u64> = history
+                .iter()
+                .copied()
+                .filter(|&time| time >= from)
+                .take(4)
+                .collect();
+            trim_cut_millisecond(&mut page, 4, |&time| time);
+            let Some(&last) = page.last() else {
+                break;
+            };
+            seen.extend(page);
+            from = last + 1;
+        }
+        assert_eq!(seen, history);
+
+        let mut one_instant = vec![7_u64; 4];
+        trim_cut_millisecond(&mut one_instant, 4, |&time| time);
+        assert_eq!(one_instant.len(), 4);
     }
 }

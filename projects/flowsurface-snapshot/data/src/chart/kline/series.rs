@@ -532,6 +532,8 @@ pub struct KlineSeries {
     visible_profile_cache: Option<VisibleTradeProfileCache>,
     big_trades_cache: Option<BigTradesCache>,
     vwap_moments: VwapMomentsCache,
+    /// Time ranges (inclusive) in which live trades are known to be missing.
+    trade_gaps: Vec<(UnixMs, UnixMs)>,
 }
 
 impl KlineSeries {
@@ -650,6 +652,7 @@ impl KlineSeries {
             color,
             line_width: MIN_LINE_WIDTH,
             stroke_style: LineStrokeStyle::Solid,
+            trade_gaps: Vec::new(),
             raw_trades: Vec::new(),
             raw_trade_runs: Vec::new(),
             trade_sequence_id: uuid::Uuid::new_v4(),
@@ -865,6 +868,7 @@ impl KlineSeries {
         self.data = empty_plot_data_with_trades(basis, self.tick_size(), &raw_trades);
         self.vwap_moments = VwapMomentsCache::for_basis(basis, &raw_trades);
         if !preserve_raw_trades {
+            self.trade_gaps.clear();
             self.raw_trades.clear();
             self.raw_trade_runs.clear();
             self.trade_sequence_id = uuid::Uuid::new_v4();
@@ -1236,6 +1240,7 @@ impl KlineSeries {
         self.insert_time_index_entries(&report.inserted_timestamps);
 
         self.backfill_new_buckets(&report.inserted_timestamps);
+        self.apply_trade_gaps();
 
         let scope = match report.ordered_change {
             crate::aggr::time::OrderedChange::Tail { from } => {
@@ -1335,6 +1340,7 @@ impl KlineSeries {
 
         if inserted_new_bucket {
             self.backfill_new_buckets(std::slice::from_ref(&kline.time));
+            self.apply_trade_gaps();
         }
 
         match previous_kline {
@@ -1386,6 +1392,7 @@ impl KlineSeries {
             .insert_trades(trades)
             .unwrap_or(self.point_count());
         self.update_footprint_pocs(first_updated..self.point_count());
+        self.apply_trade_gaps();
         IndicatorUpdateScope::From(first_updated)
     }
 
@@ -1421,11 +1428,68 @@ impl KlineSeries {
             self.update_changed_footprint_pocs(&report.previous_poc_prices);
         }
         self.update_recurring_profile_caches(trades);
+        self.apply_trade_gaps();
         IndicatorUpdateScope::From(
             report
                 .map(|report| self.first_bar_at_or_after(report.earliest_updated))
                 .unwrap_or_else(|| self.point_count()),
         )
+    }
+
+    /// Records that trades are missing between the latest trade seen so far
+    /// and `resumed_at`. Every footprint bar touching that range is flagged
+    /// incomplete, including bars created later. Call before inserting the
+    /// batch that follows the gap.
+    pub fn mark_trade_gap(&mut self, resumed_at: UnixMs) {
+        const MAX_TRADE_GAPS: usize = 64;
+
+        let from = self
+            .trade_time_range
+            .map_or(resumed_at, |(_, latest)| latest.min(resumed_at));
+        match self.trade_gaps.last_mut() {
+            Some(last) if from <= last.1 => {
+                *last = (last.0.min(from), last.1.max(resumed_at));
+            }
+            _ => self.trade_gaps.push((from, resumed_at)),
+        }
+        // Folding the two oldest ranges together only over-reports gaps.
+        if self.trade_gaps.len() > MAX_TRADE_GAPS {
+            let (first_from, _) = self.trade_gaps.remove(0);
+            self.trade_gaps[0].0 = first_from;
+        }
+        self.apply_trade_gaps();
+    }
+
+    fn apply_trade_gaps(&mut self) {
+        if self.trade_gaps.is_empty() {
+            return;
+        }
+        match &mut self.data {
+            PlotData::TimeBased(series) => {
+                let interval = series.interval;
+                for &(from, to) in &self.trade_gaps {
+                    let start = from.floor_to(interval);
+                    for point in series.datapoints.range_mut(start..=to).map(|(_, p)| p) {
+                        point.footprint.mark_gapped();
+                    }
+                }
+            }
+            PlotData::TickBased(series) => {
+                let interval = series.interval;
+                for &(from, to) in &self.trade_gaps {
+                    for bar in series.datapoints.iter_mut().rev() {
+                        let end = bar.footprint.last_trade_t().unwrap_or(bar.kline.time);
+                        if end < from {
+                            break;
+                        }
+                        // A bar that filled up before the gap lost nothing.
+                        if bar.kline.time <= to && !(end <= from && bar.is_full(interval)) {
+                            bar.footprint.mark_gapped();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_tick_size(&mut self, tick_size: PriceStep) {
@@ -2341,6 +2405,85 @@ mod tests {
         ];
         series.insert_time_trades(&trades);
         (series, bar_time)
+    }
+
+    fn data_tick_count(count: u16) -> crate::aggr::TickCount {
+        crate::aggr::TickCount(count)
+    }
+
+    fn incomplete_bars(series: &KlineSeries) -> Vec<bool> {
+        (0..series.point_count())
+            .map(|index| {
+                series
+                    .point_at(index)
+                    .expect("bar")
+                    .bar_delta_summary()
+                    .incomplete
+            })
+            .collect()
+    }
+
+    fn buy_at(time: u64) -> Trade {
+        Trade::native(
+            UnixMs::new(time),
+            false,
+            Price::from_f64(100.0),
+            Qty::from_f64(1.0),
+        )
+    }
+
+    #[test]
+    fn trade_gap_flags_only_touched_time_bars_including_later_ones() {
+        let (mut series, _) = fixture_time_series();
+        let kline = |time: u64, series: &KlineSeries| {
+            Kline::new(
+                UnixMs::new(time),
+                100.0,
+                101.0,
+                100.0,
+                100.0,
+                Volume::TotalOnly(Qty::from_f64(1.0)),
+                series.ticker_info.min_ticksize,
+            )
+        };
+
+        // The batch after the gap lands in a bar that does not exist yet.
+        series.mark_trade_gap(UnixMs::new(185_000));
+        series.insert_time_trades(&[buy_at(185_000)]);
+        assert_eq!(incomplete_bars(&series), vec![true]);
+
+        let later = [
+            kline(120_000, &series),
+            kline(180_000, &series),
+            kline(240_000, &series),
+        ];
+        series.insert_klines(&later, Basis::Time(Timeframe::M1));
+        assert_eq!(incomplete_bars(&series), vec![true, true, true, false]);
+        let resumed = series.point_at(2).expect("bar").bar_delta_summary();
+        assert_eq!(resumed.total_qty, Qty::from_f64(1.0));
+
+        series.set_tick_size(PriceStep {
+            units: Price::from_f64(10.0).units,
+        });
+        assert_eq!(incomplete_bars(&series), vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn trade_gap_on_tick_basis_spares_bars_filled_before_it() {
+        let (fixture, _) = fixture_time_series();
+        let ticker_info = fixture.ticker_info;
+        let mut series = KlineSeries::new_with_basis(
+            ticker_info,
+            SeriesColor::default(),
+            Basis::Tick(data_tick_count(2)),
+            PriceStep::from(ticker_info.min_ticksize),
+        );
+        series.insert_tick_trades(&[buy_at(1_000), buy_at(2_000)]);
+
+        series.mark_trade_gap(UnixMs::new(9_000));
+        series.insert_tick_trades(&[buy_at(9_000), buy_at(9_001), buy_at(9_002)]);
+
+        assert_eq!(incomplete_bars(&series), vec![false, true, false]);
     }
 
     // Unknown-side volume is covered at the `BarDeltaSummary` layer in

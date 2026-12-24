@@ -22,6 +22,7 @@ exchange.workspace = true
 indicator_engine.workspace = true
 
 dirs-next = "2.0.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 open = "5.3.5"
 log = { version = "0.4.29", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.18", default-features = false, features = ["std"] }

@@ -3964,7 +3964,8 @@ mod tests {
             vec![Price::from_f64(200.0)]
         );
 
-        // A sequence gap pauses dependent analytics and drops the update.
+        // A sequence gap pauses dependent analytics; the trades themselves
+        // are real executions and are still ingested.
         feed_trades(
             &mut dash,
             main,
@@ -3980,9 +3981,10 @@ mod tests {
             snap.last_rejection.as_ref().map(|r| r.kind),
             Some(RejectionKind::SequenceGap)
         );
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Gapped));
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0)]
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
         );
 
         // An out-of-order (duplicate/replayed) sequence is rejected visibly
@@ -4004,7 +4006,7 @@ mod tests {
         );
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0)]
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
         );
 
         // The delivery chaining onto the re-anchored gapped sequence is the
@@ -4023,7 +4025,11 @@ mod tests {
         assert!(!snap.tape.clone().expect("tape").analytics_paused);
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0), Price::from_f64(203.0)]
+            vec![
+                Price::from_f64(200.0),
+                Price::from_f64(201.0),
+                Price::from_f64(203.0)
+            ]
         );
 
         // Rapid switch back to binance: stale binance updates from the first
@@ -4282,8 +4288,7 @@ mod tests {
         );
 
         // A sequence gap on the shared trade stream pauses the linked tape
-        // (and the depth-backed ladder), drops the gapped trade, and leaves
-        // the unlinked pane's accepted tape untouched.
+        // (and the depth-backed ladder) while the trade itself is kept.
         feed_trades(
             &mut dash,
             main,
@@ -4299,7 +4304,10 @@ mod tests {
             snap.last_rejection.as_ref().map(|r| r.kind),
             Some(RejectionKind::SequenceGap)
         );
-        assert_eq!(tape_prices(&dash, main, tape), vec![Price::from_f64(200.0)]);
+        assert_eq!(
+            tape_prices(&dash, main, tape),
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
+        );
         assert!(ui(&dash, main, ladder).analytics_status.is_paused());
 
         // The delivery chaining onto the re-anchored gapped sequence is the
@@ -4318,13 +4326,18 @@ mod tests {
         assert!(!snap.tape.clone().expect("tape").analytics_paused);
         assert_eq!(
             tape_prices(&dash, main, tape),
-            vec![Price::from_f64(200.0), Price::from_f64(203.0)]
+            vec![
+                Price::from_f64(200.0),
+                Price::from_f64(201.0),
+                Price::from_f64(203.0)
+            ]
         );
         assert_eq!(
             tape_prices(&dash, main, unlinked),
             vec![
                 Price::from_f64(500.0),
                 Price::from_f64(200.0),
+                Price::from_f64(201.0),
                 Price::from_f64(203.0)
             ]
         );

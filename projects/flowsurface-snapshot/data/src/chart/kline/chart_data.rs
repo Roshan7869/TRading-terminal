@@ -536,6 +536,16 @@ impl KlineData {
         })
     }
 
+    /// Flags the bars affected by missing live trades; `resumed` is the batch
+    /// that arrived after the gap and has not been inserted yet.
+    pub fn mark_trade_gap(&mut self, ticker_info: &TickerInfo, resumed: &[Trade]) {
+        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).min()
+            && let Some(&index) = self.series_index.get(ticker_info)
+        {
+            self.series[index].mark_trade_gap(resumed_at);
+        }
+    }
+
     pub fn insert_live_trades(
         &mut self,
         ticker_info: &TickerInfo,
