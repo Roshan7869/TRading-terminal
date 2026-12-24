@@ -575,6 +575,12 @@ impl KlineChart {
         self.studies.profile_counts()
     }
 
+    /// Whether a history or profile fetch is still waiting for its answer.
+    #[cfg(test)]
+    pub(crate) fn has_pending_fetch(&self) -> bool {
+        !self.fetch.pending_activity().is_empty()
+    }
+
     pub fn horizontal_world(&self) -> HorizontalWorld {
         self.viewport.horizontal_world
     }

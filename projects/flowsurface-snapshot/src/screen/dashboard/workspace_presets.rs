@@ -978,6 +978,11 @@ mod tests {
             else {
                 continue;
             };
+            assert!(
+                !chart.has_pending_fetch(),
+                "{:?} chart must not keep re-requesting its profile source",
+                chart.basis()
+            );
             let (tpo_profiles, session_profiles) = chart.study_profile_counts();
             match chart.basis() {
                 Basis::Time(Timeframe::H1) => session = Some(session_profiles),
