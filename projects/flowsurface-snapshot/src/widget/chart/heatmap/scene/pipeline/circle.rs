@@ -50,7 +50,11 @@ impl CircleInstance {
             fallback_radius_px.max(Self::R_MIN_PX)
         };
 
-        let rgba = if trade.is_sell {
+        let rgba = if trade.side.is_unknown() {
+            // Between the two sides: the aggressor was not reported.
+            let mix = |index: usize| (palette.buy_rgb[index] + palette.sell_rgb[index]) * 0.5;
+            [mix(0), mix(1), mix(2), Self::ALPHA]
+        } else if trade.is_sell {
             [
                 palette.sell_rgb[0],
                 palette.sell_rgb[1],

@@ -23,6 +23,23 @@ impl<const MIN: i8, const MAX: i8> Power10<MIN, MAX> {
         }
     }
 
+    /// Largest power of ten that divides `value`, so every multiple of `value`
+    /// is representable. `0.05` gives `0.01` and `2.5` gives `0.1`; rounding
+    /// to the nearest power instead would move prices between real ticks.
+    pub fn dividing(value: f64) -> Self {
+        if !value.is_finite() || value <= 0.0 {
+            return Self::new(0);
+        }
+        let power = (MIN..=MAX)
+            .rev()
+            .find(|&power| {
+                let steps = value / 10f64.powi(i32::from(power));
+                steps >= 0.5 && (steps - steps.round()).abs() <= steps * 1e-6
+            })
+            .unwrap_or(MIN);
+        Self { power }
+    }
+
     #[inline]
     pub fn as_f32(self) -> f32 {
         10f32.powi(self.power as i32)
@@ -82,5 +99,43 @@ impl<'de, const MIN: i8, const MAX: i8> serde::Deserialize<'de> for Power10<MIN,
     {
         let v = f32::deserialize(deserializer)?;
         Ok(Self::from(v))
+    }
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+    use crate::{Ticker, TickerInfo, adapter::Exchange};
+
+    #[test]
+    fn ticks_that_are_not_powers_of_ten_keep_their_prices() {
+        for (tick, power, multiple) in [
+            (0.1, -1, 1),
+            (0.5, -1, 5),
+            (0.05, -2, 5),
+            (0.25, -2, 25),
+            (2.5, -1, 25),
+            (0.0001, -4, 1),
+            (0.000005, -6, 5),
+            (1.0, 0, 1),
+            (10.0, 1, 1),
+        ] {
+            let info = TickerInfo::new(
+                Ticker::new("BTCUSDT", Exchange::BybitLinear),
+                tick,
+                0.001,
+                None,
+            );
+            assert_eq!(info.min_ticksize.power, power, "tick {tick}");
+            assert_eq!(
+                info.tick_step().units,
+                PriceStep::from(info.min_ticksize).units * multiple,
+                "tick {tick}"
+            );
+
+            let price = 21.0 * f64::from(tick);
+            let rounded = Price::from_f64(price).round_to_min_tick(info.min_ticksize);
+            assert!((rounded.to_f64() - price).abs() < 1e-6, "tick {tick}");
+        }
     }
 }

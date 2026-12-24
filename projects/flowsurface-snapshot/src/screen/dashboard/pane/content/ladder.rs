@@ -46,6 +46,9 @@ const ACTIVE_BOOK_CHANGES_NOTICE: &str =
 /// cannot be read as native executions.
 const INFERRED_BOOK_CHANGE_MARKER: &str = "~";
 
+/// Shown for rows beyond the received book, where the size is not known.
+const UNKNOWN_DEPTH_TEXT: &str = "—";
+
 /// Shown instead of a delta number when the retained-trade delta is not
 /// complete (no coverage, incomplete coverage, or a missing aggressor side).
 const UNAVAILABLE_DELTA_TEXT: &str = "Δ unavailable";
@@ -61,24 +64,38 @@ fn saturating_add_qty(a: Qty, b: Qty) -> Qty {
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
     Scrolled(f32),
-    ResetScroll,
+    /// Follow the market again, with the spread in the middle.
+    Recentre,
+    /// Keep the visible prices where they are while the market moves.
+    Pin,
 }
 
 impl Ladder {
     pub fn update(&mut self, message: Message) {
         match message {
             Message::Scrolled(delta) => self.scroll(delta),
-            Message::ResetScroll => self.reset_scroll(),
+            Message::Recentre => self.reset_scroll(),
+            Message::Pin => self.pin(),
         }
     }
 
+    fn pin(&mut self) {
+        if self.pinned_bid.is_none() {
+            self.pinned_bid = self.build_price_grid().map(|grid| grid.best_bid);
+        }
+        Ladder::invalidate(self, Some(Instant::now()));
+    }
+
+    /// Scrolling pins the ladder, so the prices being read do not move away.
     fn scroll(&mut self, delta: f32) {
+        self.pin();
         self.scroll_px += delta;
         Ladder::invalidate(self, Some(Instant::now()));
     }
 
     fn reset_scroll(&mut self) {
         self.scroll_px = 0.0;
+        self.pinned_bid = None;
         Ladder::invalidate(self, Some(Instant::now()));
     }
 
@@ -140,7 +157,20 @@ impl Ladder {
                     iced::widget::text::Style { color: Some(color) }
                 }),
         )
-        .width(iced::Length::Fill)
+        .width(iced::Length::Fill);
+
+        let (follow_label, follow_message) = if self.pinned_bid.is_some() {
+            ("Recentre", Message::Recentre)
+        } else {
+            ("Pin prices", Message::Pin)
+        };
+        let delta_row = iced::widget::row![
+            delta_row,
+            iced::widget::button(text(follow_label).size(crate::style::text_size::SMALL))
+                .padding([1, 6])
+                .on_press(follow_message),
+        ]
+        .align_y(Alignment::Center)
         .padding([4, 8]);
 
         if let Some(notice) = self.book_change_notice() {
@@ -178,6 +208,8 @@ pub struct Ladder {
     last_tick: Instant,
     step: PriceStep,
     scroll_px: f32,
+    /// Best bid at the moment the ladder was pinned; `None` follows the market.
+    pinned_bid: Option<Price>,
     last_exchange_ts_ms: Option<UnixMs>,
     orderbook: [GroupedDepth; 2],
     book_changes: InferredBookTracker,
@@ -210,6 +242,7 @@ impl Ladder {
             last_tick: Instant::now(),
             step,
             scroll_px: 0.0,
+            pinned_bid: None,
             last_exchange_ts_ms: None,
             orderbook: [GroupedDepth::new(), GroupedDepth::new()],
             book_changes: InferredBookTracker::new(),
@@ -298,6 +331,7 @@ impl Ladder {
         self.raw_price_spread = None;
         self.pending_tick_size = None;
         self.scroll_px = 0.0;
+        self.pinned_bid = None;
         self.analytics_paused = false;
         self.depth_synced = false;
         self.refresh_snapshot();
@@ -327,6 +361,11 @@ impl Ladder {
             let changed = next != self.step;
             self.step = next;
             self.trades.rebuild_grouped(self.step);
+            if changed {
+                // The pin and its offset count rows of the previous step.
+                self.scroll_px = 0.0;
+                self.pinned_bid = None;
+            }
             changed
         } else {
             false
@@ -521,7 +560,7 @@ impl Ladder {
     }
 
     pub fn min_tick_size(&self) -> f32 {
-        self.ticker_info.min_ticksize.into()
+        self.ticker_info.tick_step().to_f32_lossy()
     }
 
     pub fn tick_size(&self) -> PriceStep {
@@ -612,9 +651,9 @@ impl canvas::Program<Message> for Ladder {
         let _cursor_position = cursor.position_in(bounds)?;
 
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Middle | mouse::Button::Left | mouse::Button::Right,
-            )) => Some(canvas::Action::publish(Message::ResetScroll).and_capture()),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
+                Some(canvas::Action::publish(Message::Recentre).and_capture())
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let scroll_amount = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => -(*y) * ROW_HEIGHT,
@@ -1041,7 +1080,12 @@ impl Ladder {
         let order_qty_f32 = order_qty.to_f32_lossy();
         let trade_buy_qty_f32 = trade_buy_qty.to_f32_lossy();
         let trade_sell_qty_f32 = trade_sell_qty.to_f32_lossy();
-        let qty_txt = self.format_quantity(order_qty);
+        let qty_txt = if self.is_depth_known(price, is_bid) {
+            self.format_quantity(order_qty)
+        } else {
+            UNKNOWN_DEPTH_TEXT.to_owned()
+        };
+        let qty_chars = qty_txt.chars().count();
 
         if is_bid {
             Self::fill_bar(
@@ -1078,7 +1122,7 @@ impl Ladder {
             y,
             bid_change,
             cols.bid_order,
-            if is_bid { qty_txt.len() + 1 } else { 0 },
+            if is_bid { qty_chars + 1 } else { 0 },
             cols.bid_order.1 - 6.0,
             Alignment::End,
             inferred_delta_color,
@@ -1089,7 +1133,7 @@ impl Ladder {
             y,
             ask_change,
             cols.ask_order,
-            if !is_bid { qty_txt.len() + 1 } else { 0 },
+            if !is_bid { qty_chars + 1 } else { 0 },
             cols.ask_order.0 + 6.0,
             Alignment::Start,
             inferred_delta_color,
@@ -1275,6 +1319,29 @@ impl Ladder {
         })
     }
 
+    /// Scroll distance from the market. While pinned, it also cancels how far
+    /// the best bid has moved since, so each price keeps its place on screen.
+    fn scroll_offset(&self, grid: &PriceGrid) -> f32 {
+        let moved_rows = self.pinned_bid.map_or(0, |pinned| {
+            (grid.best_bid.units - pinned.units) / grid.tick.units.max(1)
+        });
+        self.scroll_px + moved_rows as f32 * ROW_HEIGHT
+    }
+
+    /// Whether the received book reaches `price`. Past its last level nothing
+    /// was received, which is not the same as no orders.
+    fn is_depth_known(&self, price: Price, is_bid: bool) -> bool {
+        if is_bid {
+            self.grouped_bids()
+                .first_key_value()
+                .is_some_and(|(deepest, _)| price >= *deepest)
+        } else {
+            self.grouped_asks()
+                .last_key_value()
+                .is_some_and(|(deepest, _)| price <= *deepest)
+        }
+    }
+
     fn visible_rows(&self, bounds: Rectangle, grid: &PriceGrid) -> (Vec<VisibleRow>, Maxima) {
         let asks_grouped = self.grouped_asks();
         let bids_grouped = self.grouped_bids();
@@ -1288,7 +1355,7 @@ impl Ladder {
         let mut maxima = Maxima::default();
 
         let mid_screen_y = bounds.height * 0.5;
-        let scroll = self.scroll_px;
+        let scroll = self.scroll_offset(grid);
 
         let y0 = mid_screen_y + PriceGrid::top_y(0) - scroll;
         let idx_top = ((0.0 - y0) / ROW_HEIGHT).floor() as i32;
@@ -1372,7 +1439,7 @@ impl Ladder {
 
     fn price_to_screen_y(&self, price: Price, grid: &PriceGrid, bounds_height: f32) -> Option<f32> {
         let mid_screen_y = bounds_height * 0.5;
-        let scroll = self.scroll_px;
+        let scroll = self.scroll_offset(grid);
 
         let idx = if price >= grid.best_ask {
             let steps = Price::steps_between_inclusive(grid.best_ask, price, grid.tick)?;
@@ -1970,5 +2037,45 @@ mod tests {
         )]);
         assert_eq!(sub_only.complete_delta(), None);
         assert_eq!(sub_only.complete_delta_text(), UNAVAILABLE_DELTA_TEXT);
+    }
+
+    #[test]
+    fn pinned_ladder_keeps_prices_in_place_and_marks_unknown_depth() {
+        let step = PriceStep::from(MinTicksize::new(0));
+        let mut ladder = Ladder::new(None, test_ticker(), step);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 320.0));
+        let row_y = |ladder: &Ladder, wanted: f64| {
+            let grid = ladder.build_price_grid().expect("grid");
+            let (rows, _) = ladder.visible_rows(bounds, &grid);
+            rows.iter().find_map(|row| match row.row {
+                DomRow::Ask { price, .. } | DomRow::Bid { price, .. }
+                    if price == Price::from_f64(wanted) =>
+                {
+                    Some(row.y)
+                }
+                _ => None,
+            })
+        };
+
+        ladder.resync_depth_snapshot(
+            &make_depth(&[(100.0, 1.0), (98.0, 1.0)], &[(101.0, 1.0), (103.0, 1.0)]),
+            UnixMs::new(1),
+        );
+        // 99 lies inside the received book and is empty; 97 was never received.
+        assert!(ladder.is_depth_known(Price::from_f64(99.0), true));
+        assert!(!ladder.is_depth_known(Price::from_f64(97.0), true));
+        assert!(!ladder.is_depth_known(Price::from_f64(104.0), false));
+
+        ladder.update(Message::Scrolled(ROW_HEIGHT));
+        let before = row_y(&ladder, 97.0);
+        assert!(before.is_some());
+
+        let moved = make_depth(&[(102.0, 1.0)], &[(103.0, 1.0)]);
+        ladder.insert_depth(&moved, UnixMs::new(2));
+        assert_eq!(row_y(&ladder, 97.0), before);
+
+        ladder.update(Message::Recentre);
+        assert_ne!(row_y(&ladder, 97.0), before);
+        assert_eq!(ladder.scroll_px, 0.0);
     }
 }

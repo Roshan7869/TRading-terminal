@@ -191,8 +191,7 @@ impl AxisView<'_> {
             if let Some(ticker) = self.coordinates.base_ticker_info() {
                 use data::chart::ticks::y::PriceAxis;
 
-                let price_axis =
-                    PriceAxis::new(ticker.min_ticksize.into(), Some(ticker.min_ticksize));
+                let price_axis = PriceAxis::new(ticker.tick_step(), Some(ticker.min_ticksize));
                 let (min_price_value, max_price_value) = scene
                     .primary
                     .value_scale

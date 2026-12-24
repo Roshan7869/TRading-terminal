@@ -3,7 +3,7 @@ use crate::{
     UnixMs, UpdateCoverage, UpdateMeta, Volume,
     adapter::{
         MarketKind, StreamKind, StreamTicksize,
-        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
+        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport, control_message},
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
@@ -238,6 +238,16 @@ async fn connect_websocket(
     WsTransport::establish(domain, &url, proxy_cfg).await
 }
 
+/// MEXC answers a refused subscription on the `rs.error` channel.
+fn subscription_refusal(payload: &[u8]) -> Option<String> {
+    let message = control_message(payload)?;
+    (message.get("channel")?.as_str() == Some("rs.error")).then(|| {
+        message
+            .get("data")
+            .map_or_else(|| "no reason given".to_owned(), ToString::to_string)
+    })
+}
+
 struct TradeAdapter {
     market_type: MarketKind,
     tickers: Vec<TickerInfo>,
@@ -248,6 +258,10 @@ struct TradeAdapter {
 impl WsAdapter for TradeAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         MEXC_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -387,6 +401,10 @@ struct DepthAdapter {
 impl WsAdapter for DepthAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         MEXC_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -725,6 +743,10 @@ struct KlineAdapter {
 impl WsAdapter for KlineAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         MEXC_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {

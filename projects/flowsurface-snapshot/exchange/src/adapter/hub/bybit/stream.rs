@@ -3,7 +3,7 @@ use crate::{
     UnixMs, UpdateCoverage, UpdateMeta, Volume,
     adapter::{
         MarketKind, StreamKind, StreamTicksize,
-        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport},
+        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport, control_message},
     },
     depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
     serde_util::de_string_to_number,
@@ -245,6 +245,18 @@ fn feed_de(
     Err(AdapterError::ParseError("Unknown data".to_string()))
 }
 
+/// Bybit answers a refused subscription with `"success": false`.
+fn subscription_refusal(payload: &[u8]) -> Option<String> {
+    let message = control_message(payload)?;
+    (message.get("success")?.as_bool() == Some(false)).then(|| {
+        message
+            .get("ret_msg")
+            .and_then(|reason| reason.as_str())
+            .unwrap_or("no reason given")
+            .to_owned()
+    })
+}
+
 struct TradeAdapter {
     market_type: MarketKind,
     buffer: TradeBuffer,
@@ -255,6 +267,14 @@ struct TradeAdapter {
 impl WsAdapter for TradeAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         BYBIT_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
+    }
+
+    fn refusal_covers_all_streams(&self) -> bool {
+        true
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -388,7 +408,16 @@ impl WsAdapter for DepthAdapter {
         BYBIT_HEARTBEAT
     }
 
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
+    }
+
+    fn refusal_covers_all_streams(&self) -> bool {
+        true
+    }
+
     async fn connect(&mut self) -> Result<WsTransport, String> {
+        self.orderbook.reset();
         let market_type = self.market_type;
         connect_and_subscribe(
             &self.subscribe_message,
@@ -403,6 +432,11 @@ impl WsAdapter for DepthAdapter {
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
+        if self.orderbook.resync_required {
+            // Only a new subscription makes the exchange send a snapshot.
+            return Err("Order book sequence gap; resubscribing for a snapshot".to_owned());
+        }
+
         if let Ok(data) = feed_de(payload, Some(self.ticker_info.ticker), self.market_type) {
             match data {
                 StreamData::Depth(de_depth, data_type, time) => {
@@ -453,6 +487,11 @@ impl WsAdapter for DepthAdapter {
                     } else if data_type == "delta" {
                         let seq = depth.last_update_id;
                         let prev = self.orderbook.last_update_id;
+                        if self.orderbook.is_synced && seq <= prev {
+                            // Repeated or late: replaying it would bring back
+                            // sizes that newer updates already replaced.
+                            return Ok(Vec::new());
+                        }
                         let is_gap =
                             !self.orderbook.is_synced || (prev > 0 && seq > prev.saturating_add(1));
                         let coverage = if is_gap {
@@ -582,6 +621,14 @@ struct KlineAdapter {
 impl WsAdapter for KlineAdapter {
     fn heartbeat_policy(&self) -> HeartbeatPolicy {
         BYBIT_HEARTBEAT
+    }
+
+    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
+        subscription_refusal(payload)
+    }
+
+    fn refusal_covers_all_streams(&self) -> bool {
+        true
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
@@ -716,4 +763,97 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::Exchange;
+
+    fn adapter() -> DepthAdapter {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BybitLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        DepthAdapter {
+            stream: StreamKind::Depth {
+                ticker_info,
+                depth_aggr: StreamTicksize::Client,
+                push_freq: PushFrequency::ServerDefault,
+            },
+            ticker_info,
+            market_type: MarketKind::LinearPerps,
+            qty_norm: QtyNormalization::with_raw_qty_unit(
+                false,
+                ticker_info,
+                raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+            ),
+            orderbook: LocalDepthCache::default(),
+            subscribe_message: serde_json::Value::Null,
+            proxy_cfg: None,
+        }
+    }
+
+    fn coverage(events: &[Event]) -> Option<UpdateCoverage> {
+        events.first().map(|event| match event {
+            Event::DepthReceived(_, _, _, meta) => meta.coverage,
+            other => panic!("unexpected event {other:?}"),
+        })
+    }
+
+    fn book(kind: &str, update_id: u64, bid_qty: &str) -> Vec<u8> {
+        format!(
+            r#"{{"topic":"orderbook.200.BTCUSDT","type":"{kind}","ts":1700000000000,"data":{{"s":"BTCUSDT","b":[["100.0","{bid_qty}"]],"a":[["100.1","2"]],"u":{update_id},"seq":{update_id}}},"cts":1700000000000}}"#
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn gap_forces_a_resubscription_and_late_deltas_are_dropped() {
+        let mut adapter = adapter();
+        let events = adapter.on_text(&book("snapshot", 10, "1")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Snapshot));
+        let events = adapter.on_text(&book("delta", 11, "5")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Complete));
+
+        // A repeated delta must not restore an older size.
+        assert!(
+            adapter
+                .on_text(&book("delta", 11, "9"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            adapter
+                .orderbook
+                .depth
+                .bids
+                .last_key_value()
+                .map(|(_, qty)| qty.to_f64()),
+            Some(5.0)
+        );
+
+        let events = adapter.on_text(&book("delta", 13, "7")).await.unwrap();
+        assert_eq!(coverage(&events), Some(UpdateCoverage::Gapped));
+        assert!(adapter.on_text(&book("delta", 14, "7")).await.is_err());
+    }
+
+    #[test]
+    fn refused_subscription_is_reported() {
+        assert_eq!(
+            subscription_refusal(
+                br#"{"success":false,"ret_msg":"Invalid symbol","conn_id":"x","op":"subscribe"}"#
+            )
+            .as_deref(),
+            Some("Invalid symbol")
+        );
+        assert!(
+            subscription_refusal(br#"{"success":true,"ret_msg":"subscribe","op":"subscribe"}"#)
+                .is_none()
+        );
+        assert!(subscription_refusal(&book("delta", 1, "1")).is_none());
+    }
 }

@@ -1362,7 +1362,7 @@ fn draw_footprint_incomplete_delta_marker(
 /// follows the grouped display step and would inflate zone boundaries
 /// whenever trades are regrouped (e.g. 25x tick multiplier).
 fn footprint_zone_native_step(series: &KlineSeries) -> PriceStep {
-    PriceStep::from(series.ticker_info.min_ticksize)
+    series.ticker_info.tick_step()
 }
 
 /// Price-space edges of a confirmed zone: half a native tick beyond the
