@@ -1271,8 +1271,7 @@ impl Flowsurface {
         }
 
         if self.layout_manager.active_layout_id().is_some()
-            && self.active_dashboard().paper_session().is_initialized()
-            && let Err(err) = self.active_dashboard().save_paper_journal()
+            && let Err(err) = self.active_dashboard_mut().save_paper_journal()
         {
             log::warn!("Paper journal save skipped: {err}");
         }

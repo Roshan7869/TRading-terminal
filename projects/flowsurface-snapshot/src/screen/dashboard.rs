@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod orders;
 pub mod pane;
+mod paper_desk;
 pub mod preset;
 pub mod replay;
 
@@ -112,6 +113,8 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
+    /// Paper risk desk, bracket/size inputs and trade journal actions.
+    PaperDesk(paper_desk::Message),
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -567,6 +570,7 @@ pub struct Dashboard {
     replay: replay::ReplaySession,
     research: ResearchSession,
     paper: orders::PaperSession,
+    paper_accounts: orders::PaperAccounts,
 }
 
 impl Default for Dashboard {
@@ -913,6 +917,7 @@ impl Dashboard {
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
             paper: orders::PaperSession::default(),
+            paper_accounts: orders::PaperAccounts::default(),
         }
     }
 
@@ -1478,6 +1483,9 @@ impl Dashboard {
                 if let Err(err) = self.paper.export_validated_journal_csv() {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperDesk(message) => {
+                self.paper_desk_update(message);
             }
             Message::RequestPalette => {
                 return (Task::none(), Some(Event::RequestPalette));

@@ -3870,7 +3870,20 @@ impl PaperEngine {
         let mut triggered_fills: Vec<TriggeredOrder> = Vec::new();
         let mut non_fill_actions: Vec<PlannedOrderEval> = Vec::new();
 
+        // A bar that began before an order existed may have reached its high or
+        // low before it too, so that order only sees the bar's latest price.
+        let latest_only = PaperMarketQuote {
+            bar_high: quote.bar_high.and(quote.last.or(Some(quote.mark))),
+            bar_low: quote.bar_low.and(quote.last.or(Some(quote.mark))),
+            ..quote
+        };
+
         for order in &eligible_orders {
+            let quote = if bar_start.is_some_and(|start| order.effective_at > start) {
+                latest_only
+            } else {
+                quote
+            };
             if let PaperOrderType::Limit { limit_price } = order.order_type
                 && is_limit_touch_without_fill(order.side, limit_price, quote)
             {
