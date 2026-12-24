@@ -26,6 +26,11 @@ const BATCH_TARGET: usize = 1000;
 /// Once a call holds some trades it returns after this many requests, so other
 /// OKX requests are not kept waiting.
 const REQUESTS_PER_CALL: usize = 30;
+/// Pages one window may take before it is cut down and read again.
+const MAX_WINDOW_PAGES: usize = 8;
+/// Trades a window may hold, as predicted from its newest page, before it is cut down.
+const WINDOW_TRADE_TARGET: u64 = 400;
+const MIN_WINDOW_MS: u64 = 1;
 
 #[derive(Debug, Clone, Deserialize)]
 struct HistoryResponse {
@@ -121,19 +126,39 @@ async fn collect<P: Pages>(
     {
         // Ending at `now` at the latest leaves no millisecond half-read.
         let end = start.saturating_add(width).min(now);
-        let first = trades.len();
+        let mut window: Vec<HistoryTrade> = Vec::new();
         let mut cursor = Cursor::OlderThanTime(end);
         let mut oldest_seen = u64::MAX;
+        let mut window_pages = 0;
+        // A window that proves too dense is dropped unread and retried narrower.
+        let mut cut_width = None;
 
         loop {
             let page = pages.page(cursor).await?;
             requests += 1;
+            window_pages += 1;
             let full = page.len() >= PAGE_LIMIT;
             let Some(oldest) = page.iter().map(|t| t.id).min() else {
                 break;
             };
+            let oldest_time = page.iter().map(|t| t.time).min().unwrap_or(start);
+            if window_pages == 1 && full && width > MIN_WINDOW_MS {
+                // The newest page predicts the window's size; a full page that
+                // covers little time means a busy window.
+                let span = end.saturating_sub(oldest_time).max(1);
+                let predicted = (page.len() as u64).saturating_mul(end - start) / span;
+                if predicted > WINDOW_TRADE_TARGET {
+                    let target = width.saturating_mul(WINDOW_TRADE_TARGET) / predicted;
+                    cut_width = Some(target.max(MIN_WINDOW_MS));
+                    break;
+                }
+            }
+            if window_pages > MAX_WINDOW_PAGES && width > MIN_WINDOW_MS {
+                cut_width = Some((width / 2).max(MIN_WINDOW_MS));
+                break;
+            }
             let reached_start = page.iter().any(|t| t.time < start);
-            trades.extend(
+            window.extend(
                 page.into_iter()
                     .filter(|t| t.time >= start && t.time < end && t.id < oldest_seen),
             );
@@ -149,10 +174,15 @@ async fn collect<P: Pages>(
             cursor = Cursor::OlderThanId(oldest);
         }
 
-        trades[first..].sort_unstable_by_key(|t| (t.time, t.id));
-        if trades.len() - first < PAGE_LIMIT {
+        if let Some(next_width) = cut_width {
+            width = next_width;
+            continue;
+        }
+        window.sort_unstable_by_key(|t| (t.time, t.id));
+        if window.len() < PAGE_LIMIT {
             width = (width * 2).min(MAX_WINDOW_MS);
         }
+        trades.extend(window);
         start = end;
     }
 
@@ -291,6 +321,44 @@ mod tests {
         assert_eq!(ids, vec![2]);
         // Doubling windows cross two hours in about ten requests, per call.
         assert!(requests <= 25, "{requests}");
+    }
+
+    #[test]
+    fn quiet_hours_then_a_busy_stretch_stay_near_the_request_bound() {
+        const START: u64 = 1_000;
+        let busy_from = START + 2 * 60 * 60 * 1000;
+        // 20 trades a second for 600 s after two quiet hours: 12,000 trades.
+        let history: Vec<_> = (1..=12_000)
+            .map(|id| trade(id, busy_from + id * 50))
+            .collect();
+        let now = busy_from + 600_000 + 1;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut pages = Fake {
+            history,
+            requests: Vec::new(),
+        };
+
+        let mut cursor = START;
+        let mut ids = Vec::new();
+        loop {
+            let before = pages.requests.len();
+            let batch = runtime
+                .block_on(collect(&mut pages, cursor, now))
+                .expect("collect");
+            let spent = pages.requests.len() - before;
+            assert!(
+                spent <= REQUESTS_PER_CALL + MAX_WINDOW_PAGES,
+                "one call spent {spent} requests"
+            );
+            let Some(last) = batch.last() else {
+                break;
+            };
+            cursor = last.time + 1;
+            ids.extend(batch.iter().map(|t| t.id));
+        }
+        assert_eq!(ids, (1..=12_000).collect::<Vec<_>>());
     }
 
     #[test]

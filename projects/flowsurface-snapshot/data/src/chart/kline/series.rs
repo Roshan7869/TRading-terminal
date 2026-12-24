@@ -883,6 +883,7 @@ impl KlineSeries {
         self.trade_time_range = calculate_trade_time_range(&self.raw_trades);
         self.open_interest = None;
         self.rebuild_footprint_pocs();
+        self.apply_trade_gaps();
     }
 
     pub fn has_directional_volume(&self, trade_data_enabled: bool) -> bool {
@@ -1505,6 +1506,7 @@ impl KlineSeries {
             PlotData::TickBased(series) => series.change_tick_size(tick_size),
         }
         self.rebuild_footprint_pocs();
+        self.apply_trade_gaps();
         self.visible_profile_cache = None;
     }
 
@@ -2066,7 +2068,7 @@ impl BarVwapMoments {
             return;
         }
         let q = trade.qty.to_f64();
-        if !(q > 0.0) {
+        if q.is_nan() || q <= 0.0 {
             return;
         }
         let p = trade.price.to_f64();
@@ -2470,6 +2472,40 @@ mod tests {
             units: Price::from_f64(10.0).units,
         });
         assert_eq!(incomplete_bars(&series), vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn trade_gap_flags_survive_tick_size_change() {
+        let (mut series, _) = fixture_time_series();
+        series.mark_trade_gap(UnixMs::new(185_000));
+        series.insert_time_trades(&[buy_at(185_000)]);
+        let flagged = incomplete_bars(&series);
+        assert!(flagged.contains(&true));
+
+        series.set_tick_size(PriceStep {
+            units: Price::from_f64(10.0).units,
+        });
+        assert_eq!(incomplete_bars(&series), flagged);
+    }
+
+    #[test]
+    fn trade_gap_flags_survive_preserved_basis_rebuild() {
+        let ticker_info = fixture_time_series().0.ticker_info;
+        let basis = Basis::Tick(data_tick_count(2));
+        let mut series = KlineSeries::new_with_basis(
+            ticker_info,
+            SeriesColor::default(),
+            basis,
+            PriceStep::from(ticker_info.min_ticksize),
+        );
+        series.insert_tick_trades(&[buy_at(1_000), buy_at(2_000)]);
+        series.mark_trade_gap(UnixMs::new(9_000));
+        series.insert_tick_trades(&[buy_at(9_000), buy_at(9_001), buy_at(9_002)]);
+        let flagged = incomplete_bars(&series);
+        assert_eq!(flagged, vec![false, true, false]);
+
+        series.set_aggregation_basis(basis, true);
+        assert_eq!(incomplete_bars(&series), flagged);
     }
 
     #[test]

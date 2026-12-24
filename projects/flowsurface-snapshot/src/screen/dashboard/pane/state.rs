@@ -659,16 +659,15 @@ impl State {
             return false;
         }
 
-        let prev_gap = meta
-            .prev_source_sequence
-            .zip(last_seq)
-            .is_some_and(|(prev, last)| prev > last);
-        let jump_gap = meta
-            .source_sequence
-            .zip(last_seq)
-            .is_some_and(|(seq, last)| seq > last.saturating_add(1));
+        // A batch that carries its predecessor must chain onto the last
+        // sequence; only batches without one are judged by their own seq.
+        let sequence_gap = match (meta.prev_source_sequence, meta.source_sequence, last_seq) {
+            (Some(prev), _, Some(last)) => prev != last,
+            (None, Some(seq), Some(last)) => seq > last.saturating_add(1),
+            _ => false,
+        };
 
-        let gapped = meta.coverage == UpdateCoverage::Gapped || prev_gap || jump_gap;
+        let gapped = meta.coverage == UpdateCoverage::Gapped || sequence_gap;
         let mut meta = meta;
         if gapped {
             // The batch holds real executions, so it is ingested: dropping it
@@ -681,12 +680,14 @@ impl State {
                 RejectionKind::SequenceGap
             };
             meta.coverage = UpdateCoverage::Gapped;
+            // Trade gaps leave depth alone: depth has its own sequence chain
+            // and resyncs only on a depth gap.
             self.pause_analytics_on_gap(
                 format!(
                     "trade gap at seq {:?} (last {last_seq:?})",
                     meta.source_sequence
                 ),
-                true,
+                false,
             );
             self.record_rejection(
                 kind,
@@ -698,15 +699,15 @@ impl State {
             );
             self.content.mark_trade_gap(stream, buffer);
         } else if self.analytics_status.is_paused()
-            && !depth_backed
+            && (!depth_backed || self.depth_sync == DepthSyncStatus::Synced)
             && last_seq.is_some_and(|last| {
                 meta.prev_source_sequence == Some(last)
                     || meta.source_sequence == Some(last.saturating_add(1))
             })
         {
-            // Contiguous resumption after a gap lifts the pause on non-depth
-            // panes. Ladder/heatmap panes stay paused until their depth
-            // snapshot resyncs.
+            // Contiguous resumption after a gap lifts the pause. Ladder/heatmap
+            // panes resume only while their depth is synced, since a depth
+            // gap (or a missing depth snapshot) keeps them waiting.
             self.analytics_status = AnalyticsStatus::Active;
             self.content.set_analytics_paused(false);
         }
