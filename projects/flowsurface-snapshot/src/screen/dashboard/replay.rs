@@ -1424,6 +1424,9 @@ impl Dashboard {
                 );
             } else {
                 state.set_feed_source(restore_source, generation);
+                // Without a ticker there is no book to resync.
+                state.depth_sync = data::snapshot::DepthSyncStatus::Uninit;
+                state.refresh_ui_snapshot();
             }
         }
 
@@ -2715,6 +2718,19 @@ mod tests {
         assert_eq!(
             dash.panes.get(tape_id).unwrap().feed_source(),
             FeedSource::Paper
+        );
+    }
+
+    #[test]
+    fn exiting_replay_leaves_no_resync_notice_on_a_pane_without_a_ticker() {
+        let mut dash = Dashboard::orderflow();
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+        dash.exit_replay_session();
+        assert!(
+            dash.panes
+                .iter()
+                .all(|(_, state)| state.depth_sync != DepthSyncStatus::ResyncingFromSnapshot)
         );
     }
 
