@@ -3159,10 +3159,10 @@ impl Dashboard {
                     self.paper
                         .engine()
                         .and_then(|engine| engine.queue_ahead(order.order_id))
-                        .map_or_else(String::new, |ahead| format!(
-                            " · about {} ahead in queue",
-                            ahead.to_f64()
-                        )),
+                        .map_or_else(String::new, |ahead| match ahead.units {
+                            0 => " · first in queue".to_owned(),
+                            _ => format!(" · about {} ahead in queue", ahead.to_f64()),
+                        }),
                 );
                 (order.order_id, line)
             })

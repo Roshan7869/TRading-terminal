@@ -16,7 +16,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Bars kept before the bar holding the entry.
 const BARS_BEFORE_ENTRY: usize = 40;
 /// Bars kept after the bar holding the exit.
-const BARS_AFTER_EXIT: usize = 20;
+pub const BARS_AFTER_EXIT: usize = 20;
 /// Most bars one snapshot holds; longer windows are merged.
 pub const MAX_BARS: usize = 240;
 

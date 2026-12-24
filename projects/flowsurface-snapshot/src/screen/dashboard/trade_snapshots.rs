@@ -10,7 +10,7 @@ use crate::style;
 use data::chart::Basis;
 use data::chart::kline::series::KlineSeries;
 use data::journal::TradeEpisode;
-use data::trade_snapshot::TradeSnapshot;
+use data::trade_snapshot::{BARS_AFTER_EXIT, TradeSnapshot};
 use iced::{
     Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse,
     widget::{canvas, column, text},
@@ -216,7 +216,7 @@ fn caption(snapshot: &TradeSnapshot, closed: bool) -> String {
         format!("{frame} chart around this trade. Dashed lines: entry and exit prices")
     } else {
         format!(
-            "{frame} chart around this trade; it ends {} bars after the exit",
+            "{frame} chart around this trade, with {} of {BARS_AFTER_EXIT} bars after the exit so far",
             snapshot.after_close_bars
         )
     }
