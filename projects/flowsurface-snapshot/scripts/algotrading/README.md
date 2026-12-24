@@ -65,7 +65,11 @@ without saying so.
 
 In the terminal, open the Research drawer and choose "Exported strategy signals
 folder". Pick the folder you used for `--out`, for example `~/signals`. The terminal
-reads `summary.json` and the `.jsonl` files from there.
+reads the `.jsonl` files that match the pair and timeframe you test, at most 500 per
+run. Each file covers one pair, so export again for every pair you want to test.
+
+After a run, "Show trades on chart" draws one strategy's simulated trades on any live
+candlestick chart of the same market and timeframe.
 
 ## 5. What the look-ahead check means
 
@@ -82,6 +86,13 @@ and comparing those results with the full run.
 
 The check samples points (25 by default, set with `--lookahead-points`). A clean
 result is strong evidence, not a proof.
+
+The check cannot see files that a strategy opens by itself, such as a CSV or a model
+file. Changes to such files do not trigger a new export either, so delete the old
+export when one changes.
+
+If candles a strategy asked for were not available, the file's header lists them under
+`missing_data`. Such a strategy may behave differently from your live bot.
 
 The warm-up line is a separate, informational check. "drift" means the values depend
 on how much history is loaded. A live bot loads a limited number of candles, so its
