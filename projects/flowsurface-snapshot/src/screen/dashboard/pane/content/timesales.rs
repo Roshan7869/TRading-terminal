@@ -1,6 +1,7 @@
 use crate::style;
 use data::config::theme::{darken, lighten};
 use data::config::timezone::TimeLabelKind;
+use data::panel::tape_flow::{Grouper, SPEED_WINDOW_MS, SpeedMeter, SpeedStats};
 pub use data::panel::timesales::Config;
 use data::panel::timesales::{
     HistAgg, HistAggValues, MAX_PAUSED_TRADES, MAX_TRADES, StackedBar, TapeTrade, TickerDisplay,
@@ -8,8 +9,10 @@ use data::panel::timesales::{
 };
 use data::snapshot::{TAPE_SNAPSHOT_ROWS, TapeRowSnapshot, TapeSnapshot};
 use data::tickers_table::market_suffix;
-use exchange::unit::Qty;
-use exchange::{AggressorSide, TickerInfo, Trade, UnixMs, unit::qty::volume_size_unit};
+use exchange::unit::{Price, Qty};
+use exchange::{
+    AggressorSide, InstrumentId, TickerInfo, Trade, UnixMs, unit::qty::volume_size_unit,
+};
 
 use iced::widget::canvas::{self, Canvas, Text};
 use iced::{
@@ -18,12 +21,14 @@ use iced::{
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TEXT_SIZE: iced::Pixels = iced::Pixels(style::text_size::SMALL);
 const METRICS_HEIGHT_COMPACT: f32 = 8.0;
 const METRICS_HEIGHT_FULL: f32 = 18.0;
 const TRADE_ROW_HEIGHT: f32 = 14.0;
+const SPEED_HEIGHT: f32 = 2.0 * TRADE_ROW_HEIGHT;
+const MARK_DURATION: Duration = Duration::from_secs(2);
 const COLUMN_PADDING: f32 = 8.0;
 const COLUMN_GAP: f32 = 8.0;
 const TICKER_LABEL_GAP: f32 = 4.0;
@@ -35,6 +40,31 @@ pub enum Message {
     Scrolled(f32),
     ResetScroll,
     Invalidate(Option<Instant>),
+    /// A print was clicked; rows are counted from the newest.
+    RowClicked(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    /// Show this print on linked charts.
+    Jump {
+        instrument: InstrumentId,
+        time: UnixMs,
+        price: Price,
+    },
+}
+
+/// One tape row: a single print, or a group of them.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    source_id: u16,
+    side: AggressorSide,
+    time: UnixMs,
+    last_time: UnixMs,
+    price: Price,
+    quantity: Qty,
+    count: u32,
+    range: Option<(Price, Price)>,
 }
 
 pub struct TimeAndSales {
@@ -52,6 +82,14 @@ pub struct TimeAndSales {
     scroll_offset: f32,
     demo_retention: bool,
     snapshot: Arc<TapeSnapshot>,
+    /// Used instead of `filtered_trades` while grouping is on.
+    grouper: Grouper,
+    speed: SpeedMeter,
+    /// Exchange time of the newest print, and when it arrived.
+    latest_print: Option<(UnixMs, Instant)>,
+    new_while_paused: usize,
+    /// Row brought into view from a linked chart: source and row time.
+    marked: Option<(u16, UnixMs, Instant)>,
 }
 
 impl TimeAndSales {
@@ -70,6 +108,11 @@ impl TimeAndSales {
             last_tick: Instant::now(),
             scroll_offset: 0.0,
             demo_retention: false,
+            grouper: Grouper::default(),
+            speed: SpeedMeter::default(),
+            latest_print: None,
+            new_while_paused: 0,
+            marked: None,
             snapshot: Arc::new(TapeSnapshot {
                 sources: Vec::new(),
                 rows: Vec::new(),
@@ -86,7 +129,7 @@ impl TimeAndSales {
                 analytics_paused: false,
             }),
         };
-        panel.refresh_snapshot();
+        panel.rebuild_metrics();
         panel
     }
 
@@ -158,17 +201,153 @@ impl TimeAndSales {
         self.scroll_offset = 0.0;
         self.is_paused = false;
         self.analytics_paused = false;
-        self.refresh_snapshot();
-        self.cache.clear();
+        self.speed = SpeedMeter::default();
+        self.latest_print = None;
+        self.new_while_paused = 0;
+        self.marked = None;
+        self.rebuild_metrics();
         self.last_tick = Instant::now();
     }
 
-    pub fn update(&mut self, message: Message) {
+    pub fn update(&mut self, message: Message) -> Option<Action> {
         match message {
             Message::Scrolled(delta) => self.scroll(delta),
             Message::ResetScroll => self.reset_scroll(),
             Message::Invalidate(now) => self.invalidate(now),
+            Message::RowClicked(index) => {
+                let row = self.rows_from(index).next()?;
+                let instrument = self
+                    .sources
+                    .get(usize::from(row.source_id))?
+                    .instrument_id();
+                return Some(Action::Jump {
+                    instrument,
+                    time: row.time,
+                    price: row.price,
+                });
+            }
         }
+        None
+    }
+
+    /// Scrolls to the newest row of `instrument` at or before `time` and marks
+    /// it. `false` when the tape no longer holds prints that old.
+    pub fn scroll_to_time(&mut self, instrument: InstrumentId, time: UnixMs) -> bool {
+        let Some(source_id) = self
+            .sources
+            .iter()
+            .position(|info| info.instrument_id() == instrument)
+        else {
+            return false;
+        };
+        let source_id = source_id as u16;
+
+        if self
+            .recent_trades
+            .back()
+            .is_none_or(|newest| newest.time < time)
+            && self.is_paused
+        {
+            self.reset_scroll();
+        }
+        if self
+            .recent_trades
+            .iter()
+            .find(|trade| trade.source_id() == source_id)
+            .is_none_or(|oldest| oldest.time > time)
+        {
+            return false;
+        }
+        let Some((index, row_time)) = self
+            .rows_from(0)
+            .enumerate()
+            .find(|(_, row)| row.source_id == source_id && row.time <= time)
+            .map(|(index, row)| (index, row.time))
+        else {
+            return false;
+        };
+
+        self.scroll_offset = if index == 0 {
+            0.0
+        } else {
+            self.header_height() + index as f32 * TRADE_ROW_HEIGHT
+        };
+        self.clamp_scroll();
+        self.sync_pause_with_scroll();
+        self.marked = Some((source_id, row_time, Instant::now()));
+        self.invalidate(Some(Instant::now()));
+        true
+    }
+
+    fn grouping(&self) -> bool {
+        self.config.group_window.millis().is_some()
+    }
+
+    fn row_count(&self) -> usize {
+        if self.grouping() {
+            self.grouper.len()
+        } else {
+            self.visible_trades().len()
+        }
+    }
+
+    /// Rows that pass the size filter, newest first, starting at `skip`.
+    fn rows_from(&self, skip: usize) -> Box<dyn Iterator<Item = Row> + '_> {
+        let multiple_tickers = self.multiple_tickers();
+        if self.grouping() {
+            Box::new(
+                self.grouper
+                    .newest_first()
+                    .skip(skip)
+                    .map(move |group| Row {
+                        source_id: group.source_id,
+                        side: group.side,
+                        time: group.first_time,
+                        last_time: group.last_time,
+                        price: group.vwap(),
+                        quantity: group.quantity(multiple_tickers),
+                        count: group.count,
+                        range: group.swept().then_some((group.min_price, group.max_price)),
+                    }),
+            )
+        } else {
+            Box::new(
+                self.visible_trades()
+                    .iter()
+                    .rev()
+                    .skip(skip)
+                    .map(move |entry| Row {
+                        source_id: entry.source_id(),
+                        side: entry.aggressor_side(),
+                        time: entry.time,
+                        last_time: entry.time,
+                        price: entry.price,
+                        quantity: entry.quantity(multiple_tickers),
+                        count: 1,
+                        range: None,
+                    }),
+            )
+        }
+    }
+
+    fn recompute_max_quantity(&mut self) {
+        self.max_filtered_qty = self
+            .rows_from(0)
+            .map(|row| row.quantity)
+            .max()
+            .unwrap_or(Qty::ZERO);
+    }
+
+    fn speed_stats(&self) -> Option<SpeedStats> {
+        let (time, arrived) = self.latest_print?;
+        // The exchange clock as of now, so rates fall off when prints stop.
+        let elapsed = if self.demo_retention {
+            0
+        } else {
+            arrived.elapsed().as_millis() as u64
+        };
+        self.speed
+            .stats(UnixMs::new(time.as_u64().saturating_add(elapsed)))
     }
 
     fn scroll(&mut self, delta: f32) {
@@ -179,7 +358,7 @@ impl TimeAndSales {
     }
 
     fn sync_pause_with_scroll(&mut self) {
-        if self.scroll_offset > self.stacked_bar_height() + TRADE_ROW_HEIGHT {
+        if self.scroll_offset > self.header_height() + TRADE_ROW_HEIGHT {
             self.is_paused = true;
         } else if self.is_paused {
             self.is_paused = false;
@@ -229,6 +408,8 @@ impl TimeAndSales {
             index as u16
         } else {
             self.sources.push(ticker_info);
+            // Volume changes unit once a second instrument joins.
+            self.speed = SpeedMeter::default();
             (self.sources.len() - 1) as u16
         }
     }
@@ -257,7 +438,23 @@ impl TimeAndSales {
         let source_id = self.intern_source(ticker_info);
         let size_unit = volume_size_unit();
 
+        if !self.analytics_paused {
+            let multiple_tickers = self.multiple_tickers();
+            for trade in trades_buffer {
+                let entry = TapeTrade::new(source_id, ticker_info, *trade, size_unit);
+                self.speed.push(
+                    entry.time,
+                    entry.aggressor_side(),
+                    entry.quantity(multiple_tickers).to_f64(),
+                );
+                if self.latest_print.is_none_or(|(time, _)| entry.time >= time) {
+                    self.latest_print = Some((entry.time, Instant::now()));
+                }
+            }
+        }
+
         if self.is_paused {
+            self.new_while_paused = self.new_while_paused.saturating_add(trades_buffer.len());
             for trade in trades_buffer {
                 self.paused_trades_buffer.push_back(TapeTrade::new(
                     source_id,
@@ -272,6 +469,7 @@ impl TimeAndSales {
         } else {
             let has_filter = self.has_size_filter();
             let multiple_tickers = self.multiple_tickers();
+            let grouping = self.grouping();
             for trade in trades_buffer {
                 let entry = TapeTrade::new(source_id, ticker_info, *trade, size_unit);
                 let quantity = entry.quantity(multiple_tickers);
@@ -279,7 +477,13 @@ impl TimeAndSales {
                     self.hist_agg
                         .add_classified(entry.aggressor_side(), quantity);
                 }
-                if entry.passes_filter(self.config.trade_size_filter) {
+                if grouping {
+                    let group = self.grouper.push(&entry);
+                    if group.notional.to_f32_lossy() >= self.config.trade_size_filter {
+                        self.max_filtered_qty =
+                            self.max_filtered_qty.max(group.quantity(multiple_tickers));
+                    }
+                } else if entry.passes_filter(self.config.trade_size_filter) {
                     self.max_filtered_qty = self.max_filtered_qty.max(quantity);
                     if has_filter {
                         self.filtered_trades.push_back(entry);
@@ -296,6 +500,7 @@ impl TimeAndSales {
     }
 
     fn resume_buffer(&mut self) {
+        self.new_while_paused = 0;
         self.recent_trades.append(&mut self.paused_trades_buffer);
         shrink_trade_buffer(&mut self.paused_trades_buffer);
         while self.recent_trades.len() > MAX_TRADES {
@@ -309,6 +514,7 @@ impl TimeAndSales {
         let mut max_evicted = false;
         let has_filter = self.has_size_filter();
         let multiple_tickers = self.multiple_tickers();
+        let grouping = self.grouping();
 
         while self
             .recent_trades
@@ -321,7 +527,7 @@ impl TimeAndSales {
                 self.hist_agg
                     .sub_classified(entry.aggressor_side(), quantity);
             }
-            if entry.passes_filter(self.config.trade_size_filter) {
+            if !grouping && entry.passes_filter(self.config.trade_size_filter) {
                 if has_filter {
                     self.filtered_trades.pop_front();
                 }
@@ -332,13 +538,20 @@ impl TimeAndSales {
             evicted = true;
         }
 
-        if max_evicted {
-            self.max_filtered_qty = self
-                .visible_trades()
+        if evicted && grouping {
+            let cutoff = self
+                .recent_trades
+                .front()
+                .map_or(UnixMs::new(u64::MAX), |front| front.time);
+            max_evicted = self
+                .grouper
+                .evict_older_than(cutoff)
                 .iter()
-                .map(|entry| entry.quantity(multiple_tickers))
-                .max()
-                .unwrap_or(Qty::ZERO);
+                .any(|group| group.quantity(multiple_tickers) >= self.max_filtered_qty);
+        }
+
+        if max_evicted {
+            self.recompute_max_quantity();
         }
 
         if evicted {
@@ -360,18 +573,28 @@ impl TimeAndSales {
 
         let has_filter = self.has_size_filter();
         let multiple_tickers = self.multiple_tickers();
+        let window_ms = self.config.group_window.millis();
+        self.grouper = window_ms.map_or_else(Grouper::default, |window_ms| {
+            Grouper::new(window_ms, self.config.trade_size_filter)
+        });
         for entry in &self.recent_trades {
             let quantity = entry.quantity(multiple_tickers);
             if !self.analytics_paused {
                 self.hist_agg
                     .add_classified(entry.aggressor_side(), quantity);
             }
-            if entry.passes_filter(self.config.trade_size_filter) {
+            if window_ms.is_some() {
+                self.grouper.push(entry);
+            } else if entry.passes_filter(self.config.trade_size_filter) {
                 if has_filter {
                     self.filtered_trades.push_back(*entry);
                 }
                 self.max_filtered_qty = self.max_filtered_qty.max(quantity);
             }
+        }
+
+        if window_ms.is_some() {
+            self.recompute_max_quantity();
         }
 
         shrink_trade_buffer(&mut self.recent_trades);
@@ -382,8 +605,7 @@ impl TimeAndSales {
     }
 
     fn clamp_scroll(&mut self) {
-        let height =
-            self.visible_trades().len() as f32 * TRADE_ROW_HEIGHT + self.stacked_bar_height();
+        let height = self.row_count() as f32 * TRADE_ROW_HEIGHT + self.header_height();
         self.scroll_offset = self
             .scroll_offset
             .clamp(0.0, (height - TRADE_ROW_HEIGHT).max(0.0));
@@ -416,15 +638,19 @@ impl TimeAndSales {
         retain_remapped(&mut self.recent_trades);
         retain_remapped(&mut self.paused_trades_buffer);
         self.sources = tickers.to_vec();
+        self.speed = SpeedMeter::default();
+        self.latest_print = None;
+        self.marked = None;
         self.rebuild_metrics();
         self.sync_pause_with_scroll();
     }
 
     pub fn set_config(&mut self, config: Config) {
-        let filter_changed = self.config.trade_size_filter != config.trade_size_filter;
-        let previous_height = self.stacked_bar_height();
+        let filter_changed = self.config.trade_size_filter != config.trade_size_filter
+            || self.config.group_window != config.group_window;
+        let previous_height = self.header_height();
         self.config = config;
-        let height_changed = self.stacked_bar_height() != previous_height;
+        let height_changed = self.header_height() != previous_height;
         if filter_changed {
             self.rebuild_metrics();
         } else if height_changed {
@@ -461,8 +687,18 @@ impl TimeAndSales {
         }
     }
 
+    /// Height of the stacked bar and speed readout above the first row.
+    fn header_height(&self) -> f32 {
+        let speed = if self.config.show_speed {
+            SPEED_HEIGHT
+        } else {
+            0.0
+        };
+        self.stacked_bar_height() + speed
+    }
+
     fn pause_overlay_height(&self) -> f32 {
-        self.stacked_bar_height().max(METRICS_HEIGHT_COMPACT) + TRADE_ROW_HEIGHT
+        self.header_height().max(METRICS_HEIGHT_COMPACT) + TRADE_ROW_HEIGHT
     }
 
     fn pause_overlay_bounds(&self, origin: Point, width: f32) -> Rectangle {
@@ -544,7 +780,13 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                         if self.panel.is_paused && paused_box.contains(cursor_position) {
                             Some(canvas::Action::publish(Message::ResetScroll).and_capture())
                         } else {
-                            None
+                            let offset = cursor_position.y + self.panel.scroll_offset
+                                - self.panel.header_height();
+                            let index = (offset / TRADE_ROW_HEIGHT).floor();
+                            (index >= 0.0 && (index as usize) < self.panel.row_count()).then(|| {
+                                canvas::Action::publish(Message::RowClicked(index as usize))
+                                    .and_capture()
+                            })
                         }
                     }
                     _ => None,
@@ -583,6 +825,8 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
         let is_scroll_paused = self.panel.is_paused;
         let multiple_tickers = self.panel.multiple_tickers();
         let stacked_bar_h = self.panel.stacked_bar_height();
+        let header_h = self.panel.header_height();
+        let grouping = self.panel.grouping();
         let quantity_prefix = self.panel.sources.first().map_or("", |info| {
             quantity_prefix(*info, multiple_tickers, volume_size_unit())
         });
@@ -680,12 +924,30 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 }
             }
 
+            if self.panel.config.show_speed {
+                let lines = speed_lines(self.panel.speed_stats(), quantity_prefix);
+                for (i, content) in lines.into_iter().enumerate() {
+                    frame.fill_text(Text {
+                        content,
+                        position: Point {
+                            x: COLUMN_PADDING,
+                            y: content_top_y + stacked_bar_h + i as f32 * TRADE_ROW_HEIGHT,
+                        },
+                        size: TEXT_SIZE,
+                        font: style::AZERET_MONO,
+                        color: palette.background.base.text,
+                        ..Default::default()
+                    });
+                }
+            }
+
             let row_height = TRADE_ROW_HEIGHT;
             let row_width = bounds.width;
             let [source_column, price_column, size_column, time_column] = trade_column_bounds(
                 row_width,
                 self.panel.config.ticker_display,
                 self.panel.config.time_format,
+                grouping,
             );
             let show_ticker = self.panel.config.ticker_display == TickerDisplay::IconAndTicker;
             let icon_column = if show_ticker {
@@ -714,19 +976,13 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 }
             };
 
-            let row_scroll_offset = (self.panel.scroll_offset - stacked_bar_h).max(0.0);
+            let row_scroll_offset = (self.panel.scroll_offset - header_h).max(0.0);
             let start_index = (row_scroll_offset / row_height).floor() as usize;
             let visible_rows = (bounds.height / row_height).ceil() as usize;
 
             let max_filtered_qty_f32 = self.panel.max_filtered_qty.to_f32_lossy();
 
-            let trades_to_draw = self
-                .panel
-                .visible_trades()
-                .iter()
-                .rev()
-                .skip(start_index)
-                .take(visible_rows + 2);
+            let rows_to_draw = self.panel.rows_from(start_index).take(visible_rows + 2);
 
             let create_text =
                 |content: String, position: Point, align_x: Alignment, color: iced::Color| Text {
@@ -739,15 +995,14 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     ..Default::default()
                 };
 
-            for (i, entry) in trades_to_draw.enumerate() {
-                let y_position =
-                    content_top_y + stacked_bar_h + ((start_index + i) as f32 * row_height);
+            for (i, entry) in rows_to_draw.enumerate() {
+                let y_position = content_top_y + header_h + ((start_index + i) as f32 * row_height);
 
                 if y_position + row_height < 0.0 || y_position > bounds.height {
                     continue;
                 }
 
-                let bg_color = match entry.aggressor_side() {
+                let bg_color = match entry.side {
                     AggressorSide::NativeSell | AggressorSide::InferredSell => {
                         palette.danger.weak.color
                     }
@@ -758,8 +1013,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 };
 
                 let bg_color_alpha = if max_filtered_qty_f32 > 0.0 {
-                    (entry.quantity(multiple_tickers).to_f32_lossy() / max_filtered_qty_f32)
-                        .clamp(0.02, 1.0)
+                    (entry.quantity.to_f32_lossy() / max_filtered_qty_f32).clamp(0.02, 1.0)
                 } else {
                     0.02
                 };
@@ -772,7 +1026,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
 
                 if is_scroll_paused
                     && y_position
-                        < (stacked_bar_h.max(METRICS_HEIGHT_COMPACT)) + (TRADE_ROW_HEIGHT * 0.8)
+                        < (header_h.max(METRICS_HEIGHT_COMPACT)) + (TRADE_ROW_HEIGHT * 0.8)
                 {
                     text_color = text_color.scale_alpha(0.1);
                 }
@@ -789,7 +1043,30 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     bg_color.scale_alpha(bg_color_alpha.min(0.9)),
                 );
 
-                let ticker_info = self.panel.source_info(entry.source_id());
+                if self.panel.marked.is_some_and(|(source, time, at)| {
+                    source == entry.source_id
+                        && entry.time <= time
+                        && time <= entry.last_time
+                        && at.elapsed() < MARK_DURATION
+                }) {
+                    frame.stroke(
+                        &canvas::Path::rectangle(
+                            Point {
+                                x: 1.0,
+                                y: y_position,
+                            },
+                            Size {
+                                width: (row_width - 2.0).max(0.0),
+                                height: row_height,
+                            },
+                        ),
+                        canvas::Stroke::default()
+                            .with_color(palette.primary.base.color)
+                            .with_width(2.0),
+                    );
+                }
+
+                let ticker_info = self.panel.source_info(entry.source_id);
 
                 draw_cell(
                     frame,
@@ -826,8 +1103,32 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                         ticker_column,
                     );
                 }
+                let price = entry.price.to_string(ticker_info.min_ticksize);
+                let price = match entry.range {
+                    Some((low, high)) => format!(
+                        "{price} [{}-{}]",
+                        low.to_string(ticker_info.min_ticksize),
+                        high.to_string(ticker_info.min_ticksize)
+                    ),
+                    None => price,
+                };
+                let quantity = format!(
+                    "{}{}",
+                    data::panel::timesales::quantity_prefix(
+                        ticker_info,
+                        multiple_tickers,
+                        volume_size_unit()
+                    ),
+                    data::util::abbr_large_numbers(entry.quantity.to_f64())
+                );
+                let quantity = if entry.count > 1 {
+                    format!("{quantity} x{}", entry.count)
+                } else {
+                    quantity
+                };
+
                 let trade_price = create_text(
-                    entry.price.to_string(ticker_info.min_ticksize),
+                    price,
                     Point {
                         x: price_column.0,
                         y: y_position,
@@ -838,7 +1139,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 draw_cell(frame, trade_price, price_column);
 
                 let trade_qty = create_text(
-                    entry.quantity_text(ticker_info, multiple_tickers),
+                    quantity,
                     Point {
                         x: size_column.0,
                         y: y_position,
@@ -881,7 +1182,11 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 frame.fill_rectangle(paused_box.position(), paused_box.size(), bg_color);
 
                 frame.fill_text(Text {
-                    content: "Paused".to_string(),
+                    content: if self.panel.new_while_paused > 0 {
+                        format!("Paused - {} new", self.panel.new_while_paused)
+                    } else {
+                        "Paused".to_string()
+                    },
                     position: Point {
                         x: frame.width() * 0.5,
                         y: paused_box.height * 0.5,
@@ -926,10 +1231,46 @@ fn shrink_trade_buffer(buf: &mut VecDeque<TapeTrade>) {
     }
 }
 
+fn speed_lines(stats: Option<SpeedStats>, prefix: &str) -> [String; 2] {
+    let window_s = SPEED_WINDOW_MS / 1_000;
+    let Some(stats) = stats else {
+        return [format!("Speed ({window_s}s): measuring"), String::new()];
+    };
+    let amount = |value: f64| format!("{prefix}{}", data::util::abbr_large_numbers(value));
+    let times = |current: f64, average: f64| {
+        if average > 0.0 {
+            format!(" {:.1}x", current / average)
+        } else {
+            String::new()
+        }
+    };
+    let now = stats.current;
+    let mut first = format!("{:.1} prints/s  {}/s", now.prints, amount(now.volume));
+    let mut buy = format!("Buy {}/s", amount(now.buy_volume));
+    let mut sell = format!("Sell {}/s", amount(now.sell_volume));
+    match stats.baseline {
+        Some(average) => {
+            first.push_str(&format!(
+                "  vs avg{}{}",
+                times(now.prints, average.prints),
+                times(now.volume, average.volume)
+            ));
+            buy.push_str(&times(now.buy_volume, average.buy_volume));
+            sell.push_str(&times(now.sell_volume, average.sell_volume));
+        }
+        None => first.push_str("  avg: measuring"),
+    }
+    [
+        first,
+        format!("{buy}  {sell}  Unknown {}/s", amount(now.unknown_volume)),
+    ]
+}
+
 fn trade_column_bounds(
     width: f32,
     display: TickerDisplay,
     time_format: TimeFormat,
+    grouping: bool,
 ) -> [(f32, f32); 4] {
     let time_chars = match time_format {
         TimeFormat::MinutesSecondsMillis => 9,
@@ -945,8 +1286,9 @@ fn trade_column_bounds(
         };
     let widths = [
         source_width,
-        (12.0 * CHAR_WIDTH).ceil(),
-        (9.0 * CHAR_WIDTH).ceil(),
+        // Grouped rows add the swept range and the print count.
+        (if grouping { 30.0 } else { 12.0 } * CHAR_WIDTH).ceil(),
+        (if grouping { 15.0 } else { 9.0 } * CHAR_WIDTH).ceil(),
     ];
 
     let time_width = (time_chars as f32 * CHAR_WIDTH).ceil();
@@ -974,15 +1316,24 @@ fn trade_column_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+<<<<<< claude/project-thread-g2jxet
     use exchange::{Ticker, adapter::Exchange, unit::Price};
 
     #[test]
     fn snapshot_keeps_the_newest_rows_and_full_totals() {
         let ticker = TickerInfo::new(
+=======
+    use data::panel::tape_flow::GroupWindow;
+    use exchange::{Ticker, adapter::Exchange, unit::Price};
+
+    fn info() -> TickerInfo {
+        TickerInfo::new(
+>>>>>> main
             Ticker::new("BTCUSDT", Exchange::BinanceLinear),
             0.1,
             0.001,
             None,
+<<<<<< claude/project-thread-g2jxet
         );
         let count = TAPE_SNAPSHOT_ROWS + 88;
         let now = UnixMs::now().as_u64();
@@ -1009,5 +1360,88 @@ mod tests {
         );
         assert_eq!(snapshot.native_buy_count, count as u64);
         assert_eq!(tape.recent_trades.len(), count);
+=======
+        )
+    }
+
+    fn trade(time: u64, side: AggressorSide) -> Trade {
+        Trade {
+            time: UnixMs::new(time),
+            is_sell: side.is_sell(),
+            price: Price::from_f64(100.0),
+            qty: Qty::from_f64(1.0),
+            side,
+        }
+    }
+
+    fn panel(group_window: GroupWindow) -> TimeAndSales {
+        let config = Config {
+            group_window,
+            trade_retention: Duration::from_secs(60),
+            ..Config::default()
+        };
+        let mut panel = TimeAndSales::new(Some(config), &[info()]);
+        panel.set_demo_retention(true);
+        panel
+    }
+
+    #[test]
+    fn scrolling_to_a_time_marks_the_row_and_reports_pruned_history() {
+        let mut panel = panel(GroupWindow::Off);
+        let trades: Vec<_> = (0..200)
+            .map(|i| trade(100_000 + i * 1_000, AggressorSide::NativeBuy))
+            .collect();
+        panel.insert_buffer(info(), &trades);
+        let instrument = info().instrument_id();
+
+        assert!(!panel.scroll_to_time(instrument, UnixMs::new(100_000)));
+        assert!(panel.scroll_to_time(instrument, UnixMs::new(250_500)));
+        assert!(panel.is_paused);
+        assert_eq!(panel.marked.unwrap().1, UnixMs::new(250_000));
+    }
+
+    #[test]
+    fn prints_keep_being_collected_and_counted_while_paused() {
+        let mut panel = panel(GroupWindow::Ms100);
+        let trades: Vec<_> = (0..50)
+            .map(|i| trade(100_000 + i * 1_000, AggressorSide::NativeBuy))
+            .collect();
+        panel.insert_buffer(info(), &trades);
+        panel.update(Message::Scrolled(-200.0));
+        assert!(panel.is_paused);
+
+        panel.insert_buffer(info(), &[trade(150_000, AggressorSide::NativeSell)]);
+        assert_eq!(panel.new_while_paused, 1);
+        assert_eq!(panel.row_count(), 50);
+
+        panel.update(Message::ResetScroll);
+        assert_eq!(panel.new_while_paused, 0);
+        assert_eq!(panel.row_count(), 51);
+    }
+
+    #[test]
+    fn grouped_rows_follow_retention_and_clicking_one_jumps() {
+        let mut panel = panel(GroupWindow::Ms100);
+        panel.insert_buffer(info(), &[trade(1_000, AggressorSide::NativeBuy)]);
+        panel.insert_buffer(
+            info(),
+            &[
+                trade(100_000, AggressorSide::NativeSell),
+                trade(100_050, AggressorSide::NativeSell),
+            ],
+        );
+        assert_eq!(panel.row_count(), 1);
+        assert_eq!(panel.max_filtered_qty, Qty::from_f64(2.0));
+
+        assert_eq!(
+            panel.update(Message::RowClicked(0)),
+            Some(Action::Jump {
+                instrument: info().instrument_id(),
+                time: UnixMs::new(100_000),
+                price: Price::from_f64(100.0),
+            })
+        );
+        assert_eq!(panel.update(Message::RowClicked(1)), None);
+>>>>>> main
     }
 }

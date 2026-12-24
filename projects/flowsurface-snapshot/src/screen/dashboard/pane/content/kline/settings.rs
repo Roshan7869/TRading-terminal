@@ -1504,6 +1504,11 @@ fn order_flow_signal_section(
                     }),
             )
         });
+    let zones = checkbox(config.zones)
+        .label("Zones from absorption and exhaustion")
+        .on_toggle(move |zones| {
+            Message::OrderFlowSignalConfigChanged(OrderFlowSignalConfig { zones, ..config })
+        });
     let lookback = classic_slider_row(
         Some(text("Lookback bars")),
         5.0..=100.0,
@@ -1543,13 +1548,16 @@ fn order_flow_signal_section(
         |value| format!("{value:.0}% of avg"),
         Some(10.0),
     );
-    let note = text("Candidates inferred from closed bars, not predictions.")
-        .size(crate::style::text_size::SMALL);
+    let note = text(
+        "Candidates inferred from closed bars, not predictions. Initiative and \
+         responsive activity need the whole previous UTC day on a chart of 1h or less.",
+    )
+    .size(crate::style::text_size::SMALL);
 
     inspector::modal_container(
         split_column![
             column![toggle, note].spacing(4),
-            kinds,
+            column![kinds, zones].spacing(8),
             column![lookback, min_volume, max_range].spacing(8);
             spacing = inspector::MODAL_SECTION_SPACING
         ]

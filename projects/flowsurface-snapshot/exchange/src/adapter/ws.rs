@@ -53,7 +53,7 @@ pub(super) static TLS_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
     TlsConnector::from(Arc::new(config))
 });
 
-enum AnySender<T> {
+pub(super) enum AnySender<T> {
     #[cfg(not(feature = "unbounded-channel"))]
     Bounded(Sender<T>),
     Unbounded(UnboundedSender<T>),
@@ -823,7 +823,7 @@ pub(super) struct WsTransport(WebSocket<TokioIo<Upgraded>>);
 impl WsTransport {
     /// Reads frames, handles heartbeat and Ping/Pong at transport level,
     /// forwards text frames to the processor task.
-    async fn read_frame(
+    pub(super) async fn read_frame(
         self,
         heartbeat_policy: HeartbeatPolicy,
         frame_tx: AnySender<Result<Vec<u8>, String>>,
@@ -983,7 +983,7 @@ impl WsTransport {
 /// Delay doubles on each failure, resets to the initial 500ms on success.
 /// Capped at 30s with ±25% multiplicative jitter to spread reconnections
 /// across streams when multiple disconnect at once.
-struct ReconnectBackoff {
+pub(super) struct ReconnectBackoff {
     current: Duration,
 }
 
@@ -992,27 +992,27 @@ impl ReconnectBackoff {
     const MAX: Duration = Duration::from_secs(30);
     const JITTER: f32 = 0.25;
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             current: Self::INITIAL,
         }
     }
 
     /// Returns the delay before the next reconnect attempt, with ±jitter applied.
-    fn delay(&self) -> Duration {
+    pub(super) fn delay(&self) -> Duration {
         let factor = 1.0 + (rand::random::<f32>() * 2.0 - 1.0) * Self::JITTER;
         let secs = self.current.as_secs_f32() * factor;
         Duration::from_secs_f32(secs.max(0.0)).min(Self::MAX)
     }
 
     /// Doubles the delay (capped) after a failed attempt.
-    fn record_failure(&mut self) {
+    pub(super) fn record_failure(&mut self) {
         self.current = (self.current.mul_f32(2.0)).min(Self::MAX);
     }
 
     /// Resets the delay to the initial value after genuine success
     /// (real market-data events were produced by the connection).
-    fn record_success(&mut self) {
+    pub(super) fn record_success(&mut self) {
         self.current = Self::INITIAL;
     }
 }

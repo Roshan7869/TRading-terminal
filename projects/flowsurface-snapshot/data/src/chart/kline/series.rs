@@ -1,5 +1,6 @@
 use super::viewport::{BarUnitWindow, TickIndex, XAxis};
 use crate::aggr::{
+    bars::BarRule,
     ticks::{TickAccumulation, TickAggr},
     time::TimeSeries,
 };
@@ -9,9 +10,10 @@ use crate::chart::kline::footprint::{
     BarDeltaSummary, ClusterKind, KlineTrades, StackedImbalanceConfig, StackedImbalanceZone,
 };
 use crate::chart::kline::indicators::OpenInterestSeries;
+use crate::chart::kline::orderflow::ValueAreaCache;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
-use crate::chart::kline::studies::big_trades::BigTradesCache;
+use crate::chart::kline::studies::big_trades::{BigTradesCache, ClusterSettings};
 use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
     ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
@@ -21,8 +23,12 @@ use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::chart::{Basis, PlotData};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 use exchange::{
-    Kline, TickerInfo, Timeframe, Trade, UnixMs,
-    unit::{Price, PriceStep, qty::Qty},
+    Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs,
+    adapter::MarketKind,
+    unit::{
+        Price, PriceStep,
+        qty::{Qty, volume_size_unit},
+    },
 };
 use indicator_engine::{ChartFrame, IndicatorFrame, InstrumentContext, TimeOrTick, TradeAggregate};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -532,9 +538,14 @@ pub struct KlineSeries {
     visible_profile_cache: Option<VisibleTradeProfileCache>,
     big_trades_cache: Option<BigTradesCache>,
     vwap_moments: VwapMomentsCache,
+    value_areas: ValueAreaCache,
 }
 
 impl KlineSeries {
+    pub(crate) fn value_areas(&self) -> &ValueAreaCache {
+        &self.value_areas
+    }
+
     pub fn bar_unit_window(
         &self,
         x_axis: XAxis,
@@ -642,9 +653,11 @@ impl KlineSeries {
         basis: Basis,
         tick_size: PriceStep,
     ) -> Self {
+        let data = empty_plot_data_with_trades(basis, tick_size, ticker_info, &[]);
+        let vwap_moments = VwapMomentsCache::for_data(&data, &[]);
         Self {
             ticker_info,
-            data: empty_plot_data_with_trades(basis, tick_size, &[]),
+            data,
             time_index: Vec::new(),
             naked_pocs: NakedPocIndex::default(),
             color,
@@ -658,7 +671,8 @@ impl KlineSeries {
             recurring_profile_caches: BTreeMap::new(),
             visible_profile_cache: None,
             big_trades_cache: None,
-            vwap_moments: VwapMomentsCache::for_basis(basis, &[]),
+            vwap_moments,
+            value_areas: ValueAreaCache::default(),
         }
     }
 
@@ -862,8 +876,9 @@ impl KlineSeries {
         } else {
             Vec::new()
         };
-        self.data = empty_plot_data_with_trades(basis, self.tick_size(), &raw_trades);
-        self.vwap_moments = VwapMomentsCache::for_basis(basis, &raw_trades);
+        self.data =
+            empty_plot_data_with_trades(basis, self.tick_size(), self.ticker_info, &raw_trades);
+        self.vwap_moments = VwapMomentsCache::for_data(&self.data, &raw_trades);
         if !preserve_raw_trades {
             self.raw_trades.clear();
             self.raw_trade_runs.clear();
@@ -898,7 +913,7 @@ impl KlineSeries {
                     .map(|point| (&point.kline, &point.footprint)),
                 PlotData::TickBased(_) => None,
             },
-            Basis::Tick(_) => self
+            Basis::Tick(_) | Basis::Bar(_) => self
                 .point_at(index)
                 .map(|point| (point.kline, point.footprint)),
         };
@@ -958,7 +973,7 @@ impl KlineSeries {
                         .binary_search(&kline.time)
                         .ok()
                         .unwrap_or(index),
-                    Basis::Tick(_) => index,
+                    Basis::Tick(_) | Basis::Bar(_) => index,
                 };
                 self.session_vwap_moments(effective_index, kline.time)
             })
@@ -1052,7 +1067,7 @@ impl KlineSeries {
     fn bar_vwap_moments(&self, index: usize, time: UnixMs) -> Option<BarVwapMoments> {
         match (&self.data, &self.vwap_moments) {
             (PlotData::TimeBased(_), VwapMomentsCache::Time(map)) => map.get(&time).copied(),
-            (PlotData::TickBased(_), VwapMomentsCache::Tick { moments, .. }) => {
+            (PlotData::TickBased(_), VwapMomentsCache::Tick(moments)) => {
                 moments.get(index).copied()
             }
             _ => None,
@@ -1062,7 +1077,7 @@ impl KlineSeries {
     fn indicator_frame_basis(&self) -> TimeOrTick {
         match self.basis() {
             Basis::Time(_) => TimeOrTick::Time,
-            Basis::Tick(_) => TimeOrTick::Tick,
+            Basis::Tick(_) | Basis::Bar(_) => TimeOrTick::Tick,
         }
     }
 
@@ -1137,7 +1152,7 @@ impl KlineSeries {
     pub fn time_at_index(&self, index: usize) -> Option<UnixMs> {
         match self.basis() {
             Basis::Time(_) => self.time_index.get(index).copied(),
-            Basis::Tick(_) => self.point_at(index).map(|point| point.kline.time),
+            Basis::Tick(_) | Basis::Bar(_) => self.point_at(index).map(|point| point.kline.time),
         }
     }
 
@@ -1378,13 +1393,11 @@ impl KlineSeries {
         let PlotData::TickBased(tick_aggr) = &mut self.data else {
             unreachable!("tick basis checked above");
         };
-        let max_ticks = tick_aggr.interval.0 as usize;
-        for trade in trades {
-            self.vwap_moments.push_tick(max_ticks, trade);
-        }
-        let first_updated = tick_aggr
-            .insert_trades(trades)
-            .unwrap_or(self.point_count());
+        let previous_bars = tick_aggr.datapoints.len();
+        let previous_trades = tick_aggr.first_trade(previous_bars);
+        let first_updated = tick_aggr.insert_trades(trades).unwrap_or(previous_bars);
+        self.vwap_moments
+            .push_bars(tick_aggr, first_updated, previous_trades, trades);
         self.update_footprint_pocs(first_updated..self.point_count());
         IndicatorUpdateScope::From(first_updated)
     }
@@ -1483,7 +1496,7 @@ impl KlineSeries {
         if earliest > latest {
             return Vec::new();
         }
-        let tick_basis = matches!(self.basis(), Basis::Tick(_));
+        let tick_basis = !self.basis().is_time();
         self.points()
             .filter_map(|point| {
                 let start = if tick_basis {
@@ -1564,7 +1577,7 @@ impl KlineSeries {
             let bar = *self.point_at(index).expect("POC candle exists").kline;
             let at = match self.basis() {
                 Basis::Time(_) => PocFillAt::Time(bar.time),
-                Basis::Tick(_) => PocFillAt::TickBar(index),
+                Basis::Tick(_) | Basis::Bar(_) => PocFillAt::TickBar(index),
             };
             for touched in self
                 .naked_pocs
@@ -1698,20 +1711,21 @@ impl KlineSeries {
 
     /// Rebuilds the big-trade cache for `threshold`, or drops it when no study needs it.
     /// Linear in `raw_trades`, which is the cost the caller opts into off the live path.
-    pub fn configure_big_trades_threshold(&mut self, threshold: Option<u64>) {
-        let Some(threshold) = threshold else {
+    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
+        let Some((threshold, cluster)) = settings else {
             self.big_trades_cache = None;
             return;
         };
         if self
             .big_trades_cache
             .as_ref()
-            .is_some_and(|cache| cache.threshold() == threshold)
+            .is_some_and(|cache| cache.matches(threshold, cluster))
         {
             return;
         }
         self.big_trades_cache = Some(BigTradesCache::new(
             threshold,
+            cluster,
             &self.raw_trades,
             &self.ticker_info,
             self.basis(),
@@ -1726,6 +1740,27 @@ impl KlineSeries {
         self.big_trades_cache
             .as_ref()
             .map_or(&[], |cache| cache.in_time_range(start, end))
+    }
+
+    /// Whether the trade-built bar at `index` has met its closing rule.
+    pub fn trade_bar_is_full(&self, index: usize) -> bool {
+        matches!(&self.data, PlotData::TickBased(bars) if bars.is_bar_full(index))
+    }
+
+    /// Arrival ordinal of the first trade in a trade-built bar.
+    pub fn trade_bar_first_trade(&self, index: usize) -> usize {
+        match &self.data {
+            PlotData::TimeBased(_) => 0,
+            PlotData::TickBased(bars) => bars.first_trade(index),
+        }
+    }
+
+    /// Trade-built bar holding the trade with this arrival ordinal.
+    pub fn trade_bar_of_trade(&self, ordinal: usize) -> usize {
+        match &self.data {
+            PlotData::TimeBased(_) => 0,
+            PlotData::TickBased(bars) => bars.bar_of_trade(ordinal),
+        }
     }
 
     pub fn big_trades_in_index_range(&self, lo: usize, hi: usize) -> &[BigTradeEntry] {
@@ -1828,7 +1863,7 @@ impl KlineSeries {
     ) -> Option<ProfileDistribution> {
         let mut profile = ProfileAccumulator::new(tick_size);
 
-        let tick_basis = matches!(self.basis(), Basis::Tick(_));
+        let tick_basis = !self.basis().is_time();
         for point in self.points() {
             let in_range = if tick_basis {
                 let index = point.index as u64;
@@ -1867,7 +1902,7 @@ impl KlineSeries {
     fn scoped_profile_timeframe(&self, bars: &[Kline]) -> Option<Timeframe> {
         match self.basis() {
             Basis::Time(timeframe) => Some(timeframe),
-            Basis::Tick(_) => infer_bar_timeframe(bars),
+            Basis::Tick(_) | Basis::Bar(_) => infer_bar_timeframe(bars),
         }
     }
 
@@ -1998,7 +2033,11 @@ impl BarVwapMoments {
             return;
         }
         let q = trade.qty.to_f64();
+<<<<<< claude/project-thread-g2jxet
         if q <= 0.0 {
+=======
+        if q.is_nan() || q <= 0.0 {
+>>>>>> main
             return;
         }
         let p = trade.price.to_f64();
@@ -2018,25 +2057,16 @@ impl BarVwapMoments {
 #[derive(Debug, Clone)]
 enum VwapMomentsCache {
     Time(FxHashMap<UnixMs, BarVwapMoments>),
-    Tick {
-        moments: Vec<BarVwapMoments>,
-        last_bar_ticks: usize,
-    },
+    Tick(Vec<BarVwapMoments>),
 }
 
 impl VwapMomentsCache {
-    fn for_basis(basis: Basis, raw_trades: &[Trade]) -> Self {
-        match basis {
-            Basis::Time(_) => Self::Time(FxHashMap::default()),
-            Basis::Tick(interval) => {
-                let mut cache = Self::Tick {
-                    moments: Vec::new(),
-                    last_bar_ticks: 0,
-                };
-                let max_ticks = interval.0 as usize;
-                for trade in raw_trades {
-                    cache.push_tick(max_ticks, trade);
-                }
+    fn for_data(data: &PlotData<KlineDataPoint>, raw_trades: &[Trade]) -> Self {
+        match data {
+            PlotData::TimeBased(_) => Self::Time(FxHashMap::default()),
+            PlotData::TickBased(bars) => {
+                let mut cache = Self::Tick(Vec::new());
+                cache.push_bars(bars, 0, 0, raw_trades);
                 cache
             }
         }
@@ -2048,25 +2078,19 @@ impl VwapMomentsCache {
         }
     }
 
-    fn push_tick(&mut self, max_ticks: usize, trade: &Trade) {
-        let Self::Tick {
-            moments,
-            last_bar_ticks,
-        } = self
-        else {
+    /// Folds `trades`, whose first has arrival ordinal `start`, into the bars
+    /// the aggregator put them in.
+    fn push_bars(&mut self, bars: &TickAggr, first_bar: usize, start: usize, trades: &[Trade]) {
+        let Self::Tick(moments) = self else {
             return;
         };
-        if !moments.is_empty() && *last_bar_ticks < max_ticks {
-            moments
-                .last_mut()
-                .expect("non-empty tick moments")
-                .push(trade);
-            *last_bar_ticks += 1;
-        } else {
-            let mut bar = BarVwapMoments::default();
-            bar.push(trade);
-            moments.push(bar);
-            *last_bar_ticks = 1;
+        moments.resize_with(bars.datapoints.len(), BarVwapMoments::default);
+        for (index, bar) in moments.iter_mut().enumerate().skip(first_bar) {
+            let from = bars.first_trade(index).saturating_sub(start);
+            let to = bars.first_trade(index + 1).saturating_sub(start);
+            for trade in trades.get(from..to).unwrap_or_default() {
+                bar.push(trade);
+            }
         }
     }
 }
@@ -2153,15 +2177,30 @@ fn merge_sorted_time_index(existing: &[UnixMs], timestamps: &[UnixMs]) -> Vec<Un
 fn empty_plot_data_with_trades(
     basis: Basis,
     tick_size: PriceStep,
+    ticker_info: TickerInfo,
     raw_trades: &[Trade],
 ) -> PlotData<KlineDataPoint> {
+    let trade_built = |rule: BarRule| {
+        // Adapters report inverse perpetuals in quote value whatever the setting.
+        let unit = if ticker_info.market_type() == MarketKind::InversePerps {
+            SizeUnit::Quote
+        } else {
+            volume_size_unit()
+        };
+        PlotData::TickBased(TickAggr::new(
+            rule,
+            tick_size,
+            ticker_info.tick_step(),
+            unit,
+            raw_trades,
+        ))
+    };
     match basis {
         Basis::Time(interval) => {
             PlotData::TimeBased(TimeSeries::<KlineDataPoint>::new(interval, tick_size, &[]))
         }
-        Basis::Tick(interval) => {
-            PlotData::TickBased(TickAggr::new(interval, tick_size, raw_trades))
-        }
+        Basis::Tick(count) => trade_built(count.into()),
+        Basis::Bar(size) => trade_built(size.into()),
     }
 }
 
@@ -2309,6 +2348,50 @@ impl KlineWindows<'_> {
 mod tests {
     use super::*;
     use exchange::{Ticker, Volume, adapter::Exchange, unit::MinTicksize};
+
+    #[test]
+    fn trade_bar_series_keeps_per_bar_moments_across_live_batches_and_rebasing() {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        );
+        let size = crate::aggr::bars::BarSize::Volume(crate::aggr::bars::BarQty::whole(10));
+        let mut series = KlineSeries::new_with_basis(
+            ticker_info,
+            SeriesColor::default(),
+            Basis::Bar(size),
+            ticker_info.tick_step(),
+        );
+        let trade = |price: f64, qty: f64| {
+            Trade::native(
+                UnixMs::new(1),
+                false,
+                Price::from_f64(price),
+                Qty::from_f64(qty),
+            )
+        };
+        // Quantities arrive in quote value by default: 4, 6 and 3 base.
+        series.insert_tick_trades(&[trade(100.0, 400.0)]);
+        series.insert_tick_trades(&[trade(102.0, 612.0), trade(110.0, 330.0)]);
+
+        let check = |series: &KlineSeries| {
+            assert_eq!(series.basis(), Basis::Bar(size));
+            assert_eq!(series.point_count(), 2);
+            assert!(series.trade_bar_is_full(0));
+            assert!(!series.trade_bar_is_full(1));
+            assert_eq!(series.trade_bar_first_trade(1), 2);
+            assert_eq!(series.trade_bar_of_trade(1), 0);
+            let VwapMomentsCache::Tick(moments) = &series.vwap_moments else {
+                panic!("trade-built series");
+            };
+            assert_eq!(moments.len(), 2);
+        };
+        check(&series);
+        series.set_aggregation_basis(Basis::Bar(size), true);
+        check(&series);
+    }
 
     fn fixture_time_series() -> (KlineSeries, UnixMs) {
         let ticker_info = TickerInfo::new(

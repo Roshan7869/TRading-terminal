@@ -18,6 +18,8 @@ use iced::theme::palette::Extended;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
 
+mod profiles;
+
 const DRAWING_HIT_TOLERANCE_PX: f32 = 7.0;
 const DRAWING_HANDLE_RADIUS_PX: f32 = 4.0;
 const DRAWING_HANDLE_HIT_RADIUS_PX: f32 = 8.0;
@@ -109,7 +111,8 @@ impl DrawingView<'_> {
             (data::chart::Basis::Time(_), DrawingX::Time(time)) => {
                 scene.x_unit_for_time(time).map(|unit| unit as f64)
             }
-            (data::chart::Basis::Tick(interval), DrawingX::Tick(_)) => {
+            (basis, DrawingX::Tick(_)) => {
+                let units = basis.drawing_units_per_bar()?;
                 let count = self.context.coordinates.series.first()?.point_count();
                 let super::scene::XAxis::Tick { anchor } = scene.x.axis else {
                     return None;
@@ -117,10 +120,7 @@ impl DrawingView<'_> {
                 if count == 0 {
                     return None;
                 }
-                Some(
-                    x.tick_bar_position(interval.0 as u64)? - (count - 1) as f64
-                        + anchor.as_u64() as f64,
-                )
+                Some(x.tick_bar_position(units)? - (count - 1) as f64 + anchor.as_u64() as f64)
             }
             _ => None,
         }
@@ -130,7 +130,8 @@ impl DrawingView<'_> {
         let scene = self.context.scene;
         match self.context.coordinates.basis {
             data::chart::Basis::Time(_) => scene.time_for_x_unit(x_unit).map(DrawingX::Time),
-            data::chart::Basis::Tick(interval) => {
+            basis @ (data::chart::Basis::Tick(_) | data::chart::Basis::Bar(_)) => {
+                let units = basis.drawing_units_per_bar()?;
                 let count = self.context.coordinates.series.first()?.point_count();
                 let super::scene::XAxis::Tick { anchor } = scene.x.axis else {
                     return None;
@@ -139,7 +140,7 @@ impl DrawingView<'_> {
                     return None;
                 }
                 let index = x_unit as f64 + (count - 1) as f64 - anchor.as_u64() as f64;
-                let x = DrawingX::Tick(index * interval.0 as f64);
+                let x = DrawingX::Tick(index * units as f64);
                 x.is_valid().then_some(x)
             }
         }
@@ -148,8 +149,8 @@ impl DrawingView<'_> {
     fn drawing_timestamp(&self, x: DrawingX) -> Option<UnixMs> {
         match (self.context.coordinates.basis, x) {
             (data::chart::Basis::Time(_), DrawingX::Time(time)) => Some(time),
-            (data::chart::Basis::Tick(interval), DrawingX::Tick(_)) => {
-                let index = x.tick_bar_position(interval.0 as u64)?;
+            (basis, DrawingX::Tick(_)) => {
+                let index = x.tick_bar_position(basis.drawing_units_per_bar()?)?;
                 let series = self.context.coordinates.series.first()?;
                 if index < 0.0 || index >= series.point_count() as f64 {
                     return None;
@@ -578,6 +579,24 @@ impl DrawingView<'_> {
             .with_color(iced_color(style.stroke_color, palette, generated_accents))
             .with_width(stroke_width);
         match object {
+            DrawingObject::Text { anchor, text, size } => {
+                let color = iced_color(style.stroke_color, palette, generated_accents);
+                self.draw_note(frame, *anchor, text, *size, color, palette);
+            }
+            DrawingObject::RangeProfile { .. } | DrawingObject::AnchoredProfile { .. } => {
+                self.draw_profile(frame, object, style, palette, generated_accents, pixels);
+            }
+            DrawingObject::AnchoredVwap { bands, .. } => {
+                self.draw_vwap(
+                    frame,
+                    object,
+                    *bands,
+                    style,
+                    palette,
+                    generated_accents,
+                    pixels,
+                );
+            }
             DrawingObject::Trendline { start, end, extend } => {
                 let Some((start, end, bounds)) =
                     self.drawing_trendline_geometry(*start, *end, *extend)
@@ -880,6 +899,10 @@ impl DrawingView<'_> {
 
     fn drawing_handle_points(&self, object: &DrawingObject) -> Vec<(DrawingHandleKind, Point)> {
         match object {
+            DrawingObject::Text { .. }
+            | DrawingObject::RangeProfile { .. }
+            | DrawingObject::AnchoredProfile { .. }
+            | DrawingObject::AnchoredVwap { .. } => self.analysis_handle_points(object),
             DrawingObject::Trendline { start, end, .. }
             | DrawingObject::FibRetracement { start, end, .. }
             | DrawingObject::ParallelChannel { start, end, .. } => {
@@ -1295,6 +1318,12 @@ impl DrawingView<'_> {
         let tolerance = DRAWING_HIT_TOLERANCE_PX;
 
         match object {
+            DrawingObject::Text { .. }
+            | DrawingObject::RangeProfile { .. }
+            | DrawingObject::AnchoredProfile { .. }
+            | DrawingObject::AnchoredVwap { .. } => {
+                self.hit_test_analysis_object(object, point, tolerance)
+            }
             DrawingObject::Trendline { start, end, extend } => {
                 let Some((visible_start, visible_end, _)) =
                     self.drawing_trendline_geometry(*start, *end, *extend)
@@ -1696,8 +1725,14 @@ impl DrawingView<'_> {
                         continue;
                     };
                     let x_text = match (self.context.coordinates.basis, x) {
-                        (data::chart::Basis::Tick(interval), DrawingX::Tick(_)) => {
-                            format!("{}b", x.tick_bar_position(interval.0 as u64).unwrap())
+                        (basis, DrawingX::Tick(_)) if !basis.is_time() => {
+                            let Some(position) = basis
+                                .drawing_units_per_bar()
+                                .and_then(|units| x.tick_bar_position(units))
+                            else {
+                                continue;
+                            };
+                            format!("{position}b")
                         }
                         _ => {
                             self.context

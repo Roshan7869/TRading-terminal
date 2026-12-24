@@ -27,7 +27,7 @@ impl<D: DataPoint> PlotData<D> {
     pub fn basis(&self) -> Basis {
         match self {
             Self::TimeBased(series) => Basis::Time(series.interval),
-            Self::TickBased(series) => Basis::Tick(series.interval),
+            Self::TickBased(series) => series.rule.into(),
         }
     }
 
@@ -59,11 +59,42 @@ pub enum Basis {
 
     /// Trade-based aggregation where each datapoint represents a fixed number of trades.
     Tick(aggr::TickCount),
+
+    /// Trade-built volume, delta or range bars.
+    Bar(aggr::bars::BarSize),
+}
+
+impl From<aggr::bars::BarRule> for Basis {
+    fn from(rule: aggr::bars::BarRule) -> Self {
+        match rule {
+            aggr::bars::BarRule::Ticks(count) => Self::Tick(count),
+            aggr::bars::BarRule::Sized(size) => Self::Bar(size),
+        }
+    }
 }
 
 impl Basis {
     pub fn is_time(&self) -> bool {
         matches!(self, Basis::Time(_))
+    }
+
+    /// The closing rule of a trade-built basis; `None` for time.
+    pub fn bar_rule(&self) -> Option<aggr::bars::BarRule> {
+        match *self {
+            Basis::Time(_) => None,
+            Basis::Tick(count) => Some(count.into()),
+            Basis::Bar(size) => Some(size.into()),
+        }
+    }
+
+    /// Drawing anchor units per trade-built bar. Tick bars anchor by trade
+    /// position; the other bars hold varying trade counts and anchor by bar.
+    pub fn drawing_units_per_bar(&self) -> Option<u64> {
+        match self {
+            Basis::Time(_) => None,
+            Basis::Tick(count) => Some(u64::from(count.0)),
+            Basis::Bar(_) => Some(1),
+        }
     }
 
     pub fn default_kline_time(
@@ -108,6 +139,7 @@ impl std::fmt::Display for Basis {
         match self {
             Basis::Time(timeframe) => write!(f, "{timeframe}"),
             Basis::Tick(count) => write!(f, "{count}"),
+            Basis::Bar(size) => write!(f, "{size}"),
         }
     }
 }

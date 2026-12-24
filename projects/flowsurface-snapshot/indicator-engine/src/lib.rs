@@ -416,6 +416,61 @@ mod tests {
     }
 
     #[test]
+    fn anchored_deviation_needs_anchored_history() {
+        let source = "language(1)\nindicator(\"History\", id = \"test.history\")\nformat(precision = \"base_ticker_min_tick\")\nplot(ta.avwap_stdev(chart.close, chart.volume, \"Day\"))";
+        let compiled = compile(source, "history.ind").expect("history source should compile");
+        assert!(compiled.requires_anchored_history());
+    }
+
+    #[test]
+    fn anchored_deviation_weights_by_volume_and_restarts() {
+        let source = "language(1)\nindicator(\"Bands\", id = \"test.bands\")\nformat(precision = \"base_ticker_min_tick\")\nplot(ta.avwap_stdev(chart.close, chart.volume, \"Day\"), id = \"deviation\")\nplot(math.sqrt(chart.close - 100000), id = \"root\")";
+        let mut instance = compile(source, "bands.ind")
+            .expect("source compiles")
+            .instantiate(IndicatorConfig::default())
+            .expect("inputs bind");
+        let day = 86_400_000;
+        let bars = [
+            (day, 100_000.0, 3.0),
+            (day + 1, 100_004.0, 1.0),
+            (day + 2, 90_000.0, 0.0),
+            (2 * day, 100_009.0, 5.0),
+        ];
+        let values: Vec<_> = bars
+            .iter()
+            .enumerate()
+            .map(|(index, &(time, close, volume))| {
+                let output = instance
+                    .evaluate_closed(IndicatorFrame {
+                        index,
+                        time,
+                        basis: TimeOrTick::Time,
+                        instrument: InstrumentContext { min_tick: None },
+                        chart: ChartFrame {
+                            close: Some(close),
+                            volume: Some(volume),
+                            ..Default::default()
+                        },
+                        open_interest: None,
+                        series_inputs: Vec::new().into(),
+                    })
+                    .expect("bar evaluates");
+                (
+                    output.plots[0].value.as_float(),
+                    output.plots[1].value.as_float(),
+                )
+            })
+            .collect();
+        // Weighted 3 to 1 around 100001.
+        let expected = 3.0f64.sqrt();
+        assert_eq!(values[0], (Some(0.0), Some(0.0)));
+        assert!((values[1].0.unwrap() - expected).abs() < 1e-9);
+        assert!((values[2].0.unwrap() - expected).abs() < 1e-9);
+        assert_eq!(values[2].1, None);
+        assert_eq!(values[3], (Some(0.0), Some(3.0)));
+    }
+
+    #[test]
     fn record_origin_alias_chain_is_bounded() {
         const ALIAS_COUNT: usize = 24_000;
         let mut source = String::from(
