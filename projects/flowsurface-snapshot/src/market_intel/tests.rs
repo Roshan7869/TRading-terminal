@@ -1422,7 +1422,7 @@ fn scan_liquidation_note_lists_wanted_venues_and_clips_errors() {
         "{note}"
     );
     assert!(note.contains("OKX disconnected: xxx"), "{note}");
-    assert!(note.contains("(partial feed)"), "{note}");
+    assert!(!note.contains("(partial feed)"), "{note}");
     assert!(
         note.contains("Bybit connecting (valued at bankruptcy price)"),
         "{note}"
@@ -1447,8 +1447,8 @@ fn heat_is_a_single_hue_scale_that_stays_in_range() {
     use view::heat_alpha;
     let range = (0.40, 0.60);
     assert!((heat_alpha(0.40, range) - 0.08).abs() < 1e-6);
-    assert!((heat_alpha(0.60, range) - 0.75).abs() < 1e-6);
-    assert!(heat_alpha(0.50, range) > 0.08 && heat_alpha(0.50, range) < 0.75);
+    assert!((heat_alpha(0.60, range) - 0.40).abs() < 1e-6);
+    assert!(heat_alpha(0.50, range) > 0.08 && heat_alpha(0.50, range) < 0.40);
     // A flat surface has no spread, so every cell takes the middle.
     let flat = heat_alpha(0.50, (0.50, 0.50));
     assert!((flat - 0.415).abs() < 1e-6, "{flat}");

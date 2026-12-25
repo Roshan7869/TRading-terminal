@@ -21,9 +21,10 @@ use iced::{Alignment, Color, Element, Length};
 
 const DRAWER_HEIGHT: f32 = 260.0;
 const STRIKES_SHOWN: usize = 25;
-/// Heat of the volatility table: the faintest and the strongest cell.
+/// Heat of the volatility table: the faintest and the strongest cell. The text
+/// colour is close to the primary colour in some themes, so the top stays low.
 const HEAT_MIN: f32 = 0.08;
-const HEAT_MAX: f32 = 0.75;
+const HEAT_MAX: f32 = 0.4;
 /// Longest error shown in the drawer, in characters.
 const ERROR_CHARS: usize = 60;
 
@@ -220,7 +221,7 @@ fn liquidation_feed_text(venue: Venue, feed: &LiquidationFeed) -> String {
     };
     match &feed.error {
         Some(error) if !feed.connected => {
-            format!("{venue} disconnected: {} ({note})", clip(error))
+            format!("{venue} disconnected: {}", clip(error))
         }
         _ if feed.connected => format!("{venue} live ({note})"),
         _ => format!("{venue} connecting ({note})"),
@@ -358,11 +359,6 @@ impl MarketIntel {
         if let Some(note) = self.liquidation_note() {
             body = body.push(small(note));
         }
-        if self.enabled_venues.contains(&Venue::Binance) {
-            body = body.push(small(
-                "OI change is in coins. Binance: top 30 by turnover, 5 minute data.",
-            ));
-        }
 
         let Some(report) = self.report.as_ref() else {
             let empty = if self.enabled_venues.is_empty() {
@@ -373,8 +369,13 @@ impl MarketIntel {
             return body.push(small(empty)).into();
         };
 
+        let oi_note = if self.enabled_venues.contains(&Venue::Binance) {
+            "OI change is in coins; Binance: top 30 by turnover, 5 minute data"
+        } else {
+            "OI change is in coins"
+        };
         body = body.push(small(format!(
-            "{} rows. Excluded: {} stale, {} below turnover. Missing {}: {}",
+            "{} rows. Excluded: {} stale, {} below turnover. Missing {}: {}. {oi_note}",
             report.rows.len(),
             report.excluded_stale,
             report.excluded_turnover,
