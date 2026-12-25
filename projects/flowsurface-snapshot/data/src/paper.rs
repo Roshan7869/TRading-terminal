@@ -8204,6 +8204,7 @@ mod tests {
                 scanner_config: OrderBlockConfig::default(),
                 step_mode: crate::replay::ReplayStepMode::Event,
                 initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
             },
         )
         .expect("replay player");
@@ -9432,6 +9433,7 @@ mod tests {
                 scanner_config: OrderBlockConfig::default(),
                 step_mode: crate::replay::ReplayStepMode::Event,
                 initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
             },
         )
         .expect("replay player");
@@ -10544,6 +10546,7 @@ mod tests {
                 scanner_config: OrderBlockConfig::default(),
                 step_mode: crate::replay::ReplayStepMode::Event,
                 initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
             },
         )
         .expect("replay player");
@@ -10653,6 +10656,7 @@ mod tests {
                 scanner_config: OrderBlockConfig::default(),
                 step_mode: crate::replay::ReplayStepMode::Event,
                 initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
             },
         )
         .unwrap();
@@ -10850,6 +10854,7 @@ mod tests {
                 scanner_config: OrderBlockConfig::default(),
                 step_mode: crate::replay::ReplayStepMode::Event,
                 initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
             },
         )
         .unwrap();

@@ -12,7 +12,10 @@ use exchange::{
     UpdateCoverage, UpdateMeta, Volume,
     adapter::{Event, StreamKind},
     depth::Depth,
-    unit::{Price, PriceStep, Qty},
+    unit::{
+        Price, PriceStep, Qty,
+        qty::{SizeUnit, volume_size_unit},
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -697,6 +700,10 @@ pub struct SegmentHeader {
     pub instrument: InstrumentId,
     pub history_kind: HistoryKind,
     pub first_sequence: u64,
+    /// Unit of every quantity in the segment, which follows the size setting
+    /// at recording time. Absent when unknown or independent of the setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_unit: Option<SizeUnit>,
 }
 
 /// Segment footer sealing event count, sequence bounds, availability range, and segment checksum.
@@ -780,6 +787,7 @@ impl ReplayRecorder {
                 instrument: config.instrument,
                 history_kind: config.history_kind,
                 first_sequence: config.first_sequence,
+                size_unit: None,
             },
             next_sequence: config.first_sequence,
             last_availability_time: None,
@@ -1221,6 +1229,7 @@ impl ReplaySegment {
             return Err(SegmentLoadError {
                 segment_id: Some(header.segment_id),
                 instrument: Some(header.instrument),
+                size_unit: header.size_unit,
                 primary_gap,
                 gaps,
                 valid_prefix,
@@ -1283,6 +1292,7 @@ impl ReplaySegment {
             return Err(SegmentLoadError {
                 segment_id: Some(self.header.segment_id),
                 instrument: Some(self.header.instrument),
+                size_unit: self.header.size_unit,
                 primary_gap,
                 gaps,
                 valid_prefix,
@@ -1723,6 +1733,7 @@ impl ReplayStream {
 pub struct SegmentLoadError {
     pub segment_id: Option<u64>,
     pub instrument: Option<InstrumentId>,
+    pub size_unit: Option<SizeUnit>,
     pub primary_gap: GapMarker,
     pub gaps: Vec<GapMarker>,
     pub valid_prefix: Vec<RecordedEvent>,
@@ -1733,6 +1744,7 @@ impl SegmentLoadError {
         Self {
             segment_id: Some(primary_gap.segment_id),
             instrument: Some(primary_gap.instrument),
+            size_unit: None,
             gaps: vec![primary_gap.clone()],
             primary_gap,
             valid_prefix,
@@ -1759,6 +1771,7 @@ impl SegmentLoadError {
         Self {
             segment_id: None,
             instrument: None,
+            size_unit: None,
             gaps: vec![marker.clone()],
             primary_gap: marker,
             valid_prefix: Vec::new(),
@@ -2530,6 +2543,10 @@ fn segment_checksum_from_pairs(
     h.write_instrument(header.instrument);
     h.write_history_kind(header.history_kind);
     h.write_u64(header.first_sequence);
+    // Left out when absent, so older recordings keep their checksum.
+    if let Some(unit) = header.size_unit {
+        h.write_u8(unit as u8);
+    }
     h.write_u64(event_count);
     for (sequence, checksum) in pairs {
         h.write_u64(sequence);
@@ -3021,6 +3038,9 @@ pub struct ReplayPlayerConfig {
     pub scanner_config: OrderBlockConfig,
     pub step_mode: ReplayStepMode,
     pub initial_speed: ReplaySpeed,
+    /// Unit the panes read quantities in. Segments recorded in the other unit
+    /// are converted when they are loaded.
+    pub size_unit: SizeUnit,
 }
 
 impl ReplayPlayerConfig {
@@ -3033,6 +3053,7 @@ impl ReplayPlayerConfig {
             scanner_config: OrderBlockConfig::default(),
             step_mode: ReplayStepMode::Event,
             initial_speed: ReplaySpeed::X1,
+            size_unit: volume_size_unit(),
         }
     }
 
@@ -3059,6 +3080,85 @@ impl ReplayPlayerConfig {
     pub fn with_speed(mut self, speed: ReplaySpeed) -> Self {
         self.initial_speed = speed;
         self
+    }
+}
+
+/// Converts recorded quantities the way the adapters do: at their own price,
+/// and bar volume at the close.
+#[derive(Debug, Clone, Copy)]
+enum SizeConversion {
+    BaseToQuote,
+    QuoteToBase,
+}
+
+impl SizeConversion {
+    /// `None` when the units match or the recorded one is unknown.
+    fn between(recorded: Option<SizeUnit>, wanted: SizeUnit) -> Option<Self> {
+        match (recorded?, wanted) {
+            (SizeUnit::Base, SizeUnit::Quote) => Some(Self::BaseToQuote),
+            (SizeUnit::Quote, SizeUnit::Base) => Some(Self::QuoteToBase),
+            _ => None,
+        }
+    }
+
+    fn qty(self, qty: Qty, price: Price) -> Qty {
+        let price = price.to_f64();
+        if qty.is_zero() || price <= 0.0 {
+            return qty;
+        }
+        let converted = Qty::from_f64(match self {
+            Self::BaseToQuote => qty.to_f64() * price,
+            Self::QuoteToBase => qty.to_f64() / price,
+        });
+        // A depth level of zero means "removed", so a tiny one must not round to it.
+        if converted.is_zero() {
+            Qty::from_units(qty.units.signum())
+        } else {
+            converted
+        }
+    }
+
+    /// Checksums are verified before this and not again afterwards.
+    fn apply(self, payload: &mut NormalizedEventPayload) {
+        match payload {
+            NormalizedEventPayload::DepthSnapshot { bids, asks }
+            | NormalizedEventPayload::DepthDelta { bids, asks } => {
+                for level in bids.iter_mut().chain(asks) {
+                    level.qty = self.qty(level.qty, level.price);
+                }
+            }
+            NormalizedEventPayload::Trade { trade } => {
+                trade.qty = self.qty(trade.qty, trade.price);
+            }
+            NormalizedEventPayload::Bar { kline, .. } => {
+                let close = kline.close;
+                match &mut kline.volume {
+                    ReplayVolume::TotalOnly(qty) => *qty = self.qty(*qty, close),
+                    ReplayVolume::BuySell(buy, sell) => {
+                        *buy = self.qty(*buy, close);
+                        *sell = self.qty(*sell, close);
+                    }
+                    ReplayVolume::Classified {
+                        native_buy,
+                        native_sell,
+                        inferred_buy,
+                        inferred_sell,
+                        unknown,
+                    } => {
+                        for qty in [
+                            native_buy,
+                            native_sell,
+                            inferred_buy,
+                            inferred_sell,
+                            unknown,
+                        ] {
+                            *qty = self.qty(*qty, close);
+                        }
+                    }
+                }
+            }
+            NormalizedEventPayload::Gap { .. } => {}
+        }
     }
 }
 
@@ -4048,7 +4148,11 @@ impl ReplayPlayer {
 
         let mut timeline: Vec<TimelineEntry> = Vec::new();
         for seg in matching_intact {
-            for ev in seg.events {
+            let conversion = SizeConversion::between(seg.header.size_unit, config.size_unit);
+            for mut ev in seg.events {
+                if let Some(conversion) = conversion {
+                    conversion.apply(&mut ev.event.payload);
+                }
                 timeline.push(TimelineEntry {
                     event: ev,
                     is_damage_gap: false,
@@ -4059,9 +4163,14 @@ impl ReplayPlayer {
         let mut stream_damage_gaps = Vec::new();
         let units = config.ticker_info.tick_lot_units();
         for seg_err in matching_damaged {
+            let conversion = SizeConversion::between(seg_err.size_unit, config.size_unit);
             for ev in &seg_err.valid_prefix {
+                let mut ev = ev.clone();
+                if let Some(conversion) = conversion {
+                    conversion.apply(&mut ev.event.payload);
+                }
                 timeline.push(TimelineEntry {
-                    event: ev.clone(),
+                    event: ev,
                     is_damage_gap: false,
                 });
             }
