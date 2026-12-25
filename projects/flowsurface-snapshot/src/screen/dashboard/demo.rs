@@ -382,6 +382,13 @@ impl DemoPipeline {
         });
         self.pending_paints.remove(&pane_id);
         self.seeded_zone_panes.remove(&pane_id);
+        self.resend_depth_snapshot();
+    }
+
+    /// Makes the next depth update a full book, for panes that start over and
+    /// can't use an incremental one.
+    pub fn resend_depth_snapshot(&mut self) {
+        self.depth_snapshot_sent = false;
     }
 
     pub fn clear_all(&mut self) {

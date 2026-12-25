@@ -822,9 +822,10 @@ impl Dashboard {
         } else {
             Some(kind)
         };
-        // Closing (or switching away from) the Replay drawer exits the
-        // replay session, restoring the linked panes' pre-replay sources.
-        if self.drawer_open == Some(DrawerKind::Replay) && next != Some(DrawerKind::Replay) {
+        // Closing the Replay drawer exits the replay session, restoring the
+        // linked panes' pre-replay sources. Switching to another drawer keeps
+        // it, so practice orders and the journal can be used during a replay.
+        if self.drawer_open == Some(DrawerKind::Replay) && next.is_none() {
             self.exit_replay_session();
         }
         if next == Some(DrawerKind::Research) {
