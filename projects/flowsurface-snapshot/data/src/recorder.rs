@@ -17,9 +17,9 @@ use crate::replay::{
 use exchange::{
     InstrumentId, Kline, PushFrequency, TickLotUnits, Timeframe, UnixMs, UpdateCoverage,
     UpdateMeta,
-    adapter::{Event, StreamKind, StreamTicksize},
+    adapter::{Event, MarketKind, StreamKind, StreamTicksize},
     depth::Depth,
-    unit::{Price, Qty},
+    unit::{Price, Qty, qty::volume_size_unit},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -901,6 +901,8 @@ impl RecorderCore {
             instrument: id,
             history_kind: HistoryKind::FullDepthAndTrades,
             first_sequence,
+            // Adapters report inverse perpetuals in quote value whatever the setting.
+            size_unit: (id.market_kind != MarketKind::InversePerps).then(volume_size_unit),
         };
         let path = self
             .config

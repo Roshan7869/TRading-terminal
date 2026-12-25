@@ -6,6 +6,7 @@ pub mod chart;
 pub mod config;
 pub mod journal;
 pub mod layout;
+pub mod live_signals;
 pub mod log;
 pub mod market_scan;
 pub mod metadata;

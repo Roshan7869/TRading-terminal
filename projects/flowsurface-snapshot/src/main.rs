@@ -377,6 +377,13 @@ impl Flowsurface {
             }
             Message::IntelTick => {
                 if self.layout_manager.active_layout_id().is_some() {
+                    // Once a second, so signals are processed even when no frame is drawn.
+                    let toasts = self
+                        .active_dashboard_mut()
+                        .strategy_link_tick(exchange::UnixMs::now());
+                    for toast in toasts {
+                        self.notifications.push(toast);
+                    }
                     return self.tick_intel();
                 }
             }

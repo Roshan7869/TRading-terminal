@@ -539,11 +539,19 @@ pub(super) enum PriceSource {
     Demo,
 }
 
-/// The live account while practice data is on screen.
+/// The live account while practice data is on screen, and the strategy link
+/// of the app session. Neither is swapped with the accounts.
 #[derive(Default)]
 pub(super) struct PaperAccounts {
     parked_live: Option<Box<PaperSession>>,
     practice_source: PriceSource,
+    pub(super) strategies: super::strategy_link::StrategyLink,
+}
+
+/// The paper account and the strategy link, handed over together to another layout.
+pub struct PaperHandover {
+    session: PaperSession,
+    strategies: super::strategy_link::StrategyLink,
 }
 
 #[derive(Debug, Default)]
@@ -1095,7 +1103,7 @@ impl PaperSession {
 
     /// Shared tail of every submit: clears or sets the error line, links the
     /// fills the submit created, and reports an engine rejection as the error.
-    fn record_submit(
+    pub(super) fn record_submit(
         &mut self,
         result: Result<u64, String>,
         scanner: Option<&ScannerSnapshot>,
@@ -2477,16 +2485,27 @@ impl Dashboard {
         self.paper.is_live_account() || self.paper_accounts.parked_live.is_some()
     }
 
-    /// Hands the paper account to another layout's dashboard. There is one
-    /// account and one journal file, whichever layout is active.
-    pub fn take_paper_session(&mut self) -> PaperSession {
-        match self.paper_accounts.parked_live.take() {
+    /// Hands the paper account and its strategy link to another layout's
+    /// dashboard. There is one account and one journal file, whichever layout
+    /// is active.
+    pub fn take_paper_session(&mut self) -> PaperHandover {
+        let strategies = std::mem::take(&mut self.paper_accounts.strategies);
+        let session = match self.paper_accounts.parked_live.take() {
             Some(live) => *live,
             None => std::mem::take(&mut self.paper),
+        };
+        PaperHandover {
+            session,
+            strategies,
         }
     }
 
-    pub fn adopt_paper_session(&mut self, session: PaperSession) {
+    pub fn adopt_paper_session(&mut self, handover: PaperHandover) {
+        let PaperHandover {
+            session,
+            strategies,
+        } = handover;
+        self.paper_accounts.strategies = strategies;
         if self.paper_price_source() != PriceSource::Live && self.paper.is_initialized() {
             // A practice account is in use here; the live one waits.
             self.paper_accounts.parked_live = Some(Box::new(session));
@@ -2528,6 +2547,7 @@ impl Dashboard {
             let live = std::mem::replace(&mut self.paper, practice);
             self.paper_accounts.parked_live = Some(Box::new(live));
             self.paper_accounts.practice_source = source;
+            self.paper_accounts.strategies.practice_reset();
             self.push_paper_markers_to_charts();
         } else if self.paper_accounts.parked_live.is_some()
             && self.paper_accounts.practice_source != source
@@ -2556,6 +2576,7 @@ impl Dashboard {
         }
         self.paper = practice;
         self.paper_accounts.practice_source = self.paper_price_source();
+        self.paper_accounts.strategies.practice_reset();
         self.push_paper_markers_to_charts();
     }
 
@@ -2599,6 +2620,12 @@ impl Dashboard {
             Some(clock) => clock,
             None => UnixMs::now(),
         }
+    }
+
+    /// Tests: the paper account on live data, whose decided keys are kept in the settings file.
+    #[cfg(test)]
+    pub(super) fn use_live_account_for_tests(&mut self) {
+        self.paper.live.wall_clock = true;
     }
 
     /// Start (or refuse to restart) the simulated paper session at a
@@ -3427,6 +3454,9 @@ impl Dashboard {
             if let Some(err_line) = lines.get(1) {
                 body = body.push(text(err_line.clone()).size(style::text_size::SMALL));
             }
+            if kind == DrawerKind::PaperOrders {
+                body = body.push(self.strategy_link_view());
+            }
             return body.into();
         }
 
@@ -3447,6 +3477,7 @@ impl Dashboard {
             body = body.push(self.paper_ticket_row());
             body = body.push(self.paper_desk_ticket_inputs());
             body = body.push(self.paper_working_orders());
+            body = body.push(self.strategy_link_view());
         }
         if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
             body = body.push(self.paper_positions_section());
@@ -4044,6 +4075,7 @@ mod tests {
             scanner_config: OrderBlockConfig::default(),
             step_mode: ReplayStepMode::Event,
             initial_speed: ReplaySpeed::X1,
+            size_unit: exchange::SizeUnit::default(),
         };
         let player = ReplayPlayer::new(stream.clone(), player_cfg.clone()).expect("replay player");
 
@@ -4329,6 +4361,7 @@ mod tests {
             scanner_config: OrderBlockConfig::default(),
             step_mode: ReplayStepMode::Event,
             initial_speed: ReplaySpeed::X1,
+            size_unit: exchange::SizeUnit::default(),
         };
         dash.set_focus(main, linked_chart);
         dash.load_replay_stream(main, stream, player_cfg)
@@ -5413,7 +5446,7 @@ mod tests {
         let mut other = Dashboard::blank();
         other.adopt_paper_session(dash.take_paper_session());
         assert_eq!(other.paper.working_orders().expect("orders").len(), 1);
-        dash.paper_accounts.parked_live = Some(Box::new(other.take_paper_session()));
+        dash.paper_accounts.parked_live = Some(Box::new(other.take_paper_session().session));
 
         // Back on live prices the live account returns, orders intact.
         dash.sync_paper_account();

@@ -9,6 +9,7 @@ use super::{AdapterError, HttpHub, RequestPort};
 use std::time::Duration;
 
 pub mod fetch;
+pub mod liquidations;
 pub mod stream;
 mod trades;
 
@@ -84,6 +85,7 @@ type OkexCommand = super::FetchCommand<Vec<MarketKind>>;
 #[derive(Clone)]
 pub struct OkexHandle {
     request_port: RequestPort<OkexCommand>,
+    client: reqwest::Client,
     proxy_cfg: Option<crate::proxy::Proxy>,
 }
 
@@ -92,11 +94,12 @@ impl OkexHandle {
         client: reqwest::Client,
         proxy_cfg: Option<&crate::proxy::Proxy>,
     ) -> Result<Self, AdapterError> {
-        let worker = Worker::new(client)?;
+        let worker = Worker::new(client.clone())?;
         let request_port = super::spawn_fetch_worker(worker);
 
         Ok(Self {
             request_port,
+            client,
             proxy_cfg: proxy_cfg.cloned(),
         })
     }

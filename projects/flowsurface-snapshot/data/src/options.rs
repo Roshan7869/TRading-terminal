@@ -505,6 +505,195 @@ pub fn iv_term_structure(quotes: &[OptionQuote], spot: f64, as_of: UnixMs) -> Ve
         .collect()
 }
 
+/// Strike / forward grid of the surface.
+pub const SURFACE_MONEYNESS: [f64; 11] = [
+    0.70, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20, 1.30,
+];
+/// Index of the 1.00 cell in [`SURFACE_MONEYNESS`].
+const ATM_CELL: usize = 5;
+/// Log-moneyness tolerance for a grid point that sits on a listed strike.
+const EDGE_EPS: f64 = 1e-9;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceRow {
+    pub expiry: UnixMs,
+    pub years: f64,
+    pub forward: f64,
+    /// IV per [`SURFACE_MONEYNESS`] point, `None` outside the quoted strikes.
+    pub iv: [Option<f64>; SURFACE_MONEYNESS.len()],
+    pub atm_iv: Option<f64>,
+    pub risk_reversal_25d: Option<f64>,
+    pub butterfly_25d: Option<f64>,
+    /// Distinct strikes in the OTM curve.
+    pub strikes_used: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolSurface {
+    pub as_of: UnixMs,
+    /// Ascending by expiry.
+    pub rows: Vec<SurfaceRow>,
+    /// Min and max over all cells.
+    pub iv_range: Option<(f64, f64)>,
+}
+
+/// One IV per strike, ascending: the OTM quote (puts below the forward, calls at
+/// or above it), falling back to the other side where the OTM side has no IV.
+fn otm_curve(views: &[View], forward: f64) -> Vec<(f64, f64)> {
+    let mut otm = Vec::new();
+    let mut itm = Vec::new();
+    for v in views {
+        let Some(iv) = v.iv else {
+            continue;
+        };
+        if v.is_call == (v.strike >= forward) {
+            otm.push((v.strike, iv));
+        } else {
+            itm.push((v.strike, iv));
+        }
+    }
+    let mut curve = mean_by_strike(otm);
+    let mut fallback = mean_by_strike(itm);
+    // `curve` must stay sorted while it is searched.
+    fallback.retain(|(k, _)| curve.binary_search_by(|p| p.0.total_cmp(k)).is_err());
+    curve.append(&mut fallback);
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+    curve
+}
+
+/// Linear interpolation of total variance on an ascending `(log-moneyness, w)`
+/// curve at `x`. `None` outside its range; a point within `EDGE_EPS` is exact.
+fn interp_variance(pts: &[(f64, f64)], x: f64) -> Option<f64> {
+    let hi = pts.partition_point(|p| p.0 < x - EDGE_EPS);
+    if hi == pts.len() {
+        return None;
+    }
+    let (x1, w1) = pts[hi];
+    if x1 - x <= EDGE_EPS {
+        return Some(w1);
+    }
+    if hi == 0 {
+        return None;
+    }
+    let (x0, w0) = pts[hi - 1];
+    Some(w0 + (w1 - w0) * (x - x0) / (x1 - x0))
+}
+
+/// IV on the grid for one expiry with `t` years to expiry.
+fn surface_cells(
+    curve: &[(f64, f64)],
+    forward: f64,
+    t: f64,
+) -> [Option<f64>; SURFACE_MONEYNESS.len()] {
+    let pts: Vec<(f64, f64)> = curve
+        .iter()
+        .map(|&(k, iv)| ((k / forward).ln(), iv * iv * t))
+        .collect();
+    let mut cells = [None; SURFACE_MONEYNESS.len()];
+    for (cell, m) in cells.iter_mut().zip(SURFACE_MONEYNESS) {
+        *cell = interp_variance(&pts, m.ln())
+            .map(|w| (w / t).sqrt())
+            .filter(|v| v.is_finite());
+    }
+    cells
+}
+
+/// IV where N(d1) reaches `target` between curve points `i` and `i + 1`.
+fn cross(curve: &[(f64, f64)], nd1: &[f64], i: usize, target: f64) -> Option<f64> {
+    let (na, nb) = (nd1[i], nd1[i + 1]);
+    let (ia, ib) = (curve[i].1, curve[i + 1].1);
+    if na == target {
+        return Some(ia);
+    }
+    if nb == target {
+        return Some(ib);
+    }
+    ((na - target) * (nb - target) < 0.0).then(|| ia + (ib - ia) * (target - na) / (nb - na))
+}
+
+/// Forward 25-delta call and put IVs. The call is where N(d1) = 0.25 and the put
+/// where N(d1) = 0.75, found by scanning adjacent pairs outward from the forward.
+fn delta_25(curve: &[(f64, f64)], forward: f64, t: f64) -> (Option<f64>, Option<f64>) {
+    let n = curve.len();
+    if n < 2 {
+        return (None, None);
+    }
+    let nd1: Vec<f64> = curve
+        .iter()
+        .map(|&(k, iv)| {
+            let d1 = ((forward / k).ln() + 0.5 * iv * iv * t) / (iv * t.sqrt());
+            norm_cdf(d1)
+        })
+        .collect();
+    // First strike at or above the forward.
+    let c0 = curve.partition_point(|p| p.0 < forward);
+    let call = (c0.saturating_sub(1)..n - 1).find_map(|i| cross(curve, &nd1, i, 0.25));
+    let put_top = c0.checked_sub(1).map(|i| i.min(n - 2));
+    let put = put_top
+        .and_then(|top| (0..=top).rev().find_map(|i| cross(curve, &nd1, i, 0.75)))
+        // At a high total variance this strike lies above the forward.
+        .or_else(|| (c0..n - 1).find_map(|i| cross(curve, &nd1, i, 0.75)));
+    (call, put)
+}
+
+/// Implied-volatility surface on the [`SURFACE_MONEYNESS`] grid, one row per live
+/// expiry. Cells are never extrapolated. `None` when spot is not usable or no
+/// expiry has a cell.
+pub fn vol_surface(quotes: &[OptionQuote], spot: f64, as_of: UnixMs) -> Option<VolSurface> {
+    if !valid_spot(spot) {
+        return None;
+    }
+    let rows: Vec<SurfaceRow> = expiries(quotes, as_of)
+        .into_iter()
+        .filter_map(|expiry| {
+            let t = years_to(expiry, as_of)?;
+            let views = views_for(quotes, expiry, spot);
+            if views.is_empty() {
+                return None;
+            }
+            let forward = views.iter().map(|v| v.forward).sum::<f64>() / views.len() as f64;
+            let curve = otm_curve(&views, forward);
+            let iv = surface_cells(&curve, forward, t);
+            if iv.iter().all(Option::is_none) {
+                return None;
+            }
+            let atm_iv = iv[ATM_CELL];
+            let (call25, put25) = delta_25(&curve, forward, t);
+            let butterfly_25d = match (call25, put25, atm_iv) {
+                (Some(c), Some(p), Some(a)) => Some((c + p) / 2.0 - a),
+                _ => None,
+            };
+            Some(SurfaceRow {
+                expiry,
+                years: t,
+                forward,
+                iv,
+                atm_iv,
+                risk_reversal_25d: call25.zip(put25).map(|(c, p)| c - p),
+                butterfly_25d,
+                strikes_used: curve.len(),
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let iv_range = rows.iter().flat_map(|r| r.iv.iter().flatten()).fold(
+        None,
+        |acc: Option<(f64, f64)>, &v| {
+            Some(match acc {
+                None => (v, v),
+                Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            })
+        },
+    );
+    Some(VolSurface {
+        as_of,
+        rows,
+        iv_range,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +1037,218 @@ mod tests {
         eprintln!("gamma_report on 1500 quotes: {elapsed:?}");
         assert_eq!(r.quotes_used, 1500);
         assert!(elapsed.as_millis() < 2000);
+    }
+
+    /// Calls and puts at each strike with the same IV, underlying 100.
+    fn chain(expiry: UnixMs, strikes: &[f64], iv: impl Fn(f64) -> f64) -> Vec<OptionQuote> {
+        strikes
+            .iter()
+            .flat_map(|&k| {
+                [
+                    q(expiry, k, true, 1.0, Some(iv(k)), Some(100.0)),
+                    q(expiry, k, false, 1.0, Some(iv(k)), Some(100.0)),
+                ]
+            })
+            .collect()
+    }
+
+    /// Strikes 50, 60, ..., 200.
+    fn wide_strikes() -> Vec<f64> {
+        (5..=20).map(|i| f64::from(i) * 10.0).collect()
+    }
+
+    #[test]
+    fn surface_flat_smile_is_flat() {
+        let quotes = chain(Y1, &wide_strikes(), |_| 0.5);
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        assert_eq!(s.rows.len(), 1);
+        let row = &s.rows[0];
+        assert_close(row.years, 1.0, 1e-12);
+        assert_close(row.forward, 100.0, 1e-12);
+        assert_eq!(row.strikes_used, 16);
+        for cell in row.iv {
+            assert_close(cell.unwrap(), 0.5, 1e-12);
+        }
+        assert_close(row.atm_iv.unwrap(), 0.5, 1e-12);
+        assert_close(row.risk_reversal_25d.unwrap(), 0.0, 1e-12);
+        assert_close(row.butterfly_25d.unwrap(), 0.0, 1e-12);
+        assert_close(s.iv_range.unwrap().0, 0.5, 1e-12);
+        assert_close(s.iv_range.unwrap().1, 0.5, 1e-12);
+    }
+
+    #[test]
+    fn surface_linear_skew_gives_negative_risk_reversal() {
+        // iv(K) = 0.6 - 0.001 (K - 100): puts are richer. Reference values from an
+        // independent Python run of the same scan: call25 at 160-170 (IV 0.5344302),
+        // put25 at 70-80 (IV 0.6202339).
+        let quotes = chain(Y1, &wide_strikes(), |k| 0.6 - 0.001 * (k - 100.0));
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let row = &s.rows[0];
+        assert_close(row.risk_reversal_25d.unwrap(), -0.085_803_647_6, 1e-9);
+        assert!(row.risk_reversal_25d.unwrap() < 0.0);
+        assert_close(row.atm_iv.unwrap(), 0.6, 1e-12);
+    }
+
+    #[test]
+    fn surface_cells_outside_listed_strikes_are_none() {
+        let quotes = chain(Y1, &[95.0, 105.0], |_| 0.5);
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let row = &s.rows[0];
+        let expected = [
+            false, false, false, false, true, true, true, false, false, false, false,
+        ];
+        for (i, cell) in row.iv.iter().enumerate() {
+            assert_eq!(cell.is_some(), expected[i], "cell {i}");
+        }
+        assert_eq!(row.risk_reversal_25d, None);
+        assert_eq!(row.butterfly_25d, None);
+    }
+
+    #[test]
+    fn surface_single_strike_expiry() {
+        let quotes = [q(Y1, 100.0, true, 1.0, Some(0.4), Some(100.0))];
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let row = &s.rows[0];
+        assert_eq!(row.strikes_used, 1);
+        for (i, cell) in row.iv.iter().enumerate() {
+            assert_eq!(cell.is_some(), i == ATM_CELL, "cell {i}");
+        }
+        assert_close(row.atm_iv.unwrap(), 0.4, 1e-12);
+        assert_eq!(row.risk_reversal_25d, None);
+        assert_eq!(s.iv_range, Some((0.4, 0.4)));
+    }
+
+    #[test]
+    fn surface_expired_expiries_are_left_out() {
+        let mut quotes = chain(PAST, &[100.0], |_| 0.9);
+        quotes.extend(chain(AS_OF, &[100.0], |_| 0.9));
+        assert!(vol_surface(&quotes, 100.0, AS_OF).is_none());
+        quotes.extend(chain(Y1, &[100.0], |_| 0.4));
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!(s.rows[0].expiry, Y1);
+    }
+
+    #[test]
+    fn surface_ignores_missing_and_invalid_ivs() {
+        let base = chain(Y1, &wide_strikes(), |_| 0.5);
+        let mut noisy = base.clone();
+        noisy.push(q(Y1, 90.0, false, 1.0, None, Some(100.0)));
+        noisy.push(q(Y1, 110.0, true, 1.0, Some(f64::NAN), Some(100.0)));
+        noisy.push(q(Y1, 120.0, true, 1.0, Some(0.0), Some(100.0)));
+        noisy.push(q(Y1, 130.0, false, 1.0, Some(-0.2), Some(100.0)));
+        noisy.push(q(Y1, 95.0, false, 1.0, Some(f64::NAN), Some(100.0)));
+        noisy.push(q(Y1, 300.0, true, 1.0, None, Some(100.0)));
+        assert_eq!(
+            vol_surface(&noisy, 100.0, AS_OF),
+            vol_surface(&base, 100.0, AS_OF)
+        );
+    }
+
+    #[test]
+    fn surface_prefers_otm_side_and_falls_back() {
+        let quotes = [
+            q(Y1, 80.0, false, 1.0, Some(0.3), Some(100.0)),
+            // Put at 90 has no IV, so the call at 90 (in the money) is used.
+            q(Y1, 90.0, false, 1.0, None, Some(100.0)),
+            q(Y1, 90.0, true, 1.0, Some(0.5), Some(100.0)),
+            // The OTM call at 100 wins over the ITM put at 100.
+            q(Y1, 100.0, true, 1.0, Some(0.3), Some(100.0)),
+            q(Y1, 100.0, false, 1.0, Some(0.9), Some(100.0)),
+            q(Y1, 110.0, true, 1.0, Some(0.3), Some(100.0)),
+            q(Y1, 120.0, true, 1.0, Some(0.3), Some(100.0)),
+        ];
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let row = &s.rows[0];
+        assert_eq!(row.strikes_used, 5);
+        assert_close(row.iv[1].unwrap(), 0.3, 1e-12);
+        assert_close(row.iv[3].unwrap(), 0.5, 1e-12);
+        assert_close(row.atm_iv.unwrap(), 0.3, 1e-12);
+    }
+
+    #[test]
+    fn surface_fallback_never_duplicates_a_strike() {
+        // Both sides are quoted at every strike, but three low puts have no IV.
+        let mut quotes = Vec::new();
+        for i in 0..31 {
+            let strike = 50.0 + 5.0 * f64::from(i);
+            let put_iv = (i >= 3).then_some(if strike < 100.0 { 0.5 } else { 0.9 });
+            let call_iv = if strike < 100.0 { 0.9 } else { 0.5 };
+            quotes.push(q(Y1, strike, false, 1.0, put_iv, Some(100.0)));
+            quotes.push(q(Y1, strike, true, 1.0, Some(call_iv), Some(100.0)));
+        }
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        assert_eq!(s.rows[0].strikes_used, 31);
+        for iv in s.rows[0].iv {
+            assert_close(iv.unwrap(), 0.5, 1e-12);
+        }
+    }
+
+    #[test]
+    fn surface_finds_a_25_delta_put_above_the_forward() {
+        // sigma sqrt(T) = 1.5 puts the 25-delta put strike near 1.12 F.
+        let quotes: Vec<_> = (0..40)
+            .map(|i| 20.0 * 1.15_f64.powi(i))
+            .map(|k| q(Y1, k, k >= 100.0, 1.0, Some(1.5), Some(100.0)))
+            .collect();
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        assert_close(s.rows[0].risk_reversal_25d.unwrap(), 0.0, 1e-12);
+        assert_close(s.rows[0].butterfly_25d.unwrap(), 0.0, 1e-12);
+    }
+
+    #[test]
+    fn surface_total_variance_interpolation_matches_hand_value() {
+        // Puts 90 @ 0.2 and calls 110 @ 0.4, F = 100, T = 1. The 1.00 cell sits at
+        // log-moneyness 0, a fraction 0.525042 of the way from ln(0.9) to ln(1.1).
+        // w = 0.04 + 0.12 * 0.525042 = 0.103005, so iv = sqrt(w) = 0.320944.
+        // Linear interpolation of IV would give 0.305008 instead.
+        let quotes = [
+            q(Y1, 90.0, false, 1.0, Some(0.2), Some(100.0)),
+            q(Y1, 110.0, true, 1.0, Some(0.4), Some(100.0)),
+        ];
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let row = &s.rows[0];
+        assert_close(row.atm_iv.unwrap(), 0.320_943_956_911_481_1, 1e-9);
+        assert_close(row.iv[3].unwrap(), 0.2, 1e-12);
+        assert_close(row.iv[7].unwrap(), 0.4, 1e-12);
+        assert_eq!(row.iv[2], None);
+        assert_eq!(row.iv[8], None);
+    }
+
+    #[test]
+    fn surface_iv_range_spans_all_cells() {
+        let quotes = [
+            q(Y1, 90.0, false, 1.0, Some(0.2), Some(100.0)),
+            q(Y1, 110.0, true, 1.0, Some(0.4), Some(100.0)),
+            q(Y2, 100.0, true, 1.0, Some(0.7), Some(100.0)),
+        ];
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        let (lo, hi) = s.iv_range.unwrap();
+        assert_close(lo, 0.2, 1e-12);
+        assert_close(hi, 0.7, 1e-12);
+    }
+
+    #[test]
+    fn surface_rows_are_sorted_by_expiry() {
+        let mut quotes = chain(Y2, &wide_strikes(), |_| 0.6);
+        quotes.extend(chain(Y1, &wide_strikes(), |_| 0.5));
+        let s = vol_surface(&quotes, 100.0, AS_OF).unwrap();
+        assert_eq!(s.rows.len(), 2);
+        assert_eq!(s.rows[0].expiry, Y1);
+        assert_eq!(s.rows[1].expiry, Y2);
+        assert_close(s.rows[0].years, 1.0, 1e-12);
+        assert_close(s.rows[1].years, 2.0, 1e-12);
+        assert_close(s.rows[0].atm_iv.unwrap(), 0.5, 1e-12);
+        assert_close(s.rows[1].atm_iv.unwrap(), 0.6, 1e-12);
+        assert_eq!(s.as_of, AS_OF);
+    }
+
+    #[test]
+    fn surface_invalid_spot_or_no_cells_returns_none() {
+        let quotes = chain(Y1, &wide_strikes(), |_| 0.5);
+        assert!(vol_surface(&quotes, f64::NAN, AS_OF).is_none());
+        assert!(vol_surface(&quotes, 0.0, AS_OF).is_none());
+        let far = chain(Y1, &[300.0], |_| 0.5);
+        assert!(vol_surface(&far, 100.0, AS_OF).is_none());
     }
 }

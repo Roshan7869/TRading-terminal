@@ -29,7 +29,7 @@ const BPS_DENOMINATOR: i128 = 10_000;
 const MS_PER_HOUR: u64 = 3_600_000;
 const CSV_HEADER: &str = "open_ledger_index,instrument,side,open_time_ms,close_time_ms,\
 entry_qty_units,avg_entry_price_units,avg_exit_price_units,gross_pnl_cents,fees_cents,\
-net_pnl_cents,fill_count,setup,ambiguity_flags,funding_cents";
+net_pnl_cents,fill_count,setup,ambiguity_flags,funding_cents,strategy";
 
 /// Ambiguity flag set when an ambiguous bar was evaluated while the episode
 /// was open on the same instrument.
@@ -82,6 +82,10 @@ pub struct TradeEpisode {
     pub setup: Option<String>,
     /// Analytic flags such as [`FLAG_AMBIGUOUS_BAR`], [`FLAG_FLIP_CLOSE`] and [`FLAG_FLIP_OPEN`].
     pub ambiguity_flags: Vec<String>,
+    /// Strategy that opened the episode, when its opening order carries a signal
+    /// key. Filled by `live_signals::episodes_with_strategy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
 }
 
 impl TradeEpisode {
@@ -290,6 +294,7 @@ impl EpisodeBuilder {
             fill_count: self.fill_count,
             setup: self.setup,
             ambiguity_flags: self.flags,
+            strategy: None,
         }
     }
 }
@@ -815,6 +820,11 @@ pub fn export_episodes_csv(episodes: &[TradeEpisode]) -> String {
             episode.setup.as_deref().map(csv_field).unwrap_or_default(),
             csv_field(&episode.ambiguity_flags.join(";")),
             episode.funding_cents.to_string(),
+            episode
+                .strategy
+                .as_deref()
+                .map(csv_field)
+                .unwrap_or_default(),
         ];
         out.push_str(&fields.join(","));
         out.push('\n');
@@ -913,6 +923,21 @@ mod tests {
         market(engine, t + 1_000, PaperOrderSide::Sell, 1.0, None);
     }
 
+    #[test]
+    fn episode_json_without_a_strategy_still_loads() {
+        let episode = manual_episode(PaperPositionSide::Long, 100.0, 1.0);
+        let json = serde_json::to_string(&episode).expect("json");
+        assert!(!json.contains("strategy"));
+        let loaded: TradeEpisode = serde_json::from_str(&json).expect("load");
+        assert_eq!(loaded.strategy, None);
+
+        let mut named = episode;
+        named.strategy = Some("EmaTrendFollowing".to_owned());
+        let json = serde_json::to_string(&named).expect("json");
+        let loaded: TradeEpisode = serde_json::from_str(&json).expect("load");
+        assert_eq!(loaded.strategy.as_deref(), Some("EmaTrendFollowing"));
+    }
+
     fn manual_episode(side: PaperPositionSide, entry: f64, qty: f64) -> TradeEpisode {
         TradeEpisode {
             instrument: instrument(),
@@ -930,6 +955,7 @@ mod tests {
             fill_count: 1,
             setup: None,
             ambiguity_flags: Vec::new(),
+            strategy: None,
         }
     }
 
@@ -1121,7 +1147,7 @@ mod tests {
         ep.ambiguity_flags = vec![FLAG_AMBIGUOUS_BAR.to_owned()];
         let csv = export_episodes_csv(&[ep]);
         let row = csv.lines().nth(1).expect("row");
-        assert!(row.ends_with(",\"a,\"\"b\"\"\",ambiguous_bar,0"));
+        assert!(row.ends_with(",\"a,\"\"b\"\"\",ambiguous_bar,0,"));
         assert_eq!(csv.lines().count(), 2);
     }
 
