@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/screen/dashboard/replay.rs",
+  "status": "M",
+  "lane": "A06",
+  "requires": [
+    "A02"
+  ],
+  "action": "Verify only",
+  "line": 26,
+  "anchor": "pub fn format_sim_age_ms(age_ms: Option<u64>) -> String {",
+  "task": "Check integration at pub fn format_sim_age_ms(age_ms: Option<u64>) -> String { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Seek twice to same cutoff matches prefix including ties",
+  "negative": "Start at gen 0, dispatch op A (t=5). Seek to t=3 resets gen to 0; op A resolves late. Expected: reject op A; digest matches sequential prefix at t=3.",
+  "rollback": "Disable checkpoints; replay from origin."
+}

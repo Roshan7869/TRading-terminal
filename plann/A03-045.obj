@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/chart/kline/footprint.rs",
+  "status": "M",
+  "lane": "A03",
+  "requires": [
+    "A02"
+  ],
+  "action": "Modify",
+  "line": 827,
+  "anchor": "fn qualifies_diagonal(own_qty: Qty, opposite_qty: Qty, config: &StackedImbalanceConfig) -> bool {",
+  "task": "Footprint: maintain exact signed bins separately from display. Compare ratios via scaled i128 products. Strict 115:100 at 15% fails; 116 passes. Compare incremental cache with a full rebuild after rejection and eviction.",
+  "positive": "Buy 7 sell 3 yields total 10 and delta 4 across zoom",
+  "negative": "Signed bins -100:-116 at 15%: naive i128 cross-product gives -10000 > -13340 (false pass); expected fail via non-positive bin guard.",
+  "rollback": "Switch to exact full recomputation."
+}

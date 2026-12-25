@@ -1,0 +1,16 @@
+::meta
+format: objectgraph-local-v1
+title: FlowSurface plan
+version: 1.0.0
+updated: 2026-12-25
+::end
+::index
+fs-gates | procedure | plan | verification,rollback | Restore build before timing
+::end
+::node fs-gates
+type: procedure
+status: proposed
+source: plann/README.md
+content:
+Use A01 first; reject divergent state and apply the lane rollback. Runtime qualification pending.
+::end

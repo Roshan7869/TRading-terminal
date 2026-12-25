@@ -1,0 +1,16 @@
+{
+  "path": "projects/flowsurface-snapshot/src/widget/chart/heatmap/scene/depth_grid.rs",
+  "status": "supporting dependency",
+  "lane": "A04",
+  "requires": [
+    "A02",
+    "A03"
+  ],
+  "action": "Modify",
+  "line": 391,
+  "anchor": "fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {",
+  "task": "Heatmap: share floor division and anchor phase across shader, tooltip and CPU. At step 4 offsets -1 and 0 must differ. Clear ring on jumps >= width; cap bytes before allocation, compare dirty uploads against full raster.",
+  "positive": "Offsets -4 through -1 map to bin -1 at width 4",
+  "negative": "With width=8, jumping x=5 to x=-3 (delta -8) must clear the entire ring and match a full raster, not keep stale columns.",
+  "rollback": "Disable incremental uploads and rebuild texture."
+}

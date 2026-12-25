@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/live_signals.rs",
+  "status": "A",
+  "lane": "A08",
+  "requires": [
+    "A07"
+  ],
+  "action": "Verify only",
+  "line": 43,
+  "anchor": "pub struct LiveSession {",
+  "task": "Check integration at pub struct LiveSession { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Matching paper approval permits one submission",
+  "negative": "Approval A commits for digest X, crashes before ack; retry sends approval A with digest Y. Expected: reject binding mismatch without replaying X or consuming again.",
+  "rollback": "Disable submissions; preserve consumed IDs."
+}

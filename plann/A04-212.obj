@@ -1,0 +1,16 @@
+{
+  "path": "projects/flowsurface-snapshot/src/widget/chart/heatmap/ui/overlay.rs",
+  "status": "M",
+  "lane": "A04",
+  "requires": [
+    "A02",
+    "A03"
+  ],
+  "action": "Verify only",
+  "line": 43,
+  "anchor": "enum LabelSide {",
+  "task": "Check integration at enum LabelSide { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Offsets -4 through -1 map to bin -1 at width 4",
+  "negative": "With width=8, jumping x=5 to x=-3 (delta -8) must clear the entire ring and match a full raster, not keep stale columns.",
+  "rollback": "Disable incremental uploads and rebuild texture."
+}

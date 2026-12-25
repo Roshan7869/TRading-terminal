@@ -1,0 +1,16 @@
+{
+  "path": "projects/flowsurface-snapshot/src/screen/dashboard/pane/settings/timesales.rs",
+  "status": "M",
+  "lane": "A05",
+  "requires": [
+    "A02",
+    "A03"
+  ],
+  "action": "Verify only",
+  "line": 22,
+  "anchor": "pub fn timesales_cfg_view<'a>(cfg: timesales::Config) -> InspectorContent<'a, Message> {",
+  "task": "Check integration at pub fn timesales_cfg_view<'a>(cfg: timesales::Config) -> InspectorContent<'a, Message> { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "50 packets before one flush give one publication and 50 applied updates",
+  "negative": "For 1,3,2 expose pending continuity immediately at 3; resolve at 2. Never conflate temporary reorder with confirmed loss.",
+  "rollback": "Resume eager publication; retain loss counters."
+}

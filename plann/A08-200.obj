@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/screen/dashboard/strategy_link.rs",
+  "status": "A",
+  "lane": "A08",
+  "requires": [
+    "A07"
+  ],
+  "action": "Modify",
+  "line": 471,
+  "anchor": "fn restart_reader(&mut self) {",
+  "task": "Worker: bind approval to account, strategy revision, candle and intent digest; atomically consume once with paper submission. Crash after commit before ack must replay original result; reject stale epochs.",
+  "positive": "Matching paper approval permits one submission",
+  "negative": "Approval A commits for digest X, crashes before ack; retry sends approval A with digest Y. Expected: reject binding mismatch without replaying X or consuming again.",
+  "rollback": "Disable submissions; preserve consumed IDs."
+}

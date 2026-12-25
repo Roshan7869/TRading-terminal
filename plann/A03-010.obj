@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/indicators/sources/average-true-range.ind",
+  "status": "A",
+  "lane": "A03",
+  "requires": [
+    "A02"
+  ],
+  "action": "Verify only",
+  "line": 1,
+  "anchor": "language(1)",
+  "task": "Compare average-true-range batch vs streaming values after warmup; perturb the next bar and require unchanged prior values.",
+  "positive": "Buy 7 sell 3 yields total 10 and delta 4 across zoom",
+  "negative": "Signed bins -100:-116 at 15%: naive i128 cross-product gives -10000 > -13340 (false pass); expected fail via non-positive bin guard.",
+  "rollback": "Switch to exact full recomputation."
+}

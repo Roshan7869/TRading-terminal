@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/exchange/src/adapter/hub/binance.rs",
+  "status": "M",
+  "lane": "A02",
+  "requires": [
+    "A01"
+  ],
+  "action": "Verify only",
+  "line": 26,
+  "anchor": "fn exchange_from_market_type(market: MarketKind) -> Exchange {",
+  "task": "Check integration at fn exchange_from_market_type(market: MarketKind) -> Exchange { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Sequence 5,6,7 commits three unique trades",
+  "negative": "Receive 5, 7, 6(px=10), 6(px=11). Naive ID-only dedup silently drops the conflict; expected: detect payload mismatch, invalidate continuity, and trigger resnapshot.",
+  "rollback": "Pause consumption and rebuild from a trusted snapshot."
+}

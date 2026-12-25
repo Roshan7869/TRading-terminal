@@ -1,0 +1,16 @@
+{
+  "path": "projects/flowsurface-snapshot/src/screen/dashboard/pane/content/timesales.rs",
+  "status": "M",
+  "lane": "A05",
+  "requires": [
+    "A02",
+    "A03"
+  ],
+  "action": "Modify",
+  "line": 835,
+  "anchor": "mouse::Event::CursorMoved { .. } => {",
+  "task": "Tape: reduce every event, publish only dirty immutable snapshots at frame boundaries. Preserve expiry and immediate gap notices. Use monotone deque for FIFO maxima, counted tree for mutable groups; compare ties and eviction to full scans.",
+  "positive": "50 packets before one flush give one publication and 50 applied updates",
+  "negative": "For 1,3,2 expose pending continuity immediately at 3; resolve at 2. Never conflate temporary reorder with confirmed loss.",
+  "rollback": "Resume eager publication; retain loss counters."
+}

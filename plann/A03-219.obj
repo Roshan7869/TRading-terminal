@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/widget/chart/kline/painting/plot.rs",
+  "status": "M",
+  "lane": "A03",
+  "requires": [
+    "A02"
+  ],
+  "action": "Verify only",
+  "line": 17,
+  "anchor": "enum PrimaryPlotDetail {",
+  "task": "Check integration at enum PrimaryPlotDetail { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Buy 7 sell 3 yields total 10 and delta 4 across zoom",
+  "negative": "Signed bins -100:-116 at 15%: naive i128 cross-product gives -10000 > -13340 (false pass); expected fail via non-positive bin guard.",
+  "rollback": "Switch to exact full recomputation."
+}

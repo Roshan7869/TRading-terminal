@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/paper.rs",
+  "status": "M",
+  "lane": "A07",
+  "requires": [
+    "A06"
+  ],
+  "action": "Modify",
+  "line": 4393,
+  "anchor": "let fee_cents = fee_cents_from_notional(notional_cents, fee_bps)?;",
+  "task": "Ledger: checked fixed-point journal entries keyed by fill ID; atomic cash, cost basis, realized P&L and fee posting. Compare partial close and reversal to independent integer ledger; duplicate fill must not move cash.",
+  "positive": "Flat round trip at unchanged price loses exactly fees",
+  "negative": "Repost fill F1 (qty 2, price 105 vs original 100): must reject with conflict error; cash, cost basis, realized P&L, fees, and stored F1 entry stay unchanged.",
+  "rollback": "Freeze paper writes and reconcile immutable journal."
+}

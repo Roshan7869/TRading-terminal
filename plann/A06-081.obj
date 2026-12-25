@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/replay.rs",
+  "status": "M",
+  "lane": "A06",
+  "requires": [
+    "A02"
+  ],
+  "action": "Modify",
+  "line": 4535,
+  "anchor": "pub fn seek(&mut self, as_of: UnixMs) -> Result<usize, ReplayError> {",
+  "task": "Replay: order by availability and stable ordinal; advance generation monotonically on seek. Compare complete reducer digest to sequential prefix at equal timestamps. Reject late obsolete results and retain native quantities.",
+  "positive": "Seek twice to same cutoff matches prefix including ties",
+  "negative": "Start at gen 0, dispatch op A (t=5). Seek to t=3 resets gen to 0; op A resolves late. Expected: reject op A; digest matches sequential prefix at t=3.",
+  "rollback": "Disable checkpoints; replay from origin."
+}

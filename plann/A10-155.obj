@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/market_intel.rs",
+  "status": "A",
+  "lane": "A10",
+  "requires": [
+    "A02"
+  ],
+  "action": "Verify only",
+  "line": 52,
+  "anchor": "fn polled_for_snapshots(exchange: Exchange) -> bool {",
+  "task": "Check integration at fn polled_for_snapshots(exchange: Exchange) -> bool { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "100 to 105 yields fractional 0.05",
+  "negative": "Base 100, TTL 5s, now=103s: OI 105 (t=102s) arrives before 95 (t=100s). Both pass TTL; expected: reject t=100s out-of-order sample, retain +5%.",
+  "rollback": "Hide derived values until normalized samples return."
+}

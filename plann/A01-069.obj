@@ -1,0 +1,13 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/metadata.rs",
+  "status": "M",
+  "lane": "A01",
+  "requires": [],
+  "action": "Verify only",
+  "line": 20,
+  "anchor": "struct MetadataCacheInfo {",
+  "task": "Check integration at struct MetadataCacheInfo { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Both dashboard modules resolve; all locked gates exit zero",
+  "negative": "Insert an 8-char conflict marker \"<<<<<<<< HEAD\" (conflict-marker-size=8) in dashboard: expected scan to flag it and fail before profiling, not skip markers outside 6-7 characters.",
+  "rollback": "Keep the parse repair; revert only the new matrix job."
+}

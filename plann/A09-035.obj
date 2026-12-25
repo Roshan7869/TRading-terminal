@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/assistant.rs",
+  "status": "A",
+  "lane": "A09",
+  "requires": [
+    "A06"
+  ],
+  "action": "Verify only",
+  "line": 1,
+  "anchor": "//! Research assistant: finds passages in the user's own files and, when a key",
+  "task": "Check integration at //! Research assistant: finds passages in the user's own files and, when a key against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Cutoff manifest reproduces same output from unchanged prefix",
+  "negative": "Retroactively restate a pre-cutoff bar or fundamental with a post-cutoff ingestion timestamp; rebuilding for the same cutoff must exclude the revision and match the original manifest hash and predictions.",
+  "rollback": "Quarantine affected runs and rebuild frozen inputs."
+}

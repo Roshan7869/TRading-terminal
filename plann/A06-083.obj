@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/replay/bookmarks.rs",
+  "status": "A",
+  "lane": "A06",
+  "requires": [
+    "A02"
+  ],
+  "action": "Verify only",
+  "line": 19,
+  "anchor": "pub struct ReplayBookmark {",
+  "task": "Check integration at pub struct ReplayBookmark { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Seek twice to same cutoff matches prefix including ties",
+  "negative": "Start at gen 0, dispatch op A (t=5). Seek to t=3 resets gen to 0; op A resolves late. Expected: reject op A; digest matches sequential prefix at t=3.",
+  "rollback": "Disable checkpoints; replay from origin."
+}

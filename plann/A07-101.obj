@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/trade_snapshot.rs",
+  "status": "A",
+  "lane": "A07",
+  "requires": [
+    "A06"
+  ],
+  "action": "Verify only",
+  "line": 25,
+  "anchor": "pub struct SnapshotBar {",
+  "task": "Check integration at pub struct SnapshotBar { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Flat round trip at unchanged price loses exactly fees",
+  "negative": "Repost fill F1 (qty 2, price 105 vs original 100): must reject with conflict error; cash, cost basis, realized P&L, fees, and stored F1 entry stay unchanged.",
+  "rollback": "Freeze paper writes and reconcile immutable journal."
+}

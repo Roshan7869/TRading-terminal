@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/modal/pane/stream/bars.rs",
+  "status": "A",
+  "lane": "A02",
+  "requires": [
+    "A01"
+  ],
+  "action": "Verify only",
+  "line": 11,
+  "anchor": "pub enum BarKind {",
+  "task": "Check integration at pub enum BarKind { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Sequence 5,6,7 commits three unique trades",
+  "negative": "Receive 5, 7, 6(px=10), 6(px=11). Naive ID-only dedup silently drops the conflict; expected: detect payload mismatch, invalidate continuity, and trigger resnapshot.",
+  "rollback": "Pause consumption and rebuild from a trusted snapshot."
+}

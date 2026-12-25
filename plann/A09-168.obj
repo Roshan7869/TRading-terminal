@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/src/screen/dashboard/assistant.rs",
+  "status": "A",
+  "lane": "A09",
+  "requires": [
+    "A06"
+  ],
+  "action": "Modify",
+  "line": 851,
+  "anchor": "let mut live = job.live.items;",
+  "task": "Research: freeze point-in-time input manifest; purge training labels crossing holdout; bind assistant context to run ID and cutoff. Mutating future bars must not alter earlier output.",
+  "positive": "Cutoff manifest reproduces same output from unchanged prefix",
+  "negative": "Retroactively restate a pre-cutoff bar or fundamental with a post-cutoff ingestion timestamp; rebuilding for the same cutoff must exclude the revision and match the original manifest hash and predictions.",
+  "rollback": "Quarantine affected runs and rebuild frozen inputs."
+}

@@ -1,0 +1,16 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/panel.rs",
+  "status": "M",
+  "lane": "A05",
+  "requires": [
+    "A02",
+    "A03"
+  ],
+  "action": "Verify only",
+  "line": 1,
+  "anchor": "pub mod ladder;",
+  "task": "Check integration at pub mod ladder; against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "50 packets before one flush give one publication and 50 applied updates",
+  "negative": "For 1,3,2 expose pending continuity immediately at 3; resolve at 2. Never conflate temporary reorder with confirmed loss.",
+  "rollback": "Resume eager publication; retain loss counters."
+}

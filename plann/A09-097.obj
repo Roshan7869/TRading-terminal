@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/data/src/research/workbench.rs",
+  "status": "A",
+  "lane": "A09",
+  "requires": [
+    "A06"
+  ],
+  "action": "Verify only",
+  "line": 35,
+  "anchor": "pub struct LabJob {",
+  "task": "Check integration at pub struct LabJob { against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Cutoff manifest reproduces same output from unchanged prefix",
+  "negative": "Retroactively restate a pre-cutoff bar or fundamental with a post-cutoff ingestion timestamp; rebuilding for the same cutoff must exclude the revision and match the original manifest hash and predictions.",
+  "rollback": "Quarantine affected runs and rebuild frozen inputs."
+}

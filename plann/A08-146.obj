@@ -1,0 +1,15 @@
+{
+  "path": "projects/flowsurface-snapshot/scripts/algotrading/tests/test_live_worker.py",
+  "status": "A",
+  "lane": "A08",
+  "requires": [
+    "A07"
+  ],
+  "action": "Verify only",
+  "line": 41,
+  "anchor": "def populate_indicators(self, df, metadata):",
+  "task": "Check integration at def populate_indicators(self, df, metadata): against the lane fixture; preserve unless a mismatch reproduces.",
+  "positive": "Matching paper approval permits one submission",
+  "negative": "Approval A commits for digest X, crashes before ack; retry sends approval A with digest Y. Expected: reject binding mismatch without replaying X or consuming again.",
+  "rollback": "Disable submissions; preserve consumed IDs."
+}
