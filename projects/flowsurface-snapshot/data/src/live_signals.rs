@@ -504,8 +504,10 @@ impl LiveSignalInbox {
     /// reported in that file's status. `now` is the time in ms.
     ///
     /// Each file is read to its end before its newest candle is returned. When
-    /// two files hold the same strategy, pair and timeframe, both are reported
-    /// as a problem and their entries are dropped; their exits are still returned.
+    /// two fresh files hold the same strategy, pair and timeframe, both are
+    /// reported as a problem and their entries are dropped; their exits are still
+    /// returned. A file that is behind (see `worker_is_late`) does not count, and
+    /// while a fresh file holds its row, its candles are not returned.
     pub fn poll(&mut self, now: u64) -> std::io::Result<LiveInboxUpdate> {
         let paths = self.list_files()?;
         self.files.retain(|path, _| paths.contains(path));
@@ -526,17 +528,26 @@ impl LiveSignalInbox {
             }
         }
 
-        let mut files_per_row: BTreeMap<String, usize> = BTreeMap::new();
+        // A file that has fallen behind does not count as a duplicate, and while
+        // a fresh file holds its row, its candles are not returned at all.
+        let mut fresh_per_row: BTreeMap<String, usize> = BTreeMap::new();
         for file in self.files.values() {
-            if let Some(session) = file.session() {
-                *files_per_row.entry(row_of(session)).or_default() += 1;
+            if let Some(session) = file.session().filter(|_| !is_behind(file, now)) {
+                *fresh_per_row.entry(row_of(session)).or_default() += 1;
             }
         }
         let mut update = LiveInboxUpdate::default();
         for (path, file) in &self.files {
-            let shared = file
-                .session()
-                .is_some_and(|session| files_per_row[&row_of(session)] > 1);
+            let row = file.session().map(row_of);
+            let behind = is_behind(file, now);
+            let shared = !behind
+                && row
+                    .as_ref()
+                    .is_some_and(|row| fresh_per_row.get(row).copied().unwrap_or(0) > 1);
+            let superseded = behind
+                && row
+                    .as_ref()
+                    .is_some_and(|row| fresh_per_row.get(row).copied().unwrap_or(0) > 0);
             let mut status = file.status();
             if shared {
                 status.problem = Some(
@@ -545,7 +556,7 @@ impl LiveSignalInbox {
                 );
             }
             update.files.push(status);
-            let Some(event) = file.newest() else {
+            let Some(event) = file.newest().filter(|_| !superseded) else {
                 continue;
             };
             let is_new = self
@@ -590,6 +601,11 @@ impl LiveSignalInbox {
         paths.truncate(MAX_FILES);
         Ok(paths)
     }
+}
+
+/// Whether a file's newest candle is older than the worker's late limit.
+fn is_behind(file: &LiveSignalFile, now: u64) -> bool {
+    worker_is_late(&file.status(), now)
 }
 
 /// Strategy, pair and timeframe of a session, the identity of a row in the UI.
@@ -640,6 +656,18 @@ pub enum LiveLinkError {
     Format(String),
 }
 
+/// An exit that did not go through while its position was still open. Kept for
+/// the live account, so the warning survives a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckExitRecord {
+    pub strategy: String,
+    pub pair: String,
+    /// Display name of the timeframe, such as "1h".
+    pub timeframe: String,
+    pub side: SignalSide,
+    pub reason: String,
+}
+
 /// Live link settings. Saved as JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -650,6 +678,9 @@ pub struct LiveLinkSettings {
     /// restart does not report them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decided: Vec<String>,
+    /// Exits of the live account that are not done and whose position is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck: Vec<StuckExitRecord>,
 }
 
 /// Most decided keys kept in the settings file.
@@ -1072,12 +1103,22 @@ pub fn pair_matches_ticker(pair: &str, ticker: &TickerInfo) -> bool {
 /// Whether a client key was made for this strategy, pair and timeframe by any
 /// version of it: `sig1|<strategy>|<version>|<pair>|<timeframe>|...`.
 pub fn key_belongs_to(key: &str, session: &LiveSession) -> bool {
+    key_belongs_to_row(
+        key,
+        &session.strategy,
+        &session.pair,
+        &session.timeframe.to_string(),
+    )
+}
+
+/// `key_belongs_to` for a row given by its strategy, pair and timeframe name.
+pub fn key_belongs_to_row(key: &str, strategy: &str, pair: &str, timeframe: &str) -> bool {
     let mut parts = key.split('|');
     parts.next() == Some("sig1")
-        && parts.next() == Some(session.strategy.as_str())
+        && parts.next() == Some(strategy)
         && parts.next().is_some()
-        && parts.next() == Some(session.pair.as_str())
-        && parts.next() == Some(session.timeframe.to_string().as_str())
+        && parts.next() == Some(pair)
+        && parts.next() == Some(timeframe)
 }
 
 /// Strategy name inside a client key such as `sig1|EmaTrendFollowing|...`.
@@ -1652,6 +1693,13 @@ mod tests {
             decided: vec![
                 "sig1|EmaTrendFollowing|0123456789ab|BTC/USDT:USDT|1h|0|long|entry".to_owned(),
             ],
+            stuck: vec![StuckExitRecord {
+                strategy: "EmaTrendFollowing".to_owned(),
+                pair: "BTC/USDT:USDT".to_owned(),
+                timeframe: "1h".to_owned(),
+                side: SignalSide::Long,
+                reason: "the candle is too old to act on".to_owned(),
+            }],
         };
         settings.save(&path).expect("save");
         assert_eq!(LiveLinkSettings::load(&path).expect("load"), settings);
@@ -2343,7 +2391,7 @@ mod tests {
             ],
         );
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        let update = inbox.poll(POLL_AT).expect("poll");
+        let update = inbox.poll(T0 + H1 + 30_000).expect("poll");
         assert_eq!(update.files.len(), 2);
         assert!(
             update
@@ -2358,6 +2406,53 @@ mod tests {
             .collect();
         assert!(!kinds.contains(&SignalKind::Entry));
         assert!(kinds.contains(&SignalKind::Exit));
+    }
+
+    #[test]
+    fn a_file_that_fell_behind_is_not_a_duplicate_and_its_candles_are_not_returned() {
+        let dir = TempDir::new("behind");
+        let behind = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h.live.jsonl");
+        let fresh = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h_b.live.jsonl");
+        write_lines(
+            &behind,
+            &[
+                session_line(VERSION, T0),
+                candle_line(T0, 100.0, LONG_ENTRY),
+            ],
+        );
+        write_lines(
+            &fresh,
+            &[
+                session_line(VERSION, T0),
+                candle_line(T0 + H1, 101.0, LONG_EXIT),
+            ],
+        );
+        // The first file's newest candle is more than two timeframes and two minutes old.
+        let now = T0 + 3 * H1;
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let update = inbox.poll(now).expect("poll");
+        assert_eq!(update.candles.len(), 1, "{:?}", update.candles);
+        assert_eq!(update.candles[0].path, fresh);
+        assert_eq!(update.candles[0].candle.signals.len(), 1);
+        assert_eq!(update.candles[0].candle.signals[0].kind, SignalKind::Exit);
+        assert!(update.files.iter().all(|f| f.problem.is_none()));
+    }
+
+    #[test]
+    fn a_file_that_fell_behind_is_read_when_no_fresher_file_holds_its_row() {
+        let dir = TempDir::new("behind-alone");
+        let behind = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h.live.jsonl");
+        write_lines(
+            &behind,
+            &[
+                session_line(VERSION, T0),
+                candle_line(T0, 100.0, LONG_ENTRY),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let update = inbox.poll(T0 + 3 * H1).expect("poll");
+        assert_eq!(update.candles.len(), 1);
+        assert_eq!(update.candles[0].path, behind);
     }
 
     #[test]

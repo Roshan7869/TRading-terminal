@@ -272,12 +272,74 @@ def test_network_failure_that_clears_is_evaluated_and_not_missed(tmp_path, capsy
         if outcome is not None:
             raise outcome
         done.append(source.now)
+        return T0
 
     live = live_for_retries(tmp_path, source, lambda s: setattr(source, "now", source.now + int(s * 1000)))
     live.evaluate = evaluate
     live.evaluate_candle(T0 + TF)
     assert len(done) == 1 and not outcomes
     assert "missed" not in capsys.readouterr().err
+
+
+def test_retry_that_finds_a_newer_candle_logs_the_skipped_one_as_missed(tmp_path, capsys):
+    source = NowSource(T0 + TF + 5_000)
+    tries = []
+
+    def evaluate():
+        tries.append(1)
+        if len(tries) == 1:
+            raise live_worker.NetworkError("Binance did not answer")
+        return T0 + TF  # the retry found the next candle, so the one at T0 is skipped
+
+    live = live_for_retries(tmp_path, source, lambda s: setattr(source, "now", source.now + int(s * 1000)))
+    live.evaluate = evaluate
+    live.evaluate_candle(T0 + TF)
+    assert len(tries) == 2
+    assert f"missed: the {live_worker.iso(T0)} candle" in capsys.readouterr().err
+
+
+def test_network_failure_loading_informative_data_stays_a_network_error(tmp_path, capsys):
+    source = NowSource(T0 + TF + 5_000)
+    live = live_for_retries(tmp_path, source, lambda s: None)
+    meta = {"timeframe": "1h", "startup": 10, "stoploss": -0.1, "can_short": False, "minimal_roi": {},
+            "trailing_stop": False, "not_modelled": []}
+    analysed = {"informative_pairs": [("BTC/USDT:USDT", "4h")], "missing": [], "signals": [],
+                "lookahead": {"status": "clean"}}
+    live.child = lambda mode, frames=None, lookahead=0: {"meta": meta} if mode == "load" else analysed
+    fetched_4h = []
+
+    def fetch(pair, timeframe, count, recent):
+        if timeframe == "4h":
+            fetched_4h.append(timeframe)
+            if len(fetched_4h) == 1:
+                raise live_worker.NetworkError("Binance did not answer")
+        return None, object()
+
+    live.fetch = fetch
+    with pytest.raises(live_worker.NetworkError):
+        live.prepare("v")
+    assert "not available" not in capsys.readouterr().err
+
+    state = live.prepare("v")
+    assert [s[:2] for s in state.series] == [("BTC/USDT:USDT", "1h"), ("BTC/USDT:USDT", "4h")]
+    assert state.unavailable == []
+
+
+def test_first_session_is_tried_again_after_a_network_failure(tmp_path):
+    source = NowSource(T0)
+    slept = []
+    live = live_for_retries(tmp_path, source, lambda s: slept.append(s))
+    outcomes = [live_worker.NetworkError("down"), live_worker.NetworkError("down"), None]
+
+    def ensure_session():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    live.ensure_session = ensure_session
+    live.start_session()
+    assert not outcomes
+    assert slept == [live_worker.RETRY_EVERY_SECONDS] * 2
 
 
 def test_other_failures_are_skipped_at_once(tmp_path, capsys):

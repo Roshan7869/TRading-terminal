@@ -16,9 +16,12 @@ use crate::widget::toast::Toast;
 use data::live_signals::{
     AccountContext, ApprovalMode, Decision, LiveCandleEvent, LiveFileStatus, LiveInboxUpdate,
     LiveLinkSettings, LiveSession, LiveSignal, LiveSignalInbox, RefusalReason, StrategyApproval,
-    decide, entry_max_age_ms, key_belongs_to, pair_matches_ticker, signal_key, worker_is_late,
+    StuckExitRecord, decide, entry_max_age_ms, key_belongs_to, key_belongs_to_row,
+    pair_matches_ticker, signal_key, worker_is_late,
 };
-use data::paper::{PaperOrderRequest, PaperOrderSide, PaperPositionSide, PositionOwner};
+use data::paper::{
+    PaperEngine, PaperOrderRequest, PaperOrderSide, PaperPositionSide, PositionOwner,
+};
 use data::research::signals::{LookaheadStatus, SignalKind, SignalSide};
 use exchange::{
     InstrumentId, TickerInfo, UnixMs,
@@ -140,16 +143,67 @@ struct Outcome {
     line: String,
 }
 
-/// A strategy exit that did not go through. It stays until its position is flat,
-/// and while the position is open and still the strategy's, it is a warning.
+/// A strategy exit that did not go through. It stays until its position is flat
+/// or no longer the strategy's. While it is open and still the strategy's, it is
+/// a warning. Kept per account; the live one is saved in the settings file.
 #[derive(Debug, Clone)]
 struct StuckExit {
-    session: LiveSession,
+    strategy: String,
+    pair: String,
+    /// Display name of the timeframe, such as "1h".
+    timeframe: String,
+    /// Side of the exit signal, which is also the side of the position it failed to close.
+    side: SignalSide,
     instrument: Option<InstrumentId>,
     /// Plain-English reason the exit is not done.
     reason: String,
     /// The position is open and still owned by the strategy.
     open: bool,
+}
+
+impl StuckExit {
+    fn record(&self) -> StuckExitRecord {
+        StuckExitRecord {
+            strategy: self.strategy.clone(),
+            pair: self.pair.clone(),
+            timeframe: self.timeframe.clone(),
+            side: self.side,
+            reason: self.reason.clone(),
+        }
+    }
+
+    fn from_record(record: &StuckExitRecord) -> Self {
+        Self {
+            strategy: record.strategy.clone(),
+            pair: record.pair.clone(),
+            timeframe: record.timeframe.clone(),
+            side: record.side,
+            instrument: None,
+            reason: record.reason.clone(),
+            open: false,
+        }
+    }
+
+    fn row(&self) -> String {
+        row_id(&self.strategy, &self.pair, &self.timeframe)
+    }
+}
+
+/// A market close sent in parts: how many orders went out for one exit signal,
+/// and the position units when the first one went out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseRun {
+    sent: u32,
+    start_units: i64,
+}
+
+/// Client key of one close order: the signal's key, then `|r2`, `|r3`... for the retries.
+fn close_attempt_key(key: &str, sent: u32) -> String {
+    if sent == 0 {
+        key.to_owned()
+    } else {
+        format!("{key}|r{}", sent + 1)
+    }
 }
 
 /// Strategy link state: settings, worker files, the candle still to decide per
@@ -178,14 +232,26 @@ pub struct StrategyLink {
     account: Option<Account>,
     /// Decided keys of the practice account. Memory only.
     practice_decided: Vec<String>,
-    /// Exits that did not go through, by row.
+    /// Exits of the live account that did not go through, by row. Saved in the settings file.
     stuck: BTreeMap<String, StuckExit>,
+    /// Exits of the practice account that did not go through, by row. Memory only.
+    practice_stuck: BTreeMap<String, StuckExit>,
+    /// Exits sent in parts and not yet finished, by signal key.
+    closes: BTreeMap<String, CloseRun>,
 }
 
 impl StrategyLink {
     /// Reads the settings file. An unreadable file means nothing is approved.
     pub fn open(path: PathBuf) -> Self {
         let (settings, error) = LiveLinkSettings::load_or_default(&path);
+        let stuck = settings
+            .stuck
+            .iter()
+            .map(|record| {
+                let stuck = StuckExit::from_record(record);
+                (stuck.row(), stuck)
+            })
+            .collect();
         Self {
             folder_input: settings
                 .folder
@@ -195,6 +261,7 @@ impl StrategyLink {
             settings_path: Some(path),
             settings_problem: error.map(|error| error.to_string()),
             settings,
+            stuck,
             ..Self::default()
         }
     }
@@ -274,9 +341,13 @@ impl StrategyLink {
                     "exit not done: a newer candle arrived before it could be acted on"
                 }
             };
-            if kind == SignalKind::Exit {
+            if kind == SignalKind::Exit
+                && let Some(side) = signal_side_of(&old, &key)
+            {
+                // Kept only while the position is still open and the strategy's; see check_stuck_exits.
                 self.mark_stuck(
                     &old.session,
+                    side,
                     None,
                     "a newer candle arrived before it could be acted on",
                 );
@@ -310,6 +381,7 @@ impl StrategyLink {
     /// Records the one final outcome of a signal.
     fn finish(&mut self, key: String, now: UnixMs, label: String, text: String) {
         let live = self.account.unwrap_or_default() == Account::Live;
+        self.closes.remove(&key);
         self.remember(key);
         self.outcomes.push_front(Outcome {
             line: format!("{} · {label}: {text}", utc(now)),
@@ -320,27 +392,61 @@ impl StrategyLink {
         }
     }
 
-    /// Records that a strategy exit did not go through. The row stays until its
-    /// position is flat; see `Dashboard::check_stuck_exits`.
+    /// The stuck exits of the account in use.
+    fn stuck_now(&self) -> &BTreeMap<String, StuckExit> {
+        match self.account.unwrap_or_default() {
+            Account::Live => &self.stuck,
+            Account::Practice => &self.practice_stuck,
+        }
+    }
+
+    fn stuck_now_mut(&mut self) -> &mut BTreeMap<String, StuckExit> {
+        match self.account.unwrap_or_default() {
+            Account::Live => &mut self.stuck,
+            Account::Practice => &mut self.practice_stuck,
+        }
+    }
+
+    /// Records that a strategy exit did not go through on the account in use. The
+    /// row stays until its position is flat or no longer the strategy's; see
+    /// `Dashboard::check_stuck_exits`.
     fn mark_stuck(
         &mut self,
         session: &LiveSession,
+        side: SignalSide,
         instrument: Option<InstrumentId>,
         reason: &str,
     ) {
+        let row = session_row(session);
         let stuck = self
-            .stuck
-            .entry(session_row(session))
+            .stuck_now_mut()
+            .entry(row.clone())
             .or_insert_with(|| StuckExit {
-                session: session.clone(),
+                strategy: session.strategy.clone(),
+                pair: session.pair.clone(),
+                timeframe: session.timeframe.to_string(),
+                side,
                 instrument: None,
                 reason: String::new(),
                 open: false,
             });
+        let before = stuck.reason.clone();
         if instrument.is_some() {
             stuck.instrument = instrument;
         }
         stuck.reason = reason.to_owned();
+        if before != reason {
+            self.save_live_stuck();
+        }
+    }
+
+    /// Writes the live account's stuck exits to the settings file.
+    fn save_live_stuck(&mut self) {
+        if self.account.unwrap_or_default() != Account::Live {
+            return;
+        }
+        self.settings.stuck = self.stuck.values().map(StuckExit::record).collect();
+        self.save();
     }
 
     /// The account in use changed: pending candles are dropped and the reader
@@ -364,6 +470,7 @@ impl StrategyLink {
 
     fn restart_reader(&mut self) {
         self.pending.clear();
+        self.closes.clear();
         // The next receive starts a new reader; its first poll returns the newest candle again.
         self.worker = None;
     }
@@ -432,10 +539,12 @@ impl StrategyLink {
 
     /// Approves the strategy on `row`. Refused while its look-ahead is not clean.
     fn approve(&mut self, row: &str, mode: ApprovalMode, now: UnixMs) -> Result<(), String> {
+        // The freshest file of the row is the one whose candles are acted on.
         let status = self
             .files
             .iter()
-            .find(|status| status_row(status).as_deref() == Some(row))
+            .filter(|status| status_row(status).as_deref() == Some(row))
+            .max_by_key(|status| status.last_candle_time)
             .ok_or("No worker file for this strategy yet.")?;
         let lookahead = status
             .lookahead
@@ -521,6 +630,55 @@ fn kind_word(kind: SignalKind) -> &'static str {
     }
 }
 
+/// Side of the signal with `key` on a candle.
+fn signal_side_of(event: &LiveCandleEvent, key: &str) -> Option<SignalSide> {
+    event
+        .candle
+        .signals
+        .iter()
+        .find(|signal| signal_key(&event.session, &event.candle, signal) == key)
+        .map(|signal| signal.side)
+}
+
+/// Side of the open position on `instrument`, if any.
+fn open_side(engine: &PaperEngine, instrument: InstrumentId) -> Option<SignalSide> {
+    engine
+        .live_positions()
+        .iter()
+        .find(|p| p.instrument == instrument && p.side != PaperPositionSide::Flat)
+        .map(|p| match p.side {
+            PaperPositionSide::Short => SignalSide::Short,
+            _ => SignalSide::Long,
+        })
+}
+
+/// Side of an exit that is the strategy's own open position: the only exits that can be stuck.
+fn owned_exit_side(
+    event: &LiveCandleEvent,
+    judgement: &Judgement,
+    key: &str,
+) -> Option<SignalSide> {
+    signal_side_of(event, key).filter(|side| judgement.owned_side == Some(*side))
+}
+
+/// The order side that closes a position on `side`.
+fn close_order_side(side: SignalSide) -> PaperOrderSide {
+    match side {
+        SignalSide::Long => PaperOrderSide::Sell,
+        SignalSide::Short => PaperOrderSide::Buy,
+    }
+}
+
+/// Outcome of a close that left `left` of the `start` units open.
+fn partial_text(start: i64, left: i64) -> String {
+    format!(
+        "closed {} of {}, {} not filled yet",
+        qty_text(start - left),
+        qty_text(start),
+        qty_text(left)
+    )
+}
+
 fn decision_key(decision: &Decision) -> &str {
     match decision {
         Decision::PlaceEntry { key, .. }
@@ -534,6 +692,8 @@ fn decision_key(decision: &Decision) -> &str {
 struct Judgement {
     ticker: Option<TickerInfo>,
     price: Option<f64>,
+    /// Side of the open position when it is the strategy's own; `None` otherwise.
+    owned_side: Option<SignalSide>,
     decisions: Vec<Decision>,
 }
 
@@ -545,20 +705,34 @@ impl Judgement {
 
 /// What carrying out one decision gave: the outcome line, and whether the exit
 /// did not go through yet, so the same candle is tried again on the next tick.
+/// `run` is the close still in progress when it is retried.
 struct Carried {
     text: String,
     retry: bool,
+    run: Option<CloseRun>,
 }
 
 impl Carried {
     fn done(text: String) -> Self {
-        Self { text, retry: false }
+        Self {
+            text,
+            retry: false,
+            run: None,
+        }
+    }
+
+    fn waiting(text: String, run: CloseRun) -> Self {
+        Self {
+            text,
+            retry: true,
+            run: Some(run),
+        }
     }
 }
 
 /// Result of recording one submit with the paper engine.
 enum Recorded {
-    Placed(u64),
+    Placed,
     Refused(String),
 }
 
@@ -711,62 +885,61 @@ impl Dashboard {
                     link.pending.remove(&file);
                     break;
                 };
-                let is_exit = decision_is_exit(&decision);
+                let key = decision_key(&decision).to_owned();
+                let owned = owned_exit_side(&event, &judgement, &key);
                 if must_wait(&decision, &judgement, &event, now) {
-                    if matches!(decision, Decision::CloseOwn { .. }) {
+                    if let (Decision::CloseOwn { .. }, Some(side)) = (&decision, owned) {
                         link.mark_stuck(
                             &event.session,
+                            side,
                             judgement.instrument(),
                             "waiting for a live price",
                         );
                     }
                     break;
                 }
-                let carried = self.carry_out(&decision, &judgement, &event, now);
-                if carried.retry {
-                    // A failed or rejected exit is tried again on the next tick, until it is too old.
+                let run = link.closes.get(&key).copied();
+                let carried = self.carry_out(&decision, &judgement, &event, now, run);
+                if let Some(side) = owned {
                     link.mark_stuck(
                         &event.session,
+                        side,
                         judgement.instrument(),
                         &exit_reason(&carried.text),
                     );
+                }
+                if carried.retry {
+                    // A failed, rejected or partial exit is tried again on the next tick, until it is too old.
+                    if let Some(run) = carried.run {
+                        link.closes.insert(key, run);
+                    }
                     break;
                 }
                 let signal_label = signal_labels(&event)
                     .into_iter()
-                    .find(|(_, key, _)| key == decision_key(&decision))
+                    .find(|(_, label_key, _)| *label_key == key)
                     .map_or_else(String::new, |(label, _, _)| label);
-                if is_exit {
-                    link.mark_stuck(
-                        &event.session,
-                        judgement.instrument(),
-                        &exit_reason(&carried.text),
-                    );
-                }
-                link.finish(
-                    decision_key(&decision).to_owned(),
-                    now,
-                    signal_label,
-                    carried.text,
-                );
+                link.finish(key, now, signal_label, carried.text);
                 finished += 1;
             }
         }
         finished
     }
 
-    /// Clears the stuck exits whose position is flat, and says once for each
-    /// one whose position is still open and the strategy's.
+    /// Clears the stuck exits of the account in use whose position is flat or no
+    /// longer the strategy's, and says once for each one whose position is still
+    /// open and the strategy's.
     fn check_stuck_exits(&self, link: &mut StrategyLink, tickers: &[TickerInfo]) -> Vec<Toast> {
         let mut toasts = Vec::new();
         let Some(engine) = self.paper.engine() else {
             return toasts;
         };
-        link.stuck.retain(|_, stuck| {
+        let mut cleared = false;
+        link.stuck_now_mut().retain(|_, stuck| {
             let instrument = stuck.instrument.or_else(|| {
                 tickers
                     .iter()
-                    .find(|ticker| pair_matches_ticker(&stuck.session.pair, ticker))
+                    .find(|ticker| pair_matches_ticker(&stuck.pair, ticker))
                     .map(|ticker| ticker.instrument_id())
             });
             let Some(instrument) = instrument else {
@@ -774,26 +947,26 @@ impl Dashboard {
             };
             stuck.instrument = Some(instrument);
             let owner = engine.position_key_owner(instrument, |key| {
-                key_belongs_to(key, &stuck.session)
+                key_belongs_to_row(key, &stuck.strategy, &stuck.pair, &stuck.timeframe)
             });
-            match owner {
-                PositionOwner::Flat => false,
-                PositionOwner::Keyed { .. } => {
-                    if !stuck.open {
-                        toasts.push(Toast::warn(format!(
-                            "{} {} is open and its exit did not go through. Close the position by hand until it is flat.",
-                            stuck.session.strategy, stuck.session.pair
-                        )));
-                    }
-                    stuck.open = true;
-                    true
-                }
-                _ => {
-                    stuck.open = false;
-                    true
-                }
+            let open_on_side = matches!(owner, PositionOwner::Keyed { .. })
+                && open_side(engine, instrument) == Some(stuck.side);
+            if !open_on_side {
+                cleared = true;
+                return false;
             }
+            if !stuck.open {
+                toasts.push(Toast::warn(format!(
+                    "{} {} is open and its exit did not go through. Close the position by hand until it is flat.",
+                    stuck.strategy, stuck.pair
+                )));
+            }
+            stuck.open = true;
+            true
         });
+        if cleared {
+            link.save_live_stuck();
+        }
         toasts
     }
 
@@ -829,6 +1002,7 @@ impl Dashboard {
             return Judgement {
                 ticker: None,
                 price: None,
+                owned_side: None,
                 decisions,
             };
         };
@@ -837,21 +1011,20 @@ impl Dashboard {
             return Judgement {
                 ticker: Some(ticker),
                 price,
+                owned_side: None,
                 decisions: Vec::new(),
             };
         };
         let instrument = ticker.instrument_id();
         let position =
             engine.position_key_owner(instrument, |key| key_belongs_to(key, &event.session));
-        let position_side = engine
-            .live_positions()
-            .iter()
-            .find(|p| p.instrument == instrument && p.side != PaperPositionSide::Flat)
-            .map(|p| match p.side {
-                PaperPositionSide::Short => SignalSide::Short,
-                _ => SignalSide::Long,
-            });
-        let key_used = |key: &str| engine.client_order_id(key).is_some();
+        let position_side = open_side(engine, instrument);
+        let owned_side = matches!(position, PositionOwner::Keyed { .. })
+            .then_some(position_side)
+            .flatten();
+        // A close sent in parts is not used up by its first key: the next part has a new one.
+        let key_used =
+            |key: &str| engine.client_order_id(key).is_some() && !link.closes.contains_key(key);
         let context = AccountContext {
             price,
             position,
@@ -893,9 +1066,25 @@ impl Dashboard {
             }
         }
         decisions.splice(0..0, missing);
+        // A close already sent in parts goes on to its end, whatever its age: close_own writes its final line.
+        for decision in &mut decisions {
+            let resumed = match decision {
+                Decision::Refuse {
+                    key,
+                    kind: SignalKind::Exit,
+                    reason: RefusalReason::TooOld,
+                    ..
+                } if link.closes.contains_key(key.as_str()) => Some(key.clone()),
+                _ => None,
+            };
+            if let Some(key) = resumed {
+                *decision = Decision::CloseOwn { key };
+            }
+        }
         Judgement {
             ticker: Some(ticker),
             price,
+            owned_side,
             decisions,
         }
     }
@@ -907,13 +1096,15 @@ impl Dashboard {
             .collect()
     }
 
-    /// Acts on one decision and returns its outcome text.
+    /// Acts on one decision and returns its outcome text. `run` is the close
+    /// already sent in parts for an exit, if any.
     fn carry_out(
         &mut self,
         decision: &Decision,
         judgement: &Judgement,
         event: &LiveCandleEvent,
         now: UnixMs,
+        run: Option<CloseRun>,
     ) -> Carried {
         match decision {
             Decision::PlaceEntry {
@@ -936,7 +1127,9 @@ impl Dashboard {
             }),
             Decision::CloseOwn { key } => match (judgement.ticker, judgement.price) {
                 (Some(ticker), Some(_)) => {
-                    self.close_own(key, ticker, &event.session.strategy, now)
+                    let deadline =
+                        event.candle.close_time + event.session.timeframe.to_milliseconds();
+                    self.close_own(key, run, ticker, &event.session.strategy, now, deadline)
                 }
                 _ => Carried::done("exit not done: no live price".to_owned()),
             },
@@ -1003,7 +1196,7 @@ impl Dashboard {
                 .map_err(|error| error.to_string())
         });
         match self.strategy_record(result) {
-            Recorded::Placed(_) => format!(
+            Recorded::Placed => format!(
                 "placed {label} {} with a stop at {}",
                 qty.to_f64(),
                 stop.to_f64()
@@ -1012,67 +1205,97 @@ impl Dashboard {
         }
     }
 
-    /// Closes the position this strategy opened. Its exit is not done when the
-    /// engine refused the order, so the same candle is tried again.
-    fn close_own(&mut self, key: &str, ticker: TickerInfo, strategy: &str, now: UnixMs) -> Carried {
-        let as_of = self.strategy_as_of(now);
+    /// Closes the position this strategy opened with a market order. A thin book
+    /// fills only part of it: the rest goes out again on the next tick under a new
+    /// key, but only while the book offers size and the exit is not too old. The
+    /// protective stop stays until the position is flat.
+    fn close_own(
+        &mut self,
+        key: &str,
+        run: Option<CloseRun>,
+        ticker: TickerInfo,
+        strategy: &str,
+        now: UnixMs,
+        deadline: u64,
+    ) -> Carried {
         let instrument = ticker.instrument_id();
-        let before = self.open_units(instrument);
+        let units = self.open_units(instrument);
+        if units == 0 {
+            return Carried::done("closed the position it opened and removed its stop".to_owned());
+        }
+        let start = run.map_or(units, |run| run.start_units);
+        let sent = run.map_or(0, |run| run.sent);
+        if now.as_u64() > deadline {
+            return Carried::done(match sent {
+                0 => "exit not done: the candle is too old to act on".to_owned(),
+                _ => partial_text(start, units),
+            });
+        }
+        let next = CloseRun {
+            sent,
+            start_units: start,
+        };
+        let closing = self
+            .paper
+            .engine()
+            .and_then(|engine| open_side(engine, instrument));
+        let has_size =
+            closing.is_some_and(|side| self.book_offers_size(instrument, close_order_side(side)));
+        if !has_size {
+            let text = match sent {
+                0 => "waiting: the order book has no size to close against".to_owned(),
+                _ => partial_text(start, units),
+            };
+            return Carried::waiting(text, next);
+        }
+
+        let as_of = self.strategy_as_of(now);
+        let attempt = close_attempt_key(key, sent);
         let result = self.paper.engine_mut().and_then(|engine| {
             engine
-                .close_position_idempotent(
-                    key.to_owned(),
-                    instrument,
-                    as_of,
-                    Some(strategy.to_owned()),
-                )
+                .close_position_idempotent(attempt, instrument, as_of, Some(strategy.to_owned()))
                 .map(|submitted| submitted.order_id)
                 .map_err(|error| error.to_string())
         });
         let recorded = self.strategy_record(result);
         self.cancel_protective_stops(instrument, as_of);
+        let sent_now = CloseRun {
+            sent: sent + 1,
+            start_units: start,
+        };
         match recorded {
-            Recorded::Refused(reason) => Carried {
-                text: format!("exit not done: {reason}"),
-                retry: true,
-            },
-            Recorded::Placed(order_id) => {
-                let after = self.open_units(instrument);
-                Carried::done(self.exit_outcome(instrument, before, after, order_id))
+            Recorded::Refused(reason) => {
+                Carried::waiting(format!("exit not done: {reason}"), sent_now)
+            }
+            Recorded::Placed => {
+                let left = self.open_units(instrument);
+                if left == 0 {
+                    Carried::done("closed the position it opened and removed its stop".to_owned())
+                } else {
+                    Carried::waiting(partial_text(start, left), sent_now)
+                }
             }
         }
     }
 
-    /// The outcome of an accepted exit, worded from the position that is left.
-    fn exit_outcome(
-        &self,
-        instrument: InstrumentId,
-        before: i64,
-        after: i64,
-        order_id: u64,
-    ) -> String {
-        if after == 0 {
-            return "closed the position it opened and removed its stop".to_owned();
-        }
-        if after == before {
-            return format!("exit order #{order_id} is working; the position is still open");
-        }
-        let working = self.paper.engine().is_some_and(|engine| {
-            engine
-                .live_working_orders()
-                .iter()
-                .any(|order| order.instrument == instrument)
-        });
-        let rest = if working {
-            "the rest is still working"
-        } else {
-            "the rest is still open"
+    /// Whether the book offers size on `side`, which a market close fills against.
+    fn book_offers_size(&self, instrument: InstrumentId, side: PaperOrderSide) -> bool {
+        let Some(engine) = self.paper.engine() else {
+            return false;
         };
-        format!(
-            "closed {} of {}, {rest}",
-            qty_text(before - after),
-            qty_text(before)
-        )
+        let Some(quote) = engine.market_marks().get(&instrument) else {
+            return false;
+        };
+        let (price, size) = match side {
+            PaperOrderSide::Sell => (quote.bid, quote.available_bid_qty),
+            PaperOrderSide::Buy => (quote.ask, quote.available_ask_qty),
+        };
+        let cap = [size, engine.config().max_fill_qty_per_quote]
+            .into_iter()
+            .flatten()
+            .map(|qty| qty.units)
+            .min();
+        price.is_some() && cap.is_none_or(|units| units > 0)
     }
 
     /// Units of the open position in `instrument`, without its side.
@@ -1121,7 +1344,7 @@ impl Dashboard {
                 Some(reason) => Recorded::Refused(format!(
                     "rejected by the paper engine (order #{order_id}): {reason}"
                 )),
-                None => Recorded::Placed(order_id),
+                None => Recorded::Placed,
             },
         }
     }
@@ -1135,11 +1358,11 @@ impl Dashboard {
         let wrap = |message: Message| DashboardMessage::StrategyLink(message);
         let mut section =
             column![text("Strategy signals").size(style::text_size::SMALL)].spacing(4);
-        for stuck in link.stuck.values().filter(|stuck| stuck.open) {
+        for stuck in link.stuck_now().values().filter(|stuck| stuck.open) {
             section = section.push(
                 text(format!(
                     "Warning: {} {} is open and its exit did not go through ({}). Close the position by hand until it is flat.",
-                    stuck.session.strategy, stuck.session.pair, stuck.reason
+                    stuck.strategy, stuck.pair, stuck.reason
                 ))
                 .size(style::text_size::SMALL),
             );
@@ -1338,14 +1561,6 @@ impl Dashboard {
 }
 
 /// Whether a decision is about an exit.
-fn decision_is_exit(decision: &Decision) -> bool {
-    match decision {
-        Decision::CloseOwn { .. } => true,
-        Decision::Refuse { kind, .. } => *kind == SignalKind::Exit,
-        Decision::PlaceEntry { .. } | Decision::ShowOnly { .. } => false,
-    }
-}
-
 /// A quantity in plain units, such as "0.4" or "1.0".
 fn qty_text(units: i64) -> String {
     format!("{:?}", Qty::from_units(units).to_f64())
@@ -2159,29 +2374,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_exit_is_worded_from_the_remaining_position() {
-        let (dir, mut dash, mut link, mut inbox) = entered("r-part", limited_config());
-        let now = T0 + 2 * H1 + 30_000;
-        append_candle(&dir.worker_file(), &candle_line(T0 + H1, 100.0, LONG_EXIT));
-        let q = PaperMarketQuote::mid_or_mark(
-            btc().instrument_id(),
-            UnixMs::new(now),
-            P::from_f64(99.9),
-            P::from_f64(100.1),
-        )
-        .with_available_liquidity(Some(Qty::from_f64(0.4)), Some(Qty::from_f64(0.4)));
-        dash.paper.on_market_quote(q, None, None).unwrap();
-        deliver(&mut link, &mut inbox, now);
-        let link = tick(&mut dash, link, now);
-        assert!(position_qty(&dash) > 0, "{:?}", outcomes(&link));
-        assert!(
-            outcomes(&link)[0].contains("closed 0.4 of 1.0, the rest is still working"),
-            "{:?}",
-            outcomes(&link)
-        );
-    }
-
-    #[test]
     fn removed_approval_stays_removed_across_accounts() {
         let dir = TempDir::new("r-acct");
         let path = dir.file("settings.json");
@@ -2291,7 +2483,7 @@ mod tests {
             outcomes(&link)
         );
         assert_eq!(toasts.len(), 1);
-        assert!(link.stuck.values().any(|stuck| stuck.open));
+        assert!(link.practice_stuck.values().any(|stuck| stuck.open));
 
         dash.paper_accounts.strategies = link;
         assert!(
@@ -2307,8 +2499,219 @@ mod tests {
         let _ = dash.strategy_link_tick_with(UnixMs::new(late + 2_000), &[btc()]);
         assert!(
             std::mem::take(&mut dash.paper_accounts.strategies)
-                .stuck
+                .practice_stuck
                 .is_empty()
         );
+    }
+    /// The book offers `available` on both sides, with the mid at 100.
+    fn thin_quote(dash: &mut Dashboard, at: u64, available: f64) {
+        let quote = PaperMarketQuote::mid_or_mark(
+            btc().instrument_id(),
+            UnixMs::new(at),
+            P::from_f64(99.9),
+            P::from_f64(100.1),
+        )
+        .with_available_liquidity(
+            Some(Qty::from_f64(available)),
+            Some(Qty::from_f64(available)),
+        );
+        dash.paper.on_market_quote(quote, None, None).unwrap();
+    }
+
+    fn exit_key() -> String {
+        format!(
+            "sig1|EmaTrendFollowing|{}|{PAIR}|1h|{}|long|exit",
+            &VERSION[..12],
+            T0 + H1
+        )
+    }
+
+    #[test]
+    fn partial_exit_waits_for_the_rest_and_the_final_line_says_what_is_left() {
+        let (dir, mut dash, mut link, mut inbox) = entered("r-part", limited_config());
+        append_candle(&dir.worker_file(), &candle_line(T0 + H1, 100.0, LONG_EXIT));
+        let now = T0 + 2 * H1 + 30_000;
+        thin_quote(&mut dash, now, 0.4);
+        deliver(&mut link, &mut inbox, now);
+        let link = tick(&mut dash, link, now);
+        assert_eq!(position_qty(&dash), 60_000_000, "{:?}", outcomes(&link));
+        // The partial state is a waiting line, not a final outcome: only the entry's line is there.
+        assert_eq!(outcomes(&link).len(), 1, "{:?}", outcomes(&link));
+        assert_eq!(
+            link.practice_stuck
+                .values()
+                .next()
+                .map(|s| s.reason.as_str()),
+            Some("closed 0.4 of 1.0, 0.6 not filled yet")
+        );
+        assert_eq!(
+            stop_count(&dash),
+            1,
+            "the stop stays until the position is flat"
+        );
+
+        // The next second sends the rest under a new key.
+        let mut link = link;
+        thin_quote(&mut dash, now + 1_000, 0.4);
+        deliver(&mut link, &mut inbox, now + 1_000);
+        let mut link = tick(&mut dash, link, now + 1_000);
+        assert_eq!(position_qty(&dash), 20_000_000, "{:?}", outcomes(&link));
+        let engine = dash.paper.engine().expect("engine");
+        assert!(
+            engine
+                .client_order_id(&format!("{}|r2", exit_key()))
+                .is_some()
+        );
+
+        // Past the exit's age nothing more is sent, and the one final line says what is left.
+        let late = T0 + 3 * H1 + 1_000;
+        thin_quote(&mut dash, late, 0.4);
+        deliver(&mut link, &mut inbox, late);
+        let link = tick(&mut dash, link, late);
+        assert_eq!(position_qty(&dash), 20_000_000, "{:?}", outcomes(&link));
+        assert_eq!(outcomes(&link).len(), 2, "{:?}", outcomes(&link));
+        assert!(
+            outcomes(&link)[0].contains("closed 0.8 of 1.0, 0.2 not filled yet"),
+            "{:?}",
+            outcomes(&link)
+        );
+        assert!(link.closes.is_empty());
+        assert!(link.practice_stuck.values().any(|stuck| stuck.open));
+        assert_eq!(stop_count(&dash), 1);
+    }
+
+    #[test]
+    fn empty_book_sends_no_close_and_waits_for_size() {
+        let (dir, mut dash, mut link, mut inbox) = entered("r-empty", limited_config());
+        append_candle(&dir.worker_file(), &candle_line(T0 + H1, 100.0, LONG_EXIT));
+        let now = T0 + 2 * H1 + 30_000;
+        let ledger = ledger_len(&dash);
+        thin_quote(&mut dash, now, 0.0);
+        deliver(&mut link, &mut inbox, now);
+        let mut link = tick(&mut dash, link, now);
+        assert_eq!(ledger_len(&dash), ledger, "{:?}", outcomes(&link));
+        assert_eq!(position_qty(&dash), 100_000_000);
+        assert_eq!(outcomes(&link).len(), 1, "{:?}", outcomes(&link));
+        assert_eq!(
+            link.practice_stuck
+                .values()
+                .next()
+                .map(|s| s.reason.as_str()),
+            Some("waiting: the order book has no size to close against")
+        );
+
+        thin_quote(&mut dash, now + 1_000, 2.0);
+        deliver(&mut link, &mut inbox, now + 1_000);
+        let link = tick(&mut dash, link, now + 1_000);
+        assert_eq!(position_qty(&dash), 0, "{:?}", outcomes(&link));
+        assert!(outcomes(&link)[0].contains("closed the position"));
+        assert!(link.practice_stuck.is_empty());
+    }
+
+    #[test]
+    fn exit_with_nothing_to_close_is_not_stuck() {
+        let dir = TempDir::new("r-nothing");
+        write_worker(
+            &dir.worker_file(),
+            &[
+                session_line(VERSION, "clean"),
+                candle_line(T0, 100.0, LONG_EXIT),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let mut link = link_with(&dir, approval(ApprovalMode::Paper, T0 - 1));
+        let mut dash = dash_with(limited_config());
+        quote(&mut dash, 100.0, ENTRY_NOW);
+        deliver(&mut link, &mut inbox, ENTRY_NOW);
+        let link = tick(&mut dash, link, ENTRY_NOW);
+        assert!(outcomes(&link)[0].contains("no open position"));
+        assert!(link.stuck.is_empty() && link.practice_stuck.is_empty());
+    }
+
+    #[test]
+    fn live_stuck_exit_is_saved_and_clears_only_when_its_position_is_flat() {
+        let dir = TempDir::new("r-live-stuck");
+        write_worker(
+            &dir.worker_file(),
+            &[
+                session_line(VERSION, "clean"),
+                candle_line(T0, 100.0, LONG_ENTRY),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let mut link = link_with(&dir, approval(ApprovalMode::Paper, T0 - 1));
+        let mut live = dash_with(limited_config());
+        live.use_live_account_for_tests();
+        quote(&mut live, 100.0, ENTRY_NOW);
+        deliver(&mut link, &mut inbox, ENTRY_NOW);
+        let mut link = tick(&mut live, link, ENTRY_NOW);
+        assert_eq!(position_qty(&live), 100_000_000, "{:?}", outcomes(&link));
+
+        // The exit is too late: the position stays open and the warning is saved.
+        let late = T0 + 3 * H1 + 30_000;
+        append_candle(&dir.worker_file(), &candle_line(T0 + H1, 100.0, LONG_EXIT));
+        quote(&mut live, 100.0, late);
+        deliver(&mut link, &mut inbox, late);
+        let link = tick(&mut live, link, late);
+        assert!(
+            outcomes(&link)[0].contains("too old"),
+            "{:?}",
+            outcomes(&link)
+        );
+        assert!(link.stuck.values().any(|stuck| stuck.open));
+        let path = dir.file("settings.json");
+        assert_eq!(StrategyLink::open(path.clone()).settings.stuck.len(), 1);
+
+        // After a restart the warning is still there, and a practice account does not clear it.
+        let reopened = StrategyLink::open(path.clone());
+        assert_eq!(reopened.stuck.len(), 1);
+        let mut practice = dash_with(limited_config());
+        quote(&mut practice, 100.0, late);
+        let reopened = tick(&mut practice, reopened, late);
+        assert_eq!(reopened.stuck.len(), 1);
+
+        // Flat by hand on the live account: the warning clears and the settings follow.
+        let manual = live.paper.engine_mut().expect("engine");
+        manual
+            .close_position_idempotent(
+                "manual-close".to_owned(),
+                btc().instrument_id(),
+                UnixMs::new(late + 1_000),
+                None,
+            )
+            .expect("flatten by hand");
+        let reopened = tick(&mut live, reopened, late + 1_000);
+        assert!(reopened.stuck.is_empty());
+        assert!(StrategyLink::open(path).settings.stuck.is_empty());
+    }
+
+    #[test]
+    fn approval_takes_the_freshest_file_of_the_row() {
+        let dir = TempDir::new("r-fresh-approve");
+        let behind = dir.file(FILE);
+        let fresh = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h_b.live.jsonl");
+        write_worker(
+            &behind,
+            &[session_line(VERSION, "clean"), candle_line(T0, 100.0, "")],
+        );
+        write_worker(
+            &fresh,
+            &[
+                session_line(OTHER_VERSION, "clean"),
+                candle_line(T0 + H1, 100.0, ""),
+            ],
+        );
+        let now = T0 + 2 * H1 + 30_000;
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let mut link = StrategyLink::open(dir.file("settings.json"));
+        deliver(&mut link, &mut inbox, now);
+        let row = row_id("EmaTrendFollowing", PAIR, "1h");
+        link.update(
+            Message::SizeChanged(row.clone(), "100".to_owned()),
+            UnixMs::new(now),
+        );
+        link.update(Message::Paper(row), UnixMs::new(now));
+        assert_eq!(link.settings.approvals.len(), 1, "{:?}", link.notice);
+        assert_eq!(link.settings.approvals[0].version, OTHER_VERSION);
     }
 }

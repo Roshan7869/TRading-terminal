@@ -580,12 +580,30 @@ class Live:
             print(f"skipped: unexpected {type(error).__name__}: {error}; nothing written for this candle",
                   file=sys.stderr, flush=True)
 
+    def start_session(self):
+        """The first session of a running worker. A network failure is tried again every
+        RETRY_EVERY_SECONDS until it clears or the worker is stopped."""
+        while True:
+            try:
+                self.ensure_session()
+                return
+            except NetworkError as error:
+                if self.stop_requested:
+                    raise
+                print(f"retrying the strategy session in {RETRY_EVERY_SECONDS} s ({error})",
+                      file=sys.stderr, flush=True)
+                self.sleep(RETRY_EVERY_SECONDS)
+
     def evaluate_candle(self, close_ms):
         """Evaluate the candle that closed at `close_ms`. A network failure is tried again every
         RETRY_EVERY_SECONDS until the next candle closes; then the candle is logged as missed."""
         while True:
             try:
-                self.evaluate()
+                opened = self.evaluate()
+                expected = close_ms - self.step_ms
+                if opened > expected:
+                    print(f"missed: the {iso(expected)} candle could not be evaluated in time; "
+                          "nothing written for it", file=sys.stderr, flush=True)
                 return
             except NetworkError as error:
                 last_try = self.source.now_ms() + RETRY_EVERY_SECONDS * 1000
@@ -625,6 +643,8 @@ class Live:
             try:
                 frames[(pair, timeframe)] = self.fetch(pair, timeframe, count, recent)[1]
                 series.append((pair, timeframe, count))
+            except NetworkError:
+                raise  # not a missing series: the session is tried again
             except LiveError as error:
                 unavailable.append(f"{pair} {timeframe}")
                 self.refuse_or_warn(f"{pair} {timeframe} is not available ({error})")
@@ -663,7 +683,7 @@ class Live:
               f"missing {', '.join(state.unavailable) or 'none'}", flush=True)
 
     def evaluate(self):
-        """Evaluate the newest closed candle and append its line."""
+        """Evaluate the newest closed candle and append its line. Returns that candle's open time."""
         self.ensure_session()
         state = self.state
         recent = self.recent_checked(state.meta)
@@ -672,7 +692,7 @@ class Live:
         opened = int(open_ms(traded)[-1])
         if self.journal.last_t is not None and opened <= self.journal.last_t:
             print(f"{iso(opened)} already written, nothing to do", flush=True)
-            return
+            return opened
         found = self.child("analyse", frames)
         if self.version_now() != state.version:
             raise LiveError("the strategy files changed during this candle; the new version starts with the next one")
@@ -685,6 +705,7 @@ class Live:
         written = self.journal.write_candle(candle)
         print(f"{iso(opened)} close {candle['close']} signals {len(found['signals'])} "
               f"{'written' if written else 'not written (time not newer than the file)'}", flush=True)
+        return opened
 
     def install_signal_handlers(self):
         def request_stop(_signum, _frame):
@@ -696,7 +717,10 @@ class Live:
 
     def run(self, once):
         try:
-            self.ensure_session()  # refuses to start when the strategy cannot run safely
+            if once:
+                self.ensure_session()  # refuses to start when the strategy cannot run safely
+            else:
+                self.start_session()
             if once or self.source.offline:
                 self.refresh()
                 if not self.source.offline:
