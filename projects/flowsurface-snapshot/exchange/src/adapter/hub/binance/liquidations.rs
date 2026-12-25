@@ -8,6 +8,7 @@ use super::BinanceHandle;
 use super::stream::{WsTrafficKind, binance_heartbeat_policy, connect_stream_socket};
 use crate::adapter::Exchange;
 use crate::adapter::MarketKind;
+use crate::adapter::tap::WsSessionInfo;
 use crate::adapter::ws::{AnySender, ReconnectBackoff};
 use crate::derivatives::{LiquidatedSide, Liquidation, LiquidationEvent};
 use crate::serde_util::{value_as_f64, value_as_u64};
@@ -17,6 +18,7 @@ use futures::channel::mpsc;
 use futures::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::task::JoinHandle;
 
@@ -234,7 +236,10 @@ async fn run_session(
         {
             Ok(transport) => {
                 let (frame_tx, mut frame_rx) = futures::channel::mpsc::unbounded();
+                // No `StreamKind` describes this feed, so its session lists none.
+                let session = WsSessionInfo::new(transport.host.as_str(), Arc::from([]));
                 let io = tokio::spawn(transport.read_frame(
+                    session,
                     binance_heartbeat_policy(MarketKind::LinearPerps),
                     AnySender::Unbounded(frame_tx),
                 ));

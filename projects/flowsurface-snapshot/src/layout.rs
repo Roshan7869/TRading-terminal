@@ -229,6 +229,7 @@ pub struct SavedState {
     pub volume_size_unit: exchange::SizeUnit,
     pub network: data::Network,
     pub cache_market_metadata: bool,
+    pub recording: data::RecordingSettings,
 }
 
 impl SavedState {
@@ -260,6 +261,7 @@ impl Default for SavedState {
             volume_size_unit: exchange::SizeUnit::default(),
             network: data::Network::default(),
             cache_market_metadata: false,
+            recording: data::RecordingSettings::default(),
         }
     }
 }
@@ -627,6 +629,7 @@ fn restore_state(state: data::State, boot_origin: BootOrigin) -> SavedState {
         volume_size_unit: state.size_in_quote_ccy,
         network,
         cache_market_metadata: state.cache_market_metadata,
+        recording: state.recording,
     }
 }
 
@@ -657,6 +660,7 @@ mod tests {
             data::Network::default(),
             exchange::SizeUnit::default(),
             false,
+            data::RecordingSettings::default(),
             data::BootSettings::default(),
         );
         serde_json::to_string(&state).unwrap()
@@ -817,6 +821,7 @@ mod tests {
                 data::Network::default(),
                 exchange::SizeUnit::default(),
                 false,
+                data::RecordingSettings::default(),
                 data::BootSettings::default(),
             );
             data::write_json_to_file(

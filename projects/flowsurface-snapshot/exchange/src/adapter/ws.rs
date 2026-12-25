@@ -1,3 +1,4 @@
+use crate::adapter::tap::{self, WsSessionInfo};
 use crate::adapter::{AdapterError, Event, StreamKind};
 use crate::proxy::{Proxy, ProxyStream};
 use crate::unit::qty::QtyNormalization;
@@ -254,7 +255,9 @@ impl WsSession {
                     let (tx, rx) = futures::channel::mpsc::unbounded();
                     (AnySender::Unbounded(tx), AnyReceiver::Unbounded(rx))
                 };
-                let io_handle = tokio::spawn(transport.read_frame(heartbeat_policy, frame_tx));
+                let session = WsSessionInfo::new(transport.host.as_str(), Arc::clone(&streams));
+                let io_handle =
+                    tokio::spawn(transport.read_frame(session, heartbeat_policy, frame_tx));
 
                 for event in adapter.on_connected().await {
                     let _ = event_tx.send(event);
@@ -647,6 +650,7 @@ struct WsConnection<R, W> {
     writer: WebSocketWrite<W>,
     heartbeat: WsHeartbeat,
     frame_tx: AnySender<Result<Vec<u8>, String>>,
+    session: Arc<WsSessionInfo>,
 }
 
 impl<R, W> WsConnection<R, W>
@@ -659,8 +663,10 @@ where
         writer: WebSocketWrite<W>,
         heartbeat_policy: HeartbeatPolicy,
         frame_tx: AnySender<Result<Vec<u8>, String>>,
+        session: Arc<WsSessionInfo>,
     ) -> Self {
         Self {
+            session,
             reader,
             writer,
             heartbeat: WsHeartbeat::new(heartbeat_policy, Instant::now()),
@@ -674,6 +680,7 @@ where
             mut writer,
             mut heartbeat,
             mut frame_tx,
+            session,
         } = self;
 
         loop {
@@ -713,6 +720,7 @@ where
 
             let keep_connection = match message.opcode {
                 OpCode::Text => {
+                    tap::offer(&session, &message.payload);
                     let payload = Vec::from(&message.payload[..]);
                     frame_tx.send(Ok(payload)).is_ok()
                 }
@@ -818,28 +826,32 @@ fn format_close_frame_reason(payload: &[u8]) -> String {
     }
 }
 
-pub(super) struct WsTransport(WebSocket<TokioIo<Upgraded>>);
+pub(super) struct WsTransport {
+    socket: WebSocket<TokioIo<Upgraded>>,
+    pub(super) host: String,
+}
 
 impl WsTransport {
     /// Reads frames, handles heartbeat and Ping/Pong at transport level,
     /// forwards text frames to the processor task.
     pub(super) async fn read_frame(
         self,
+        session: Arc<WsSessionInfo>,
         heartbeat_policy: HeartbeatPolicy,
         frame_tx: AnySender<Result<Vec<u8>, String>>,
     ) {
-        let (mut reader, writer) = self.0.split(tokio::io::split);
+        let (mut reader, writer) = self.socket.split(tokio::io::split);
         reader.set_auto_pong(false);
         reader.set_auto_close(false);
 
         let reader = FragmentCollectorRead::new(reader);
-        WsConnection::new(reader, writer, heartbeat_policy, frame_tx)
+        WsConnection::new(reader, writer, heartbeat_policy, frame_tx, session)
             .run()
             .await;
     }
 
     pub(super) async fn write_frame(&mut self, frame: Frame<'_>) -> Result<(), WebSocketError> {
-        self.0.write_frame(frame).await
+        self.socket.write_frame(frame).await
     }
 
     pub(super) async fn establish(
@@ -924,7 +936,10 @@ impl WsTransport {
         let (ws, _http_resp) = fastwebsockets::handshake::client(&exec, req, stream)
             .await
             .map_err(|e| AdapterError::WebsocketError(e.to_string()))?;
-        Ok(Self(ws))
+        Ok(Self {
+            socket: ws,
+            host: domain.to_string(),
+        })
     }
 
     async fn handshake_tls(
@@ -937,7 +952,10 @@ impl WsTransport {
         let (ws, _http_resp) = fastwebsockets::handshake::client(&exec, req, tls)
             .await
             .map_err(|e| AdapterError::WebsocketError(e.to_string()))?;
-        Ok(Self(ws))
+        Ok(Self {
+            socket: ws,
+            host: domain.to_string(),
+        })
     }
 
     fn build_ws_request(domain: &str, parsed: &Url) -> Result<Request<Empty<Bytes>>, AdapterError> {

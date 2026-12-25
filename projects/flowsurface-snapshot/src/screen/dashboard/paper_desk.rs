@@ -198,7 +198,7 @@ pub struct JournalKey {
 #[derive(Debug)]
 pub struct JournalCache {
     key: JournalKey,
-    episodes: Vec<TradeEpisode>,
+    pub(super) episodes: Vec<TradeEpisode>,
     equity: Vec<EquityPoint>,
     overall: PerformanceStats,
     max_drawdown_cents: i64,
@@ -240,6 +240,8 @@ pub struct DeskState {
     journal: Mutex<Option<Arc<JournalCache>>>,
     rows: Mutex<Option<(RowsKey, Arc<RenderedRows>)>>,
     journal_computes: AtomicU64,
+    /// Chart snapshots of closed trades (see `trade_snapshots`).
+    pub(super) snapshots: super::trade_snapshots::SnapshotState,
 }
 
 impl DeskState {
@@ -698,8 +700,12 @@ fn trade_line(engine: &PaperEngine, episode: &TradeEpisode) -> String {
         .filter(|tags| !tags.is_empty())
         .unwrap_or_else(|| "none".to_owned());
     let setup = episode.setup.as_deref().unwrap_or(UNTAGGED_SETUP);
+    let funding = match episode.funding_cents {
+        0 => String::new(),
+        cents => format!(" (after {})", super::orders::funding_text(cents)),
+    };
     format!(
-        "{} {} {side} qty {} in {} out {exit} net {net} MAE {mae} MFE {mfe} setup {setup} mistakes {mistakes}",
+        "{} {} {side} qty {} in {} out {exit} net {net}{funding} MAE {mae} MFE {mfe} setup {setup} mistakes {mistakes}",
         utc_minute(episode.open_time),
         episode.instrument,
         format_qty_units(episode.entry_qty.units),
@@ -913,7 +919,7 @@ impl Dashboard {
         Ok((priced.len(), left_open))
     }
 
-    fn desk_journal(&self) -> Result<Arc<JournalCache>, String> {
+    pub(super) fn desk_journal(&self) -> Result<Arc<JournalCache>, String> {
         let engine = self
             .paper
             .engine()
@@ -1086,6 +1092,8 @@ impl Dashboard {
         desk.exit_reason_input = notes.exit_reason.unwrap_or_default();
         desk.trade_setup_input = notes.setup_override.unwrap_or_default();
         desk.mistake_input.clear();
+        let dir = self.trade_snapshot_dir();
+        self.select_trade_chart(index, dir.as_deref());
         Ok(())
     }
 
@@ -1144,6 +1152,16 @@ impl Dashboard {
         let path = data::data_path(Some(&name));
         write_csv(&path, &csv)?;
         self.paper.desk.status = Some(format!("Trades CSV written to {}", path.display()));
+        Ok(())
+    }
+
+    /// Write the fill journal to a CSV file. It also stays on screen.
+    pub(super) fn export_paper_journal(&mut self) -> Result<(), String> {
+        let csv = self.paper.export_validated_journal_csv()?;
+        let name = format!("paper-journal-{}.csv", UnixMs::now().as_u64());
+        let path = data::data_path(Some(&name));
+        write_csv(&path, &csv)?;
+        self.paper.desk.status = Some(format!("Journal CSV written to {}", path.display()));
         Ok(())
     }
 
@@ -1268,9 +1286,11 @@ impl Dashboard {
         };
         let desk = &self.paper.desk;
         let s = &cache.overall;
-        let mut section =
-            column![text("Performance (closed trades, net of fees)").size(style::text_size::SMALL)]
-                .spacing(4);
+        let mut section = column![
+            text("Performance (closed trades, net of fees and funding)")
+                .size(style::text_size::SMALL)
+        ]
+        .spacing(4);
 
         let mut grouping_row = row![].spacing(6).align_y(Alignment::Center);
         for grouping in Grouping::ALL {
@@ -1389,6 +1409,10 @@ impl Dashboard {
                 ]
                 .spacing(4),
             );
+        }
+
+        if let Some(index) = desk.selected_trade {
+            section = section.push(self.trade_chart_view(index));
         }
 
         let mut export = row![action("Export trades CSV", Message::ExportTradesCsv)]

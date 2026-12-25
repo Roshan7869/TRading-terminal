@@ -65,6 +65,7 @@ use data::chart::{
 use data::snapshot::ChartSnapshot;
 
 use data::paper::PaperChartMarker;
+use data::research::trade_marks::TradeMarks;
 use exchange::adapter::StreamKind;
 use exchange::unit::{Price, Qty};
 use exchange::{InstrumentId, TickMultiplier, TickerInfo, Timeframe, UnixMs};
@@ -142,6 +143,9 @@ pub struct KlineChart {
     snapshot: Arc<ChartSnapshot>,
     /// Print picked on a linked tape, marked for a moment.
     print_mark: Option<print_jump::PrintMark>,
+    /// Research trades the dashboard asked this chart to show. Drawn only while
+    /// the chart's market and timeframe match them (see `accepts_research_trade_marks`).
+    research_trade_marks: Option<Arc<TradeMarks>>,
 }
 
 /// Canvas band marking the selected scanner zone at its exact
@@ -470,6 +474,7 @@ impl KlineChart {
             paper_fill_highlight: None,
             replay_worker_scan: None,
             print_mark: None,
+            research_trade_marks: None,
             snapshot: Arc::new(ChartSnapshot {
                 base_instrument: base_ticker.instrument_id(),
                 series_instruments: Vec::new(),
@@ -569,6 +574,18 @@ impl KlineChart {
         Arc::clone(&self.snapshot)
     }
 
+    /// `(TPO profiles, session profiles with a distribution)`.
+    #[cfg(test)]
+    pub(crate) fn study_profile_counts(&self) -> (usize, usize) {
+        self.studies.profile_counts()
+    }
+
+    /// Whether a history or profile fetch is still waiting for its answer.
+    #[cfg(test)]
+    pub(crate) fn has_pending_fetch(&self) -> bool {
+        !self.fetch.pending_activity().is_empty()
+    }
+
     pub fn horizontal_world(&self) -> HorizontalWorld {
         self.viewport.horizontal_world
     }
@@ -665,6 +682,52 @@ impl KlineChart {
         self.paper_markers = accepted;
         self.render_invalidation.invalidate();
         true
+    }
+
+    /// Replace the research trade marks this chart is asked to show. Returns
+    /// `true` only when the request changed.
+    pub fn set_research_trade_marks(&mut self, marks: Option<Arc<TradeMarks>>) -> bool {
+        let same = match (&self.research_trade_marks, &marks) {
+            (None, None) => true,
+            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.research_trade_marks = marks;
+        self.render_invalidation.invalidate();
+        true
+    }
+
+    /// Whether `marks` belong on this chart: a time basis whose symbol, market
+    /// and timeframe match the run. Tick, volume, delta and range charts never do.
+    pub fn accepts_research_trade_marks(&self, marks: &TradeMarks) -> bool {
+        match self.basis {
+            Basis::Time(timeframe) => marks.matches(self.base_ticker_info().ticker, timeframe),
+            Basis::Tick(_) | Basis::Bar(_) => false,
+        }
+    }
+
+    /// Earliest candle loaded for the base series, to check that the history
+    /// reaches a trade.
+    pub fn first_loaded_time(&self) -> Option<UnixMs> {
+        self.data
+            .series()
+            .first()?
+            .first_point()
+            .map(|point| point.kline.time)
+    }
+
+    #[cfg(test)]
+    pub fn research_trade_marks(&self) -> Option<&TradeMarks> {
+        self.research_trade_marks.as_deref()
+    }
+
+    fn research_trade_marks_for_view(&self) -> Option<&TradeMarks> {
+        self.research_trade_marks
+            .as_deref()
+            .filter(|marks| self.accepts_research_trade_marks(marks))
     }
 
     pub fn paper_chart_markers(&self) -> &[PaperChartMarker] {
@@ -1062,6 +1125,11 @@ impl KlineChart {
         ))
     }
 
+    pub fn mark_trade_gap(&mut self, ticker_info: &TickerInfo, resumed: &[exchange::Trade]) {
+        self.data.mark_trade_gap(ticker_info, resumed);
+        self.render_invalidation.invalidate();
+    }
+
     pub fn set_analytics_paused(&mut self, paused: bool) {
         if self.analytics_paused != paused {
             self.analytics_paused = paused;
@@ -1084,8 +1152,7 @@ impl KlineChart {
         self.data.configure_series_for_basis(self.basis);
         self.drawings = DrawingState::default();
         self.drawings.tools.set_basis(self.basis);
-        self.studies = StudyState::default();
-        self.studies.set_basis(self.basis);
+        self.studies.reset_runtime(self.basis);
         self.fetch = FetchCoordinator::new(&[base_ticker]);
         self.analytics_paused = false;
         self.indicator_evaluations = 0;
@@ -1460,7 +1527,8 @@ impl KlineChart {
                 .with_drawing_snapshot(drawing_snapshot)
                 .with_candlestick_config(self.options.candlestick)
                 .with_footprint_config(self.options.footprint)
-                .with_trade_data_enabled(trade_data_enabled);
+                .with_trade_data_enabled(trade_data_enabled)
+                .with_research_trade_marks(self.research_trade_marks_for_view());
                 let chart = self
                     .studies
                     .configure_widget(
@@ -4062,5 +4130,68 @@ mod tests {
         assert!(!super::viewport::drawing_sidebar_collapsed(
             600.0, 200.0, false
         ));
+    }
+
+    #[test]
+    fn research_trade_marks_show_only_on_a_matching_time_chart() {
+        use data::research::TradeDirection;
+        use data::research::trade_marks::{TradeMark, TradeMarks};
+        use exchange::adapter::{MarketKind, Venue};
+
+        let perp = TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let mark = TradeMark {
+            entry_time: UnixMs::new(3_600_000),
+            entry_price: 100.0,
+            exit_time: UnixMs::new(7_200_000),
+            exit_price: 101.0,
+            exit_at_open: false,
+            direction: TradeDirection::Long,
+            net_bps: 4.0,
+        };
+        let marks = |symbol: &str, market: MarketKind, timeframe: Timeframe| {
+            Arc::new(TradeMarks::new(
+                "Test".to_owned(),
+                symbol,
+                market,
+                Venue::Binance,
+                timeframe,
+                false,
+                vec![mark],
+            ))
+        };
+        let hourly = marks("BTCUSDT", MarketKind::LinearPerps, Timeframe::H1);
+
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::H1), &[perp]);
+        assert!(chart.accepts_research_trade_marks(&hourly));
+        assert!(!chart.accepts_research_trade_marks(&marks(
+            "BTCUSDT",
+            MarketKind::Spot,
+            Timeframe::H1
+        )));
+        assert!(!chart.accepts_research_trade_marks(&marks(
+            "ETHUSDT",
+            MarketKind::LinearPerps,
+            Timeframe::H1
+        )));
+        assert!(!chart.accepts_research_trade_marks(&marks(
+            "BTCUSDT",
+            MarketKind::LinearPerps,
+            Timeframe::M5
+        )));
+
+        let size = data::aggr::bars::BarSize::VOLUME_PRESETS[0];
+        let bar_chart = KlineChart::new(Basis::Bar(size), &[perp]);
+        assert!(!bar_chart.accepts_research_trade_marks(&hourly));
+
+        assert!(chart.set_research_trade_marks(Some(hourly.clone())));
+        assert!(!chart.set_research_trade_marks(Some(hourly.clone())));
+        assert!(chart.research_trade_marks_for_view().is_some());
+        assert!(chart.set_research_trade_marks(None));
+        assert!(chart.research_trade_marks_for_view().is_none());
     }
 }

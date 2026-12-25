@@ -482,6 +482,7 @@ mod tests {
                 DrawerKind::Positions,
                 DrawerKind::Journal,
                 DrawerKind::Research,
+                DrawerKind::Assistant,
             ]
         );
         for surface in &surfaces {
@@ -489,7 +490,10 @@ mod tests {
             // state is drawn inside the drawer itself.
             let wired = matches!(
                 surface.kind,
-                DrawerKind::Alerts | DrawerKind::MarketScan | DrawerKind::Options
+                DrawerKind::Alerts
+                    | DrawerKind::MarketScan
+                    | DrawerKind::Options
+                    | DrawerKind::Assistant
             );
             assert_eq!(
                 !surface

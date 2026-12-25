@@ -17,6 +17,7 @@ use super::aggr::{
 ///
 /// `PlotData` owns full aggregation state (`TimeSeries`/`TickAggr`) so callers
 /// can retain the source context needed for basis-specific calculations.
+#[derive(Clone)]
 pub enum PlotData<D: DataPoint> {
     TimeBased(TimeSeries<D>),
     TickBased(TickAggr),

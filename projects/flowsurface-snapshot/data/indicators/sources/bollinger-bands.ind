@@ -9,7 +9,7 @@ source = input.source(chart.close, "Source")
 basis = switch method {
     "Sma" => ta.sma(source, period),
     "Ema" => ta.ema(source, period),
-    default => ta.vwma(source, chart.volume, period)
+    default => ta.vwma(source, chart.base_volume, period)
 }
 deviation = ta.stdev(source, period) * std_dev_multiplier
 plot(basis, id = "value", title = "Basis", precision = "instrument", color_slot = "main", layer_title = "BB", width = 1.1, pane = "main")

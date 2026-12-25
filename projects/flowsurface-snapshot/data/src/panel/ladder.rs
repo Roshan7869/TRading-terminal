@@ -220,6 +220,24 @@ impl InferredBookTracker {
         self.ask_changes.clear();
     }
 
+    /// [`Self::derive_update`] when only the levels at the given grouped
+    /// prices can differ from the previous update.
+    pub fn derive_changed(
+        &mut self,
+        grouped_bids: &BTreeMap<Price, Qty>,
+        grouped_asks: &BTreeMap<Price, Qty>,
+        changed_bids: &[Price],
+        changed_asks: &[Price],
+    ) -> bool {
+        if self.status != BookChangeStatus::Active {
+            return false;
+        }
+
+        self.bid_changes = diff_changed_levels(&mut self.prev_bids, grouped_bids, changed_bids);
+        self.ask_changes = diff_changed_levels(&mut self.prev_asks, grouped_asks, changed_asks);
+        true
+    }
+
     /// Derives inferred net level changes for a contiguous synced depth update.
     /// Returns `false` without deriving changes if not `Active`.
     pub fn derive_update(
@@ -237,6 +255,26 @@ impl InferredBookTracker {
         self.prev_asks = grouped_asks.clone();
         true
     }
+}
+
+/// [`diff_side_levels`] restricted to `changed`, updating `prev` in place.
+fn diff_changed_levels(
+    prev: &mut BTreeMap<Price, Qty>,
+    curr: &BTreeMap<Price, Qty>,
+    changed: &[Price],
+) -> BTreeMap<Price, InferredBookChange> {
+    let mut changes = BTreeMap::new();
+    for &price in changed {
+        let previous = match curr.get(&price) {
+            Some(&qty) => prev.insert(price, qty),
+            None => prev.remove(&price),
+        };
+        let new_qty = curr.get(&price).copied().unwrap_or(Qty::ZERO);
+        if let Some(change) = InferredBookChange::new(previous.unwrap_or(Qty::ZERO), new_qty) {
+            changes.insert(price, change);
+        }
+    }
+    changes
 }
 
 fn diff_side_levels(
@@ -288,7 +326,7 @@ impl Side {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GroupedDepth {
     pub orders: BTreeMap<Price, Qty>,
     pub chase: ChaseTracker,
@@ -303,15 +341,63 @@ impl GroupedDepth {
     }
 
     pub fn regroup_from_raw(&mut self, levels: &BTreeMap<Price, Qty>, side: Side, step: PriceStep) {
-        self.orders.clear();
+        // Rounding keeps the price order, so a bucket's levels are adjacent and
+        // the map can be built in one go instead of searched once per level.
+        let mut grouped: Vec<(Price, Qty)> = Vec::with_capacity(levels.len());
         for (price, qty) in levels.iter() {
             if qty.units < 0 {
                 continue;
             }
             let grouped_price = price.round_to_side_step(side.is_bid(), step);
-            let entry = self.orders.entry(grouped_price).or_default();
-            *entry = saturating_qty_add(*entry, *qty);
+            match grouped.last_mut() {
+                Some((last, total)) if *last == grouped_price => {
+                    *total = saturating_qty_add(*total, *qty);
+                }
+                _ => grouped.push((grouped_price, saturating_qty_add(Qty::ZERO, *qty))),
+            }
         }
+        self.orders = grouped.into_iter().collect();
+    }
+
+    /// Bring the groups touched by a delta up to date. Equivalent to
+    /// [`Self::regroup_from_raw`] on `levels`, provided `self` was grouped
+    /// from the book as it was before the raw prices in `changed` changed.
+    /// Returns the touched group prices.
+    pub fn regroup_changed(
+        &mut self,
+        levels: &BTreeMap<Price, Qty>,
+        changed: impl IntoIterator<Item = Price>,
+        side: Side,
+        step: PriceStep,
+    ) -> Vec<Price> {
+        let mut groups: Vec<Price> = changed
+            .into_iter()
+            .map(|price| price.round_to_side_step(side.is_bid(), step))
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        // Bids round down and asks round up, so a group covers `step` raw
+        // units starting (bids) or ending (asks) at its own price.
+        let span = step.units.max(1) - 1;
+        for &group in &groups {
+            let (low, high) = if side.is_bid() {
+                (group.units, group.units.saturating_add(span))
+            } else {
+                (group.units.saturating_sub(span), group.units)
+            };
+            let total = levels
+                .range(Price::from_units(low)..=Price::from_units(high))
+                .filter(|(_, qty)| qty.units >= 0)
+                .fold(None, |total, (_, qty)| {
+                    Some(saturating_qty_add(total.unwrap_or_default(), *qty))
+                });
+            match total {
+                Some(total) => self.orders.insert(group, total),
+                None => self.orders.remove(&group),
+            };
+        }
+        groups
     }
 
     pub fn best_price(&self, side: Side) -> Option<Price> {
@@ -322,10 +408,12 @@ impl GroupedDepth {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TradeStore {
     pub raw: VecDeque<Trade>,
     pub grouped: KlineTrades,
+    /// Arrival point of the latest feed gap still inside the retained window.
+    gap_at: Option<UnixMs>,
 }
 
 impl Default for TradeStore {
@@ -333,6 +421,7 @@ impl Default for TradeStore {
         Self {
             raw: VecDeque::new(),
             grouped: KlineTrades::new(),
+            gap_at: None,
         }
     }
 }
@@ -353,8 +442,21 @@ impl TradeStore {
         }
     }
 
+    /// Records that trades are missing before `resumed_at`.
+    pub fn mark_gap(&mut self, resumed_at: UnixMs) {
+        self.gap_at = Some(resumed_at);
+        self.grouped.mark_gapped();
+    }
+
+    pub fn has_gap(&self) -> bool {
+        self.gap_at.is_some()
+    }
+
     pub fn rebuild_grouped(&mut self, step: PriceStep) {
         self.grouped.clear();
+        if self.has_gap() {
+            self.grouped.mark_gapped();
+        }
         for trade in &self.raw {
             self.grouped.add_trade_to_side_bin(trade, step);
         }
@@ -371,6 +473,7 @@ impl TradeStore {
     pub fn clear(&mut self) {
         self.raw.clear();
         self.grouped.clear();
+        self.gap_at = None;
     }
 
     pub fn price_side_breakdowns(&self) -> BTreeMap<Price, crate::snapshot::TradeSideBreakdown> {
@@ -420,6 +523,9 @@ impl TradeStore {
         }
 
         if removed > 0 {
+            if self.gap_at.is_some_and(|at| at < keep_from_ms) {
+                self.gap_at = None;
+            }
             self.rebuild_grouped(step);
             return true;
         }
@@ -449,7 +555,7 @@ enum ChaseProgress {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ChaseTracker {
     /// Last known best price (raw ungrouped)
     last_best: Option<Price>,
@@ -848,5 +954,40 @@ mod tests {
         let encoded = serde_json::to_string(&updated).expect("serialize config");
         let decoded: Config = serde_json::from_str(&encoded).expect("deserialize config");
         assert_eq!(decoded, updated);
+    }
+}
+
+#[cfg(test)]
+mod trade_gap_tests {
+    use super::*;
+
+    #[test]
+    fn gap_marks_retained_delta_until_it_leaves_the_window() {
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let trade = |time: u64| {
+            Trade::native(
+                UnixMs::new(time),
+                false,
+                Price::from_f64(100.0),
+                Qty::from_f64(1.0),
+            )
+        };
+        let retention = Duration::from_secs(60);
+        let mut store = TradeStore::new();
+        store.insert_trades(&[trade(1_000)], step);
+        store.mark_gap(UnixMs::new(50_000));
+        store.insert_trades(&[trade(50_000), trade(100_000)], step);
+        assert!(store.grouped.bar_delta_summary().incomplete);
+
+        // Regrouping after old prints expire keeps the flag while the
+        // resumption point is still retained.
+        assert!(store.maybe_cleanup(UnixMs::new(80_000), retention, step));
+        assert!(store.grouped.bar_delta_summary().incomplete);
+
+        assert!(store.maybe_cleanup(UnixMs::new(150_000), retention, step));
+        assert!(!store.has_gap());
+        assert!(!store.grouped.bar_delta_summary().incomplete);
     }
 }

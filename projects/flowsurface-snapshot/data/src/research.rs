@@ -5,6 +5,15 @@
 //! `costs`, `calendar`, `dataset_hash`, `seed`, `code_revision`) and enforces
 //! strict chronological holdout isolation and multiple-test significance rules.
 
+pub mod dataset_io;
+pub mod grid;
+pub mod lab;
+pub mod signals;
+pub mod similar;
+pub mod stats;
+pub mod trade_marks;
+pub mod workbench;
+
 use crate::replay::CanonicalHasher;
 use crate::scanner::{OrderBlockConfig, OrderBlockDirection, OrderBlockScanner, ScannerBar};
 use chrono::{Datelike, Timelike};
@@ -1934,7 +1943,9 @@ where
         steps += 1;
         if let Some(direction) = signals[signal_idx] {
             let entry_idx = signal_idx + 1;
-            let exit_idx = (entry_idx + hold_bars - 1).min(eval_end_idx - 1);
+            let exit_idx = entry_idx
+                .saturating_add(hold_bars - 1)
+                .min(eval_end_idx - 1);
             let trade = execute_trade(
                 &bars[entry_idx],
                 &bars[exit_idx],
@@ -2010,19 +2021,29 @@ where
             if n < slow_period {
                 return Ok(signals);
             }
-            for i in slow_period..n {
+            // Exact integer prefix sums keep this O(n), and ties on flat
+            // prices are compared without floating-point rounding.
+            let mut prefix = Vec::with_capacity(n + 1);
+            prefix.push(0i128);
+            for bar in bars {
+                prefix.push(prefix[prefix.len() - 1] + i128::from(bar.close.units));
+            }
+            // Ordering of the fast mean against the slow mean for the windows
+            // ending just before index `end`.
+            let compare = |end: usize| {
+                let fast = prefix[end] - prefix[end - fast_period];
+                let slow = prefix[end] - prefix[end - slow_period];
+                (fast * slow_period as i128).cmp(&(slow * fast_period as i128))
+            };
+            for (i, signal) in signals.iter_mut().enumerate().skip(slow_period) {
                 if (i - slow_period) & 63 == 0 && should_cancel() {
                     return Err(ResearchError::Cancelled);
                 }
-                let fast_now = mean(&closes[i + 1 - fast_period..=i]);
-                let slow_now = mean(&closes[i + 1 - slow_period..=i]);
-                let fast_prev = mean(&closes[i - fast_period..i]);
-                let slow_prev = mean(&closes[i - slow_period..i]);
-
-                if fast_prev <= slow_prev && fast_now > slow_now {
-                    signals[i] = Some(TradeDirection::Long);
-                } else if fast_prev >= slow_prev && fast_now < slow_now {
-                    signals[i] = Some(TradeDirection::Short);
+                let (previous, now) = (compare(i), compare(i + 1));
+                if previous.is_le() && now.is_gt() {
+                    *signal = Some(TradeDirection::Long);
+                } else if previous.is_ge() && now.is_lt() {
+                    *signal = Some(TradeDirection::Short);
                 }
             }
         }
@@ -2092,7 +2113,7 @@ where
                         ResearchError::InvalidDataset(format!("scanner step failed: {e:?}"))
                     })?;
                 if let Some(zone_id) = outcome.confirmed_zone_id
-                    && let Some(zone) = scanner.order_blocks().iter().find(|ob| ob.id == zone_id)
+                    && let Some(zone) = scanner.order_blocks().iter().rfind(|ob| ob.id == zone_id)
                 {
                     signals[i] = Some(match zone.direction {
                         OrderBlockDirection::Bullish => TradeDirection::Long,
@@ -2153,6 +2174,13 @@ where
         .iter()
         .map(|t| t.hold_bars.max(1))
         .collect();
+    // Random entries keep the strategy's own long/short mix. A coin flip would
+    // credit a mostly-long strategy for a rising market.
+    let mut sides: Vec<TradeDirection> = strategy_holdout
+        .trades
+        .iter()
+        .map(|t| t.direction)
+        .collect();
     let holdout_window = strategy_holdout.window;
 
     let mut expectancies = Vec::with_capacity(iterations);
@@ -2165,11 +2193,14 @@ where
         if should_cancel() {
             return Err(ResearchError::Cancelled);
         }
+        for i in (1..sides.len()).rev() {
+            sides.swap(i, rng.gen_range_usize(i + 1));
+        }
         let mut trades = Vec::with_capacity(target_trades);
         let mut cursor = 0usize;
         let max_start = holdout_bars.len() - 1;
 
-        for trade_slot in 0..target_trades {
+        for (trade_slot, &direction) in sides.iter().enumerate() {
             if cursor >= max_start {
                 break;
             }
@@ -2180,11 +2211,6 @@ where
             let entry_idx = (cursor + offset).min(max_start - 1);
             let hold = hold_lengths[rng.gen_range_usize(hold_lengths.len())];
             let exit_idx = (entry_idx + hold - 1).min(max_start);
-            let direction = if rng.next_u64() & 1 == 0 {
-                TradeDirection::Long
-            } else {
-                TradeDirection::Short
-            };
 
             trades.push(execute_trade(
                 &holdout_bars[entry_idx],

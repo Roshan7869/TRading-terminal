@@ -157,6 +157,19 @@ impl Ladder {
         ])
     }
 
+    /// One short footer line for the liquidity readouts that are switched
+    /// on; the full wording is in `liquidity_notes`, shown as its tooltip.
+    fn liquidity_note_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.config.show_pull_stack {
+            parts.push(format!("+added ~-pulled {}", self.config.pull_window));
+        }
+        if self.config.show_icebergs {
+            parts.push("ICE = iceberg candidate".to_owned());
+        }
+        (!parts.is_empty()).then(|| format!("{}, inferred", parts.join(", ")))
+    }
+
     /// Lines explaining the liquidity readouts that are switched on.
     fn liquidity_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
@@ -248,8 +261,15 @@ impl Ladder {
                 footer = footer.push(small(line));
             }
         }
-        for note in self.liquidity_notes() {
-            footer = footer.push(small(note));
+        if let Some(note) = self.liquidity_note_line() {
+            let details = container(small(self.liquidity_notes().join("\n")))
+                .style(style::chart_info_tooltip)
+                .padding([4, 8]);
+            footer = footer.push(iced::widget::tooltip(
+                small(note),
+                details,
+                iced::widget::tooltip::Position::Top,
+            ));
         }
         let delta_row = iced::widget::column![
             container(footer).width(iced::Length::Fill).padding([0, 8]),
@@ -428,6 +448,14 @@ impl Ladder {
         self.depth_synced = false;
         self.refresh_snapshot();
         self.invalidate(Some(Instant::now()));
+    }
+
+    /// Flags that trades are missing before the batch about to be inserted.
+    pub fn mark_trade_gap(&mut self, resumed: &[Trade]) {
+        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).min() {
+            self.trades.mark_gap(resumed_at);
+            self.refresh_snapshot();
+        }
     }
 
     pub fn insert_trades(&mut self, buffer: &[Trade]) {
@@ -614,6 +642,7 @@ impl Ladder {
                 summary.push_aggressor(trade.side, trade.qty);
             }
         }
+        summary.incomplete |= self.trades.has_gap();
         summary
     }
 
@@ -1145,9 +1174,15 @@ impl Ladder {
         {
             return (None, None);
         }
+        // An iceberg label takes the same spot in its cell.
+        let shown = |side: Side, change: Option<&InferredBookChange>| {
+            let iceberg =
+                self.config.show_icebergs && self.liquidity.iceberg_at(side, price).is_some();
+            change.copied().filter(|_| !iceberg)
+        };
         (
-            self.book_changes.bid_changes().get(&price).copied(),
-            self.book_changes.ask_changes().get(&price).copied(),
+            shown(Side::Bid, self.book_changes.bid_changes().get(&price)),
+            shown(Side::Ask, self.book_changes.ask_changes().get(&price)),
         )
     }
 
@@ -1960,6 +1995,50 @@ mod tests {
     }
 
     #[test]
+    fn liquidity_note_line_is_one_short_line_with_full_wording_in_notes() {
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let line_for = |show_pull_stack, show_icebergs| {
+            let config = Config {
+                show_pull_stack,
+                show_icebergs,
+                ..Config::default()
+            };
+            Ladder::new(Some(config), test_ticker(), step).liquidity_note_line()
+        };
+
+        assert_eq!(
+            line_for(true, true).as_deref(),
+            Some("+added ~-pulled 15 s, ICE = iceberg candidate, inferred")
+        );
+        assert_eq!(
+            line_for(true, false).as_deref(),
+            Some("+added ~-pulled 15 s, inferred")
+        );
+        assert_eq!(
+            line_for(false, true).as_deref(),
+            Some("ICE = iceberg candidate, inferred")
+        );
+        // Nothing switched on: no footer line at all.
+        assert_eq!(line_for(false, false), None);
+
+        let config = Config {
+            show_pull_stack: true,
+            show_icebergs: true,
+            ..Config::default()
+        };
+        let ladder = Ladder::new(Some(config), test_ticker(), step);
+        let full = ladder.liquidity_notes().join("\n");
+        assert!(
+            full.contains("100 ms"),
+            "caveat kept in the tooltip: {full}"
+        );
+        assert!(full.contains("(pulled is inferred)"), "{full}");
+        assert!(full.contains("Iceberg candidate"), "{full}");
+    }
+
+    #[test]
     fn liquidity_readouts_follow_settings_and_clear_on_sequence_loss() {
         let config = Config {
             show_pull_stack: true,
@@ -2002,6 +2081,37 @@ mod tests {
         ladder.set_config(Config::default());
         ladder.insert_depth(&book(60.0), UnixMs::from_millis(500));
         assert!(ladder.liquidity_labels(Side::Bid, price).is_empty());
+    }
+
+    #[test]
+    fn an_iceberg_label_replaces_the_book_change_in_its_cell() {
+        let config = Config {
+            show_icebergs: true,
+            ..Config::default()
+        };
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let mut ladder = Ladder::new(Some(config), test_ticker(), step);
+        let book = |bid_qty| {
+            make_depth(
+                &[(9_990.0, 1.0), (10_000.0, bid_qty)],
+                &[(10_001.0, 1.0), (10_012.0, 1.0)],
+            )
+        };
+        let price = Price::from_f64(10_000.0);
+        ladder.resync_depth_snapshot(&book(5.0), UnixMs::from_millis(100));
+        for round in 0..4 {
+            let time = 1_000 + round * 2_000;
+            ladder.insert_trades(&[native_trade(time, true, 10_000.0, 4.0)]);
+            ladder.insert_depth(&book(1.0), UnixMs::from_millis(time));
+            ladder.insert_depth(&book(5.0), UnixMs::from_millis(time + 100));
+        }
+        assert_eq!(ladder.liquidity_labels(Side::Bid, price)[0], "ICE 36");
+        assert_eq!(ladder.row_book_changes(price), (None, None));
+
+        ladder.set_config(Config::default());
+        assert!(ladder.row_book_changes(price).0.is_some());
     }
 
     fn native_trade(time_ms: u64, is_sell: bool, price: f64, qty: f64) -> Trade {

@@ -38,6 +38,9 @@ pub struct ChartFrame {
     pub low: Option<f64>,
     pub close: Option<f64>,
     pub volume: Option<f64>,
+    /// Bar volume in the base asset: `volume` valued at the bar close when the
+    /// feed reports quote value. `None` when the bar has no volume.
+    pub base_volume: Option<f64>,
     pub directional_volume_available: bool,
     pub buy_qty: f64,
     pub sell_qty: f64,
@@ -107,6 +110,7 @@ impl ChartFrame {
         fields.insert("low".to_owned(), optional_float(self.low));
         fields.insert("close".to_owned(), optional_float(self.close));
         fields.insert("volume".to_owned(), optional_float(self.volume));
+        fields.insert("base_volume".to_owned(), optional_float(self.base_volume));
         fields.insert(
             "directional_volume_available".to_owned(),
             Value::Bool(self.directional_volume_available),
@@ -172,6 +176,7 @@ pub enum FrameField {
     ChartOhlc4,
     ChartHlcc4,
     ChartVolume,
+    ChartBaseVolume,
     ChartDirectionalVolumeAvailable,
     ChartBuyQty,
     ChartSellQty,
@@ -285,6 +290,7 @@ impl FrameField {
             Self::ChartOhlc4 => Some(BaseSeriesSource::Ohlc4.label()),
             Self::ChartHlcc4 => Some(BaseSeriesSource::Hlcc4.label()),
             Self::ChartVolume => Some("Volume"),
+            Self::ChartBaseVolume => Some("Base volume"),
             Self::OpenInterest => Some("Open interest"),
             _ => None,
         }
@@ -330,6 +336,7 @@ impl IndicatorFrame {
                 .value(self)
                 .map_or(Value::Na, Value::Float),
             FrameField::ChartVolume => optional_float(self.chart.volume),
+            FrameField::ChartBaseVolume => optional_float(self.chart.base_volume),
             FrameField::ChartDirectionalVolumeAvailable => {
                 Value::Bool(self.chart.directional_volume_available)
             }
@@ -601,6 +608,39 @@ mod tests {
         assert_eq!(record_field(&value, "delta_high"), &Value::Na);
         assert_eq!(record_field(&value, "delta_low"), &Value::Na);
         assert_eq!(record_field(&value, "delta_coverage"), &Value::Bool(true));
+    }
+
+    #[test]
+    fn chart_frame_base_volume_exposes_float_or_na() {
+        let with_volume = IndicatorFrame {
+            index: 0,
+            time: 60_000,
+            basis: TimeOrTick::Time,
+            instrument: InstrumentContext::default(),
+            chart: ChartFrame {
+                volume: Some(704.0),
+                base_volume: Some(6.5),
+                ..Default::default()
+            },
+            open_interest: None,
+            series_inputs: Arc::from([]),
+        };
+        let value = with_volume.chart.to_value();
+
+        assert_eq!(record_field(&value, "base_volume"), &Value::Float(6.5));
+        assert_eq!(
+            with_volume.field(FrameField::ChartBaseVolume),
+            Value::Float(6.5)
+        );
+
+        let without = IndicatorFrame {
+            chart: ChartFrame::default(),
+            ..with_volume
+        };
+        let value = without.chart.to_value();
+
+        assert_eq!(record_field(&value, "base_volume"), &Value::Na);
+        assert_eq!(without.field(FrameField::ChartBaseVolume), Value::Na);
     }
 
     #[test]

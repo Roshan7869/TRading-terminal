@@ -13,8 +13,8 @@ price = switch source_name {
 }
 show_bands = input.bool(false, "Standard deviation bands", group = "bands")
 multiplier = input.float(1.0, "Band multiplier", min = 0.1, max = 5.0, step = 0.1, group = "bands", visible_when = "show_bands")
-value = ta.avwap(price, chart.volume, anchor)
-deviation = ta.avwap_stdev(price, chart.volume, anchor)
+value = ta.avwap(price, chart.base_volume, anchor)
+deviation = ta.avwap_stdev(price, chart.base_volume, anchor)
 plot(value, id = "value", title = "VWAP", precision = "instrument", color_slot = "main", width = 1.2)
 plot(select(show_bands, value + multiplier * deviation, na), id = "upper", title = "Upper", precision = "instrument", color_slot = "band", layer_title = "U", width = 0.9)
 plot(select(show_bands, value - multiplier * deviation, na), id = "lower", title = "Lower", precision = "instrument", color_slot = "band", layer_title = "L", width = 0.9)

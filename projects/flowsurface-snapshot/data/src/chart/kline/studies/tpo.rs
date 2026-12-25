@@ -1030,7 +1030,7 @@ fn profile_coverage(
     }
 }
 
-fn repeated_extremes(rows: &[TpoRow], highs: bool) -> Vec<Price> {
+pub(super) fn repeated_extremes(rows: &[TpoRow], highs: bool) -> Vec<Price> {
     let extreme = if highs {
         rows.iter().rev().find(|row| !row.periods.is_empty())
     } else {
@@ -1042,7 +1042,7 @@ fn repeated_extremes(rows: &[TpoRow], highs: bool) -> Vec<Price> {
         .unwrap_or_default()
 }
 
-fn value_area_indexes(
+pub(super) fn value_area_indexes(
     rows: &[TpoRow],
     value_area_percent: u8,
 ) -> (Option<usize>, Option<usize>, Option<usize>) {

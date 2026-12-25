@@ -351,7 +351,7 @@ impl DrawingView<'_> {
         Some(scene.layout.regions.plot.y + y_plot)
     }
 
-    fn anchor_to_overlay_point(&self, anchor: DrawingAnchor) -> Option<Point> {
+    pub(super) fn anchor_to_overlay_point(&self, anchor: DrawingAnchor) -> Option<Point> {
         let x = self.x_overlay_for_anchor(anchor.x)?;
         let y = self.y_overlay_for_value(anchor.panel_id, anchor.y_unit)?;
 

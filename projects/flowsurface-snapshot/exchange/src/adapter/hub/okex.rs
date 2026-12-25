@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub mod fetch;
 pub mod stream;
+mod trades;
 
 const WS_DOMAIN: &str = "ws.okx.com";
 const REST_API_BASE: &str = "https://www.okx.com/api/v5";
@@ -119,6 +120,21 @@ impl OkexHandle {
         self.request_port
             .request(move |reply| OkexCommand::TickerStats {
                 market_scope,
+                reply,
+            })
+            .await
+    }
+
+    pub async fn fetch_trades(
+        &self,
+        ticker: TickerInfo,
+        from_time: UnixMs,
+    ) -> Result<Vec<crate::Trade>, AdapterError> {
+        self.request_port
+            .request(move |reply| OkexCommand::Trades {
+                ticker,
+                from_time,
+                data_path: None,
                 reply,
             })
             .await
@@ -239,5 +255,14 @@ impl super::FetchCommandHandler<Vec<MarketKind>> for Worker {
         Box::pin(async move {
             fetch::fetch_historical_oi(&mut self.hub, ticker_info, range, timeframe).await
         })
+    }
+
+    fn fetch_trades(
+        &mut self,
+        ticker_info: TickerInfo,
+        from_time: UnixMs,
+        _data_path: Option<std::path::PathBuf>,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<crate::Trade>, AdapterError>> {
+        Box::pin(async move { trades::fetch_trades(&mut self.hub, ticker_info, from_time).await })
     }
 }

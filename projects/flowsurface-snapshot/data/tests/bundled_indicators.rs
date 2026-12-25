@@ -94,6 +94,7 @@ fn run_with_flow(
                         low: Some(bar.low),
                         close: Some(bar.close),
                         volume: Some(bar.volume),
+                        base_volume: Some(bar.volume),
                         directional_volume_available: flow.get(index).is_some_and(Option::is_some),
                         buy_qty: flow
                             .get(index)
@@ -670,6 +671,81 @@ fn rolling_vwap_bands_are_volume_weighted() {
     ] {
         assert_series(&series(&outputs, id), &expected(multiple), id);
     }
+}
+
+#[test]
+fn volume_weighted_averages_weight_by_base_volume() {
+    let cases = [
+        ("bollinger-bands.ind", "period"),
+        ("moving-averages.ind", "fast_period"),
+    ];
+    for (name, length) in cases {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("indicators/sources")
+            .join(name);
+        let source = std::fs::read_to_string(&path).expect("bundled source is readable");
+        let config =
+            input("method", InputValue::String("Vwma".into())).with(length, InputValue::Int(2));
+        let mut instance = compile(&source, &path)
+            .expect("bundled source compiles")
+            .instantiate(config)
+            .expect("inputs bind");
+        // Quote-reported bars: 1 unit at 10, then 3 units at 30.
+        let outputs: Vec<_> = [(10.0, 1.0), (30.0, 3.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (price, base))| {
+                instance
+                    .evaluate_closed(IndicatorFrame {
+                        index,
+                        time: MONDAY_MS + index as i64 * HOUR_MS,
+                        basis: TimeOrTick::Time,
+                        instrument: InstrumentContext {
+                            min_tick: Some(0.01),
+                        },
+                        chart: ChartFrame {
+                            close: Some(price),
+                            volume: Some(price * base),
+                            base_volume: Some(base),
+                            ..Default::default()
+                        },
+                        open_interest: None,
+                        series_inputs: Vec::new().into(),
+                    })
+                    .expect("bar evaluates")
+            })
+            .collect();
+        assert_series(&series(&outputs, "value"), &[None, Some(25.0)], name);
+    }
+}
+
+#[test]
+fn rolling_vwap_window_matches_hand_computed_base_volume() {
+    let mut bars = flat(&[10.0, 20.0, 30.0]);
+    for (bar, volume) in bars.iter_mut().zip([1.0, 3.0, 2.0]) {
+        bar.volume = volume;
+    }
+    let outputs = run(
+        "rolling-vwap.ind",
+        &bars,
+        input("length", InputValue::Int(2)),
+    );
+    // Bar 1 window: (10 x 1, 20 x 3) gives mean 17.5 and variance 75 / 4.
+    // Bar 2 window: (20 x 3, 30 x 2) gives mean 24 and variance 24.
+    assert_series(
+        &series(&outputs, "value"),
+        &[None, Some(17.5), Some(24.0)],
+        "value",
+    );
+    assert_series(
+        &series(&outputs, "upper_1"),
+        &[
+            None,
+            Some(17.5 + 18.75_f64.sqrt()),
+            Some(24.0 + 24_f64.sqrt()),
+        ],
+        "upper_1",
+    );
 }
 
 #[test]

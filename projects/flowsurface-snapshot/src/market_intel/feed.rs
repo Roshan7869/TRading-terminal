@@ -4,7 +4,7 @@
 use super::MarketIntel;
 
 use data::alerts::{AlertMetric, Observation};
-use data::chart::kline::orderflow::order_flow_signals;
+use data::chart::kline::orderflow::order_flow_overlay;
 use data::chart::kline::series::KlineSeries;
 use data::chart::kline::{BarEdge, OrderFlowSignalConfig, OrderFlowSignalKind};
 use data::market_scan::ScanMetric;
@@ -271,8 +271,14 @@ impl MarketIntel {
             return;
         }
 
-        let config = OrderFlowSignalConfig::default();
-        let signals = order_flow_signals(series, index..index + 1, index + 1, &config);
+        // Only absorption is read, so skip the costly zones and value areas.
+        let config = OrderFlowSignalConfig {
+            zones: false,
+            initiative: false,
+            responsive: false,
+            ..OrderFlowSignalConfig::default()
+        };
+        let signals = order_flow_overlay(series, index..index + 1, index + 1, &config).signals;
         let absorbed = |edge: BarEdge| {
             signals
                 .iter()

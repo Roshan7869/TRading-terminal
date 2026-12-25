@@ -1,14 +1,21 @@
+pub mod assistant;
+mod bookmarks;
 pub mod demo;
 pub mod orders;
 pub mod pane;
 mod paper_desk;
 pub mod preset;
+mod recording;
 pub mod replay;
+pub mod research;
 mod tape_links;
+pub mod workspace_presets;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
 use demo::{DemoPipeline, FeedSource};
+
+mod trade_snapshots;
 
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
@@ -50,6 +57,7 @@ use iced::{
 };
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -58,6 +66,9 @@ use std::{
     time::{Duration, Instant},
     vec,
 };
+
+/// Source label that the built-in replay demo fixture is loaded with (see replay.rs).
+const DEMO_FIXTURE_LABEL: &str = "Source: Demo fixture";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -93,6 +104,12 @@ pub enum Message {
         result: Result<replay::ReplayImportBundle, String>,
     },
     ReplayExit,
+    ReplayBookmarkLabelChanged(String),
+    ReplayBookmarkAdd,
+    ReplayBookmarkDelete(usize),
+    ReplayBookmarkGoTo(usize),
+    /// Outcome of each save batch; a finished batch may start the next one.
+    ReplayBookmarksSaved(Vec<bookmarks::SaveOutcome>),
     /// Cancel any outstanding bounded-worker replay scan without blocking
     /// the UI thread (generation bump; stale results are discarded on pump).
     ReplayCancelScan,
@@ -102,6 +119,10 @@ pub enum Message {
     /// Cancel the in-flight bounded research run without blocking the UI
     /// thread (cooperative cancel flag; stale results are discarded).
     ResearchCancel,
+    /// Messages of the Research drawer's candle-file lab.
+    Research(research::Message),
+    /// Messages of the Assistant drawer.
+    Assistant(assistant::Message),
     /// Start the simulated paper session (ledger-only; no broker).
     PaperStartSession,
     PaperQtyChanged(String),
@@ -115,13 +136,20 @@ pub enum Message {
     PaperJournalFillSelected(orders::FillSelection),
     /// Generate the CSV journal/positions export from the paper ledger.
     PaperExportJournal,
-<<<<<< claude/project-thread-izidag
+    /// Recording controls in the Replay drawer; handled by the app.
+    Recording(crate::recording::Message),
+    /// Import a recording from the list into the replay import path.
+    RecordingLoad(Vec<PathBuf>),
     /// Input from a market intelligence drawer, handled by the app.
     Intel(market_intel::Message),
-===
+    /// Published funding for a paper position, asked for at the given time.
+    PaperFunding(
+        exchange::InstrumentId,
+        UnixMs,
+        Result<Vec<exchange::funding::FundingSettlement>, String>,
+    ),
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
->>>>>> main
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -140,10 +168,11 @@ pub enum DrawerKind {
     Positions,
     Journal,
     Research,
+    Assistant,
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Alerts,
         Self::MarketScan,
         Self::Options,
@@ -152,6 +181,7 @@ impl DrawerKind {
         Self::Positions,
         Self::Journal,
         Self::Research,
+        Self::Assistant,
     ];
 }
 
@@ -580,6 +610,8 @@ pub struct Dashboard {
     drawer_open: Option<DrawerKind>,
     replay: replay::ReplaySession,
     research: ResearchSession,
+    research_lab: research::ResearchLab,
+    assistant: assistant::AssistantPanel,
     paper: orders::PaperSession,
     paper_accounts: orders::PaperAccounts,
 }
@@ -702,9 +734,9 @@ impl Dashboard {
                 DrawerKind::Replay => DrawerSurface {
                     kind,
                     title: "Replay",
-                    availability: "Unavailable — no replay recording is loaded in this build",
-                    detail: "Load a recording through the M4.1 ReplayStream/JSONL \
-                             loader to enable transport; no live hookup is wired.",
+                    availability: "Unavailable — no replay loaded; record live data or load a recording below",
+                    detail: "Record live market data, or import a recorded JSONL file, \
+                             to enable the replay transport.",
                 },
                 DrawerKind::PaperOrders if self.paper.is_initialized() => DrawerSurface {
                     kind,
@@ -749,24 +781,32 @@ impl Dashboard {
                 DrawerKind::Research if self.research.is_running() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research run active",
-                    detail: "Bounded research worker is evaluating the candidate grid; \
-                             use Cancel research below to stop without blocking charts.",
+                    availability: "Available — demo run active",
+                    detail: "A demo run on generated data is in progress; use Cancel demo \
+                             run below to stop it without blocking charts.",
                 },
                 DrawerKind::Research if self.research.ledger().is_some() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research ledger delivered",
-                    detail: "Completed deterministic fixture research run; start another \
-                             run or review the summary below.",
+                    availability: "Available — demo run finished",
+                    detail: "The demo run on generated data finished. Results on your own \
+                             candle files are shown above.",
                 },
                 DrawerKind::Research => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available (fixture runner) — no active research run; \
+                    availability: "Available — choose a folder of candle files; \
                                    live/broker feeds unavailable",
-                    detail: "Start a deterministic fixture research run from the controls \
-                             below; no live data or broker connection is wired.",
+                    detail: "Find your candle files, then run research on them. No live \
+                             data or broker connection is wired.",
+                },
+                DrawerKind::Assistant => DrawerSurface {
+                    kind,
+                    title: "Assistant",
+                    availability: "Available — searches your reports, journal and chart; \
+                                   Claude answers only after a second press",
+                    detail: "Find sources works offline. Ask Claude sends the question and \
+                             the listed sources to Anthropic. The assistant cannot place orders.",
                 },
             })
             .collect()
@@ -782,10 +822,14 @@ impl Dashboard {
         } else {
             Some(kind)
         };
-        // Closing (or switching away from) the Replay drawer exits the
-        // replay session, restoring the linked panes' pre-replay sources.
-        if self.drawer_open == Some(DrawerKind::Replay) && next != Some(DrawerKind::Replay) {
+        // Closing the Replay drawer exits the replay session, restoring the
+        // linked panes' pre-replay sources. Switching to another drawer keeps
+        // it, so practice orders and the journal can be used during a replay.
+        if self.drawer_open == Some(DrawerKind::Replay) && next.is_none() {
             self.exit_replay_session();
+        }
+        if next == Some(DrawerKind::Research) {
+            self.research_lab.restore_folders();
         }
         self.drawer_open = next;
     }
@@ -905,6 +949,7 @@ pub enum Event {
     },
     IndicatorCatalog(manifest::Message),
     OpenDemoWorkspace,
+    Recording(crate::recording::Message),
     Intel(market_intel::Message),
 }
 
@@ -939,6 +984,8 @@ impl Dashboard {
             drawer_open: None,
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
+            research_lab: research::ResearchLab::default(),
+            assistant: assistant::AssistantPanel::default(),
             paper: orders::PaperSession::default(),
             paper_accounts: orders::PaperAccounts::default(),
         }
@@ -1098,6 +1145,18 @@ impl Dashboard {
     }
 
     pub fn update(
+        &mut self,
+        message: Message,
+        main_window: &Window,
+        data_sources: &DataSources,
+        chart_resources: &SharedChartResources,
+    ) -> (Task<Message>, Option<Event>) {
+        let result = self.apply_update(message, main_window, data_sources, chart_resources);
+        self.sync_research_trade_marks();
+        result
+    }
+
+    fn apply_update(
         &mut self,
         message: Message,
         main_window: &Window,
@@ -1418,7 +1477,23 @@ impl Dashboard {
                 self.toggle_drawer(kind);
                 if kind == DrawerKind::Replay {
                     let _ = self.refresh_streams(main_window.id);
+                    if self.drawer_open_kind() == Some(DrawerKind::Replay) {
+                        return (
+                            Task::none(),
+                            Some(Event::Recording(crate::recording::Message::Refresh)),
+                        );
+                    }
                 }
+                if kind == DrawerKind::Assistant && self.drawer_open == Some(DrawerKind::Assistant)
+                {
+                    return (self.assistant.open().map(Message::Assistant), None);
+                }
+            }
+            Message::Recording(message) => {
+                return (Task::none(), Some(Event::Recording(message)));
+            }
+            Message::RecordingLoad(paths) => {
+                return (self.start_recording_import(paths), None);
             }
             Message::ReplayPlay => {
                 self.replay_play();
@@ -1465,6 +1540,24 @@ impl Dashboard {
                 self.exit_replay_session();
                 let _ = self.refresh_streams(main_window.id);
             }
+            Message::ReplayBookmarkLabelChanged(label) => {
+                self.replay.bookmarks.label_input = label;
+            }
+            Message::ReplayBookmarkAdd => {
+                let job = self.replay_bookmark_add();
+                return (bookmarks::write_task(job), None);
+            }
+            Message::ReplayBookmarkDelete(index) => {
+                let job = self.replay.bookmarks.delete_bookmark(index);
+                return (bookmarks::write_task(job), None);
+            }
+            Message::ReplayBookmarkGoTo(index) => {
+                self.replay_bookmark_go_to(index);
+            }
+            Message::ReplayBookmarksSaved(outcomes) => {
+                let job = self.replay.bookmarks.finish_save(outcomes);
+                return (bookmarks::write_task(job), None);
+            }
             Message::ReplayCancelScan => {
                 // Non-blocking by construction: flag/generation only.
                 self.replay_cancel_scan();
@@ -1477,6 +1570,23 @@ impl Dashboard {
             Message::ResearchCancel => {
                 // Non-blocking by construction: flag/generation only.
                 self.research.cancel();
+            }
+            Message::Research(message) => {
+                return (
+                    self.research_lab.update(message).map(Message::Research),
+                    None,
+                );
+            }
+            Message::Assistant(message) => {
+                let live = if message.needs_context() {
+                    self.assistant_context(main_window.id)
+                } else {
+                    assistant::Live::default()
+                };
+                return (
+                    self.assistant.update(message, live).map(Message::Assistant),
+                    None,
+                );
             }
             Message::PaperStartSession => {
                 if let Err(err) = self.start_paper_session() {
@@ -1511,9 +1621,12 @@ impl Dashboard {
                 }
             }
             Message::PaperExportJournal => {
-                if let Err(err) = self.paper.export_validated_journal_csv() {
+                if let Err(err) = self.export_paper_journal() {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperFunding(instrument, asked_at, result) => {
+                self.on_paper_funding(instrument, asked_at, result);
             }
             Message::PaperDesk(message) => {
                 self.paper_desk_update(message);
@@ -1885,6 +1998,7 @@ impl Dashboard {
         theme: &'a ThemeState,
         chart_resources: &'a SharedChartResources,
         workspace_name: &'a str,
+        recording: &'a crate::recording::RecordingView,
         intel: &'a MarketIntel,
     ) -> Element<'a, Message> {
         let pane_grid: Element<_> = PaneGrid::new(&self.panes, |id, pane, maximized| {
@@ -1916,7 +2030,7 @@ impl Dashboard {
         column![
             self.workspace_top_row(main_window, workspace_name),
             pane_grid,
-            self.workspace_drawer(main_window.id, intel)
+            self.workspace_drawer(main_window.id, intel, recording)
         ]
         .spacing(6)
         .into()
@@ -1946,6 +2060,7 @@ impl Dashboard {
         &'a self,
         main_window: window::Id,
         intel: &'a MarketIntel,
+        recording: &'a crate::recording::RecordingView,
     ) -> Element<'a, Message> {
         let open = self.drawer_open;
         let mut tabs = row![].align_y(Alignment::Center).spacing(6);
@@ -1962,9 +2077,15 @@ impl Dashboard {
         let mut drawer = column![tabs].spacing(4).padding(4);
         if let Some(kind) = open {
             if kind == DrawerKind::Replay {
+                drawer = drawer.push(recording::recording_panel(
+                    recording,
+                    self.replay_is_active(),
+                ));
                 drawer = drawer.push(self.replay_drawer_content());
             } else if kind == DrawerKind::Research {
                 drawer = drawer.push(self.research_drawer_content());
+            } else if kind == DrawerKind::Assistant {
+                drawer = drawer.push(self.assistant.view().map(Message::Assistant));
             } else if matches!(
                 kind,
                 DrawerKind::PaperOrders | DrawerKind::Positions | DrawerKind::Journal
@@ -1985,44 +2106,30 @@ impl Dashboard {
     }
 
     pub(super) fn research_drawer_content<'a>(&'a self) -> Element<'a, Message> {
-        let surface = self
-            .drawer_surfaces()
-            .into_iter()
-            .find(|s| s.kind == DrawerKind::Research)
-            .expect("research drawer surface exists");
-
         let running = self.research.is_running();
         let start_btn = button(
             text(if running {
-                "Restart fixture research"
+                "Restart demo run"
             } else {
-                "Start fixture research"
+                "Demo run on generated data"
             })
             .size(style::text_size::SMALL),
         )
         .on_press(Message::ResearchStartFixture);
 
-        let cancel_btn = button(text("Cancel research").size(style::text_size::SMALL))
+        let cancel_btn = button(text("Cancel demo run").size(style::text_size::SMALL))
             .on_press_maybe(running.then_some(Message::ResearchCancel));
 
-        let mut controls = row![
-            text(format!("{}: {}", surface.availability, surface.detail))
-                .size(style::text_size::SMALL),
-            start_btn,
-            cancel_btn,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8);
-
+        let mut demo = column![row![start_btn, cancel_btn].spacing(8)].spacing(4);
         if running && let Some(gen_id) = self.research.in_flight_generation() {
-            controls = controls
-                .push(text(format!("In flight: gen {gen_id}")).size(style::text_size::SMALL));
+            demo =
+                demo.push(text(format!("Demo run {gen_id} working")).size(style::text_size::SMALL));
         } else if let (Some(report), Some(ledger)) =
             (self.research.report(), self.research.ledger())
         {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
-                    "Delivered: {} candidates, {} ledger entries",
+                    "Demo finished: {} candidates checked, {} trade records",
                     report.candidates.len(),
                     ledger.entries.len(),
                 ))
@@ -2030,20 +2137,116 @@ impl Dashboard {
             );
         }
         if self.research.cancelled_jobs_count() > 0 {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
-                    "Cancelled: {}",
+                    "Cancelled demo runs: {}",
                     self.research.cancelled_jobs_count()
                 ))
                 .size(style::text_size::SMALL),
             );
         }
-
-        let mut body = column![controls].spacing(4);
         if let Some(err) = self.research.last_error() {
-            body = body.push(text(err).size(style::text_size::SMALL));
+            demo = demo.push(text(err).size(style::text_size::SMALL));
         }
-        body.into()
+
+        column![self.research_lab.view().map(Message::Research), demo]
+            .spacing(8)
+            .into()
+    }
+
+    /// What the assistant may read from the app: the focused chart (or the
+    /// first chart), the paper journal and the latest research run. Only
+    /// collected when the user searches or asks.
+    fn assistant_context(&self, main_window: window::Id) -> assistant::Live {
+        let mut live = assistant::Live {
+            collected_at: Some(UnixMs::now()),
+            ..Default::default()
+        };
+
+        let chart_pane = self
+            .focused_pane(main_window)
+            .filter(|state| is_kline_chart(state))
+            .or_else(|| {
+                self.panes
+                    .iter()
+                    .map(|(_, state)| state)
+                    .find(|state| is_kline_chart(state))
+            });
+        if let Some(state) = chart_pane
+            && let pane::Content::Kline {
+                chart: Some(kline), ..
+            } = &state.content
+        {
+            let source = match state.feed_source() {
+                FeedSource::Demo => "DEMO data (generated, not real prices)",
+                FeedSource::Replay if self.replay.source_label() == Some(DEMO_FIXTURE_LABEL) => {
+                    "REPLAY data (built-in demo fixture, generated, not real prices)"
+                }
+                FeedSource::Replay => "REPLAY data",
+                FeedSource::Paper => "PAPER data",
+                FeedSource::Live { connected: true } => "live data",
+                FeedSource::Live { connected: false } => "live data, feed disconnected",
+                FeedSource::None => "data of unknown source",
+            };
+            let ticker = kline.base_ticker_info();
+            let info = assistant::ChartInfo {
+                ticker: ticker.ticker.to_string(),
+                timeframe: kline.basis().to_string(),
+                source,
+            };
+            let bars: Vec<assistant::ChartBar> = kline
+                .series()
+                .first()
+                .map(|series| {
+                    series
+                        .committed_points()
+                        .map(|point| assistant::ChartBar {
+                            time: point.kline.time,
+                            open: point.kline.open.to_f64(),
+                            high: point.kline.high.to_f64(),
+                            low: point.kline.low.to_f64(),
+                            close: point.kline.close.to_f64(),
+                            volume: point.kline.volume.total().to_f64(),
+                            native: assistant::native_buy_sell(point.kline.volume),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            live.items.extend(assistant::chart_context(&info, &bars));
+            if let data::chart::Basis::Time(timeframe) = kline.basis() {
+                let label = format!("{} {timeframe}", info.ticker);
+                match assistant::similar_input(
+                    label,
+                    info.source,
+                    ticker.instrument_id(),
+                    timeframe,
+                    &bars,
+                ) {
+                    Ok(input) => live.similar = input,
+                    Err(error) => live
+                        .notes
+                        .push(format!("Similar setups were not checked: {error}.")),
+                }
+            }
+        }
+
+        if let Some(engine) = self.paper.engine() {
+            let ledger = engine.ledger();
+            let episodes = data::journal::build_episodes(ledger);
+            let equity = data::journal::equity_curve(ledger, engine.config().initial_cash_cents);
+            let drawdown = data::journal::max_drawdown_cents(&equity);
+            let companion = engine.companion();
+            live.items.extend(assistant::journal_context(
+                episodes,
+                &companion.annotations,
+                &companion.excursions,
+                drawdown,
+            ));
+        }
+
+        // The run is turned into text on the search thread, not here.
+        live.research = self.research_lab.latest_run();
+        live
     }
 
     pub fn view_window<'a>(
@@ -2571,9 +2774,14 @@ impl Dashboard {
         // Only a book some pane accepted as in sync may price paper fills.
         if accepted
             && dispatch_source != Some(FeedSource::Replay)
-            && let StreamKind::Depth { ticker_info, .. } = stream
+            && let StreamKind::Depth {
+                ticker_info,
+                depth_aggr,
+                ..
+            } = stream
         {
-            self.on_paper_live_depth(*ticker_info, &depth, meta.arrival_time);
+            let grouped = matches!(depth_aggr, StreamTicksize::ServerSide(m) if m.0 > 1);
+            self.on_paper_live_depth(*ticker_info, update_t, grouped, &depth, meta.arrival_time);
         }
 
         for pane_uuid in painted_demo_panes {
@@ -2596,6 +2804,7 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2606,14 +2815,22 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
             });
+
+        if accepted
+            && dispatch_source != Some(FeedSource::Replay)
+            && let StreamKind::Trades { ticker_info } = stream
+        {
+            self.on_paper_live_trades(*ticker_info, buffer, meta.arrival_time);
+        }
 
         for pane_uuid in painted_demo_panes {
             self.demo.request_paint(pane_uuid);
@@ -2700,7 +2917,9 @@ impl Dashboard {
     pub fn step_demo(&mut self, main_window: window::Id, now: Instant) {
         let mut max_demo_gen = 0u64;
         let mut demo_ticker = None;
-        let mut demo_timeframe = exchange::Timeframe::M5;
+        // Every kline timeframe any demo pane shows gets live bars, not only
+        // the last one seen, so multi-timeframe workspaces keep moving.
+        let mut demo_timeframes = std::collections::BTreeSet::new();
         let mut demo_depth_aggr = StreamTicksize::Client;
         let mut demo_push_freq = PushFrequency::ServerDefault;
         let mut fetch_requests = Vec::new();
@@ -2725,7 +2944,7 @@ impl Dashboard {
                             timeframe,
                         } => {
                             demo_ticker = Some(*ticker_info);
-                            demo_timeframe = *timeframe;
+                            demo_timeframes.insert(*timeframe);
                             pane_timeframe = *timeframe;
                         }
                         StreamKind::Depth {
@@ -2786,10 +3005,15 @@ impl Dashboard {
         }
 
         let ticker = demo_ticker.unwrap_or_else(demo::demo_ticker);
+        let timeframes: Vec<exchange::Timeframe> = if demo_timeframes.is_empty() {
+            vec![exchange::Timeframe::M5]
+        } else {
+            demo_timeframes.into_iter().collect()
+        };
         self.demo.generate_step(
             ticker,
             max_demo_gen,
-            demo_timeframe,
+            &timeframes,
             demo_depth_aggr,
             demo_push_freq,
             now,
@@ -2999,6 +3223,9 @@ impl Dashboard {
         }
         self.tick_replay_wall_clock(now);
         self.autosave_paper_journal(now);
+        tasks.extend(self.poll_paper_funding(now, &data_sources.api_http));
+        let snapshot_dir = self.trade_snapshot_dir();
+        self.update_trade_snapshots(now, snapshot_dir.as_deref());
         self.research.pump_once();
         Task::batch(tasks)
     }
@@ -3633,6 +3860,10 @@ impl From<fetcher::FetchUpdate> for Message {
     }
 }
 
+fn is_kline_chart(state: &pane::State) -> bool {
+    matches!(&state.content, pane::Content::Kline { chart: Some(_), .. })
+}
+
 fn build_research_fixture_with(
     run_id: &str,
     ticker: TickerInfo,
@@ -4052,7 +4283,8 @@ mod tests {
             vec![Price::from_f64(200.0)]
         );
 
-        // A sequence gap pauses dependent analytics and drops the update.
+        // A sequence gap pauses dependent analytics; the trades themselves
+        // are real executions and are still ingested.
         feed_trades(
             &mut dash,
             main,
@@ -4068,9 +4300,10 @@ mod tests {
             snap.last_rejection.as_ref().map(|r| r.kind),
             Some(RejectionKind::SequenceGap)
         );
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Gapped));
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0)]
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
         );
 
         // An out-of-order (duplicate/replayed) sequence is rejected visibly
@@ -4092,7 +4325,7 @@ mod tests {
         );
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0)]
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
         );
 
         // The delivery chaining onto the re-anchored gapped sequence is the
@@ -4111,7 +4344,11 @@ mod tests {
         assert!(!snap.tape.clone().expect("tape").analytics_paused);
         assert_eq!(
             tape_prices(&dash, main, linked_a),
-            vec![Price::from_f64(200.0), Price::from_f64(203.0)]
+            vec![
+                Price::from_f64(200.0),
+                Price::from_f64(201.0),
+                Price::from_f64(203.0)
+            ]
         );
 
         // Rapid switch back to binance: stale binance updates from the first
@@ -4370,8 +4607,7 @@ mod tests {
         );
 
         // A sequence gap on the shared trade stream pauses the linked tape
-        // (and the depth-backed ladder), drops the gapped trade, and leaves
-        // the unlinked pane's accepted tape untouched.
+        // (and the depth-backed ladder) while the trade itself is kept.
         feed_trades(
             &mut dash,
             main,
@@ -4387,7 +4623,10 @@ mod tests {
             snap.last_rejection.as_ref().map(|r| r.kind),
             Some(RejectionKind::SequenceGap)
         );
-        assert_eq!(tape_prices(&dash, main, tape), vec![Price::from_f64(200.0)]);
+        assert_eq!(
+            tape_prices(&dash, main, tape),
+            vec![Price::from_f64(200.0), Price::from_f64(201.0)]
+        );
         assert!(ui(&dash, main, ladder).analytics_status.is_paused());
 
         // The delivery chaining onto the re-anchored gapped sequence is the
@@ -4406,13 +4645,18 @@ mod tests {
         assert!(!snap.tape.clone().expect("tape").analytics_paused);
         assert_eq!(
             tape_prices(&dash, main, tape),
-            vec![Price::from_f64(200.0), Price::from_f64(203.0)]
+            vec![
+                Price::from_f64(200.0),
+                Price::from_f64(201.0),
+                Price::from_f64(203.0)
+            ]
         );
         assert_eq!(
             tape_prices(&dash, main, unlinked),
             vec![
                 Price::from_f64(500.0),
                 Price::from_f64(200.0),
+                Price::from_f64(201.0),
                 Price::from_f64(203.0)
             ]
         );
@@ -6106,7 +6350,8 @@ mod tests {
             133.5,
             123.5,
             124.0,
-            Volume::TotalOnly(Qty::from_f64(10.0)),
+            // Live volume is quote value by default: about 10 coins.
+            Volume::TotalOnly(Qty::from_f64(1_200.0)),
             btc.min_ticksize,
         );
         let _ = dash.ingest_live_kline(
@@ -6175,7 +6420,7 @@ mod tests {
             124.0,
             118.5,
             119.0,
-            Volume::TotalOnly(Qty::from_f64(10.0)),
+            Volume::TotalOnly(Qty::from_f64(1_200.0)),
             btc.min_ticksize,
         );
         let _ = dash.ingest_live_kline(
@@ -8366,5 +8611,277 @@ mod tests {
                 >= 1
         );
         assert!(dash.replay_session().painted_worker_scan().is_none());
+    }
+
+    #[test]
+    fn trade_batch_with_prev_matching_last_is_not_a_sequence_gap() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            pane,
+            binance,
+            ContentKind::TimeAndSales,
+        );
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // A normal Binance batch of three trades: seq 103 with prev 100 == last.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[
+                native_trade(101.0, false),
+                native_trade(102.0, false),
+                native_trade(103.0, false),
+            ],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(100),
+                UpdateCoverage::Complete,
+            ),
+        );
+
+        let snap = ui(&dash, main, pane);
+        assert_eq!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::Active
+        );
+        assert_eq!(snap.rejected_count, 0);
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Complete));
+    }
+
+    #[test]
+    fn trade_gap_still_pauses_when_prev_differs_or_jumps_without_prev() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            pane,
+            binance,
+            ContentKind::TimeAndSales,
+        );
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // prev 101 does not equal last 100: a real gap.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(101.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(101),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert!(matches!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::PausedOnGap { .. }
+        ));
+        assert_eq!(snap.rejected_count, 1);
+
+        // No prev: seq 106 jumps past last 103 + 1, so it is a gap.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(102.0, false)],
+            meta(gen0, binance, Some(106), None, UpdateCoverage::Complete),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.rejected_count, 2);
+        assert_eq!(snap.coverage, Some(UpdateCoverage::Gapped));
+    }
+
+    #[test]
+    fn ladder_trade_gap_does_not_force_depth_resync() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        select_pane(&mut dash, &ds, main, pane, binance, ContentKind::Ladder);
+        let gen0 = pane_generation(&dash, main, pane);
+
+        feed_depth(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &depth(99.0, 101.0),
+            meta(gen0, binance, Some(10), None, UpdateCoverage::Snapshot),
+        );
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(100.0, false)],
+            meta(gen0, binance, Some(100), None, UpdateCoverage::Complete),
+        );
+        // Trade gap (prev 101 != last 100): depth is not affected, so it stays synced.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(101.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(103),
+                Some(101),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.depth_sync, DepthSyncStatus::Synced);
+        assert!(matches!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::PausedOnGap { .. }
+        ));
+
+        // Contiguous trades resume analytics without a depth snapshot.
+        feed_trades(
+            &mut dash,
+            main,
+            pane,
+            binance,
+            &[native_trade(102.0, false)],
+            meta(
+                gen0,
+                binance,
+                Some(104),
+                Some(103),
+                UpdateCoverage::Complete,
+            ),
+        );
+        let snap = ui(&dash, main, pane);
+        assert_eq!(snap.depth_sync, DepthSyncStatus::Synced);
+        assert_eq!(
+            snap.analytics_status,
+            data::snapshot::AnalyticsStatus::Active
+        );
+    }
+
+    fn research_marks_requested(
+        dash: &Dashboard,
+        main: window::Id,
+        pane_id: pane_grid::Pane,
+    ) -> bool {
+        let state = dash.get_pane(main, main, pane_id).expect("pane exists");
+        matches!(
+            &state.content,
+            pane::Content::Kline { chart: Some(chart), .. } if chart.research_trade_marks().is_some()
+        )
+    }
+
+    #[test]
+    fn research_trade_marks_reach_only_live_charts() {
+        use data::chart::Basis;
+        use data::research::TradeDirection;
+        use data::research::trade_marks::{TradeMark, TradeMarks};
+        use exchange::adapter::{MarketKind, Venue};
+
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let (_scanner, live_chart, demo_chart, _, _, _) =
+            setup_scanner_with_btc_and_eth_zones(&mut dash, &ds, main);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            demo_chart,
+            binance_btc(),
+            ContentKind::CandlestickChart,
+        );
+        let basis = match &dash.get_pane(main, main, live_chart).expect("pane").content {
+            pane::Content::Kline {
+                chart: Some(chart), ..
+            } => chart.basis(),
+            _ => panic!("kline chart expected"),
+        };
+        let Basis::Time(timeframe) = basis else {
+            panic!("time chart expected");
+        };
+        let mark = TradeMark {
+            entry_time: UnixMs::new(3_600_000),
+            entry_price: 100.0,
+            exit_time: UnixMs::new(7_200_000),
+            exit_price: 101.0,
+            exit_at_open: false,
+            direction: TradeDirection::Long,
+            net_bps: 4.0,
+        };
+        let marks = TradeMarks::new(
+            "Test".to_owned(),
+            "BTCUSDT",
+            MarketKind::LinearPerps,
+            Venue::Binance,
+            timeframe,
+            false,
+            vec![mark],
+        );
+        dash.research_lab
+            .set_trade_marks_for_test(Some(Arc::new(marks)));
+
+        let set_feed = |dash: &mut Dashboard, pane_id, source: FeedSource| {
+            let state = dash.get_mut_pane(main, main, pane_id).expect("pane exists");
+            state.set_feed_source(source, 1);
+        };
+        set_feed(&mut dash, live_chart, FeedSource::Live { connected: true });
+        set_feed(&mut dash, demo_chart, FeedSource::Demo);
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Replay);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Live { connected: true });
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, demo_chart));
+
+        dash.research_lab.set_trade_marks_for_test(None);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
     }
 }

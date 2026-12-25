@@ -62,7 +62,9 @@ pub struct PrintGroup {
     pub notional: Qty,
     pub min_price: Price,
     pub max_price: Price,
-    price_qty: i128,
+    /// Base-asset size, the weight of the average price. `qty` may be in
+    /// quote currency.
+    base: f64,
     first_price: Price,
     passes: bool,
 }
@@ -70,13 +72,10 @@ pub struct PrintGroup {
 impl PrintGroup {
     /// Volume-weighted price; the first price when the group carries no size.
     pub fn vwap(&self) -> Price {
-        if self.qty.units <= 0 {
+        if self.count == 1 || self.base <= 0.0 {
             return self.first_price;
         }
-        let units = self.price_qty / i128::from(self.qty.units);
-        Price {
-            units: units.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-        }
+        Price::from_f64(self.notional.to_f64() / self.base)
     }
 
     pub fn swept(&self) -> bool {
@@ -108,9 +107,7 @@ impl PrintGroup {
         );
         self.min_price = self.min_price.min(trade.price);
         self.max_price = self.max_price.max(trade.price);
-        self.price_qty = self
-            .price_qty
-            .saturating_add(i128::from(trade.price.units) * i128::from(trade.qty.units));
+        self.base += base_size(trade);
         // A group mixing reported and inferred sides is shown as inferred.
         if self.side != trade.aggressor_side() {
             self.side = match direction(self.side) {
@@ -118,6 +115,15 @@ impl PrintGroup {
                 None => AggressorSide::Unknown,
             };
         }
+    }
+}
+
+fn base_size(trade: &TapeTrade) -> f64 {
+    let price = trade.price.to_f64();
+    if price > 0.0 {
+        trade.quantity(true).to_f64() / price
+    } else {
+        0.0
     }
 }
 
@@ -180,7 +186,7 @@ impl Grouper {
                 notional: trade.quantity(true),
                 min_price: trade.price,
                 max_price: trade.price,
-                price_qty: i128::from(trade.price.units) * i128::from(trade.qty.units),
+                base: base_size(trade),
                 first_price: trade.price,
                 passes: false,
             });
@@ -442,6 +448,31 @@ mod tests {
         assert_eq!(groups[1].vwap(), Price::from_f64(102.25));
         assert!(groups[1].swept());
         assert!(!groups[0].swept());
+    }
+
+    #[test]
+    fn quote_sizes_are_weighted_by_base_quantity() {
+        let info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let mut grouper = Grouper::new(100, 0.0);
+        // One base unit at each price.
+        for (time, price) in [(1_000, 100.0), (1_001, 200.0)] {
+            let trade = Trade {
+                time: UnixMs::new(time),
+                is_sell: false,
+                price: Price::from_f64(price),
+                qty: Qty::from_f64(price),
+                side: BUY,
+            };
+            grouper.push(&TapeTrade::new(0, info, trade, SizeUnit::Quote));
+        }
+
+        let group = grouper.newest_first().next().unwrap();
+        assert_eq!(group.vwap(), Price::from_f64(150.0));
     }
 
     #[test]

@@ -131,13 +131,21 @@ impl SonicDepth {
 
         match self {
             SonicDepth::Perp(de_depth) => {
-                if last_update_id == 0 || de_depth.final_id <= last_update_id {
+                // Futures: an event ending exactly on the snapshot id is the
+                // first one to process, not a stale one. Later repeats are.
+                if last_update_id == 0
+                    || de_depth.final_id < last_update_id
+                    || (*prev_id != 0 && de_depth.final_id == last_update_id)
+                {
                     return ApplyDepthResult::Skipped;
                 }
 
-                let next_expected = last_update_id.saturating_add(1);
                 if *prev_id == 0 {
-                    if (de_depth.first_id > next_expected) || (next_expected > de_depth.final_id) {
+                    // Futures update ids are not consecutive between events:
+                    // the first one spans the snapshot id or chains onto it.
+                    let spans =
+                        de_depth.first_id <= last_update_id && last_update_id <= de_depth.final_id;
+                    if !spans && de_depth.prev_final_id != last_update_id {
                         return ApplyDepthResult::NeedsResync(format!(
                             "Perp first event out of sync. first_id={}, final_id={}, snapshot_last_id={}",
                             de_depth.first_id, de_depth.final_id, last_update_id
@@ -899,4 +907,81 @@ pub fn connect_kline_stream(
     };
 
     WsSession::new(stream_scope).run(adapter)
+}
+
+#[cfg(test)]
+mod depth_sync_tests {
+    use super::*;
+    use crate::adapter::Exchange;
+
+    /// Event shape from the futures "local order book" guide.
+    fn diff(first: u64, last: u64, prev: u64) -> SonicDepth {
+        SonicDepth::Perp(PerpDepth {
+            time: 1,
+            first_id: first,
+            final_id: last,
+            prev_final_id: prev,
+            bids: vec![DeOrder {
+                price: 100.0,
+                qty: last as f64,
+            }],
+            asks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn futures_first_event_may_end_on_or_chain_onto_the_snapshot_id() {
+        let info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let norm = QtyNormalization::with_raw_qty_unit(
+            false,
+            info,
+            raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+        );
+        let run = |events: &[SonicDepth]| {
+            let mut book = LocalDepthCache::default();
+            book.update_with_qty_norm(
+                DepthUpdate::Snapshot(DepthPayload {
+                    last_update_id: 100,
+                    time: 0.into(),
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                }),
+                info.min_ticksize,
+                Some(norm),
+            );
+            let mut prev = 0;
+            events
+                .iter()
+                .map(
+                    |event| match event.apply_depth_diff(&mut book, info, norm, &mut prev) {
+                        ApplyDepthResult::Applied(_) => 'a',
+                        ApplyDepthResult::Skipped => 's',
+                        ApplyDepthResult::NeedsResync(_) => 'r',
+                    },
+                )
+                .collect::<String>()
+        };
+
+        // Ends on the snapshot id, then chains by `pu`; a repeat is ignored.
+        assert_eq!(
+            run(&[
+                diff(80, 90, 70),
+                diff(95, 100, 90),
+                diff(104, 110, 100),
+                diff(104, 110, 100),
+            ]),
+            "saas"
+        );
+        assert_eq!(run(&[diff(105, 110, 100)]), "a");
+        assert_eq!(run(&[diff(105, 110, 103)]), "r");
+        // U = lastUpdateId + 1 alone does not prove the chain: `pu` must match.
+        assert_eq!(run(&[diff(101, 110, 50)]), "r");
+        assert_eq!(run(&[diff(101, 110, 100)]), "a");
+        assert_eq!(run(&[diff(90, 100, 80)]), "a");
+    }
 }
