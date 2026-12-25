@@ -261,13 +261,25 @@ impl AdapterHandles {
             .boxed()
     }
 
-    /// All-market USD-M liquidation feed. Yields an empty stream when the
-    /// Binance adapter is not spawned.
-    pub fn liquidation_stream(&self) -> BoxStream<'static, LiquidationEvent> {
-        match self.binance.as_ref() {
-            Some(handle) => handle.liquidation_stream().boxed(),
-            None => stream::empty().boxed(),
-        }
+    /// Market-wide liquidation feed of `venue`. Yields an empty stream for venues
+    /// without one (see `LIQUIDATION_VENUES`) and for adapters that are not spawned.
+    pub fn liquidation_stream(&self, venue: Venue) -> BoxStream<'static, LiquidationEvent> {
+        let feed = match venue {
+            Venue::Binance => self
+                .binance
+                .as_ref()
+                .map(|handle| handle.liquidation_stream().boxed()),
+            Venue::Bybit => self
+                .bybit
+                .as_ref()
+                .map(|handle| handle.liquidation_stream().boxed()),
+            Venue::Okex => self
+                .okex
+                .as_ref()
+                .map(|handle| handle.liquidation_stream().boxed()),
+            Venue::Hyperliquid | Venue::Mexc => None,
+        };
+        feed.unwrap_or_else(|| stream::empty().boxed())
     }
 
     /// Returns a map of tickers to their [`TickerInfo`].

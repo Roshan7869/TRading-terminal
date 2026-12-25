@@ -9,8 +9,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, VecDeque};
 
 use exchange::adapter::{Exchange, Venue};
-use exchange::derivatives::{LiquidatedSide, Liquidation, PerpSnapshot};
-use exchange::{Kline, Ticker, UnixMs};
+use exchange::derivatives::{LiquidatedSide, Liquidation, LiquidationCoverage, PerpSnapshot};
+use exchange::{Kline, OpenInterest, Ticker, UnixMs};
 use serde::{Deserialize, Serialize};
 
 const MINUTE_MS: u64 = 60_000;
@@ -24,6 +24,13 @@ const MAX_SAMPLES: usize = 24;
 const BASELINE_MIN_AGE_MS: u64 = 50 * MINUTE_MS;
 const BASELINE_MAX_AGE_MS: u64 = 75 * MINUTE_MS;
 const BASELINE_TARGET_AGE_MS: u64 = HOUR_MS;
+
+/// Ingested open interest points: the baseline point must be this far before
+/// the newest point, and the closest to `BASELINE_TARGET_AGE_MS` wins.
+const POINT_BASELINE_MIN_AGE_MS: u64 = 50 * MINUTE_MS;
+const POINT_BASELINE_MAX_AGE_MS: u64 = 70 * MINUTE_MS;
+/// An ingested open interest change older than this is not used.
+const OPEN_INTEREST_MAX_AGE_MS: u64 = 15 * MINUTE_MS;
 
 /// Snapshots older than this (relative to the newest ingested) are dropped.
 const STALE_TICKER_MS: u64 = DAY_MS;
@@ -50,6 +57,8 @@ pub enum ScanMetric {
     RelativeVolume,
     VolatilityExpansion,
     FlowPressure,
+    /// Change over about 1h, in coins (open interest USD over mark price),
+    /// not dollars. A price move alone does not change it.
     OpenInterestChange1h,
     FundingRate8h,
     FundingChange1h,
@@ -198,8 +207,16 @@ pub struct ScanReport {
 #[derive(Debug, Clone, Copy)]
 struct Sample {
     time: UnixMs,
-    open_interest_usd: Option<f64>,
+    open_interest_coins: Option<f64>,
     funding_rate_8h: Option<f64>,
+}
+
+/// Open interest change from ingested venue points, with the newest point's
+/// time. Raw points are not kept.
+#[derive(Debug, Clone, Copy)]
+struct OiChange {
+    time: UnixMs,
+    change: Option<f64>,
 }
 
 /// Numbers derived from the closed bars of one timeframe.
@@ -218,6 +235,8 @@ struct TickerState {
     latest: Option<PerpSnapshot>,
     samples: VecDeque<Sample>,
     bars: Vec<BarStats>,
+    open_interest: Option<OiChange>,
+    /// Sorted by time, oldest first.
     liquidations: VecDeque<Liquidation>,
     liq_newest: UnixMs,
     /// Every liquidation strictly before this time has been discarded.
@@ -237,7 +256,8 @@ impl TickerState {
 #[derive(Debug, Default)]
 pub struct MarketScanner {
     tickers: HashMap<Ticker, TickerState>,
-    liquidation_since: HashMap<Venue, UnixMs>,
+    /// Per venue: when its feed began, and the symbols it covers.
+    liquidation_feeds: HashMap<Venue, (UnixMs, LiquidationCoverage)>,
     newest_snapshot: UnixMs,
 }
 
@@ -264,11 +284,17 @@ fn gate(filter: &ScanFilter, ticker: &Ticker, latest: &PerpSnapshot, as_of: Unix
 /// Age of a snapshot at `as_of`. A snapshot up to `FUTURE_TOLERANCE_MS` ahead
 /// counts as age 0; further ahead it has no age and is stale.
 fn age_ms(latest: &PerpSnapshot, as_of: UnixMs) -> Option<u64> {
-    if latest.time > as_of {
-        let ahead = latest.time.0 - as_of.0;
+    time_age_ms(latest.time, as_of)
+}
+
+/// Age of data stamped `time` at `as_of`, with the same future tolerance as
+/// snapshots.
+fn time_age_ms(time: UnixMs, as_of: UnixMs) -> Option<u64> {
+    if time > as_of {
+        let ahead = time.0 - as_of.0;
         return (ahead <= FUTURE_TOLERANCE_MS).then_some(0);
     }
-    Some(as_of.0 - latest.time.0)
+    Some(as_of.0 - time.0)
 }
 
 struct Ranked {
@@ -304,7 +330,7 @@ impl MarketScanner {
                 }
                 state.samples.push_back(Sample {
                     time: snap.time,
-                    open_interest_usd: snap.open_interest_usd,
+                    open_interest_coins: open_interest_coins(snap),
                     funding_rate_8h: snap.funding_rate_8h(),
                 });
             }
@@ -372,8 +398,67 @@ impl MarketScanner {
         }
     }
 
+    /// Ingests open interest points in coins for one ticker, for venues without
+    /// bulk open interest. Points are sorted and de-duplicated (the later entry
+    /// wins). Non-finite or non-positive values, and points more than
+    /// `FUTURE_TOLERANCE_MS` after `as_of`, are ignored. The newest point is
+    /// compared with the point 50 to 70 min before it, nearest to 60 min, ties
+    /// going to the older point. Only the reduced change is kept, and only if
+    /// the newest point is not older than the stored one.
+    pub fn ingest_open_interest(&mut self, ticker: Ticker, points: &[OpenInterest], as_of: UnixMs) {
+        let latest_allowed = as_of.0.saturating_add(FUTURE_TOLERANCE_MS);
+        let mut valid: Vec<OpenInterest> = points
+            .iter()
+            .copied()
+            .filter(|p| p.value.is_finite() && p.value > 0.0 && p.time.0 <= latest_allowed)
+            .collect();
+        valid.sort_by_key(|p| p.time);
+        valid.dedup_by(|later, earlier| {
+            if later.time == earlier.time {
+                *earlier = *later;
+                true
+            } else {
+                false
+            }
+        });
+
+        let Some(newest) = valid.last().copied() else {
+            return;
+        };
+        let baseline = valid
+            .iter()
+            .filter_map(|p| {
+                let age = newest.time.0.checked_sub(p.time.0)?;
+                (POINT_BASELINE_MIN_AGE_MS..=POINT_BASELINE_MAX_AGE_MS)
+                    .contains(&age)
+                    .then_some((age.abs_diff(BASELINE_TARGET_AGE_MS), Reverse(age), p.value))
+            })
+            .min_by_key(|(distance, age, _)| (*distance, *age))
+            .map(|(_, _, value)| value);
+        let change = baseline
+            .map(|base| newest.value / base - 1.0)
+            .filter(|c| c.is_finite());
+
+        let state = self.tickers.entry(ticker).or_default();
+        if state
+            .open_interest
+            // A gap in the history must not blank a change that still holds;
+            // that one runs out by its own age.
+            .is_none_or(|stored| {
+                stored.time <= newest.time && (change.is_some() || stored.change.is_none())
+            })
+        {
+            state.open_interest = Some(OiChange {
+                time: newest.time,
+                change,
+            });
+        }
+    }
+
     /// Ingests one liquidation. Events with a non-finite or negative notional
-    /// are ignored.
+    /// are ignored. An event late by less than an hour is inserted in time
+    /// order. One older than the newest event's hour is discarded, and its time
+    /// is recorded as pruned.
     pub fn ingest_liquidation(&mut self, liq: Liquidation) {
         if !(liq.notional_usd.is_finite() && liq.notional_usd >= 0.0) {
             return;
@@ -381,9 +466,18 @@ impl MarketScanner {
 
         let state = self.tickers.entry(liq.ticker).or_default();
         state.liq_newest = state.liq_newest.max(liq.time);
-        state.liquidations.push_back(liq);
-
         let cutoff = state.liq_newest.0.saturating_sub(HOUR_MS);
+
+        if liq.time.0 < cutoff {
+            let next = UnixMs(liq.time.0.saturating_add(1));
+            state.liq_pruned_before = state.liq_pruned_before.max(next);
+        } else {
+            let at = state
+                .liquidations
+                .partition_point(|kept| kept.time <= liq.time);
+            state.liquidations.insert(at, liq);
+        }
+
         while state
             .liquidations
             .front()
@@ -397,21 +491,24 @@ impl MarketScanner {
             state.liq_overflowed = true;
         }
 
-        if state.liq_overflowed
-            && state.liq_newest.0.saturating_sub(HOUR_MS) >= state.liq_pruned_before.0
-        {
+        if state.liq_overflowed && cutoff >= state.liq_pruned_before.0 {
             state.liq_overflowed = false;
         }
     }
 
-    /// Sets when a venue's liquidation feed began. `None` means no feed.
-    pub fn set_liquidation_feed_since(&mut self, venue: Venue, since: Option<UnixMs>) {
-        match since {
-            Some(since) => {
-                self.liquidation_since.insert(venue, since);
+    /// Sets a venue's liquidation feed: when it began and which symbols it
+    /// covers. `None` means no feed, for example after a disconnect.
+    pub fn set_liquidation_feed(
+        &mut self,
+        venue: Venue,
+        feed: Option<(UnixMs, LiquidationCoverage)>,
+    ) {
+        match feed {
+            Some(feed) => {
+                self.liquidation_feeds.insert(venue, feed);
             }
             None => {
-                self.liquidation_since.remove(&venue);
+                self.liquidation_feeds.remove(&venue);
             }
         }
     }
@@ -447,8 +544,9 @@ impl MarketScanner {
             | ScanMetric::VolatilityExpansion
             | ScanMetric::FlowPressure => bar_value(state, metric, as_of),
             ScanMetric::LiquidationUsd1h => self
-                .liquidation_totals(state, ticker.exchange.venue(), as_of)
+                .liquidation_totals(state, ticker, as_of)
                 .map(|(long, short)| long + short),
+            ScanMetric::OpenInterestChange1h => open_interest_change(state, as_of).map(|(v, _)| v),
             _ => {
                 let snap = current(state, as_of)?;
                 match metric {
@@ -457,11 +555,6 @@ impl MarketScanner {
                     ScanMetric::FundingChange1h => {
                         let base = baseline(state, snap.time)?.funding_rate_8h?;
                         Some(snap.funding_rate_8h()? - base)
-                    }
-                    ScanMetric::OpenInterestChange1h => {
-                        let base = baseline(state, snap.time)?.open_interest_usd?;
-                        let now = snap.open_interest_usd?;
-                        (base > 0.0).then(|| now / base - 1.0)
                     }
                     ScanMetric::SpreadBps => spread_bps(snap),
                     ScanMetric::BookImbalance => book_imbalance(snap),
@@ -475,18 +568,19 @@ impl MarketScanner {
     }
 
     /// Long and short liquidation notional over `[as_of - 1h, as_of]`. `None`
-    /// unless the venue feed began at least 1h before `as_of`, and the buffer
-    /// holds every event in that window.
+    /// unless the venue feed covers the ticker and began at least 1h before
+    /// `as_of`, and the buffer holds every event in that window.
     fn liquidation_totals(
         &self,
         state: &TickerState,
-        venue: Venue,
+        ticker: &Ticker,
         as_of: UnixMs,
     ) -> Option<(f64, f64)> {
-        let since = *self.liquidation_since.get(&venue)?;
-        if since.0.saturating_add(HOUR_MS) > as_of.0 || state.liq_overflowed {
+        let (since, coverage) = self.liquidation_feeds.get(&ticker.exchange.venue())?;
+        if !coverage.includes(ticker) || since.0.saturating_add(HOUR_MS) > as_of.0 {
             return None;
         }
+        // Also covers a buffer that overflowed within the window.
         let lower = as_of.0.saturating_sub(HOUR_MS);
         if lower < state.liq_pruned_before.0 {
             return None;
@@ -552,7 +646,7 @@ impl MarketScanner {
                 values[m.index()] = self.value_in(ticker, state, m, as_of);
             }
             let (long, short) = self
-                .liquidation_totals(state, ticker.exchange.venue(), as_of)
+                .liquidation_totals(state, ticker, as_of)
                 .map_or((None, None), |(l, s)| (Some(l), Some(s)));
 
             ranked.push(Ranked {
@@ -588,6 +682,14 @@ impl MarketScanner {
         self.value(ticker, ScanMetric::RelativeVolume, as_of)?;
         let state = self.tickers.get(ticker)?;
         bar_stats(state, as_of).map(|stats| stats.last_close)
+    }
+
+    /// Data time behind the open interest change at `as_of`: the snapshot time,
+    /// or the newest ingested point. `None` exactly when
+    /// `value(.., OpenInterestChange1h, as_of)` is `None`.
+    pub fn open_interest_at(&self, ticker: &Ticker, as_of: UnixMs) -> Option<UnixMs> {
+        let state = self.tickers.get(ticker)?;
+        open_interest_change(state, as_of).map(|(_, time)| time)
     }
 
     /// Tickers that pass the filter, highest 24h turnover first.
@@ -637,6 +739,33 @@ fn assign_percentiles(ranked: &mut [Ranked]) {
 /// The latest snapshot, if it is not newer than `as_of`.
 fn current(state: &TickerState, as_of: UnixMs) -> Option<&PerpSnapshot> {
     state.latest.as_ref().filter(|snap| snap.time <= as_of)
+}
+
+/// Open interest in coins: USD open interest over mark price. Both inputs must
+/// be finite and positive.
+fn open_interest_coins(snap: &PerpSnapshot) -> Option<f64> {
+    let usd = snap
+        .open_interest_usd
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let mark = snap.mark_price.filter(|v| v.is_finite() && *v > 0.0)?;
+    Some(usd / mark).filter(|coins| coins.is_finite())
+}
+
+/// Open interest change in coins at `as_of`, with the data time behind it.
+/// The latest snapshot is used when it has a baseline. Otherwise the newest
+/// ingested change is used, if it is not older than `OPEN_INTEREST_MAX_AGE_MS`.
+fn open_interest_change(state: &TickerState, as_of: UnixMs) -> Option<(f64, UnixMs)> {
+    let from_snapshot = current(state, as_of).and_then(|snap| {
+        let now = open_interest_coins(snap)?;
+        let base = baseline(state, snap.time)?.open_interest_coins?;
+        Some((now / base - 1.0, snap.time))
+    });
+    from_snapshot.filter(|(v, _)| v.is_finite()).or_else(|| {
+        let ingested = state.open_interest?;
+        let change = ingested.change?;
+        let age = time_age_ms(ingested.time, as_of)?;
+        (age <= OPEN_INTEREST_MAX_AGE_MS && change.is_finite()).then_some((change, ingested.time))
+    })
 }
 
 /// The retained sample nearest one hour before `reference`, within the
@@ -781,6 +910,8 @@ mod tests {
     use exchange::Volume;
     use exchange::unit::price::Price;
     use exchange::unit::qty::Qty;
+    use std::collections::HashSet;
+    use std::sync::Arc;
 
     const MIN: u64 = MINUTE_MS;
 
@@ -1059,11 +1190,31 @@ mod tests {
         );
     }
 
-    /// Feeds one snapshot at `time` with the given open interest.
+    /// Feeds one snapshot at `time` with the given open interest in USD at a
+    /// mark price of 1, so USD and coins are equal.
     fn oi_snapshot(ticker: Ticker, time: u64, oi: f64) -> PerpSnapshot {
         let mut snap = perp(ticker, time);
         snap.open_interest_usd = Some(oi);
+        snap.mark_price = Some(1.0);
         snap
+    }
+
+    /// A snapshot with open interest in USD and a mark price.
+    fn oi_priced(ticker: Ticker, time: u64, oi_usd: f64, mark: f64) -> PerpSnapshot {
+        let mut snap = perp(ticker, time);
+        snap.open_interest_usd = Some(oi_usd);
+        snap.mark_price = Some(mark);
+        snap
+    }
+
+    fn oi_points(points: &[(u64, f64)]) -> Vec<OpenInterest> {
+        points
+            .iter()
+            .map(|&(time, value)| OpenInterest {
+                time: UnixMs(time),
+                value,
+            })
+            .collect()
     }
 
     #[test]
@@ -1110,6 +1261,56 @@ mod tests {
         scanner.ingest_snapshots(&[base, oi_snapshot(btc(), 60 * MIN, 150.0)]);
         assert_eq!(
             scanner.value(&btc(), ScanMetric::OpenInterestChange1h, UnixMs(60 * MIN)),
+            None
+        );
+    }
+
+    #[test]
+    fn oi_change_is_in_coins_so_price_alone_is_zero() {
+        let mut scanner = MarketScanner::default();
+        // 1000 USD at 100 is 10 coins. An hour later the price doubled and the
+        // coins did not move, so the USD open interest doubled.
+        scanner.ingest_snapshots(&[oi_priced(btc(), 0, 1000.0, 100.0)]);
+        scanner.ingest_snapshots(&[oi_priced(btc(), 60 * MIN, 2000.0, 200.0)]);
+        assert_close(
+            scanner.value(&btc(), ScanMetric::OpenInterestChange1h, UnixMs(60 * MIN)),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn oi_change_counts_coin_growth_at_new_price() {
+        let mut scanner = MarketScanner::default();
+        // Coins go from 10 to 20 while the price doubles: +100%.
+        scanner.ingest_snapshots(&[oi_priced(btc(), 0, 1000.0, 100.0)]);
+        scanner.ingest_snapshots(&[oi_priced(btc(), 60 * MIN, 4000.0, 200.0)]);
+        assert_close(
+            scanner.value(&btc(), ScanMetric::OpenInterestChange1h, UnixMs(60 * MIN)),
+            1.0,
+        );
+    }
+
+    #[test]
+    fn oi_change_needs_positive_finite_mark_price() {
+        let mut scanner = MarketScanner::default();
+        let mut no_mark = perp(btc(), 0);
+        no_mark.open_interest_usd = Some(1000.0);
+        let mut zero_mark = perp(ticker("ETHUSDT"), 0);
+        zero_mark.open_interest_usd = Some(1000.0);
+        zero_mark.mark_price = Some(0.0);
+        let eth_now = oi_priced(ticker("ETHUSDT"), 60 * MIN, 2000.0, 100.0);
+        scanner.ingest_snapshots(&[no_mark, zero_mark]);
+        scanner.ingest_snapshots(&[oi_priced(btc(), 60 * MIN, 2000.0, 100.0), eth_now]);
+        assert_eq!(
+            scanner.value(&btc(), ScanMetric::OpenInterestChange1h, UnixMs(60 * MIN)),
+            None
+        );
+        assert_eq!(
+            scanner.value(
+                &ticker("ETHUSDT"),
+                ScanMetric::OpenInterestChange1h,
+                UnixMs(60 * MIN)
+            ),
             None
         );
     }
@@ -1406,7 +1607,7 @@ mod tests {
     fn liquidation_totals_window_and_coverage() {
         let mut scanner = MarketScanner::default();
         let t = btc();
-        scanner.set_liquidation_feed_since(Venue::Binance, Some(UnixMs(0)));
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
         scanner.ingest_snapshots(&[perp(t, 4_000_000)]);
         scanner.ingest_liquidation(liq(t, 300_000, LiquidatedSide::Long, 1.0));
         scanner.ingest_liquidation(liq(t, 400_000, LiquidatedSide::Short, 2.0));
@@ -1429,7 +1630,10 @@ mod tests {
     fn liquidation_needs_feed_coverage_one_hour_before_as_of() {
         let mut scanner = MarketScanner::default();
         let t = btc();
-        scanner.set_liquidation_feed_since(Venue::Binance, Some(UnixMs(1000)));
+        scanner.set_liquidation_feed(
+            Venue::Binance,
+            Some((UnixMs(1000), LiquidationCoverage::All)),
+        );
         scanner.ingest_snapshots(&[perp(t, 1000 + HOUR_MS)]);
 
         let just_short = UnixMs(1000 + HOUR_MS - 1);
@@ -1451,7 +1655,7 @@ mod tests {
             None
         );
 
-        scanner.set_liquidation_feed_since(Venue::Binance, None);
+        scanner.set_liquidation_feed(Venue::Binance, None);
         assert_eq!(scanner.value(&t, ScanMetric::LiquidationUsd1h, edge), None);
     }
 
@@ -1459,7 +1663,7 @@ mod tests {
     fn invalid_liquidation_notional_is_ignored() {
         let mut scanner = MarketScanner::default();
         let t = btc();
-        scanner.set_liquidation_feed_since(Venue::Binance, Some(UnixMs(0)));
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
         scanner.ingest_liquidation(liq(t, 10, LiquidatedSide::Long, f64::NAN));
         scanner.ingest_liquidation(liq(t, 10, LiquidatedSide::Long, -5.0));
         scanner.ingest_snapshots(&[perp(t, HOUR_MS)]);
@@ -1473,7 +1677,7 @@ mod tests {
     fn liquidation_overflow_blanks_value_then_recovers() {
         let mut scanner = MarketScanner::default();
         let t = btc();
-        scanner.set_liquidation_feed_since(Venue::Binance, Some(UnixMs(0)));
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
         scanner.ingest_snapshots(&[perp(t, 3_000_000)]);
 
         // 2001 events: one more than the cap.
@@ -1495,9 +1699,336 @@ mod tests {
         assert!(!scanner.liquidation_overflowed(&t));
         let as_of = UnixMs(later);
         let (long, short) = scanner
-            .liquidation_totals(&scanner.tickers[&t], Venue::Binance, as_of)
+            .liquidation_totals(&scanner.tickers[&t], &t, as_of)
             .unwrap();
         assert_eq!((long, short), (5.0, 0.0));
+    }
+
+    fn sorted_by_time(scanner: &MarketScanner, ticker: &Ticker) -> bool {
+        let times: Vec<UnixMs> = scanner.tickers[ticker]
+            .liquidations
+            .iter()
+            .map(|liq| liq.time)
+            .collect();
+        times.windows(2).all(|w| w[0] <= w[1])
+    }
+
+    #[test]
+    fn liquidation_coverage_limits_totals_to_covered_tickers() {
+        let mut scanner = MarketScanner::default();
+        let covered = btc();
+        let uncovered = ticker("ETHUSDT");
+        let coverage = LiquidationCoverage::Only(Arc::new(HashSet::from([covered])));
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), coverage)));
+        scanner.ingest_snapshots(&[perp(covered, HOUR_MS), perp(uncovered, HOUR_MS)]);
+
+        let at = UnixMs(HOUR_MS);
+        assert_eq!(
+            scanner.value(&covered, ScanMetric::LiquidationUsd1h, at),
+            Some(0.0),
+            "covered with no events is zero"
+        );
+        assert_eq!(
+            scanner.value(&uncovered, ScanMetric::LiquidationUsd1h, at),
+            None,
+            "uncovered is no data, not zero"
+        );
+    }
+
+    #[test]
+    fn liquidation_feeds_are_independent_per_venue() {
+        let mut scanner = MarketScanner::default();
+        let binance = btc();
+        let bybit = Ticker::new("BTCUSDT", Exchange::BybitLinear);
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
+        scanner.set_liquidation_feed(Venue::Bybit, Some((UnixMs(0), LiquidationCoverage::All)));
+        scanner.ingest_snapshots(&[perp(binance, HOUR_MS), perp(bybit, HOUR_MS)]);
+        scanner.ingest_liquidation(liq(binance, HOUR_MS, LiquidatedSide::Long, 3.0));
+
+        let at = UnixMs(HOUR_MS);
+        assert_eq!(
+            scanner.value(&binance, ScanMetric::LiquidationUsd1h, at),
+            Some(3.0)
+        );
+        assert_eq!(
+            scanner.value(&bybit, ScanMetric::LiquidationUsd1h, at),
+            Some(0.0)
+        );
+
+        scanner.set_liquidation_feed(Venue::Bybit, None);
+        assert_eq!(
+            scanner.value(&bybit, ScanMetric::LiquidationUsd1h, at),
+            None
+        );
+        assert_eq!(
+            scanner.value(&binance, ScanMetric::LiquidationUsd1h, at),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn late_liquidation_within_hour_is_counted_in_time_order() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
+        scanner.ingest_liquidation(liq(t, 4_000_000, LiquidatedSide::Long, 1.0));
+        scanner.ingest_liquidation(liq(t, 4_500_000, LiquidatedSide::Long, 4.0));
+        // Late by 3.5M ms, but inside the hour before the newest event.
+        scanner.ingest_liquidation(liq(t, 1_000_000, LiquidatedSide::Short, 2.0));
+
+        assert!(sorted_by_time(&scanner, &t));
+        let (long, short) = scanner
+            .liquidation_totals(&scanner.tickers[&t], &t, UnixMs(4_500_000))
+            .unwrap();
+        assert_eq!((long, short), (5.0, 2.0));
+    }
+
+    #[test]
+    fn liquidation_older_than_hour_before_newest_is_skipped_harmlessly() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
+        scanner.ingest_liquidation(liq(t, 4_000_000, LiquidatedSide::Long, 1.0));
+        scanner.ingest_liquidation(liq(t, 4_500_000, LiquidatedSide::Long, 4.0));
+        // Cutoff is 900_000. This event is older, so it is not pushed.
+        scanner.ingest_liquidation(liq(t, 500_000, LiquidatedSide::Short, 100.0));
+
+        assert_eq!(scanner.tickers[&t].liquidations.len(), 2);
+        assert!(sorted_by_time(&scanner, &t));
+        // The current window is not marked as pruned, and newer events count.
+        let at = UnixMs(4_500_000);
+        assert_eq!(
+            scanner.value(&t, ScanMetric::LiquidationUsd1h, at),
+            Some(5.0)
+        );
+        assert!(!scanner.liquidation_overflowed(&t));
+    }
+
+    #[test]
+    fn late_liquidation_at_cap_drops_oldest_not_newest() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let base = 10_000_000u64;
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
+        for i in 0..LIQUIDATION_CAP as u64 {
+            scanner.ingest_liquidation(liq(t, base + i * 1000, LiquidatedSide::Long, 1.0));
+        }
+        // In-window late event that sorts second. The buffer goes one over the cap.
+        scanner.ingest_liquidation(liq(t, base + 500, LiquidatedSide::Short, 1.0));
+
+        let state = &scanner.tickers[&t];
+        assert_eq!(state.liquidations.len(), LIQUIDATION_CAP);
+        assert!(sorted_by_time(&scanner, &t));
+        assert_eq!(state.liquidations.front().unwrap().time, UnixMs(base + 500));
+        assert_eq!(
+            state.liquidations.back().unwrap().time,
+            UnixMs(base + (LIQUIDATION_CAP as u64 - 1) * 1000),
+            "newest event is kept"
+        );
+        assert!(scanner.liquidation_overflowed(&t));
+    }
+
+    // ---- open interest from ingested points -------------------------------
+
+    #[test]
+    fn ingested_oi_uses_point_nearest_one_hour_before_newest() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        // Newest at 120 min. Candidates 50, 60 and 70 min before it. 60 wins.
+        let points = oi_points(&[
+            (70 * MIN, 1000.0),
+            (60 * MIN, 100.0),
+            (50 * MIN, 5000.0),
+            (120 * MIN, 110.0),
+        ]);
+        scanner.ingest_open_interest(t, &points, UnixMs(120 * MIN));
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(120 * MIN)),
+            0.1,
+        );
+    }
+
+    #[test]
+    fn ingested_oi_tie_goes_to_older_point() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let newest = 120 * MIN;
+        // 55 and 65 min before newest are equally near 60 min. The 65 min one
+        // is older and wins, so the change is 110 / 100 - 1.
+        let points = oi_points(&[
+            (newest - 55 * MIN, 200.0),
+            (newest - 65 * MIN, 100.0),
+            (newest, 110.0),
+        ]);
+        scanner.ingest_open_interest(t, &points, UnixMs(newest));
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(newest)),
+            0.1,
+        );
+    }
+
+    #[test]
+    fn ingested_oi_no_baseline_inside_window_is_none() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        // The only older point is 71 min before newest: outside 50..=70.
+        let points = oi_points(&[(49 * MIN, 100.0), (120 * MIN, 110.0)]);
+        scanner.ingest_open_interest(t, &points, UnixMs(120 * MIN));
+        assert_eq!(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(120 * MIN)),
+            None
+        );
+        assert_eq!(scanner.open_interest_at(&t, UnixMs(120 * MIN)), None);
+    }
+
+    #[test]
+    fn ingested_oi_sorts_dedups_and_ignores_invalid_values() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let points = oi_points(&[
+            (120 * MIN, 999.0),
+            (60 * MIN, f64::NAN),
+            (60 * MIN, 0.0),
+            (60 * MIN, -1.0),
+            (120 * MIN, 110.0), // duplicate, later entry wins
+            (60 * MIN, 100.0),
+        ]);
+        scanner.ingest_open_interest(t, &points, UnixMs(120 * MIN));
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(120 * MIN)),
+            0.1,
+        );
+    }
+
+    #[test]
+    fn ingested_oi_drops_points_past_future_tolerance() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let as_of = UnixMs(120 * MIN);
+        // A point 5 s ahead is kept. One 5.001 s ahead is dropped.
+        let kept = oi_points(&[(60 * MIN, 100.0), (as_of.0 + FUTURE_TOLERANCE_MS, 110.0)]);
+        scanner.ingest_open_interest(t, &kept, as_of);
+        assert_eq!(
+            scanner.open_interest_at(&t, as_of),
+            Some(UnixMs(as_of.0 + FUTURE_TOLERANCE_MS))
+        );
+
+        let mut dropped = MarketScanner::default();
+        let ahead = oi_points(&[
+            (60 * MIN, 100.0),
+            (as_of.0 + FUTURE_TOLERANCE_MS + 1, 110.0),
+        ]);
+        dropped.ingest_open_interest(t, &ahead, as_of);
+        assert_eq!(
+            dropped.tickers[&t].open_interest.map(|oi| oi.time),
+            Some(UnixMs(60 * MIN)),
+            "the point 5.001 s ahead is not the newest"
+        );
+    }
+
+    #[test]
+    fn ingested_oi_empty_or_newer_rules_on_store() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        scanner.ingest_open_interest(t, &[], UnixMs(120 * MIN));
+        assert!(
+            !scanner.tickers.contains_key(&t),
+            "empty input changes nothing"
+        );
+
+        scanner.ingest_open_interest(
+            t,
+            &oi_points(&[(60 * MIN, 100.0), (120 * MIN, 110.0)]),
+            UnixMs(120 * MIN),
+        );
+        // An older newest point does not replace the stored one.
+        scanner.ingest_open_interest(
+            t,
+            &oi_points(&[(0, 100.0), (60 * MIN, 500.0)]),
+            UnixMs(120 * MIN),
+        );
+        assert_eq!(
+            scanner.open_interest_at(&t, UnixMs(120 * MIN)),
+            Some(UnixMs(120 * MIN))
+        );
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(120 * MIN)),
+            0.1,
+        );
+        // Same newest time replaces the stored one.
+        scanner.ingest_open_interest(
+            t,
+            &oi_points(&[(60 * MIN, 100.0), (120 * MIN, 220.0)]),
+            UnixMs(120 * MIN),
+        );
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(120 * MIN)),
+            1.2,
+        );
+    }
+
+    #[test]
+    fn ingested_oi_is_used_without_a_snapshot_and_expires_after_fifteen_minutes() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let newest = 120 * MIN;
+        scanner.ingest_open_interest(
+            t,
+            &oi_points(&[(60 * MIN, 100.0), (newest, 110.0)]),
+            UnixMs(newest),
+        );
+
+        let at = |ms: u64| scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(ms));
+        assert_close(at(newest), 0.1);
+        assert_close(at(newest + 15 * MIN), 0.1);
+        assert_eq!(at(newest + 15 * MIN + 1), None);
+        // The newest point is ahead of as_of: fine within the tolerance only.
+        assert_close(at(newest - FUTURE_TOLERANCE_MS), 0.1);
+        assert_eq!(at(newest - FUTURE_TOLERANCE_MS - 1), None);
+    }
+
+    #[test]
+    fn snapshot_change_takes_precedence_over_ingested() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        // Ingested change at 60 min is 110 / 100 - 1 = 0.1.
+        let points = oi_points(&[(0, 100.0), (60 * MIN, 110.0)]);
+        scanner.ingest_open_interest(t, &points, UnixMs(60 * MIN));
+        // The snapshot at 60 min has a baseline of 100 coins and 150 now: 0.5.
+        scanner.ingest_snapshots(&[oi_snapshot(t, 0, 100.0), oi_snapshot(t, 60 * MIN, 150.0)]);
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, UnixMs(60 * MIN)),
+            0.5,
+        );
+        assert_eq!(
+            scanner.open_interest_at(&t, UnixMs(60 * MIN)),
+            Some(UnixMs(60 * MIN))
+        );
+    }
+
+    #[test]
+    fn open_interest_at_is_none_exactly_when_value_is_none() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        scanner.ingest_open_interest(
+            t,
+            &oi_points(&[(60 * MIN, 100.0), (120 * MIN, 110.0)]),
+            UnixMs(120 * MIN),
+        );
+        scanner.ingest_snapshots(&[oi_snapshot(t, 0, 100.0)]);
+        for ms in [
+            0,
+            120 * MIN - 1,
+            120 * MIN,
+            120 * MIN + 15 * MIN,
+            120 * MIN + 15 * MIN + 1,
+            300 * MIN,
+        ] {
+            let as_of = UnixMs(ms);
+            let value = scanner.value(&t, ScanMetric::OpenInterestChange1h, as_of);
+            let at = scanner.open_interest_at(&t, as_of);
+            assert_eq!(value.is_some(), at.is_some(), "mismatch at {ms}");
+        }
     }
 
     // ---- ranking ----------------------------------------------------------
@@ -1649,5 +2180,32 @@ mod tests {
         assert_eq!(symbols, ["AAAUSDT", "BBBUSDT"]);
         let top = scanner.candidates_for_bars(&ScanFilter::default(), as_of, 1);
         assert_eq!(top, vec![ticker("AAAUSDT")]);
+    }
+
+    #[test]
+    fn a_gappy_history_does_not_blank_a_change_that_still_holds() {
+        let mut scanner = MarketScanner::default();
+        let point = |minute: u64, value: f64| OpenInterest {
+            time: UnixMs(minute * MIN),
+            value,
+        };
+        let change = |s: &MarketScanner, minute| {
+            s.value(
+                &btc(),
+                ScanMetric::OpenInterestChange1h,
+                UnixMs(minute * MIN),
+            )
+        };
+        scanner.ingest_open_interest(
+            btc(),
+            &[point(0, 100.0), point(60, 110.0)],
+            UnixMs(60 * MIN),
+        );
+        let first = change(&scanner, 60).unwrap();
+        // No point about an hour before the newest one.
+        scanner.ingest_open_interest(btc(), &[point(65, 120.0)], UnixMs(66 * MIN));
+        assert_eq!(change(&scanner, 66), Some(first));
+        // It still runs out by its own age.
+        assert_eq!(change(&scanner, 76), None);
     }
 }

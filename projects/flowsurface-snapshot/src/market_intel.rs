@@ -19,11 +19,11 @@ use crate::screen::dashboard::DrawerKind;
 
 use data::alerts::{AlertCondition, AlertMetric, AlertOp, MetricAlertEngine, MetricAlertEntry};
 use data::market_scan::{MarketScanner, ScanFilter, ScanMetric, ScanReport};
-use data::options::{ExpirySummary, GammaReport};
+use data::options::{ExpirySummary, GammaReport, VolSurface};
 use exchange::adapter::{AdapterHandles, Exchange, Venue};
-use exchange::derivatives::{LiquidationEvent, PerpSnapshot};
+use exchange::derivatives::{LIQUIDATION_VENUES, LiquidationEvent, PerpSnapshot};
 use exchange::options::OptionQuote;
-use exchange::{Kline, Ticker, TickerInfo, Timeframe, UnixMs};
+use exchange::{Kline, OpenInterest, Ticker, TickerInfo, Timeframe, UnixMs};
 
 use iced::futures::StreamExt;
 use iced::{Subscription, Task};
@@ -53,6 +53,14 @@ fn polled_for_snapshots(exchange: Exchange) -> bool {
     POLLED_MARKETS.contains(&exchange)
 }
 
+/// Markets with a liquidation feed: the linear perpetuals of [`LIQUIDATION_VENUES`].
+fn liquidation_covered(exchange: Exchange) -> bool {
+    matches!(
+        exchange,
+        Exchange::BinanceLinear | Exchange::BybitLinear | Exchange::OkexLinear
+    )
+}
+
 /// Why a condition can never get data on `exchange`, or `None` when it can.
 /// Price is never refused: it also comes from an open chart.
 fn data_gap(exchange: Exchange, metric: AlertMetric) -> Option<String> {
@@ -64,8 +72,12 @@ fn data_gap(exchange: Exchange, metric: AlertMetric) -> Option<String> {
         ))
     };
     match metric {
-        AlertMetric::LiquidationUsd1h if exchange != Exchange::BinanceLinear => {
-            gap("only Binance Linear publishes liquidations")
+        AlertMetric::LiquidationUsd1h if !liquidation_covered(exchange) => {
+            if venue == Venue::Hyperliquid {
+                gap("liquidations are only published per user address")
+            } else {
+                gap("only linear perpetuals on Binance, Bybit and OKX are covered")
+            }
         }
         AlertMetric::FundingRate8h
         | AlertMetric::Premium
@@ -75,9 +87,6 @@ fn data_gap(exchange: Exchange, metric: AlertMetric) -> Option<String> {
             if !polled_for_snapshots(exchange) =>
         {
             gap("only linear perpetuals on Binance, Bybit, OKX and Hyperliquid are polled")
-        }
-        AlertMetric::OpenInterestChange1h if venue == Venue::Binance => {
-            gap("Binance publishes no bulk open interest")
         }
         AlertMetric::SpreadBps | AlertMetric::BookImbalance
             if matches!(venue, Venue::Okex | Venue::Hyperliquid) =>
@@ -95,6 +104,9 @@ const BARS_INTERVAL_MS: u64 = 15 * 60_000;
 const BARS_LOOKBACK_MS: u64 = 48 * 3_600_000;
 const MAX_BARS_IN_FLIGHT: usize = 4;
 const BAR_CANDIDATES: usize = 30;
+const OI_INTERVAL_MS: u64 = 5 * 60_000;
+const OI_LOOKBACK_MS: u64 = 90 * 60_000;
+const MAX_OI_IN_FLIGHT: usize = 4;
 const REPORT_ROWS: usize = 50;
 const TICK_MS: u64 = 250;
 const RECOMPUTE_MS: u64 = 1_000;
@@ -136,6 +148,11 @@ pub enum Message {
         id: u64,
         result: Result<Vec<Kline>, String>,
     },
+    OpenInterest {
+        ticker: Ticker,
+        id: u64,
+        result: Result<Vec<OpenInterest>, String>,
+    },
     OptionQuotes {
         currency: Currency,
         id: u64,
@@ -145,7 +162,7 @@ pub enum Message {
         seq: u64,
         result: Result<(), String>,
     },
-    Liquidation(LiquidationEvent),
+    Liquidation(Venue, LiquidationEvent),
     SetScanMetric(ScanMetric),
     SetMinTurnover(String),
     ToggleVenue(Venue),
@@ -167,6 +184,7 @@ pub enum Message {
     ClearHistory,
     SetCurrency(Currency),
     SetExpiry(Option<UnixMs>),
+    SetOptionsView(OptionsView),
 }
 
 /// Work for the app to do on behalf of the user.
@@ -180,6 +198,7 @@ pub enum Action {
 pub enum Request {
     Snapshots { venue: Venue, id: u64 },
     Bars { info: TickerInfo, id: u64 },
+    OpenInterest { info: TickerInfo, id: u64 },
     Options { currency: Currency, id: u64 },
     Save { seq: u64, json: String },
 }
@@ -233,18 +252,35 @@ impl Default for Form {
     }
 }
 
+/// Which options table the drawer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptionsView {
+    #[default]
+    Gamma,
+    Volatility,
+}
+
 #[derive(Default)]
 struct OptionsState {
     currency: Currency,
     expiry: Option<UnixMs>,
+    view: OptionsView,
     quotes: HashMap<Currency, Vec<OptionQuote>>,
     schedules: HashMap<Currency, Schedule>,
     gamma: Option<GammaReport>,
     summaries: Vec<ExpirySummary>,
     expiries: Vec<UnixMs>,
+    surface: Option<VolSurface>,
     /// Spot used by the report, and where it came from.
     spot: Option<(f64, String)>,
     computed_at: Option<u64>,
+}
+
+/// One venue's liquidation feed while something wants it.
+#[derive(Debug, Default)]
+pub struct LiquidationFeed {
+    pub connected: bool,
+    pub error: Option<String>,
 }
 
 pub struct MarketIntel {
@@ -256,6 +292,8 @@ pub struct MarketIntel {
     venues: HashMap<Venue, Schedule>,
     bars: HashMap<Ticker, Schedule>,
     bar_candidates: Vec<Ticker>,
+    open_interest: HashMap<Ticker, Schedule>,
+    oi_candidates: Vec<Ticker>,
     next_request_id: u64,
 
     metric: ScanMetric,
@@ -270,8 +308,8 @@ pub struct MarketIntel {
 
     drawer: Option<DrawerKind>,
     demo: bool,
-    liquidations_wanted: bool,
-    liquidations_error: Option<String>,
+    /// Venues whose liquidation feed is wanted. A venue is wanted iff it has an entry.
+    liquidations: HashMap<Venue, LiquidationFeed>,
     now: UnixMs,
     next_tick: u64,
     next_feed: u64,
@@ -282,6 +320,17 @@ pub struct MarketIntel {
 fn short_error(error: exchange::adapter::AdapterError) -> String {
     log::warn!("Market intel request failed: {error}");
     error.ui_message()
+}
+
+/// The tickers in their first-seen order, without repeats.
+fn unique(tickers: impl Iterator<Item = Ticker>) -> Vec<Ticker> {
+    let mut found = Vec::new();
+    for ticker in tickers {
+        if !found.contains(&ticker) {
+            found.push(ticker);
+        }
+    }
+    found
 }
 
 impl MarketIntel {
@@ -299,6 +348,8 @@ impl MarketIntel {
             venues: HashMap::new(),
             bars: HashMap::new(),
             bar_candidates: Vec::new(),
+            open_interest: HashMap::new(),
+            oi_candidates: Vec::new(),
             next_request_id: 0,
             metric: ScanMetric::RelativeVolume,
             min_turnover_input: format!("{}", filter.min_turnover_usd),
@@ -310,8 +361,7 @@ impl MarketIntel {
             form: Form::default(),
             drawer: None,
             demo: false,
-            liquidations_wanted: false,
-            liquidations_error: None,
+            liquidations: HashMap::new(),
             now: UnixMs::ZERO,
             next_tick: 0,
             next_feed: 0,
@@ -329,16 +379,26 @@ impl MarketIntel {
         self.store.flush(&self.alerts);
     }
 
+    /// One stream per wanted venue. The venue is part of the identity, so each
+    /// stream keeps its own subscription while the others come and go.
     pub fn liquidation_subscription(&self, handles: &AdapterHandles) -> Subscription<Message> {
-        if !self.liquidations_wanted {
-            return Subscription::none();
-        }
-        Subscription::run_with(handles.clone(), |handles: &AdapterHandles| {
-            handles
-                .liquidation_stream()
-                .map(Message::Liquidation)
-                .boxed()
-        })
+        let streams: Vec<Subscription<Message>> = LIQUIDATION_VENUES
+            .into_iter()
+            .filter(|venue| self.liquidations.contains_key(venue))
+            .map(|venue| {
+                Subscription::run_with(
+                    (handles.clone(), venue),
+                    |(handles, venue): &(AdapterHandles, Venue)| {
+                        let venue = *venue;
+                        handles
+                            .liquidation_stream(venue)
+                            .map(move |event| Message::Liquidation(venue, event))
+                            .boxed()
+                    },
+                )
+            })
+            .collect();
+        Subscription::batch(streams)
     }
 
     pub fn run(&self, request: Request, handles: &AdapterHandles) -> Task<Message> {
@@ -368,6 +428,21 @@ impl MarketIntel {
                             .map_err(|error| error.to_string())
                     },
                     move |result| Message::Bars { ticker, id, result },
+                )
+            }
+            Request::OpenInterest { info, id } => {
+                let handles = handles.clone();
+                let ticker = info.ticker;
+                let to = UnixMs::now();
+                let from = UnixMs::from_millis(to.as_u64().saturating_sub(OI_LOOKBACK_MS));
+                Task::perform(
+                    async move {
+                        handles
+                            .fetch_open_interest(info, Timeframe::M5, Some((from, to)))
+                            .await
+                            .map_err(short_error)
+                    },
+                    move |result| Message::OpenInterest { ticker, id, result },
                 )
             }
             Request::Options { currency, id } => {
@@ -419,6 +494,7 @@ impl MarketIntel {
                 // Anything still in flight is superseded.
                 self.venues.values_mut().for_each(Schedule::cancel);
                 self.bars.values_mut().for_each(Schedule::cancel);
+                self.open_interest.values_mut().for_each(Schedule::cancel);
                 self.options
                     .schedules
                     .values_mut()
@@ -426,20 +502,12 @@ impl MarketIntel {
             }
         }
         self.drawer = ctx.drawer;
-
-        let wanted = !self.demo
-            && (self.drawer == Some(DrawerKind::MarketScan) || self.rules_use_liquidations());
-        if !wanted && self.liquidations_wanted {
-            // Not listening, so no coverage may be claimed.
-            self.scanner
-                .set_liquidation_feed_since(Venue::Binance, None);
-            self.liquidations_error = None;
-        }
-        self.liquidations_wanted = wanted;
+        self.update_liquidation_feeds();
 
         if !self.demo {
             self.due_snapshots(now_ms, &mut out);
             self.due_bars(now_ms, ctx, &mut out);
+            self.due_open_interest(now_ms, ctx, &mut out);
             self.due_options(now_ms, &mut out);
         }
 
@@ -529,6 +597,27 @@ impl MarketIntel {
         }
     }
 
+    /// Starts or stops each venue's liquidation feed to match what wants it.
+    fn update_liquidation_feeds(&mut self) {
+        for venue in LIQUIDATION_VENUES {
+            let wanted = self.liquidation_wanted(venue);
+            if wanted {
+                self.liquidations.entry(venue).or_default();
+            } else if self.liquidations.remove(&venue).is_some() {
+                // Not listening, so no coverage may be claimed.
+                self.scanner.set_liquidation_feed(venue, None);
+            }
+        }
+    }
+
+    fn liquidation_wanted(&self, venue: Venue) -> bool {
+        !self.demo
+            && LIQUIDATION_VENUES.contains(&venue)
+            && ((self.drawer == Some(DrawerKind::MarketScan)
+                && self.enabled_venues.contains(&venue))
+                || self.rules_use_liquidations(venue))
+    }
+
     fn due_bars(&mut self, now_ms: u64, ctx: &Context<'_>, out: &mut TickOutput) {
         let rule_tickers = self
             .alerts
@@ -547,7 +636,7 @@ impl MarketIntel {
             .into_iter()
             .flatten()
             .copied();
-        let wanted: Vec<Ticker> = rule_tickers.chain(scan_tickers).collect();
+        let wanted = unique(rule_tickers.chain(scan_tickers));
 
         let mut in_flight = self
             .bars
@@ -575,6 +664,59 @@ impl MarketIntel {
                 .or_default()
                 .start(id, now_ms, BARS_INTERVAL_MS);
             out.requests.push(Request::Bars { info, id });
+            in_flight += 1;
+        }
+    }
+
+    /// Binance has no bulk open interest, so it is read per ticker from its
+    /// 5-minute history. Same pattern as [`Self::due_bars`], with its own cap.
+    fn due_open_interest(&mut self, now_ms: u64, ctx: &Context<'_>, out: &mut TickOutput) {
+        let rule_tickers = self
+            .alerts
+            .rules()
+            .iter()
+            .filter(|rule| {
+                rule.enabled
+                    && rule.ticker.exchange == Exchange::BinanceLinear
+                    && rule
+                        .conditions
+                        .iter()
+                        .any(|c| c.metric == AlertMetric::OpenInterestChange1h)
+            })
+            .map(|rule| rule.ticker);
+        let scan_tickers = (self.drawer == Some(DrawerKind::MarketScan))
+            .then_some(&self.oi_candidates)
+            .into_iter()
+            .flatten()
+            .copied();
+        let wanted = unique(rule_tickers.chain(scan_tickers));
+
+        let mut in_flight = self
+            .open_interest
+            .values()
+            .filter(|schedule| schedule.is_busy(now_ms))
+            .count();
+
+        for ticker in wanted {
+            if in_flight >= MAX_OI_IN_FLIGHT {
+                break;
+            }
+            if self
+                .open_interest
+                .get(&ticker)
+                .is_some_and(|schedule| !schedule.due(now_ms))
+            {
+                continue;
+            }
+            let Some(info) = (ctx.ticker_info)(&ticker) else {
+                continue;
+            };
+            let id = self.next_id();
+            self.open_interest
+                .entry(ticker)
+                .or_default()
+                .start(id, now_ms, OI_INTERVAL_MS);
+            out.requests.push(Request::OpenInterest { info, id });
             in_flight += 1;
         }
     }
@@ -611,11 +753,22 @@ impl MarketIntel {
             // An empty venue list means "all" to the scanner.
             self.report = None;
             self.bar_candidates.clear();
+            self.oi_candidates.clear();
             return;
         }
         self.bar_candidates = self
             .scanner
             .candidates_for_bars(&filter, now, BAR_CANDIDATES);
+        self.oi_candidates = if self.enabled_venues.contains(&Venue::Binance) {
+            let binance = ScanFilter {
+                venues: vec![Venue::Binance],
+                ..self.filter.clone()
+            };
+            self.scanner
+                .candidates_for_bars(&binance, now, BAR_CANDIDATES)
+        } else {
+            Vec::new()
+        };
         self.report = Some(self.scanner.report(self.metric, &filter, now, REPORT_ROWS));
     }
 
@@ -665,6 +818,7 @@ impl MarketIntel {
 
         let Some(quotes) = self.options.quotes.get(&self.options.currency) else {
             self.options.gamma = None;
+            self.options.surface = None;
             self.options.summaries.clear();
             self.options.expiries.clear();
             return;
@@ -679,11 +833,13 @@ impl MarketIntel {
         }
         let Some((spot, _)) = self.options.spot else {
             self.options.gamma = None;
+            self.options.surface = None;
             self.options.summaries.clear();
             return;
         };
         self.options.gamma = data::options::gamma_report(quotes, self.options.expiry, spot, now);
         self.options.summaries = data::options::expiry_summaries(quotes, spot, now);
+        self.options.surface = data::options::vol_surface(quotes, spot, now);
     }
 
     pub fn update(&mut self, message: Message, now: UnixMs) -> Option<Action> {
@@ -746,25 +902,45 @@ impl MarketIntel {
                 }
             }
             Message::Saved { seq, result } => self.store.saved(seq, result, now_ms),
-            Message::Liquidation(event) => match event {
-                LiquidationEvent::Connected(since) => {
-                    if self.liquidations_wanted {
-                        self.liquidations_error = None;
+            Message::OpenInterest { ticker, id, result } => {
+                let schedule = self.open_interest.get_mut(&ticker)?;
+                if !schedule.finish(
+                    id,
+                    now_ms,
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                ) {
+                    return None;
+                }
+                if let Ok(points) = result {
+                    self.scanner.ingest_open_interest(ticker, &points, now);
+                    self.report_at = None;
+                    self.next_feed = 0;
+                    self.next_tick = 0;
+                }
+            }
+            Message::Liquidation(venue, event) => {
+                // Events from a venue nothing wants are stale and ignored.
+                let feed = self.liquidations.get_mut(&venue)?;
+                match event {
+                    LiquidationEvent::Connected { since, coverage } => {
+                        feed.connected = true;
+                        feed.error = None;
                         self.scanner
-                            .set_liquidation_feed_since(Venue::Binance, Some(since));
+                            .set_liquidation_feed(venue, Some((since, coverage)));
+                    }
+                    LiquidationEvent::Disconnected(reason) => {
+                        feed.connected = false;
+                        feed.error = Some(reason);
+                        self.scanner.set_liquidation_feed(venue, None);
+                    }
+                    LiquidationEvent::Liquidations(events) => {
+                        for event in events {
+                            self.scanner.ingest_liquidation(event);
+                        }
                     }
                 }
-                LiquidationEvent::Disconnected(reason) => {
-                    self.liquidations_error = Some(reason);
-                    self.scanner
-                        .set_liquidation_feed_since(Venue::Binance, None);
-                }
-                LiquidationEvent::Liquidations(events) => {
-                    for event in events {
-                        self.scanner.ingest_liquidation(event);
-                    }
-                }
-            },
+            }
+            Message::SetOptionsView(view) => self.options.view = view,
             Message::SetScanMetric(metric) => {
                 self.metric = metric;
                 self.recompute_report(now);

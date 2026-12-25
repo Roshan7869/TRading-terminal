@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::{sync::Arc, time::Duration};
 
 const BYBIT_PING_PAYLOAD: &[u8] = br#"{"op":"ping"}"#;
-const BYBIT_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::periodic_text(
+pub(super) const BYBIT_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::periodic_text(
     BYBIT_PING_PAYLOAD,
     Duration::from_secs(20),
     Duration::from_secs(60),

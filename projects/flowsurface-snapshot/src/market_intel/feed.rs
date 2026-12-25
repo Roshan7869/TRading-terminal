@@ -65,9 +65,10 @@ impl MarketIntel {
         })
     }
 
-    pub(super) fn rules_use_liquidations(&self) -> bool {
+    pub(super) fn rules_use_liquidations(&self, venue: Venue) -> bool {
         self.alerts.rules().iter().any(|rule| {
             rule.enabled
+                && rule.ticker.exchange.venue() == venue
                 && rule
                     .conditions
                     .iter()
@@ -160,9 +161,12 @@ impl MarketIntel {
                     self.scanner.bars_closed_at(&ticker, now),
                 ),
                 AlertMetric::LiquidationUsd1h => (ScanMetric::LiquidationUsd1h, 1.0, Some(now)),
-                AlertMetric::OpenInterestChange1h => {
-                    (ScanMetric::OpenInterestChange1h, 100.0, snapshot_time)
-                }
+                // Dated by the newest open interest point, which may not be a snapshot.
+                AlertMetric::OpenInterestChange1h => (
+                    ScanMetric::OpenInterestChange1h,
+                    100.0,
+                    self.scanner.open_interest_at(&ticker, now),
+                ),
                 AlertMetric::FundingRate8h => (ScanMetric::FundingRate8h, 100.0, snapshot_time),
                 AlertMetric::Premium => (ScanMetric::Premium, 100.0, snapshot_time),
                 AlertMetric::SpreadBps => (ScanMetric::SpreadBps, 1.0, snapshot_time),

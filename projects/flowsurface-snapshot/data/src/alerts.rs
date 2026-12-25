@@ -39,6 +39,9 @@ const NON_BAR_MAX_AGE_MS: u64 = 180_000;
 const BAR_MAX_AGE_GRACE_MS: u64 = 60_000;
 /// Relative volume is computed from 1h bars and observed at their close time.
 const RELATIVE_VOLUME_MAX_AGE_MS: u64 = 7_200_000;
+/// Binance publishes open interest as 5-minute points with a delay, so the
+/// latest point can lag by several minutes.
+const OPEN_INTEREST_MAX_AGE_MS: u64 = 900_000;
 const FUTURE_TOLERANCE_MS: u64 = 5_000;
 
 /// Market metric a condition can observe.
@@ -128,6 +131,7 @@ impl AlertMetric {
     fn max_age_ms(self, timeframe: Option<Timeframe>) -> u64 {
         match (self, self.is_bar_metric(), timeframe) {
             (Self::RelativeVolume, _, _) => RELATIVE_VOLUME_MAX_AGE_MS,
+            (Self::OpenInterestChange1h, _, _) => OPEN_INTEREST_MAX_AGE_MS,
             (_, true, Some(tf)) => tf.to_milliseconds().saturating_add(BAR_MAX_AGE_GRACE_MS),
             _ => NON_BAR_MAX_AGE_MS,
         }
@@ -1395,6 +1399,33 @@ mod tests {
         assert_eq!(
             engine.status(id, at(7_200_001)),
             Some(RuleStatus::Stale(AlertMetric::RelativeVolume))
+        );
+    }
+
+    #[test]
+    fn open_interest_uses_its_own_fifteen_minute_max_age() {
+        let mut engine = MetricAlertEngine::new();
+        let id = engine
+            .add_rule(
+                btc(),
+                None,
+                vec![cond(AlertMetric::OpenInterestChange1h, AlertOp::Above, 0.0)],
+                0,
+            )
+            .unwrap();
+        assert!(engine.observe(
+            btc(),
+            None,
+            AlertMetric::OpenInterestChange1h,
+            sample(1.0, 0)
+        ));
+
+        // Past the 180 s non-bar limit, still fresh within 15 min.
+        assert_eq!(engine.status(id, at(600_000)), Some(RuleStatus::Armed));
+        assert_eq!(engine.status(id, at(900_000)), Some(RuleStatus::Armed));
+        assert_eq!(
+            engine.status(id, at(900_001)),
+            Some(RuleStatus::Stale(AlertMetric::OpenInterestChange1h))
         );
     }
 

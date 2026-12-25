@@ -11,6 +11,9 @@ use crate::{Ticker, UnixMs};
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 /// One perpetual contract as reported by a venue's bulk endpoints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerpSnapshot {
@@ -86,6 +89,10 @@ pub struct Liquidation {
     pub notional_usd: f64,
 }
 
+/// Venues with a market-wide liquidation feed. Hyperliquid publishes
+/// liquidations only per user address, so it has no such feed.
+pub const LIQUIDATION_VENUES: [Venue; 3] = [Venue::Binance, Venue::Bybit, Venue::Okex];
+
 const BINANCE_FAPI: &str = "https://fapi.binance.com";
 const BYBIT_API: &str = "https://api.bybit.com";
 const HYPERLIQUID_INFO: &str = "https://api.hyperliquid.xyz/info";
@@ -146,7 +153,7 @@ async fn read_json(
         .map_err(|error| AdapterError::request_failed(&method, url, error))
 }
 
-async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, AdapterError> {
+pub(crate) async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, AdapterError> {
     read_json(reqwest::Method::GET, url, client.get(url)).await
 }
 
@@ -1289,11 +1296,32 @@ mod tests {
     }
 }
 
-/// One update from a venue's all-market liquidation feed.
-#[derive(Debug, Clone)]
+/// Symbols a liquidation feed reports on. A ticker outside it has no
+/// liquidation total at all, which is not the same as zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiquidationCoverage {
+    /// Every symbol of the feed's market.
+    All,
+    Only(Arc<HashSet<Ticker>>),
+}
+
+impl LiquidationCoverage {
+    pub fn includes(&self, ticker: &Ticker) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(tickers) => tickers.contains(ticker),
+        }
+    }
+}
+
+/// One update from a venue's liquidation feed.
+#[derive(Debug, Clone, PartialEq)]
 pub enum LiquidationEvent {
-    /// The feed connected; carries the local arrival time.
-    Connected(UnixMs),
+    /// The feed is live for `coverage`; events before `since` are not known.
+    Connected {
+        since: UnixMs,
+        coverage: LiquidationCoverage,
+    },
     /// The feed dropped; a reconnect follows after backoff.
     Disconnected(String),
     /// Liquidations received in one message. Never empty.
