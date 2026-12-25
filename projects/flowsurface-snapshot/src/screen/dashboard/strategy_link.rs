@@ -803,7 +803,8 @@ impl Dashboard {
     /// price counts as no price.
     fn fresh_mark(&mut self, ticker: TickerInfo, now: UnixMs) -> Option<f64> {
         let instrument = ticker.instrument_id();
-        self.seed_paper_quote_from_charts(ticker, None, None);
+        let scanner = self.paper_scanner_snapshot(instrument);
+        self.seed_paper_quote_from_charts(ticker, scanner.as_ref(), None);
         if self.paper.stale_price(instrument, now).is_some() {
             return None;
         }
@@ -1195,7 +1196,7 @@ impl Dashboard {
                 .map(|submitted| submitted.order_id)
                 .map_err(|error| error.to_string())
         });
-        match self.strategy_record(result) {
+        match self.strategy_record(ticker.instrument_id(), result) {
             Recorded::Placed => format!(
                 "placed {label} {} with a stop at {}",
                 qty.to_f64(),
@@ -1257,7 +1258,7 @@ impl Dashboard {
                 .map(|submitted| submitted.order_id)
                 .map_err(|error| error.to_string())
         });
-        let recorded = self.strategy_record(result);
+        let recorded = self.strategy_record(instrument, result);
         self.cancel_protective_stops(instrument, as_of);
         let sent_now = CloseRun {
             sent: sent + 1,
@@ -1337,8 +1338,13 @@ impl Dashboard {
 
     /// Shared tail of the strategy submits: the same bookkeeping as a ticket,
     /// and the engine's refusal or rejection reason.
-    fn strategy_record(&mut self, result: Result<u64, String>) -> Recorded {
-        match self.paper.record_submit(result, None, None) {
+    fn strategy_record(
+        &mut self,
+        instrument: exchange::InstrumentId,
+        result: Result<u64, String>,
+    ) -> Recorded {
+        let scanner = self.paper_scanner_snapshot(instrument);
+        match self.paper.record_submit(result, scanner.as_ref(), None) {
             Err(err) => Recorded::Refused(err),
             Ok(order_id) => match self.paper.rejection_reason(order_id) {
                 Some(reason) => Recorded::Refused(format!(
