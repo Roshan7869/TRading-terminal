@@ -389,6 +389,9 @@ impl Flowsurface {
             }
             Message::ExitRequested(windows) => {
                 self.recording.shutdown();
+                for layout in &mut self.layout_manager.layouts {
+                    layout.dashboard.shut_down_research();
+                }
                 self.save_state_to_disk(&windows);
                 return iced::exit();
             }

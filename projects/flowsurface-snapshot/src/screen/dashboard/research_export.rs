@@ -482,8 +482,8 @@ impl ExportPanel {
 
         let job = ExportJob {
             python: expand_home(self.python.trim()),
-            scripts_dir: PathBuf::from(self.scripts.trim()),
-            algotrading: PathBuf::from(self.algotrading.trim()),
+            scripts_dir: expand_home(self.scripts.trim()),
+            algotrading: expand_home(self.algotrading.trim()),
             out_dir: signals_dir,
             strategy: strategy.name.clone(),
             strategy_file: strategy.file.clone(),
@@ -607,9 +607,14 @@ impl ExportPanel {
         let selected = self
             .chosen
             .and_then(|index| options.iter().find(|choice| choice.index == index).cloned());
+        let placeholder = if options.is_empty() {
+            "Load strategies first"
+        } else {
+            "Choose a strategy"
+        };
         section = section.push(
             pick_list(options, selected, Message::StrategyPicked)
-                .placeholder("Load strategies first")
+                .placeholder(placeholder)
                 .text_size(text_size::SMALL)
                 .width(Length::Fill),
         );

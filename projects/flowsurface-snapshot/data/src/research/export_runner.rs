@@ -120,6 +120,7 @@ fn header_paths(dir: &Path) -> Result<Vec<PathBuf>, ExportRunError> {
         .filter(|entry| {
             entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && !entry.file_name().to_string_lossy().contains("__v-")
         })
         .map(|entry| entry.path())
         .collect();
@@ -383,8 +384,13 @@ pub fn run_export(
             if let Some(pipe) = stderr {
                 pump(pipe, |line| {
                     if let Ok(mut text) = kept.lock() {
-                        let room = KEPT_STDERR_BYTES.saturating_sub(text.len());
-                        text.push_str(cut(line, room));
+                        // The reason comes last, so the oldest text goes first.
+                        text.push_str(line);
+                        let mut from = text.len().saturating_sub(KEPT_STDERR_BYTES);
+                        while !text.is_char_boundary(from) {
+                            from += 1;
+                        }
+                        text.drain(..from);
                     }
                 });
             }
@@ -429,8 +435,15 @@ pub fn run_export(
         return Err(ExportRunError::Cancelled);
     }
     let code = child.status().and_then(|status| status.code());
-    match code {
-        Some(0) | Some(1) => read_summary(&job.out_dir, started),
+    let summary = match code {
+        Some(0) | Some(1) => Some(read_summary(&job.out_dir, started)),
+        _ => None,
+    };
+    match summary {
+        // Python itself exits with 1 when it fails before the first export.
+        Some(result) if code == Some(0) || !matches!(result, Err(ExportRunError::NoSummary)) => {
+            result
+        }
         _ => {
             let kept = stderr_kept
                 .lock()
@@ -1099,7 +1112,7 @@ mod tests {
         let started = Instant::now();
         let result = run_export(&job, |_| {}, || false);
         assert!(
-            matches!(result, Err(ExportRunError::Exporter(_))),
+            matches!(&result, Err(ExportRunError::Exporter(reason)) if reason.contains("the strategy is broken")),
             "{result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(30));

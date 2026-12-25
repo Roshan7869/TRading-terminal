@@ -38,6 +38,7 @@ FOLDERS = ("top", "generated", "ssrn", "archived")
 GRID_LIMIT = 64
 MAX_GRID_BYTES = 1 << 16
 
+DEFAULT_TIMEFRAME = "1h"
 STOP = threading.Event()
 RUNNING = set()
 LOCK = threading.Lock()
@@ -157,15 +158,18 @@ def plan(item, pair, args, root, out_dir, names, variant=None):
         result.update(status="skipped", reason="archived; pass --include-archived to run it")
         return result, None
     native = item["timeframe"]
-    if native is None:
+    if native is None and variant is None:
         result.update(status="skipped", reason="timeframe is set in code, not as a plain value; "
                                                "run it alone with export_signals.py")
         return result, None
-    run_tf = native
-    if native != args.timeframe and es.CandleStore(root, native)._file(pair, native) is None:
+    data_tf = args.timeframe or DEFAULT_TIMEFRAME
+    # A variant is compared with a plain export, so it runs on the timeframe asked for.
+    run_tf = native if variant is None else args.timeframe or native or DEFAULT_TIMEFRAME
+    if (variant is None and native != data_tf
+            and es.CandleStore(root, native)._file(pair, native) is None):
         result.update(timeframe=native,
                       status="skipped",
-                      reason=f"native timeframe {native} differs from {args.timeframe} and "
+                      reason=f"native timeframe {native} differs from {data_tf} and "
                              f"there is no {native} candle file for {pair}")
         return result, None
     result["timeframe"] = run_tf
@@ -321,7 +325,8 @@ def build_parser():
                         help="which parts of user_data/strategies to consider: "
                              "top, generated, ssrn, archived (default: all of them)")
     parser.add_argument("--pairs", default="BTC/USDT:USDT", help="comma-separated pairs")
-    parser.add_argument("--timeframe", default="1h", help="the data timeframe (default 1h)")
+    parser.add_argument("--timeframe",
+                        help="the data timeframe (default 1h; with --grid the strategy's own)")
     parser.add_argument("--timerange", help="for example 20200101-")
     parser.add_argument("--include-archived", action="store_true",
                         help="run archived and quarantined strategies too (marked in the summary)")
@@ -360,7 +365,8 @@ def run(args):
         chosen, missing = select(items, args)
         plans = [(item, pair, None) for item in chosen for pair in pairs]
         summary_stem = "summary"
-    names = output_names(chosen)
+    # Variants of one strategy must not overwrite those of a namesake in another file.
+    names = output_names(items if args.grid else chosen)
 
     results, jobs = [], []
     for name in missing:
@@ -399,7 +405,7 @@ def run(args):
         "algotrading": str(root),
         "algotrading_revision": es.git_revision(root),
         "out": str(out_dir),
-        "timeframe": args.timeframe,
+        "timeframe": args.timeframe or DEFAULT_TIMEFRAME,
         "timerange": args.timerange,
         "pairs": pairs,
         "folders": args.folders.split(","),

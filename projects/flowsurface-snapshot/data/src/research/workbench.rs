@@ -15,8 +15,8 @@ use super::lab::{
     walk_forward, with_actual_funding,
 };
 use super::signals::{
-    ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet, evaluate_signals,
-    evaluate_signals_holdout,
+    ExitModel, LookaheadStatus, SignalError, SignalHeader, SignalHoldoutReport, SignalSet,
+    evaluate_signals, evaluate_signals_holdout,
 };
 use super::signals_walk::{SignalWalkForward, walk_forward_signals};
 use super::stats::{
@@ -158,6 +158,9 @@ pub struct LabRun {
     pub parameter_stability: Vec<FamilyStability>,
     /// Best in-sample settings per family that varies two or more parameters.
     pub rankings: Vec<FamilyRanking>,
+    /// Holdout trades of every row with actual funding, as the rows count them.
+    #[serde(skip)]
+    pub row_trades: Vec<Vec<SimulatedTrade>>,
     /// Changed Python parameters that altered no signal, so nothing was learned.
     pub setting_notes: Vec<String>,
     /// The grid the run was asked to test.
@@ -172,16 +175,10 @@ pub struct LabRun {
 const ALL_PYTHON: &str = "All Python strategies";
 
 impl LabRun {
-    /// Label and holdout trades of one row: built-in strategies first, then the
-    /// Python exports.
+    /// Label and holdout trades of one row, on the same costs as the row.
     pub fn holdout_trades(&self, row: usize) -> Option<(&str, &[SimulatedTrade])> {
         let label = self.rows.get(row)?.label.as_str();
-        let built_in = self.report.candidates.len();
-        let trades = match self.report.candidates.get(row) {
-            Some(candidate) => &candidate.holdout_metrics.trades,
-            None => &self.python.get(row - built_in)?.holdout.holdout.trades,
-        };
-        Some((label, trades))
+        Some((label, self.row_trades.get(row)?))
     }
 }
 
@@ -499,9 +496,11 @@ pub fn run_lab(
     let picked = judge.run(&picked_candidate.holdout_metrics.trades, &mut should_cancel)?;
 
     let mut rows = Vec::with_capacity(raw.len());
+    let mut row_trades = Vec::with_capacity(raw.len());
     for (index, candidate) in report.candidates.iter().enumerate() {
         checkpoint(&mut should_cancel)?;
         let metrics = &judge.funded(&candidate.holdout_metrics);
+        row_trades.push(metrics.trades.clone());
         let p = corrected[index];
         let label = strategy_label(&candidate.params);
         let trades = &candidate.holdout_metrics.trades;
@@ -569,6 +568,7 @@ pub fn run_lab(
         let p = corrected[report.candidates.len() + offset];
         let ci = ci_from_lab(&lab);
         let metrics = &judge.funded(&holdout.holdout);
+        row_trades.push(metrics.trades.clone());
         let passed = p < ALPHA
             && metrics.net_expectancy > 0.0
             && ci.is_some_and(|v| v > 0.0)
@@ -693,6 +693,7 @@ pub fn run_lab(
         parameter_stability,
         rankings,
         setting_notes,
+        row_trades,
         grid: job.grid.clone(),
         settings_tested,
         python: python_runs,
@@ -716,24 +717,46 @@ fn set_name(set: &SignalSet) -> String {
     }
 }
 
-/// Strategies exported with two or more settings. The code must be the same, so
-/// that only the settings differ.
+/// Strategies exported with two or more settings. The code, its helpers and every
+/// parameter that no variant changes must be the same.
 fn setting_families(clean: &[CleanSet]) -> Vec<(String, Vec<&CleanSet>)> {
-    let mut families: Vec<(&str, &str, Vec<&CleanSet>)> = Vec::new();
+    let changed: std::collections::BTreeSet<(&str, &str)> = clean
+        .iter()
+        .flat_map(|item| {
+            let header = item.set.header();
+            header
+                .variant
+                .keys()
+                .map(|name| (header.strategy.as_str(), name.as_str()))
+        })
+        .collect();
+    let same_base = |a: &SignalHeader, b: &SignalHeader| {
+        let kept = |header: &SignalHeader| {
+            let mut params = header.params.clone();
+            params.retain(|name, _| !changed.contains(&(a.strategy.as_str(), name.as_str())));
+            params
+        };
+        a.strategy == b.strategy
+            && a.strategy_sha256 == b.strategy_sha256
+            && a.helper_sha256 == b.helper_sha256
+            && kept(a) == kept(b)
+    };
+    let mut families: Vec<Vec<&CleanSet>> = Vec::new();
     for item in clean {
-        let header = item.set.header();
-        let key = (header.strategy.as_str(), header.strategy_sha256.as_str());
-        match families.iter_mut().find(|(a, b, _)| (*a, *b) == key) {
-            Some((_, _, members)) => members.push(item),
-            None => families.push((key.0, key.1, vec![item])),
+        match families
+            .iter_mut()
+            .find(|members| same_base(members[0].set.header(), item.set.header()))
+        {
+            Some(members) => members.push(item),
+            None => families.push(vec![item]),
         }
     }
     families
         .into_iter()
-        .filter(|(_, _, members)| {
+        .filter(|members| {
             members.len() > 1 && members.iter().any(|m| !m.set.header().variant.is_empty())
         })
-        .map(|(name, _, members)| (name.to_owned(), members))
+        .map(|members| (members[0].set.header().strategy.clone(), members))
         .collect()
 }
 
@@ -803,7 +826,13 @@ fn ineffective_parameters(family: &str, members: &[&CleanSet]) -> Vec<String> {
         variant.remove(name);
         variant
     };
-    let rules = |set: &SignalSet| (set.header().stoploss, set.header().trailing_stop_positive);
+    // The header holds every exit rule; blank what differs by definition.
+    let rules = |set: &SignalSet| SignalHeader {
+        variant: Default::default(),
+        params: Default::default(),
+        lookahead: members[0].set.header().lookahead.clone(),
+        ..set.header().clone()
+    };
     let mut notes = Vec::new();
     for name in names {
         let mut compared = 0;
@@ -1586,7 +1615,7 @@ pub fn render_markdown(run: &LabRun) -> String {
 
     line!("## Walk-forward of the Python strategies");
     line!(
-        "Each month the best performer of the year before is picked and traded for that month. Only files with a clean look-ahead check take part. The test months overlap the holdout, so this is a second view of the same data, not extra proof."
+        "Each month the best performer of the year before is picked and traded for that month. Only files with a clean look-ahead check take part. The test months overlap the holdout, so this is a second view of the same data, not extra proof. Walk-forward uses the flat funding rate, not the actual one."
     );
     line!();
     if run.python_walk_forward.is_empty() {
@@ -1616,7 +1645,7 @@ pub fn render_markdown(run: &LabRun) -> String {
     line!();
     if let Some(flow) = &run.flow {
         line!(
-            "Entries are split by whether aggressive buying or selling agreed with them, using only bars closed before the entry. Skipping an entry would free the strategy for a later one, so this measures what the filter knows, not the result of trading with it."
+            "Entries are split by whether aggressive buying or selling agreed with them, using only bars closed before the entry. Skipping an entry would free the strategy for a later one, so this measures what the filter knows, not the result of trading with it. The difference compares longs with longs and shorts with shorts. The test treats trades as independent; close entries share flow, so read a p-value just below 0.05 as weak."
         );
         line!();
         line!("- Data: {}", cell(&flow.source));

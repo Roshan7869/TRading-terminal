@@ -100,6 +100,8 @@ pub struct FlowSplit {
     pub unknown: usize,
     pub confirmed_bps: Option<f64>,
     pub against_bps: Option<f64>,
+    /// Confirmed minus against among trades of the same direction, averaged over
+    /// both directions. Not the plain difference of the two means above.
     pub difference_bps: Option<f64>,
     pub p_value: Option<f64>,
     pub corrected_p: Option<f64>,
@@ -380,35 +382,85 @@ fn mean_of(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
+/// Net bps of confirmed and against trades of one direction.
+#[derive(Default)]
+struct Side {
+    confirmed: Vec<f64>,
+    against: Vec<f64>,
+}
+
+impl Side {
+    /// Weight of this side in the pooled difference: the usual harmonic size,
+    /// zero unless both groups have trades.
+    fn weight(&self) -> f64 {
+        let (c, a) = (self.confirmed.len() as f64, self.against.len() as f64);
+        if c > 0.0 && a > 0.0 {
+            c * a / (c + a)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Confirmed minus against, compared within longs and within shorts and then
+/// averaged. Without this, flow that leans one way all year would only compare
+/// longs with shorts.
+fn stratified_difference(sides: &[Side]) -> Option<f64> {
+    let total: f64 = sides.iter().map(Side::weight).sum();
+    (total > 0.0).then(|| {
+        sides
+            .iter()
+            .filter_map(|side| {
+                let gap = mean_of(&side.confirmed)? - mean_of(&side.against)?;
+                Some(gap * side.weight())
+            })
+            .sum::<f64>()
+            / total
+    })
+}
+
 /// One-sided permutation p-value that confirmed trades earn more than against
-/// trades. Labels are shuffled 5000 times; the result is `(1 + hits) / (1 + n)`.
-fn permutation_p<F>(
-    confirmed: &[f64],
-    against: &[f64],
-    seed: u64,
-    should_cancel: &mut F,
-) -> Result<f64, ResearchError>
+/// trades of the same direction. Labels are shuffled 5000 times within each
+/// direction; the result is `(1 + hits) / (1 + n)`.
+fn permutation_p<F>(sides: &[Side], seed: u64, should_cancel: &mut F) -> Result<f64, ResearchError>
 where
     F: FnMut() -> bool,
 {
-    let observed = mean_of(confirmed).unwrap_or(0.0) - mean_of(against).unwrap_or(0.0);
-    let n_confirmed = confirmed.len();
-    let n_against = against.len();
-    let mut pooled: Vec<f64> = confirmed.iter().chain(against).copied().collect();
-    let total: f64 = pooled.iter().sum();
+    let observed = stratified_difference(sides).unwrap_or(0.0);
+    let weights: f64 = sides.iter().map(Side::weight).sum();
+    // Pooled returns, number confirmed, sum and weight of each usable side.
+    let mut pools: Vec<(Vec<f64>, usize, f64, f64)> = sides
+        .iter()
+        .filter(|side| side.weight() > 0.0)
+        .map(|side| {
+            let pooled: Vec<f64> = side
+                .confirmed
+                .iter()
+                .chain(&side.against)
+                .copied()
+                .collect();
+            let sum = pooled.iter().sum();
+            (pooled, side.confirmed.len(), sum, side.weight())
+        })
+        .collect();
     let mut rng = SplitMix64::new(seed);
     let mut hits = 0usize;
     for _ in 0..PERMUTATIONS {
         if should_cancel() {
             return Err(ResearchError::Cancelled);
         }
-        for i in (1..pooled.len()).rev() {
-            let j = rng.gen_range_usize(i + 1);
-            pooled.swap(i, j);
+        let mut weighted = 0.0;
+        for (pooled, n_confirmed, total, weight) in &mut pools {
+            for i in (1..pooled.len()).rev() {
+                let j = rng.gen_range_usize(i + 1);
+                pooled.swap(i, j);
+            }
+            let first: f64 = pooled.iter().take(*n_confirmed).sum();
+            let n_against = pooled.len() - *n_confirmed;
+            weighted +=
+                *weight * (first / *n_confirmed as f64 - (*total - first) / n_against as f64);
         }
-        let first: f64 = pooled.iter().take(n_confirmed).sum();
-        let diff = first / n_confirmed as f64 - (total - first) / n_against as f64;
-        if diff >= observed - 1e-12 {
+        if weighted / weights >= observed - 1e-12 {
             hits += 1;
         }
     }
@@ -435,8 +487,7 @@ where
             "flow test needs a positive position size, got {notional}"
         )));
     }
-    let mut confirmed = Vec::new();
-    let mut against = Vec::new();
+    let mut sides = [Side::default(), Side::default()];
     let mut unknown = 0usize;
     for trade in trades {
         if should_cancel() {
@@ -448,22 +499,40 @@ where
                 "a trade has a non-finite net PnL".to_owned(),
             ));
         }
+        let [long, short] = &mut sides;
+        let side = match trade.direction {
+            TradeDirection::Long => long,
+            TradeDirection::Short => short,
+        };
         match verdict(flow, trade, rule) {
-            Verdict::Confirmed => confirmed.push(bps),
-            Verdict::Against => against.push(bps),
+            Verdict::Confirmed => side.confirmed.push(bps),
+            Verdict::Against => side.against.push(bps),
             Verdict::Unknown => unknown += 1,
         }
     }
+    let confirmed: Vec<f64> = sides
+        .iter()
+        .flat_map(|s| s.confirmed.iter().copied())
+        .collect();
+    let against: Vec<f64> = sides
+        .iter()
+        .flat_map(|s| s.against.iter().copied())
+        .collect();
+    // Only a direction with trades in both groups can be compared.
+    let usable = |count: fn(&Side) -> usize| -> usize {
+        sides
+            .iter()
+            .filter(|side| side.weight() > 0.0)
+            .map(count)
+            .sum()
+    };
+    let enough = usable(|s| s.confirmed.len()) >= MIN_GROUP_TRADES
+        && usable(|s| s.against.len()) >= MIN_GROUP_TRADES;
     let confirmed_bps = mean_of(&confirmed);
     let against_bps = mean_of(&against);
-    let difference_bps = confirmed_bps.zip(against_bps).map(|(c, a)| c - a);
-    let p_value = if confirmed.len() >= MIN_GROUP_TRADES && against.len() >= MIN_GROUP_TRADES {
-        Some(permutation_p(
-            &confirmed,
-            &against,
-            seed,
-            &mut should_cancel,
-        )?)
+    let difference_bps = stratified_difference(&sides);
+    let p_value = if enough {
+        Some(permutation_p(&sides, seed, &mut should_cancel)?)
     } else {
         None
     };
@@ -621,6 +690,40 @@ mod tests {
             net_pnl,
             hold_bars: 1,
         }
+    }
+
+    /// Flow that always leans to buyers says nothing, even when longs win.
+    #[test]
+    fn one_sided_flow_is_not_a_benefit() {
+        let bars = (0..200)
+            .map(|h| FlowBar {
+                time: at(h),
+                buy: 2.0,
+                sell: 1.0,
+            })
+            .collect();
+        let trades: Vec<SimulatedTrade> = (0..80)
+            .map(|i| {
+                let (side, pnl) = if i % 2 == 0 {
+                    (TradeDirection::Long, 1.0)
+                } else {
+                    (TradeDirection::Short, -1.0)
+                };
+                trade(side, 30 + i * 2, pnl)
+            })
+            .collect();
+        let split = split_by_flow(
+            &trades,
+            1_000.0,
+            &series(bars),
+            FlowRule::CandleDelta,
+            1,
+            never,
+        )
+        .unwrap();
+        assert_eq!((split.confirmed, split.against), (40, 40));
+        assert_eq!(split.difference_bps, None);
+        assert_eq!(split.p_value, None);
     }
 
     fn never() -> bool {

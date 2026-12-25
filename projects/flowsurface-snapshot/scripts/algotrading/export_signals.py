@@ -523,7 +523,12 @@ def normalise_override(name, param, value):
         raise ExportError(f"{name} must be a whole number, not {value!r}")
     if not param.low <= value <= param.high:
         raise ExportError(f"{name} must be between {param.low} and {param.high}, not {value}")
-    return round(value, param.decimals) if kind == "decimal" else value
+    if kind == "decimal":
+        rounded = round(value, param.decimals)
+        if not math.isclose(rounded, value, rel_tol=0, abs_tol=1e-12):
+            raise ExportError(f"{name} takes at most {param.decimals} decimals, not {value}")
+        return rounded
+    return value
 
 
 def normalise_special(name, value):

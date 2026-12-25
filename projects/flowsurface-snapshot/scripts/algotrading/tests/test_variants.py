@@ -281,6 +281,32 @@ def test_grid_run_writes_variant_files_and_a_separate_summary(vrepo):
     assert (out / "summary-grid.txt").is_file()
 
 
+def test_grid_runs_on_the_timeframe_asked_for(vrepo):
+    source = vrepo / "user_data" / "strategies" / "param.py"
+    source.write_text(source.read_text().replace('timeframe = "1h"', 'timeframe = "4h"'))
+    assert 'timeframe = "4h"' in source.read_text()
+    grid = write_grid(vrepo, {"strategy": "Param", "params": {"window": [7]}})
+    done = batch(vrepo, vrepo / "out", "--grid", str(grid), "--timeframe", "1h")
+    assert done.returncode == 0, done.stderr + done.stdout
+    assert [p.name.split("__")[-1] for p in (vrepo / "out").glob("*.jsonl")] == ["1h.jsonl"]
+
+
+def test_variants_of_namesakes_do_not_overwrite_each_other(vrepo):
+    source = vrepo / "user_data" / "strategies" / "param.py"
+    source.with_name("param2.py").write_text(source.read_text())
+    for number, file in enumerate(["param.py", "param2.py"]):
+        grid = write_grid(vrepo, {"strategy": "Param", "strategy_file": file,
+                                  "params": {"window": [7]}}, f"{number}.json")
+        assert batch(vrepo, vrepo / "out", "--grid", str(grid)).returncode == 0
+    assert len(list((vrepo / "out").glob("*.jsonl"))) == 2
+
+
+def test_a_value_with_too_many_decimals_is_refused(vrepo):
+    code, err, _, _ = export_one(vrepo, "Param", "--set", "scale=1.04")
+    assert code == 2
+    assert "at most 1 decimals" in err
+
+
 def read_variant(path):
     return json.loads(path.read_text().splitlines()[0])["variant"]
 

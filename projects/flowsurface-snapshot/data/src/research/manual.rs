@@ -21,7 +21,7 @@ pub enum ManualError {
     #[error("there are no closed paper trades in this market to compare with")]
     NoManualTrades,
     #[error(
-        "your paper trades ({manual_from} to {manual_to}) lie outside the tested candles ({candles_from} to {candles_to}); download newer candles that cover them and run the test again"
+        "your paper trades ({manual_from} to {manual_to}) lie outside the period this run is judged on ({candles_from} to {candles_to}). If they are newer, update your candle files and run the test again. If they are older, they fall in the part used to pick strategies and cannot be compared fairly"
     )]
     OutsideCandles {
         manual_from: String,
@@ -68,6 +68,8 @@ pub struct ManualComparison {
     pub strategy: String,
     pub from: UnixMs,
     pub to: UnixMs,
+    /// Closed manual trades not fully inside the judged period.
+    pub left_out: usize,
     pub manual: SideStats,
     pub strategy_stats: SideStats,
     pub agreement: Agreement,
@@ -207,6 +209,7 @@ pub fn compare_with_manual(
         strategy: strategy.to_owned(),
         from,
         to,
+        left_out: manual.len() - inside.len(),
         manual: manual_stats,
         strategy_stats,
         agreement,
@@ -225,6 +228,10 @@ impl ManualComparison {
                 day(self.from),
                 day(self.to)
             ),
+            match self.left_out {
+                0 => "All your closed trades in this market fall in that period.".to_owned(),
+                n => format!("{n} of your closed trades fall outside the period this run is judged on and are left out."),
+            },
             "Both sides are simulated. Your paper trades use the fees recorded by the paper account; the strategy uses the costs of this run.".to_owned(),
             side_line("Your paper trades", &self.manual),
             side_line(&format!("{} (strategy)", self.strategy), &self.strategy_stats),
@@ -513,6 +520,7 @@ mod tests {
         assert_eq!(cmp.from, UnixMs::from_millis(600_000));
         assert_eq!(cmp.to, UnixMs::from_millis(1_950_000));
 
+        assert_eq!(cmp.left_out + cmp.manual.trades, example_manual().len());
         assert_eq!(cmp.manual.trades, 6);
         assert_eq!(cmp.manual.wins, 4);
         assert_eq!(cmp.manual.total_bps, 110.0);
@@ -642,8 +650,8 @@ mod tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
-        assert!(err.to_string().contains("lie outside the tested candles"));
-        assert!(err.to_string().contains("download newer candles"));
+        assert!(err.to_string().contains("lie outside the period"));
+        assert!(err.to_string().contains("update your candle files"));
     }
 
     #[test]

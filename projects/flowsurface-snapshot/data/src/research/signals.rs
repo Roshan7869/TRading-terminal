@@ -99,6 +99,9 @@ pub struct SignalHeader {
     pub schema: String,
     pub strategy: String,
     pub strategy_sha256: String,
+    /// Hash of each helper module the strategy imports.
+    #[serde(default)]
+    pub helper_sha256: serde_json::Value,
     pub algotrading_revision: String,
     pub pair: String,
     pub timeframe: String,

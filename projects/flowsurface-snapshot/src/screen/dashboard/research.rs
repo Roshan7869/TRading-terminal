@@ -1037,6 +1037,13 @@ impl ResearchLab {
         }
     }
 
+    /// Stops the run and the export. The app waits for its worker threads when it
+    /// closes, so they must be told first.
+    pub fn shut_down(&mut self) {
+        self.cancel_run();
+        self.export.stop();
+    }
+
     /// Stops a Python export that is running. Called when the drawer closes.
     pub fn stop_export(&mut self) {
         self.export.stop();
@@ -1799,6 +1806,10 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
 }
 
 impl Dashboard {
+    pub fn shut_down_research(&mut self) {
+        self.research_lab.shut_down();
+    }
+
     /// Closed paper trades in the market of the research results. Only the
     /// account that trades live prices counts, never a practice account.
     pub(super) fn manual_trades(&self) -> Result<Vec<ManualTrade>, String> {
