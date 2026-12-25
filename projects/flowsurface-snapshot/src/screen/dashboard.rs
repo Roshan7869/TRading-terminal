@@ -15,6 +15,8 @@ use data::replay::{ReplaySpeed, ReplayStepMode};
 
 use demo::{DemoPipeline, FeedSource};
 
+mod trade_snapshots;
+
 use super::DashboardError;
 use crate::layout::{ChartResourcesMessage, SharedChartResources};
 use crate::{
@@ -140,6 +142,12 @@ pub enum Message {
     RecordingLoad(Vec<PathBuf>),
     /// Input from a market intelligence drawer, handled by the app.
     Intel(market_intel::Message),
+    /// Published funding for a paper position, asked for at the given time.
+    PaperFunding(
+        exchange::InstrumentId,
+        UnixMs,
+        Result<Vec<exchange::funding::FundingSettlement>, String>,
+    ),
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
 }
@@ -1612,9 +1620,12 @@ impl Dashboard {
                 }
             }
             Message::PaperExportJournal => {
-                if let Err(err) = self.paper.export_validated_journal_csv() {
+                if let Err(err) = self.export_paper_journal() {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperFunding(instrument, asked_at, result) => {
+                self.on_paper_funding(instrument, asked_at, result);
             }
             Message::PaperDesk(message) => {
                 self.paper_desk_update(message);
@@ -2762,9 +2773,14 @@ impl Dashboard {
         // Only a book some pane accepted as in sync may price paper fills.
         if accepted
             && dispatch_source != Some(FeedSource::Replay)
-            && let StreamKind::Depth { ticker_info, .. } = stream
+            && let StreamKind::Depth {
+                ticker_info,
+                depth_aggr,
+                ..
+            } = stream
         {
-            self.on_paper_live_depth(*ticker_info, &depth, meta.arrival_time);
+            let grouped = matches!(depth_aggr, StreamTicksize::ServerSide(m) if m.0 > 1);
+            self.on_paper_live_depth(*ticker_info, update_t, grouped, &depth, meta.arrival_time);
         }
 
         for pane_uuid in painted_demo_panes {
@@ -2787,6 +2803,7 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2797,14 +2814,22 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_trades(stream, buffer, update_t, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
             });
+
+        if accepted
+            && dispatch_source != Some(FeedSource::Replay)
+            && let StreamKind::Trades { ticker_info } = stream
+        {
+            self.on_paper_live_trades(*ticker_info, buffer, meta.arrival_time);
+        }
 
         for pane_uuid in painted_demo_panes {
             self.demo.request_paint(pane_uuid);
@@ -3197,6 +3222,9 @@ impl Dashboard {
         }
         self.tick_replay_wall_clock(now);
         self.autosave_paper_journal(now);
+        tasks.extend(self.poll_paper_funding(now, &data_sources.api_http));
+        let snapshot_dir = self.trade_snapshot_dir();
+        self.update_trade_snapshots(now, snapshot_dir.as_deref());
         self.research.pump_once();
         Task::batch(tasks)
     }
@@ -6321,7 +6349,8 @@ mod tests {
             133.5,
             123.5,
             124.0,
-            Volume::TotalOnly(Qty::from_f64(10.0)),
+            // Live volume is quote value by default: about 10 coins.
+            Volume::TotalOnly(Qty::from_f64(1_200.0)),
             btc.min_ticksize,
         );
         let _ = dash.ingest_live_kline(
@@ -6390,7 +6419,7 @@ mod tests {
             124.0,
             118.5,
             119.0,
-            Volume::TotalOnly(Qty::from_f64(10.0)),
+            Volume::TotalOnly(Qty::from_f64(1_200.0)),
             btc.min_ticksize,
         );
         let _ = dash.ingest_live_kline(

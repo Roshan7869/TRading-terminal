@@ -8,7 +8,7 @@
 //!
 //! Money is always integer cents (`i64`) and prices and quantities stay in
 //! their fixed-point units; no floating point is used for money. Realized P&L
-//! and fees reconcile to the cent with [`PaperLedger`]-level totals: the sum of
+//! and costs reconcile to the cent with [`PaperLedger`]-level totals: the sum of
 //! `net_pnl_cents` over all episodes equals the account's
 //! `net_realized_pnl_cents`.
 
@@ -29,7 +29,7 @@ const BPS_DENOMINATOR: i128 = 10_000;
 const MS_PER_HOUR: u64 = 3_600_000;
 const CSV_HEADER: &str = "open_ledger_index,instrument,side,open_time_ms,close_time_ms,\
 entry_qty_units,avg_entry_price_units,avg_exit_price_units,gross_pnl_cents,fees_cents,\
-net_pnl_cents,fill_count,setup,ambiguity_flags";
+net_pnl_cents,fill_count,setup,ambiguity_flags,funding_cents";
 
 /// Ambiguity flag set when an ambiguous bar was evaluated while the episode
 /// was open on the same instrument.
@@ -71,7 +71,10 @@ pub struct TradeEpisode {
     pub gross_pnl_cents: i64,
     /// Fees attributed to this episode (entry and exit fills, flip fills split).
     pub fees_cents: i64,
-    /// `gross_pnl_cents - fees_cents`.
+    /// Net funding paid while it was open; negative when more was received.
+    #[serde(default)]
+    pub funding_cents: i64,
+    /// `gross_pnl_cents - fees_cents - funding_cents`.
     pub net_pnl_cents: i64,
     /// Number of fills touching this episode. A flip fill counts toward both episodes.
     pub fill_count: u64,
@@ -256,6 +259,7 @@ struct EpisodeBuilder {
     exit_value: i128,
     gross_pnl_cents: i64,
     fees_cents: i64,
+    funding_cents: i64,
     fill_count: u64,
     setup: Option<String>,
     flags: Vec<String>,
@@ -278,7 +282,11 @@ impl EpisodeBuilder {
             avg_exit_price,
             gross_pnl_cents: self.gross_pnl_cents,
             fees_cents: self.fees_cents,
-            net_pnl_cents: self.gross_pnl_cents.saturating_sub(self.fees_cents),
+            funding_cents: self.funding_cents,
+            net_pnl_cents: self
+                .gross_pnl_cents
+                .saturating_sub(self.fees_cents)
+                .saturating_sub(self.funding_cents),
             fill_count: self.fill_count,
             setup: self.setup,
             ambiguity_flags: self.flags,
@@ -365,6 +373,18 @@ impl EpisodeFolder {
         }
     }
 
+    /// Charges funding to the trade that was open just before `settled_at`,
+    /// which may have closed before the rate was published.
+    fn on_funding(&mut self, instrument: InstrumentId, settled_at: UnixMs, cents: i64) {
+        if let Some(episode) = self.episodes.iter_mut().rev().find(|e| {
+            e.instrument == instrument
+                && e.open_time < settled_at
+                && e.close_time.is_none_or(|closed| closed >= settled_at)
+        }) {
+            episode.funding_cents += cents;
+        }
+    }
+
     fn open_episode(&mut self, fill: &FillView, qty: i64, fee: i64) -> usize {
         let setup = self.order_tags.get(&fill.order_id).cloned().flatten();
         let side = match fill.side {
@@ -383,6 +403,7 @@ impl EpisodeFolder {
             exit_value: 0,
             gross_pnl_cents: 0,
             fees_cents: fee,
+            funding_cents: 0,
             fill_count: 1,
             setup,
             flags: Vec::new(),
@@ -459,6 +480,12 @@ pub fn build_episodes(ledger: &PaperLedger) -> Vec<TradeEpisode> {
             PaperLedgerEventKind::AmbiguousBarEvaluated { instrument, .. } => {
                 folder.on_ambiguous_bar(*instrument);
             }
+            PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at,
+                funding_cents,
+                ..
+            } => folder.on_funding(*instrument, *settled_at, *funding_cents),
             _ => {}
         }
     }
@@ -473,8 +500,8 @@ pub fn build_episodes(ledger: &PaperLedger) -> Vec<TradeEpisode> {
 // --- Equity and drawdown ---
 
 /// Realized-equity curve: the starting cash, then one point per `OrderFilled`
-/// equal to `initial_cash_cents` plus the cumulative `gross - fee` of all fills
-/// so far. Without the first point a loss on the first fill would not count
+/// or funding entry equal to `initial_cash_cents` plus the cumulative realized
+/// P&L less fees and funding so far. Without the first point a loss on the first fill would not count
 /// as drawdown.
 pub fn equity_curve(ledger: &PaperLedger, initial_cash_cents: i64) -> Vec<EquityPoint> {
     let mut realized = 0i64;
@@ -485,15 +512,17 @@ pub fn equity_curve(ledger: &PaperLedger, initial_cash_cents: i64) -> Vec<Equity
         .into_iter()
         .collect();
     for entry in &ledger.entries {
-        if let PaperLedgerEventKind::OrderFilled {
-            fee_cents,
-            gross_realized_pnl_cents,
-            ..
-        } = &entry.kind
-        {
-            realized = realized.saturating_add(gross_realized_pnl_cents - fee_cents);
-            curve.push((entry.timestamp, initial_cash_cents.saturating_add(realized)));
-        }
+        let change = match &entry.kind {
+            PaperLedgerEventKind::OrderFilled {
+                fee_cents,
+                gross_realized_pnl_cents,
+                ..
+            } => gross_realized_pnl_cents - fee_cents,
+            PaperLedgerEventKind::FundingApplied { funding_cents, .. } => -funding_cents,
+            _ => continue,
+        };
+        realized = realized.saturating_add(change);
+        curve.push((entry.timestamp, initial_cash_cents.saturating_add(realized)));
     }
     curve
 }
@@ -764,6 +793,7 @@ pub fn export_episodes_csv(episodes: &[TradeEpisode]) -> String {
             episode.fill_count.to_string(),
             episode.setup.as_deref().map(csv_field).unwrap_or_default(),
             csv_field(&episode.ambiguity_flags.join(";")),
+            episode.funding_cents.to_string(),
         ];
         out.push_str(&fields.join(","));
         out.push('\n');
@@ -874,6 +904,7 @@ mod tests {
             avg_exit_price: None,
             gross_pnl_cents: 0,
             fees_cents: 0,
+            funding_cents: 0,
             net_pnl_cents: 0,
             fill_count: 1,
             setup: None,
@@ -1024,7 +1055,7 @@ mod tests {
         ep.ambiguity_flags = vec![FLAG_AMBIGUOUS_BAR.to_owned()];
         let csv = export_episodes_csv(&[ep]);
         let row = csv.lines().nth(1).expect("row");
-        assert!(row.ends_with(",\"a,\"\"b\"\"\",ambiguous_bar"));
+        assert!(row.ends_with(",\"a,\"\"b\"\"\",ambiguous_bar,0"));
         assert_eq!(csv.lines().count(), 2);
     }
 

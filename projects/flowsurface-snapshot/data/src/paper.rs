@@ -37,6 +37,7 @@ pub const PAPER_MODE_LABEL: &str = "PAPER TRADING (SIMULATED)";
 const CENT_DIVISOR_NO_CS: i128 = 100_000_000_000_000_000; // 10^11 (Price) * 10^8 (Qty) / 10^2 (cents)
 const CONTRACT_SCALE: i128 = 100_000_000; // 10^8
 /// OCO group prefix of engine-made bracket children; refused on user orders.
+const FUNDING_RATE_SCALE: i128 = 10_000_000_000; // rates are in 1e-10 units
 const BRACKET_GROUP_PREFIX: &str = "bracket-";
 const CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000_000_000; // 10^17 * 10^8
 
@@ -851,6 +852,41 @@ pub enum PaperLedgerEventKind {
         stop_price: Option<Price>,
         target_price: Option<Price>,
     },
+    /// A perpetual's funding settlement on the quantity held just before
+    /// `settled_at`. It is recorded once the venue publishes the rate, so the
+    /// entry's own timestamp is later.
+    FundingApplied {
+        instrument: InstrumentId,
+        settled_at: UnixMs,
+        /// Fraction per interval in 1e-10 units; longs pay when positive.
+        rate_e10: i64,
+        signed_qty_units: i64,
+        mark_price: Price,
+        notional_cents: i64,
+        /// Paid by the account when positive, received when negative.
+        funding_cents: i64,
+    },
+}
+
+/// A published funding settlement to charge to the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundingCharge {
+    pub settled_at: UnixMs,
+    pub rate_e10: i64,
+    pub mark_price: Price,
+}
+
+/// Where a resting limit order stands in the queue at its price.
+#[derive(Debug, Clone, Copy)]
+struct QueueSpot {
+    ahead_units: i64,
+    /// Exchange time of the book the estimate last saw. Earlier trades are
+    /// already reflected in it.
+    book_time: UnixMs,
+}
+
+const fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// One immutable entry in [`PaperLedger`].
@@ -1142,6 +1178,10 @@ pub struct PaperPosition {
     pub mark_value_cents: i64,
     pub gross_realized_pnl_cents: i64,
     pub fees_paid_cents: i64,
+    /// Net funding paid; negative when more was received.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub funding_paid_cents: i64,
+    /// Gross realized P&L less fees and funding.
     pub net_realized_pnl_cents: i64,
     pub unrealized_pnl_cents: i64,
     pub total_pnl_cents: i64,
@@ -1177,6 +1217,10 @@ pub struct PaperAccountSummary {
     pub initial_cash_cents: i64,
     pub gross_realized_pnl_cents: i64,
     pub total_fees_cents: i64,
+    /// Net funding paid; negative when more was received.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub total_funding_cents: i64,
+    /// Gross realized P&L less fees and funding.
     pub net_realized_pnl_cents: i64,
     pub unrealized_pnl_cents: i64,
     pub total_net_pnl_cents: i64,
@@ -1311,6 +1355,11 @@ impl PaperSnapshot {
             i128::from(self.summary.total_fees_cents),
         )?;
         check_eq_i128(
+            "summary.total_funding_cents",
+            i128::from(expected.summary.total_funding_cents),
+            i128::from(self.summary.total_funding_cents),
+        )?;
+        check_eq_i128(
             "summary.net_realized_pnl_cents",
             i128::from(expected.summary.net_realized_pnl_cents),
             i128::from(self.summary.net_realized_pnl_cents),
@@ -1442,6 +1491,11 @@ impl PaperSnapshot {
                 i128::from(act_pos.fees_paid_cents),
             )?;
             check_eq_i128(
+                &format!("{prefix}.funding_paid_cents"),
+                i128::from(exp_pos.funding_paid_cents),
+                i128::from(act_pos.funding_paid_cents),
+            )?;
+            check_eq_i128(
                 &format!("{prefix}.net_realized_pnl_cents"),
                 i128::from(exp_pos.net_realized_pnl_cents),
                 i128::from(act_pos.net_realized_pnl_cents),
@@ -1495,6 +1549,31 @@ impl PaperSnapshot {
             .iter()
             .map(|p| i128::from(p.fees_paid_cents))
             .sum();
+
+        // Independent of the fold: the funding entries themselves.
+        let ledger_funding_sum: i128 = ledger
+            .entries
+            .iter()
+            .map(|entry| match entry.kind {
+                PaperLedgerEventKind::FundingApplied { funding_cents, .. } => {
+                    i128::from(funding_cents)
+                }
+                _ => 0,
+            })
+            .sum();
+        check_eq_i128(
+            "position_funding_sum",
+            ledger_funding_sum,
+            self.positions
+                .iter()
+                .map(|p| i128::from(p.funding_paid_cents))
+                .sum(),
+        )?;
+        check_eq_i128(
+            "summary_funding",
+            ledger_funding_sum,
+            i128::from(self.summary.total_funding_cents),
+        )?;
 
         check_eq_i128(
             "fee_entries_sum",
@@ -2135,6 +2214,9 @@ pub struct PaperCompanionState {
     /// Price extremes keyed by [`crate::journal::TradeEpisode::open_ledger_index`].
     pub excursions: BTreeMap<u64, EpisodeExcursion>,
     pub annotations: JournalAnnotations,
+    /// Funding is charged for settlements after this time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_from: Option<UnixMs>,
 }
 
 impl PaperCompanionState {
@@ -2258,6 +2340,9 @@ pub struct PaperEngine {
     /// Always equal to `fold_ledger(&ledger, &market_marks)`.
     cache: FoldedPaperState,
     companion: PaperCompanionState,
+    /// Queue estimates by order id. Not saved: after a restart an order goes
+    /// to the back of the queue again.
+    queues: BTreeMap<u64, QueueSpot>,
 }
 
 impl PaperEngine {
@@ -2271,6 +2356,7 @@ impl PaperEngine {
             .observe(&config.risk, started_at, cache.summary.equity_cents);
         Ok(Self {
             cache,
+            queues: BTreeMap::new(),
             companion,
             config,
             ledger,
@@ -2305,6 +2391,7 @@ impl PaperEngine {
         }
         let engine = Self {
             cache,
+            queues: BTreeMap::new(),
             companion,
             config: journal.config,
             ledger: journal.ledger,
@@ -3801,14 +3888,17 @@ impl PaperEngine {
         &mut self,
         quote: PaperMarketQuote,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
-        self.apply_quote(quote, None)
+        self.apply_quote(quote, None, None)
     }
 
     /// `bar_start` is when the range in a bar quote began, if known.
+    /// `queue_fills` are quantities that trades filled in resting limit orders:
+    /// then only those orders are evaluated and `quote` is the last known one.
     fn apply_quote(
         &mut self,
-        quote: PaperMarketQuote,
+        mut quote: PaperMarketQuote,
         bar_start: Option<UnixMs>,
+        queue_fills: Option<&BTreeMap<u64, i64>>,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         if quote.as_of < self.clock {
             return Err(PaperError::ClockRegression {
@@ -3825,6 +3915,12 @@ impl PaperEngine {
             ));
         }
 
+        let prior_quote = self.market_marks.get(&quote.instrument).copied();
+        if queue_fills.is_some() {
+            // The range of an old bar says nothing about now.
+            quote.bar_high = None;
+            quote.bar_low = None;
+        }
         let remark = self.cache.plan_remark(&quote)?;
         let folded = &self.cache;
         let mut current_pos = folded
@@ -3879,6 +3975,19 @@ impl PaperEngine {
         };
 
         for order in &eligible_orders {
+            if let Some(fills) = queue_fills {
+                if let Some(&units) = fills.get(&order.order_id)
+                    && let PaperOrderType::Limit { limit_price } = order.order_type
+                {
+                    triggered_fills.push(TriggeredOrder {
+                        order: order.clone(),
+                        fill_price: limit_price,
+                        liquidity: PaperLiquidityRole::Maker,
+                        queue_units: Some(units),
+                    });
+                }
+                continue;
+            }
             let quote = if bar_start.is_some_and(|start| order.effective_at > start) {
                 latest_only
             } else {
@@ -3912,6 +4021,7 @@ impl PaperEngine {
                     order: order.clone(),
                     fill_price,
                     liquidity,
+                    queue_units: None,
                 });
             } else {
                 match order.time_in_force {
@@ -4063,7 +4173,10 @@ impl PaperEngine {
                 };
 
                 let mut available_units = desired_units;
-                if is_bar {
+                if let Some(units) = trig.queue_units {
+                    // Traded volume, not displayed size, limits this fill.
+                    available_units = available_units.min(units);
+                } else if is_bar {
                     if let Some(cap) = rem_bar_cap {
                         available_units = available_units.min(cap);
                     }
@@ -4201,7 +4314,7 @@ impl PaperEngine {
                     if let Some(ref mut cap) = rem_bar_cap {
                         *cap = (*cap - fill_qty.units).max(0);
                     }
-                } else {
+                } else if trig.queue_units.is_none() {
                     match order.side {
                         PaperOrderSide::Buy => {
                             if let Some(ref mut cap) = rem_ask_qty {
@@ -4314,6 +4427,12 @@ impl PaperEngine {
             stored_quote.available_bid_qty = rem_bid_qty.map(Qty::from_units);
             stored_quote.available_ask_qty = rem_ask_qty.map(Qty::from_units);
         }
+        if queue_fills.is_some()
+            && let Some(prior) = prior_quote
+        {
+            // Trades did not refresh the quote, so its age must not change.
+            stored_quote = prior;
+        }
 
         let prior_mark_as_of = self.market_marks.get(&quote.instrument).map(|q| q.as_of);
 
@@ -4399,6 +4518,202 @@ impl PaperEngine {
         }
     }
 
+    /// Starts charging funding for settlements after `at`, unless it already
+    /// started. Earlier trades keep the results they were recorded with.
+    /// Returns whether this changed anything.
+    pub fn start_funding(&mut self, at: UnixMs) -> bool {
+        let starts = self.companion.funding_from.is_none();
+        self.companion.funding_from.get_or_insert(at);
+        starts
+    }
+
+    /// Charges published settlements that are not in the ledger yet, on what
+    /// was held at each settlement. Returns how many were recorded.
+    pub fn apply_funding(
+        &mut self,
+        instrument: InstrumentId,
+        settlements: &[FundingCharge],
+        as_of: UnixMs,
+    ) -> Result<usize, PaperError> {
+        let as_of = as_of.max(self.clock);
+        let mut last = self
+            .cache
+            .last_funding
+            .get(&instrument)
+            .copied()
+            .max(self.companion.funding_from);
+        let mut events = Vec::new();
+        for charge in settlements {
+            if charge.settled_at > as_of || last.is_some_and(|last| charge.settled_at <= last) {
+                continue;
+            }
+            let held = held_before(&self.cache.holdings, &instrument, charge.settled_at);
+            if held == 0 {
+                continue;
+            }
+            let mark_price = charge.mark_price;
+            let (notional_cents, funding_cents) =
+                funding_amounts(instrument, held, mark_price, charge.rate_e10)?;
+            last = Some(charge.settled_at);
+            events.push(PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at: charge.settled_at,
+                rate_e10: charge.rate_e10,
+                signed_qty_units: held,
+                mark_price,
+                notional_cents,
+                funding_cents,
+            });
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let count = events.len();
+        let start = self.ledger.entries.len();
+        let mut ledger = self.ledger.clone();
+        for kind in events {
+            ledger.push(as_of, kind);
+        }
+        let risk = self.companion.risk.clone();
+        self.commit(
+            ledger,
+            None,
+            start,
+            as_of,
+            self.next_order_id,
+            self.next_fill_id,
+            risk,
+        )?;
+        Ok(count)
+    }
+
+    /// Time after which settlements of `instrument` may still be missing from
+    /// the ledger. `None` if nothing was held after `checked` and the latest
+    /// recorded settlement.
+    pub fn funding_missing_since(
+        &self,
+        instrument: &InstrumentId,
+        checked: UnixMs,
+    ) -> Option<UnixMs> {
+        let steps = self.cache.holdings.get(instrument)?;
+        let since = self
+            .cache
+            .last_funding
+            .get(instrument)
+            .copied()
+            .unwrap_or(steps.first()?.0)
+            .max(self.companion.funding_from.unwrap_or(UnixMs::ZERO))
+            .max(checked);
+        let (last_change, held) = *steps.last()?;
+        (held != 0 || last_change > since).then_some(since)
+    }
+
+    /// Estimated quantity ahead of a resting limit order at its price; `None`
+    /// until a book showing that price has been seen.
+    pub fn queue_ahead(&self, order_id: u64) -> Option<Qty> {
+        self.queues
+            .get(&order_id)
+            .map(|spot| Qty::from_units(spot.ahead_units))
+    }
+
+    /// Updates queue estimates from a book. `displayed` gives the size shown
+    /// at a price on one side, or `None` outside the visible range. A new order
+    /// joins behind everything displayed. When a level shrinks without trades
+    /// the cancelled size is assumed to have been behind the order, so the
+    /// estimate only falls once less than it is left.
+    pub fn observe_queue_book(
+        &mut self,
+        instrument: InstrumentId,
+        book_time: UnixMs,
+        as_of: UnixMs,
+        displayed: impl Fn(PaperOrderSide, Price) -> Option<Qty>,
+    ) {
+        let orders = &self.cache.working_orders;
+        self.queues
+            .retain(|id, _| orders.iter().any(|order| order.order_id == *id));
+        for order in orders {
+            let PaperOrderType::Limit { limit_price } = order.order_type else {
+                continue;
+            };
+            if order.instrument != instrument || as_of < order.effective_at {
+                continue;
+            }
+            let Some(shown) = displayed(order.side, limit_price) else {
+                continue;
+            };
+            let shown = shown.units.max(0);
+            self.queues
+                .entry(order.order_id)
+                .and_modify(|spot| {
+                    spot.ahead_units = spot.ahead_units.min(shown);
+                    spot.book_time = spot.book_time.max(book_time);
+                })
+                .or_insert(QueueSpot {
+                    ahead_units: shown,
+                    book_time,
+                });
+        }
+    }
+
+    /// Lets trades work through the queue ahead of resting limit orders. Volume
+    /// beyond it fills the order, as does any trade through its price.
+    pub fn on_trade_prints(
+        &mut self,
+        instrument: InstrumentId,
+        trades: &[Trade],
+        as_of: UnixMs,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        if self.queues.is_empty() {
+            return Ok(Vec::new());
+        }
+        let as_of = as_of.max(self.clock);
+        let mut spots = self.queues.clone();
+        let mut fills: BTreeMap<u64, i64> = BTreeMap::new();
+        for trade in trades {
+            // Own orders at one price share the volume that gets past the queue.
+            let mut taken: BTreeMap<Price, i64> = BTreeMap::new();
+            for order in &self.cache.working_orders {
+                let PaperOrderType::Limit { limit_price } = order.order_type else {
+                    continue;
+                };
+                let hits = match order.side {
+                    PaperOrderSide::Buy => trade.side.is_sell() && trade.price <= limit_price,
+                    PaperOrderSide::Sell => trade.side.is_buy() && trade.price >= limit_price,
+                };
+                let Some(spot) = spots
+                    .get_mut(&order.order_id)
+                    .filter(|spot| hits && trade.time > spot.book_time)
+                    .filter(|_| order.instrument == instrument)
+                else {
+                    continue;
+                };
+                let filled = fills.get(&order.order_id).copied().unwrap_or(0);
+                let left = order.remaining_qty.units - filled;
+                let volume = if trade.price == limit_price {
+                    let own = taken.entry(limit_price).or_insert(0);
+                    let past = (trade.qty.units - spot.ahead_units - *own).clamp(0, left);
+                    *own += past;
+                    spot.ahead_units = (spot.ahead_units - trade.qty.units).max(0);
+                    past
+                } else {
+                    spot.ahead_units = 0;
+                    left
+                };
+                if volume > 0 {
+                    *fills.entry(order.order_id).or_insert(0) += volume;
+                }
+            }
+        }
+        let entries = match self.market_marks.get(&instrument).copied() {
+            Some(quote) if !fills.is_empty() => {
+                self.apply_quote(PaperMarketQuote { as_of, ..quote }, None, Some(&fills))?
+            }
+            _ => Vec::new(),
+        };
+        self.queues = spots;
+        Ok(entries)
+    }
+
     pub fn on_trade(
         &mut self,
         instrument: InstrumentId,
@@ -4416,7 +4731,7 @@ impl PaperEngine {
         availability_time: UnixMs,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         let quote = PaperMarketQuote::from_bar(instrument, bar, availability_time);
-        self.apply_quote(quote, Some(bar.time))
+        self.apply_quote(quote, Some(bar.time), None)
     }
 
     pub fn sync_from_replay_snapshot(
@@ -4555,7 +4870,7 @@ impl PaperEngine {
             .into_iter()
             .chain(new_trades.iter().map(|t| t.time))
             .min();
-        let emitted = self.apply_quote(quote, range_start)?;
+        let emitted = self.apply_quote(quote, range_start, None)?;
         self.last_replay_trade_count
             .insert(instrument, snapshot.trades.len());
         if let Some(bar_ts) = next_bar_time {
@@ -4747,6 +5062,35 @@ impl PaperEngine {
                 fee.fee_cents,
                 fee.fee_cents
             );
+        }
+        for entry in &bundle.ledger.entries {
+            if let PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at,
+                signed_qty_units,
+                mark_price,
+                notional_cents,
+                funding_cents,
+                ..
+            } = &entry.kind
+            {
+                let side = if *signed_qty_units > 0 {
+                    "Long"
+                } else {
+                    "Short"
+                };
+                let _ = writeln!(
+                    out,
+                    "FUNDING,{},{},{},{side},{:.8},{:.8},{},0,0,0,{},,",
+                    entry.paper_label,
+                    settled_at.as_u64(),
+                    instrument,
+                    Qty::from_units(signed_qty_units.abs()).to_f64(),
+                    mark_price.to_f64(),
+                    notional_cents,
+                    -funding_cents
+                );
+            }
         }
         Ok(out)
     }
@@ -5024,6 +5368,40 @@ fn record_fill_excursions(
 }
 
 /// Mark-dependent figures of one position: mark, mark value, unrealized, total.
+/// Signed quantity held just before `time`.
+fn held_before(
+    holdings: &BTreeMap<InstrumentId, Vec<(UnixMs, i64)>>,
+    instrument: &InstrumentId,
+    time: UnixMs,
+) -> i64 {
+    holdings.get(instrument).map_or(0, |steps| {
+        let next = steps.partition_point(|(at, _)| *at < time);
+        next.checked_sub(1).map_or(0, |last| steps[last].1)
+    })
+}
+
+/// Notional and funding in cents; funding is positive when the holder pays.
+fn funding_amounts(
+    instrument: InstrumentId,
+    signed_qty_units: i64,
+    mark_price: Price,
+    rate_e10: i64,
+) -> Result<(i64, i64), PaperError> {
+    if mark_price.units <= 0 {
+        return Err(PaperError::InvalidOrder(
+            "funding mark price must be positive".to_owned(),
+        ));
+    }
+    let contract_size = instrument.contract_size.map(|cs| cs.as_f64());
+    let qty = Qty::from_units(signed_qty_units.abs());
+    let notional = notional_cents(mark_price, qty, contract_size)?;
+    let paid = i128::from(notional)
+        .checked_mul(i128::from(rate_e10))
+        .map(|product| product * i128::from(signed_qty_units.signum()))
+        .ok_or_else(|| PaperError::InvalidOrder("funding overflow".to_owned()))?;
+    Ok((notional, round_div_half_away(paid, FUNDING_RATE_SCALE)?))
+}
+
 fn mark_position(
     instrument: InstrumentId,
     side: PaperPositionSide,
@@ -5072,6 +5450,10 @@ struct FoldedPaperState {
     last_flat: BTreeMap<InstrumentId, u64>,
     /// Ledger index of the fill that opened each open position.
     open_episodes: BTreeMap<InstrumentId, u64>,
+    /// Signed quantity after each fill, oldest first.
+    holdings: BTreeMap<InstrumentId, Vec<(UnixMs, i64)>>,
+    /// Settlement time of each instrument's latest funding entry.
+    last_funding: BTreeMap<InstrumentId, UnixMs>,
     tickets: Vec<PaperTicket>,
     working_orders: Vec<PaperWorkingOrder>,
     chart_markers: Vec<PaperChartMarker>,
@@ -5151,6 +5533,7 @@ struct PositionAccum {
     open_cost_cents: i64,
     gross_realized_pnl_cents: i64,
     fees_paid_cents: i64,
+    funding_paid_cents: i64,
     fill_count: u64,
     source_ledger_events: Vec<u64>,
 }
@@ -5190,6 +5573,8 @@ struct TriggeredOrder {
     order: PaperWorkingOrder,
     fill_price: Price,
     liquidity: PaperLiquidityRole,
+    /// Set when trades working through the queue filled this much.
+    queue_units: Option<i64>,
 }
 
 struct FillTransition {
@@ -6010,6 +6395,8 @@ fn fold_ledger(
     let mut bracket_lots: BTreeMap<u64, BracketLot> = BTreeMap::new();
     let mut last_flat: BTreeMap<InstrumentId, u64> = BTreeMap::new();
     let mut open_episodes: BTreeMap<InstrumentId, u64> = BTreeMap::new();
+    let mut holdings: BTreeMap<InstrumentId, Vec<(UnixMs, i64)>> = BTreeMap::new();
+    let mut last_funding: BTreeMap<InstrumentId, UnixMs> = BTreeMap::new();
 
     for entry in &ledger.entries {
         last_ts = entry.timestamp;
@@ -6315,6 +6702,7 @@ fn fold_ledger(
                         open_cost_cents: 0,
                         gross_realized_pnl_cents: 0,
                         fees_paid_cents: 0,
+                        funding_paid_cents: 0,
                         fill_count: 0,
                         source_ledger_events: Vec::new(),
                     });
@@ -6400,6 +6788,10 @@ fn fold_ledger(
 
                 pos.signed_qty_units = transition.new_signed_qty_units;
                 pos.open_cost_cents = transition.new_open_cost_cents;
+                holdings
+                    .entry(*instrument)
+                    .or_default()
+                    .push((entry.timestamp, transition.new_signed_qty_units));
                 match transition.effect {
                     PaperPositionEffect::Open => {
                         open_episodes.insert(*instrument, entry.index);
@@ -6661,6 +7053,55 @@ fn fold_ledger(
                     )));
                 }
             }
+            PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at,
+                rate_e10,
+                signed_qty_units,
+                mark_price,
+                notional_cents: event_notional,
+                funding_cents,
+            } => {
+                let invalid = |what: &str| {
+                    PaperError::LedgerIntegrity(format!("ledger[{}] funding {what}", entry.index))
+                };
+                if *settled_at > entry.timestamp {
+                    return Err(invalid("recorded before it settled"));
+                }
+                if last_funding
+                    .insert(*instrument, *settled_at)
+                    .is_some_and(|previous| *settled_at <= previous)
+                {
+                    return Err(invalid("settled twice or out of order"));
+                }
+                let held = held_before(&holdings, instrument, *settled_at);
+                check_eq_i128(
+                    &format!("ledger[{}].signed_qty_units", entry.index),
+                    i128::from(held),
+                    i128::from(*signed_qty_units),
+                )?;
+                let pos = positions_by_inst
+                    .get_mut(instrument)
+                    .filter(|_| held != 0)
+                    .ok_or_else(|| invalid("without a position"))?;
+                let (notional, funding) =
+                    funding_amounts(*instrument, held, *mark_price, *rate_e10)?;
+                check_eq_i128(
+                    &format!("ledger[{}].notional_cents", entry.index),
+                    i128::from(notional),
+                    i128::from(*event_notional),
+                )?;
+                check_eq_i128(
+                    &format!("ledger[{}].funding_cents", entry.index),
+                    i128::from(funding),
+                    i128::from(*funding_cents),
+                )?;
+                pos.funding_paid_cents = pos
+                    .funding_paid_cents
+                    .checked_add(funding)
+                    .ok_or_else(|| invalid("overflow"))?;
+                pos.source_ledger_events.push(entry.index);
+            }
         }
     }
 
@@ -6732,6 +7173,7 @@ fn fold_ledger(
     let mut positions = Vec::with_capacity(positions_by_inst.len());
     let mut total_gross_realized_pnl_cents = 0i64;
     let mut total_fees_cents = 0i64;
+    let mut total_funding_cents = 0i64;
     let mut total_unrealized_pnl_cents = 0i64;
     let mut open_position_count = 0usize;
 
@@ -6755,6 +7197,7 @@ fn fold_ledger(
         let net_realized_pnl_cents = acc
             .gross_realized_pnl_cents
             .checked_sub(acc.fees_paid_cents)
+            .and_then(|net| net.checked_sub(acc.funding_paid_cents))
             .ok_or_else(|| PaperError::InvalidOrder("net realized pnl overflow".to_owned()))?;
         let (mark_value_cents, unrealized_pnl_cents, total_pnl_cents) = mark_position(
             acc.instrument,
@@ -6773,6 +7216,9 @@ fn fold_ledger(
         total_fees_cents = total_fees_cents
             .checked_add(acc.fees_paid_cents)
             .ok_or_else(|| PaperError::InvalidOrder("total fees overflow".to_owned()))?;
+        total_funding_cents = total_funding_cents
+            .checked_add(acc.funding_paid_cents)
+            .ok_or_else(|| PaperError::InvalidOrder("total funding overflow".to_owned()))?;
         total_unrealized_pnl_cents = total_unrealized_pnl_cents
             .checked_add(unrealized_pnl_cents)
             .ok_or_else(|| PaperError::InvalidOrder("total unrealized pnl overflow".to_owned()))?;
@@ -6788,6 +7234,7 @@ fn fold_ledger(
             mark_value_cents,
             gross_realized_pnl_cents: acc.gross_realized_pnl_cents,
             fees_paid_cents: acc.fees_paid_cents,
+            funding_paid_cents: acc.funding_paid_cents,
             net_realized_pnl_cents,
             unrealized_pnl_cents,
             total_pnl_cents,
@@ -6800,6 +7247,7 @@ fn fold_ledger(
 
     let net_realized_pnl_cents = total_gross_realized_pnl_cents
         .checked_sub(total_fees_cents)
+        .and_then(|net| net.checked_sub(total_funding_cents))
         .ok_or_else(|| PaperError::InvalidOrder("account net realized pnl overflow".to_owned()))?;
     let total_net_pnl_cents = net_realized_pnl_cents
         .checked_add(total_unrealized_pnl_cents)
@@ -6826,6 +7274,7 @@ fn fold_ledger(
         initial_cash_cents,
         gross_realized_pnl_cents: total_gross_realized_pnl_cents,
         total_fees_cents,
+        total_funding_cents,
         net_realized_pnl_cents,
         unrealized_pnl_cents: total_unrealized_pnl_cents,
         total_net_pnl_cents,
@@ -6845,6 +7294,8 @@ fn fold_ledger(
         bracket_lots,
         last_flat,
         open_episodes,
+        holdings,
+        last_funding,
         tickets,
         working_orders,
         chart_markers,

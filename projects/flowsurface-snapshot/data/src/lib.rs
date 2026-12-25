@@ -22,6 +22,7 @@ pub mod scanner;
 pub mod snapshot;
 pub mod stream;
 pub mod tickers_table;
+pub mod trade_snapshot;
 pub mod util;
 
 use chrono::NaiveDate;
