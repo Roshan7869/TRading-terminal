@@ -141,9 +141,11 @@ the larger of 1000 and 4 times the strategy's `startup_candle_count`).
   `fapi.binance.com`, no key, a timeout, and a bounded number of retries. Binance server
   time decides which candles are closed, so a wrong laptop clock cannot show a candle
   that is still forming. Candles must be sorted, unique, contiguous and finite.
-- **Not ready or gap.** A candle that is not on Binance yet, or a gap in the candles,
-  is retried after 2, 4, 8 and 16 seconds. If it is still wrong, nothing is written for
-  that candle and the reason is printed. The worker goes on with the next candle.
+- **Not ready, gap or no network.** A candle that is not on Binance yet, or a gap in the
+  recent candles, is retried after 2, 4, 8 and 16 seconds. A network failure is retried
+  every 15 seconds until the next candle closes. If it still fails, nothing is written
+  for that candle and it is printed as missed. A gap older than the strategy's warm-up
+  candles is only warned about once.
 - **Other data the strategy uses.** The worker first finds the other pairs and
   timeframes the strategy asks for (its `informative_pairs()` and the data it reads in
   `populate_indicators`), fetches them as closed candles only, and refuses to start if
@@ -174,6 +176,18 @@ open time `t` that is larger than the one before it, including after a restart.
 The session line also carries `stoploss`, `minimal_roi`, `trailing_stop` and
 `not_modelled`. The worker itself applies none of ROI, trailing stop or custom
 callbacks; the signals are the raw entry and exit columns only.
+
+**In the terminal.** Open a chart of the same Binance USDT perpetual, then the Paper
+orders drawer:
+
+1. Start a paper session and set *Max daily loss $* and *Max order $* under Risk limits.
+2. Under *Strategy signals*, enter the `--out` folder and press Apply.
+3. Type the USD size per entry and press Paper. The approval holds for this version of
+   the strategy only; changed code needs a new approval.
+
+Entries are market orders with the strategy's `stoploss` as the stop. Show only, Remove
+or changed code stop new entries, but a position the strategy opened still closes on its
+exit signal. A position you also traded by hand is left alone.
 
 ## Tests
 
