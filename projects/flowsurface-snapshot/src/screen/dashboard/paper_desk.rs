@@ -11,10 +11,11 @@ use super::orders::{FillSelection, ReplayPosition, TicketOrderKind};
 use super::{Dashboard, Message as DashboardMessage};
 use crate::style;
 use data::journal::{
-    EquityPoint, PerformanceStats, TradeEpisode, UNTAGGED_SETUP, build_episodes, equity_curve,
-    excursion_for, export_episodes_csv, max_drawdown_bps, max_drawdown_cents, stats,
-    stats_by_instrument, stats_by_session_hour_utc, stats_by_setup,
+    EquityPoint, PerformanceStats, TradeEpisode, UNTAGGED_SETUP, equity_curve, excursion_for,
+    export_episodes_csv, max_drawdown_bps, max_drawdown_cents, stats, stats_by_instrument,
+    stats_by_session_hour_utc, stats_by_setup,
 };
+use data::live_signals::episodes_with_strategy;
 use data::paper::{
     PaperEngine, PaperPositionSide, RiskLimits, RiskLockReason, RiskStatus, risk_based_qty,
 };
@@ -242,6 +243,8 @@ pub struct DeskState {
     journal_computes: AtomicU64,
     /// Chart snapshots of closed trades (see `trade_snapshots`).
     pub(super) snapshots: super::trade_snapshots::SnapshotState,
+    /// Strategy signals placed on this account (see `strategy_link`).
+    pub(super) strategies: super::strategy_link::StrategyLink,
 }
 
 impl DeskState {
@@ -622,7 +625,7 @@ fn write_csv(path: &std::path::Path, csv: &str) -> Result<(), String> {
 
 fn compute_journal(engine: &PaperEngine, key: JournalKey) -> JournalCache {
     let ledger = engine.ledger();
-    let mut episodes = build_episodes(ledger);
+    let mut episodes = episodes_with_strategy(engine);
     engine
         .companion()
         .annotations

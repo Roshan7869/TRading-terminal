@@ -6,7 +6,8 @@
 //! file, and decides with [`decide`]. It reads no clock and places no order:
 //! callers pass the time in and submit the paper orders themselves.
 
-use crate::paper::PositionOwner;
+use crate::journal::{TradeEpisode, build_episodes};
+use crate::paper::{PaperEngine, PaperLedgerEventKind, PositionOwner};
 use crate::research::signals::{Lookahead, LookaheadStatus, SignalKind, SignalSide};
 use exchange::adapter::Exchange;
 use exchange::{TickerInfo, Timeframe};
@@ -32,6 +33,8 @@ const MAX_PRICE_DEVIATION: f64 = 0.02;
 const MAX_ENTRY_AGE_MS: u64 = 5 * 60_000;
 const FUTURE_TOLERANCE_MS: u64 = 5_000;
 const LATE_GRACE_MS: u64 = 2 * 60_000;
+/// The only data source whose prices may trade the live paper account.
+pub const LIVE_SOURCE: &str = "binance-usdm";
 
 /// The session line: one per worker start.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +48,8 @@ pub struct LiveSession {
     pub stoploss: f64,
     pub can_short: bool,
     pub lookahead: LookaheadStatus,
+    /// Take-profit levels by minutes; not applied by the paper engine.
+    pub minimal_roi: BTreeMap<String, f64>,
     /// Not applied by the paper engine; shown to the user.
     pub trailing_stop: bool,
     /// Parts of the strategy the worker does not model, shown to the user.
@@ -351,6 +356,8 @@ struct RawSession {
     can_short: bool,
     lookahead: Lookahead,
     #[serde(default)]
+    minimal_roi: BTreeMap<String, f64>,
+    #[serde(default)]
     trailing_stop: bool,
     #[serde(default)]
     not_modelled: Vec<String>,
@@ -391,6 +398,7 @@ fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
         stoploss: raw.stoploss,
         can_short: raw.can_short,
         lookahead: raw.lookahead.status,
+        minimal_roi: raw.minimal_roi,
         trailing_stop: raw.trailing_stop,
         not_modelled: raw.not_modelled,
         source: raw.source,
@@ -590,9 +598,26 @@ pub enum LiveLinkError {
 pub struct LiveLinkSettings {
     pub folder: Option<PathBuf>,
     pub approvals: Vec<StrategyApproval>,
+    /// Keys of signals that already got their final outcome, oldest first, so a
+    /// restart does not report them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided: Vec<String>,
 }
 
+/// Most decided keys kept in the settings file.
+const DECIDED_KEEP: usize = 500;
+
 impl LiveLinkSettings {
+    pub fn has_decided(&self, key: &str) -> bool {
+        self.decided.iter().any(|known| known == key)
+    }
+
+    pub fn remember_decided(&mut self, key: String) {
+        self.decided.push(key);
+        let excess = self.decided.len().saturating_sub(DECIDED_KEEP);
+        self.decided.drain(..excess);
+    }
+
     /// A missing file is the default. An unreadable file is an error.
     pub fn load(path: &Path) -> Result<Self, LiveLinkError> {
         match std::fs::read_to_string(path) {
@@ -665,6 +690,8 @@ pub enum RefusalReason {
     PriceAway,
     MixedPosition,
     NotOwnPosition,
+    NotLiveSource,
+    NothingToClose,
 }
 
 impl std::fmt::Display for RefusalReason {
@@ -696,6 +723,10 @@ impl std::fmt::Display for RefusalReason {
                 "the open position was changed by another order, so the strategy leaves it alone"
             }
             Self::NotOwnPosition => "the open position was not opened by this strategy",
+            Self::NothingToClose => "there is no open position on this side to close",
+            Self::NotLiveSource => {
+                "this strategy's prices are not from Binance futures, so it cannot trade the live account"
+            }
         };
         f.write_str(text)
     }
@@ -737,6 +768,8 @@ pub struct AccountContext<'a> {
     pub has_working_orders: bool,
     pub daily_loss_limit_set: bool,
     pub max_order_size_set: bool,
+    /// True when the paper account is the live one, not a replay or demo practice account.
+    pub live_account: bool,
     /// True when the client order key was already submitted.
     pub key_used: &'a dyn Fn(&str) -> bool,
 }
@@ -807,6 +840,11 @@ fn refuse(key: String, signal: &LiveSignal, reason: RefusalReason) -> Decision {
         kind: signal.kind,
         reason,
     }
+}
+
+/// Longest time after a candle's close that an entry may still be placed.
+pub fn entry_max_age_ms(timeframe: Timeframe) -> u64 {
+    (timeframe.to_milliseconds() / 4).min(MAX_ENTRY_AGE_MS)
 }
 
 fn exit_age_problem(candle: &LiveCandle, session: &LiveSession, now: u64) -> Option<RefusalReason> {
@@ -900,7 +938,10 @@ fn entry_problem(
         LookaheadStatus::Biased => return Some(RefusalReason::LookaheadBiased),
         LookaheadStatus::Unchecked => return Some(RefusalReason::LookaheadUnchecked),
     }
-    let max_age = (session.timeframe.to_milliseconds() / 4).min(MAX_ENTRY_AGE_MS);
+    if ctx.live_account && session.source != LIVE_SOURCE {
+        return Some(RefusalReason::NotLiveSource);
+    }
+    let max_age = entry_max_age_ms(session.timeframe);
     if candle.close_time > now.saturating_add(FUTURE_TOLERANCE_MS) {
         return Some(RefusalReason::InFuture);
     }
@@ -947,15 +988,14 @@ fn entry_problem(
 }
 
 /// True when the worker has missed its next candle by more than the grace.
-/// The successor closes two timeframes after the last candle's open; the worker
-/// is late when `now` is more than one more timeframe and two minutes past that.
+/// The next candle closes two timeframes after the last candle's open.
 pub fn worker_is_late(status: &LiveFileStatus, now: u64) -> bool {
     let (Some(last), Some(timeframe)) = (status.last_candle_time, status.timeframe) else {
         return false;
     };
     let width = timeframe.to_milliseconds();
     let successor_close = last.saturating_add(2 * width);
-    now > successor_close.saturating_add(width + LATE_GRACE_MS)
+    now > successor_close.saturating_add(LATE_GRACE_MS)
 }
 
 /// Whether a freqtrade pair such as "BTC/USDT:USDT" is exactly this instrument:
@@ -979,6 +1019,43 @@ pub fn pair_matches_ticker(pair: &str, ticker: &TickerInfo) -> bool {
         return false;
     }
     ticker.ticker.as_str() == format!("{base}{quote}")
+}
+
+/// Strategy name inside a client key such as `sig1|EmaTrendFollowing|...`.
+pub fn strategy_of_key(key: &str) -> Option<&str> {
+    let mut parts = key.split('|');
+    if parts.next()? != "sig1" {
+        return None;
+    }
+    parts.next().filter(|name| valid_strategy(name))
+}
+
+/// The engine's episodes, each named with its strategy when the order that
+/// opened it carries a signal key. Every journal view and export uses this.
+pub fn episodes_with_strategy(engine: &PaperEngine) -> Vec<TradeEpisode> {
+    let mut episodes = build_episodes(engine.ledger());
+    let keys = engine.client_order_state().client_order_keys;
+    let key_of_order: BTreeMap<u64, &str> = keys
+        .iter()
+        .map(|(key, &order_id)| (order_id, key.as_str()))
+        .collect();
+    let order_of_entry: BTreeMap<u64, u64> = engine
+        .ledger()
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            PaperLedgerEventKind::OrderFilled { order_id, .. } => Some((entry.index, *order_id)),
+            _ => None,
+        })
+        .collect();
+    for episode in &mut episodes {
+        episode.strategy = order_of_entry
+            .get(&episode.open_ledger_index)
+            .and_then(|order_id| key_of_order.get(order_id))
+            .and_then(|key| strategy_of_key(key))
+            .map(str::to_owned);
+    }
+    episodes
 }
 
 #[cfg(test)]
@@ -1063,6 +1140,7 @@ mod tests {
             stoploss: -0.06,
             can_short: false,
             lookahead: LookaheadStatus::Clean,
+            minimal_roi: BTreeMap::new(),
             trailing_stop: true,
             not_modelled: vec!["custom_exit".to_owned()],
             source: "binance-usdm".to_owned(),
@@ -1112,6 +1190,7 @@ mod tests {
             has_working_orders: false,
             daily_loss_limit_set: true,
             max_order_size_set: true,
+            live_account: false,
             key_used,
         }
     }
@@ -1506,6 +1585,9 @@ mod tests {
         let settings = LiveLinkSettings {
             folder: Some(dir.0.join("signals")),
             approvals: vec![approval()],
+            decided: vec![
+                "sig1|EmaTrendFollowing|0123456789ab|BTC/USDT:USDT|1h|0|long|entry".to_owned(),
+            ],
         };
         settings.save(&path).expect("save");
         assert_eq!(LiveLinkSettings::load(&path).expect("load"), settings);
@@ -1942,7 +2024,51 @@ mod tests {
     }
 
     #[test]
-    fn worker_is_late_after_one_timeframe_and_two_minutes_past_successor_close() {
+    fn live_account_refuses_entries_from_a_source_other_than_binance_usdm() {
+        let c = candle(T0, vec![signal(SignalSide::Long, SignalKind::Entry)]);
+        let mut s = session();
+        s.source = "demo-feed".to_owned();
+        let mut context = ctx(&no_keys);
+        context.live_account = true;
+        let live = decide(&c, &s, Some(&approval()), &context, now_for(T0));
+        assert!(matches!(
+            live[0],
+            Decision::Refuse {
+                reason: RefusalReason::NotLiveSource,
+                ..
+            }
+        ));
+        context.live_account = false;
+        let practice = decide(&c, &s, Some(&approval()), &context, now_for(T0));
+        assert!(matches!(practice[0], Decision::PlaceEntry { .. }));
+    }
+
+    #[test]
+    fn live_account_still_closes_an_own_position_from_any_source() {
+        let c = candle(T0, vec![signal(SignalSide::Long, SignalKind::Exit)]);
+        let mut s = session();
+        s.source = "demo-feed".to_owned();
+        let mut context = ctx(&no_keys);
+        context.live_account = true;
+        context.position = keyed_owner();
+        context.position_side = Some(SignalSide::Long);
+        let decisions = decide(&c, &s, Some(&approval()), &context, now_for(T0));
+        assert!(matches!(decisions[0], Decision::CloseOwn { .. }));
+    }
+
+    #[test]
+    fn strategy_name_is_read_from_a_signal_key_only() {
+        assert_eq!(
+            strategy_of_key("sig1|EmaTrendFollowing|0123456789ab|BTC/USDT:USDT|1h|0|long|entry"),
+            Some("EmaTrendFollowing")
+        );
+        assert_eq!(strategy_of_key("manual|EmaTrendFollowing"), None);
+        assert_eq!(strategy_of_key("sig1|bad name|x"), None);
+        assert_eq!(strategy_of_key("sig1"), None);
+    }
+
+    #[test]
+    fn worker_is_late_two_minutes_after_the_next_candle_closed() {
         let mut status = LiveFileStatus {
             path: PathBuf::from("a.live.jsonl"),
             strategy: None,
@@ -1955,7 +2081,7 @@ mod tests {
             malformed_lines: 0,
             problem: None,
         };
-        let limit = T0 + 3 * H1 + 2 * 60_000;
+        let limit = T0 + 2 * H1 + 2 * 60_000;
         assert!(!worker_is_late(&status, limit));
         assert!(worker_is_late(&status, limit + 1));
         status.last_candle_time = None;
@@ -2055,6 +2181,7 @@ mod tests {
             has_working_orders: false,
             daily_loss_limit_set: true,
             max_order_size_set: true,
+            live_account: false,
             key_used: &key_used,
         };
         let decisions = decide(
@@ -2089,6 +2216,7 @@ mod tests {
             has_working_orders: false,
             daily_loss_limit_set: true,
             max_order_size_set: true,
+            live_account: false,
             key_used: &key_used,
         };
         let decisions = decide(

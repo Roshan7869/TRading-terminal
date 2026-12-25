@@ -253,6 +253,7 @@ mod tests {
             fill_count: 2,
             setup: None,
             ambiguity_flags: Vec::new(),
+            strategy: None,
         }
     }
 

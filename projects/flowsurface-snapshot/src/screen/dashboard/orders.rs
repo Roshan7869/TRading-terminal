@@ -1095,7 +1095,7 @@ impl PaperSession {
 
     /// Shared tail of every submit: clears or sets the error line, links the
     /// fills the submit created, and reports an engine rejection as the error.
-    fn record_submit(
+    pub(super) fn record_submit(
         &mut self,
         result: Result<u64, String>,
         scanner: Option<&ScannerSnapshot>,
@@ -3427,6 +3427,9 @@ impl Dashboard {
             if let Some(err_line) = lines.get(1) {
                 body = body.push(text(err_line.clone()).size(style::text_size::SMALL));
             }
+            if kind == DrawerKind::PaperOrders {
+                body = body.push(self.strategy_link_view());
+            }
             return body.into();
         }
 
@@ -3447,6 +3450,7 @@ impl Dashboard {
             body = body.push(self.paper_ticket_row());
             body = body.push(self.paper_desk_ticket_inputs());
             body = body.push(self.paper_working_orders());
+            body = body.push(self.strategy_link_view());
         }
         if matches!(kind, DrawerKind::PaperOrders | DrawerKind::Positions) {
             body = body.push(self.paper_positions_section());
