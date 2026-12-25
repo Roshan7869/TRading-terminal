@@ -1,5 +1,6 @@
 pub mod aggr;
 pub mod alerts;
+pub mod assistant;
 pub mod audio;
 pub mod chart;
 pub mod config;
@@ -12,6 +13,8 @@ pub mod options;
 pub mod panel;
 pub mod paper;
 pub mod perf;
+pub mod raw_frames;
+pub mod recorder;
 pub mod replay;
 pub mod research;
 pub mod risk;
@@ -19,11 +22,13 @@ pub mod scanner;
 pub mod snapshot;
 pub mod stream;
 pub mod tickers_table;
+pub mod trade_snapshot;
 pub mod util;
 
+use chrono::NaiveDate;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use audio::AudioStream;
 pub use chart::kline::indicators::{
@@ -31,6 +36,7 @@ pub use chart::kline::indicators::{
 };
 pub use config::ScaleFactor;
 pub use config::network::{Network, TradeFetchMode};
+pub use config::recording::RecordingSettings;
 pub use config::sidebar::{self, Sidebar};
 pub use config::state::{BootSettings, Layouts, State};
 pub use config::theme::Theme;
@@ -207,15 +213,15 @@ pub fn data_path(path_name: Option<&str>) -> PathBuf {
     }
 }
 
-fn cleanup_directory(data_path: &PathBuf) -> usize {
+/// Deletes files under the symbol folders of `data_path` whose file name
+/// matches `name_pattern` and whose day, taken from the first capture group,
+/// is more than four days before `today`. Only regular files are removed.
+fn cleanup_directory(data_path: &Path, name_pattern: &regex::Regex, today: NaiveDate) -> usize {
     if !data_path.exists() {
         warn!("Data path {:?} does not exist, skipping cleanup", data_path);
         return 0;
     }
 
-    let re =
-        regex::Regex::new(r".*-(\d{4}-\d{2}-\d{2})\.zip$").expect("Cleanup regex pattern is valid");
-    let today = chrono::Local::now().date_naive();
     let mut deleted_files = Vec::new();
 
     let entries = match std::fs::read_dir(data_path) {
@@ -237,20 +243,23 @@ fn cleanup_directory(data_path: &PathBuf) -> usize {
 
         for file in symbol_dir.filter_map(Result::ok) {
             let path = file.path();
-            let Some(filename) = path.to_str() else {
+            let Some(file_name) = file.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
 
-            if let Some(cap) = re.captures(filename)
-                && let Ok(file_date) = chrono::NaiveDate::parse_from_str(&cap[1], "%Y-%m-%d")
+            if let Some(cap) = name_pattern.captures(&file_name)
+                && let Ok(file_date) = NaiveDate::parse_from_str(&cap[1], "%Y-%m-%d")
             {
                 let days_old = today.signed_duration_since(file_date).num_days();
                 if days_old > 4 {
                     if let Err(e) = std::fs::remove_file(&path) {
-                        error!("Failed to remove old file {}: {}", filename, e);
+                        error!("Failed to remove old file {}: {}", file_name, e);
                     } else {
-                        deleted_files.push(filename.to_string());
-                        info!("Removed old file: {}", filename);
+                        deleted_files.push(file_name.clone());
+                        info!("Removed old file: {}", file_name);
                     }
                 }
             }
@@ -382,16 +391,135 @@ pub fn load_boot_settings() -> BootSettings {
     }
 }
 
-pub fn cleanup_old_market_data() -> usize {
-    let paths = ["um", "cm"].map(|market_type| {
-        data_path(Some(&format!(
-            "market_data/binance/data/futures/{}/daily/aggTrades",
-            market_type
-        )))
-    });
+/// Name of a Binance futures daily aggTrades zip, `{name}-{YYYY-MM-DD}.zip`.
+fn binance_zip_pattern() -> regex::Regex {
+    regex::Regex::new(r"^.*-(\d{4}-\d{2}-\d{2})\.zip$").expect("Binance zip pattern is valid")
+}
 
-    let total_deleted: usize = paths.iter().map(cleanup_directory).sum();
+/// Name of a finished Bybit daily trade file: perpetuals `{SYMBOL}{YYYY-MM-DD}.csv.gz`,
+/// spot `{SYMBOL}_{YYYY-MM-DD}.csv.gz`. Download leftovers end in `.part` and do not
+/// match, so a download in progress is never deleted.
+fn bybit_csv_pattern() -> regex::Regex {
+    regex::Regex::new(r"^[A-Z0-9]+_?(\d{4}-\d{2}-\d{2})\.csv\.gz$")
+        .expect("Bybit trade file pattern is valid")
+}
+
+/// Cleans the cached market data under `market_data` (the `market_data`
+/// folder of the data path) as of `today`.
+fn cleanup_market_data_at(market_data: &Path, today: NaiveDate) -> usize {
+    let binance_pattern = binance_zip_pattern();
+    let bybit_pattern = bybit_csv_pattern();
+
+    let binance_roots = ["um", "cm"].map(|market_type| {
+        market_data.join(format!(
+            "binance/data/futures/{market_type}/daily/aggTrades"
+        ))
+    });
+    let bybit_roots = ["trading", "spot"].map(|layout| market_data.join(format!("bybit/{layout}")));
+
+    let binance_deleted: usize = binance_roots
+        .iter()
+        .map(|root| cleanup_directory(root, &binance_pattern, today))
+        .sum();
+    let bybit_deleted: usize = bybit_roots
+        .iter()
+        .map(|root| cleanup_directory(root, &bybit_pattern, today))
+        .sum();
+    binance_deleted + bybit_deleted
+}
+
+pub fn cleanup_old_market_data() -> usize {
+    let today = chrono::Local::now().date_naive();
+    let total_deleted = cleanup_market_data_at(&data_path(Some("market_data")), today);
 
     info!("File cleanup completed. Deleted {} files", total_deleted);
     total_deleted
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::fs;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "flowsurface-data-cleanup-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, b"x").expect("write file");
+    }
+
+    #[test]
+    fn cleanup_removes_only_old_cache_files_of_both_exchanges() {
+        let temp = TempRoot::new("ages");
+        let market = temp.0.join("market_data");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+
+        let binance = market.join("binance/data/futures/um/daily/aggTrades/BTCUSDT");
+        let old_zip = binance.join("BTCUSDT-aggTrades-2020-01-01.zip");
+        let fresh_zip = binance.join("BTCUSDT-aggTrades-2026-12-22.zip");
+        touch(&old_zip);
+        touch(&fresh_zip);
+
+        let perp = market.join("bybit/trading/BTCUSDT");
+        let old_perp = perp.join("BTCUSDT2020-01-01.csv.gz");
+        let old_perp_part = perp.join("BTCUSDT2020-01-01.csv.gz.part");
+        let fresh_perp = perp.join("BTCUSDT2026-12-22.csv.gz");
+        touch(&old_perp);
+        touch(&old_perp_part);
+        touch(&fresh_perp);
+        touch(&perp.join("notes-2020-01-01.txt"));
+        touch(&perp.join("BTCUSDT2020-13-45.csv.gz"));
+        fs::create_dir_all(perp.join("BTCUSDT2019-01-01.csv.gz")).expect("dir named like a file");
+
+        let spot = market.join("bybit/spot/ETHUSDT");
+        let old_spot = spot.join("ETHUSDT_2020-01-01.csv.gz");
+        let fresh_spot = spot.join("ETHUSDT_2026-12-22.csv.gz");
+        touch(&old_spot);
+        touch(&fresh_spot);
+
+        let deleted = cleanup_market_data_at(&market, today);
+
+        assert_eq!(deleted, 3, "old zip, old perp file and old spot file");
+        assert!(!old_zip.exists());
+        assert!(!old_perp.exists());
+        assert!(!old_spot.exists());
+        assert!(fresh_zip.exists());
+        assert!(fresh_perp.exists());
+        assert!(fresh_spot.exists());
+        assert!(
+            old_perp_part.exists(),
+            "download leftovers are not cache files"
+        );
+        assert!(perp.join("notes-2020-01-01.txt").exists());
+        assert!(perp.join("BTCUSDT2020-13-45.csv.gz").exists());
+        assert!(perp.join("BTCUSDT2019-01-01.csv.gz").is_dir());
+    }
+
+    #[test]
+    fn missing_market_data_folder_deletes_nothing() {
+        let temp = TempRoot::new("missing");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+        assert_eq!(
+            cleanup_market_data_at(&temp.0.join("market_data"), today),
+            0
+        );
+    }
 }

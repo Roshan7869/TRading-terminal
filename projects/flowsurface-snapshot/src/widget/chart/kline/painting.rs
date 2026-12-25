@@ -24,6 +24,8 @@ pub(super) enum CanvasLayer {
     SavedDrawings,
     /// Candles or footprints, followed by studies painted above the series.
     PriceBars,
+    /// Research trades from a chosen run, drawn above candles.
+    TradeMarks,
     YAxisLabels,
     XAxisLabels,
     /// Crosshair, drawing/study interactions, series-end labels, and unavailable notices.

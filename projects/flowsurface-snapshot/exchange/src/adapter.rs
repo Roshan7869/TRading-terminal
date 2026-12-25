@@ -3,6 +3,7 @@ mod http;
 mod hub;
 mod limiter;
 pub mod proxy;
+pub mod tap;
 mod ws;
 
 use super::Timeframe;
@@ -390,6 +391,13 @@ impl Exchange {
         Self::ALL
             .into_iter()
             .find(|exchange| exchange.venue() == venue && exchange.market_type() == market)
+    }
+
+    /// Whether [`AdapterHandles::fetch_trades`] can backfill past trades
+    /// from the venue's own API. Hyperliquid stays out: its archive is a
+    /// requester-pays S3 bucket. MEXC stays out: it only serves the newest trades.
+    pub fn has_trade_history(&self) -> bool {
+        matches!(self.venue(), Venue::Binance | Venue::Bybit | Venue::Okex)
     }
 
     pub fn market_type(&self) -> MarketKind {

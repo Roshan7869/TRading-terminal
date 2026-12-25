@@ -548,7 +548,13 @@ impl OrderBlockScanner {
         let mitigation_ratio = self.config.mitigation_depth_ratio;
         let invalidation_mode = self.config.invalidation_mode;
 
-        for zone in &mut self.order_blocks {
+        // Zones are stored in confirmation order and every one has expired
+        // `max_age + 1` bars after confirmation, so older zones are skipped.
+        // This keeps long histories linear instead of quadratic.
+        let first_live = self.order_blocks.partition_point(|zone| {
+            bar_index.saturating_sub(zone.confirmation_index) > max_age.saturating_add(1)
+        });
+        for zone in &mut self.order_blocks[first_live..] {
             if zone.state.is_terminal() || bar_index <= zone.confirmation_index {
                 continue;
             }

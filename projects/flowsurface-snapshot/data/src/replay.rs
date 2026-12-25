@@ -791,6 +791,18 @@ impl ReplayRecorder {
         self.next_sequence
     }
 
+    pub fn header(&self) -> &SegmentHeader {
+        &self.header
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn last_availability_time(&self) -> Option<UnixMs> {
+        self.last_availability_time
+    }
+
     pub fn record(&mut self, event: NormalizedEvent) -> Result<&RecordedEvent, ReplayError> {
         event.validate(Some(self.header.instrument))?;
         ensure_event_compatible_with_history(self.header.history_kind, &event.payload)?;
@@ -841,32 +853,167 @@ impl ReplayRecorder {
     }
 
     pub fn finish_segment(self) -> ReplaySegment {
-        let segment_id = self.header.segment_id;
-        let event_count = self.events.len() as u64;
-        let first_sequence = self.events.first().map(|e| e.sequence);
-        let last_sequence = self.events.last().map(|e| e.sequence);
-        let min_availability_time = self.events.first().map(|e| e.event.availability_time);
-        let max_availability_time = self.events.last().map(|e| e.event.availability_time);
-        let segment_checksum = compute_segment_checksum(&self.header, &self.events);
+        ReplaySegment::seal(self.header, self.events)
+    }
+}
 
-        ReplaySegment {
-            header: self.header,
-            events: self.events,
-            footer: SegmentFooter {
-                schema_version: REPLAY_SCHEMA_VERSION,
-                segment_id,
-                event_count,
-                first_sequence,
-                last_sequence,
-                min_availability_time,
-                max_availability_time,
-                segment_checksum,
-            },
+impl SegmentHeader {
+    /// Parse one JSONL line; `None` when it is not a header record.
+    pub fn from_jsonl_line(line: &str) -> Option<Self> {
+        match serde_json::from_str(line) {
+            Ok(JsonlRecord::Header(header)) => Some(header),
+            _ => None,
         }
+    }
+
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Header(self.clone()))?;
+        Ok(buf)
+    }
+}
+
+impl RecordedEvent {
+    /// Wrap `event` in a checksummed envelope.
+    pub fn new(segment_id: u64, sequence: u64, event: NormalizedEvent) -> Self {
+        let checksum = compute_event_checksum(REPLAY_SCHEMA_VERSION, segment_id, sequence, &event);
+        Self {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id,
+            sequence,
+            event,
+            checksum,
+        }
+    }
+
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        self.clone().into_jsonl_line()
+    }
+
+    /// Like [`Self::to_jsonl_line`], without copying the event payload.
+    pub fn into_jsonl_line(self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Event(Box::new(self)))?;
+        Ok(buf)
+    }
+}
+
+impl SegmentFooter {
+    /// Footer for a segment written one event at a time. `checksums` holds the
+    /// event checksums in order, for the contiguous sequences starting at
+    /// `header.first_sequence`.
+    pub fn for_contiguous(
+        header: &SegmentHeader,
+        checksums: &[u64],
+        min_availability_time: Option<UnixMs>,
+        max_availability_time: Option<UnixMs>,
+    ) -> Self {
+        let count = checksums.len() as u64;
+        let first = header.first_sequence;
+        Self {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id: header.segment_id,
+            event_count: count,
+            first_sequence: (count > 0).then_some(first),
+            last_sequence: (count > 0).then(|| first.saturating_add(count - 1)),
+            min_availability_time,
+            max_availability_time,
+            segment_checksum: segment_checksum_from_pairs(
+                header,
+                count,
+                (first..).zip(checksums.iter().copied()),
+            ),
+        }
+    }
+
+    /// Parse one JSONL line; `None` when it is not a footer record.
+    pub fn from_jsonl_line(line: &str) -> Option<Self> {
+        match serde_json::from_str(line) {
+            Ok(JsonlRecord::Footer(footer)) => Some(footer),
+            _ => None,
+        }
+    }
+
+    /// One JSONL line (with trailing newline) for streaming writers.
+    pub fn to_jsonl_line(&self) -> Result<Vec<u8>, ReplayError> {
+        let mut buf = Vec::new();
+        write_jsonl_line(&mut buf, &JsonlRecord::Footer(self.clone()))?;
+        Ok(buf)
     }
 }
 
 impl ReplaySegment {
+    /// Seal a header and an already-verified event list into a segment,
+    /// computing the footer. Used by crash recovery of unsealed segments.
+    pub fn seal(header: SegmentHeader, events: Vec<RecordedEvent>) -> Self {
+        let footer = SegmentFooter {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            segment_id: header.segment_id,
+            event_count: events.len() as u64,
+            first_sequence: events.first().map(|e| e.sequence),
+            last_sequence: events.last().map(|e| e.sequence),
+            min_availability_time: events.first().map(|e| e.event.availability_time),
+            max_availability_time: events.last().map(|e| e.event.availability_time),
+            segment_checksum: compute_segment_checksum(&header, &events),
+        };
+        Self {
+            header,
+            events,
+            footer,
+        }
+    }
+
+    /// Recover a segment left unsealed by a crash or power loss.
+    ///
+    /// Events are kept up to the first corrupt, out-of-order or truncated
+    /// record. When anything was lost, an explicit gap event is appended so
+    /// replay shows the hole instead of hiding it. Returns `Ok(None)` when no
+    /// valid event survived. A fully valid, already sealed segment is
+    /// returned unchanged.
+    pub fn recover_unsealed(input: &str) -> Result<Option<Self>, ReplayError> {
+        let err = match Self::from_jsonl_checked(input) {
+            Ok(segment) => return Ok(Some(segment)),
+            Err(err) => err,
+        };
+        let first = input.lines().next().unwrap_or_default();
+        let header = match serde_json::from_str::<JsonlRecord>(first) {
+            Ok(JsonlRecord::Header(h)) if h.schema_version == REPLAY_SCHEMA_VERSION => h,
+            _ => return Ok(None),
+        };
+        let mut events = err.valid_prefix;
+        let Some(last) = events.last().cloned() else {
+            return Ok(None);
+        };
+        let marker = GapMarker {
+            segment_id: header.segment_id,
+            instrument: header.instrument,
+            from_sequence: Some(last.sequence.saturating_add(1)),
+            to_sequence: None,
+            from_availability_time: Some(last.event.availability_time),
+            to_availability_time: None,
+            reason: err.primary_gap.reason.clone(),
+        };
+        let sequence = last.sequence.saturating_add(1);
+        let event = NormalizedEvent::gap(
+            marker,
+            last.event.units,
+            last.event.exchange_time,
+            last.event.availability_time,
+        );
+        let checksum =
+            compute_event_checksum(header.schema_version, header.segment_id, sequence, &event);
+        events.push(RecordedEvent {
+            schema_version: header.schema_version,
+            segment_id: header.segment_id,
+            sequence,
+            event,
+            checksum,
+        });
+        Ok(Some(Self::seal(header, events)))
+    }
+
     /// Encode this segment into deterministic newline-delimited JSON records.
     pub fn to_jsonl(&self) -> Result<String, ReplayError> {
         let mut buf = Vec::new();
@@ -1717,6 +1864,15 @@ pub enum ReplayError {
     FutureAsOfQuery { clock: UnixMs, requested: UnixMs },
     #[error("scanner reducer error during replay: {0}")]
     Scanner(String),
+    #[error("no recorded event with segment {segment_id} and sequence {sequence}")]
+    UnknownEvent { segment_id: u64, sequence: u64 },
+}
+
+/// Sidecar file holding the bookmarks of the recording at `recording`.
+pub fn bookmark_path(recording: &std::path::Path) -> std::path::PathBuf {
+    let mut name = recording.as_os_str().to_owned();
+    name.push(".bookmarks.json");
+    name.into()
 }
 
 fn bar_close_time(open_time: UnixMs, timeframe: Timeframe) -> UnixMs {
@@ -1983,7 +2139,7 @@ fn validate_footer(
     None
 }
 
-// --- Canonical deterministic SHA-256 checksum helpers (zero external deps) ---
+// --- Canonical deterministic SHA-256 checksum helpers ---
 
 pub(crate) struct CanonicalHasher {
     state: [u32; 8],
@@ -2072,117 +2228,8 @@ impl CanonicalHasher {
     }
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        const K: [u32; 64] = [
-            0x428a_2f98,
-            0x7137_4491,
-            0xb5c0_fbcf,
-            0xe9b5_dba5,
-            0x3956_c25b,
-            0x59f1_11f1,
-            0x923f_82a4,
-            0xab1c_5ed5,
-            0xd807_aa98,
-            0x1283_5b01,
-            0x2431_85be,
-            0x550c_7dc3,
-            0x72be_5d74,
-            0x80de_b1fe,
-            0x9bdc_06a7,
-            0xc19b_f174,
-            0xe49b_69c1,
-            0xefbe_4786,
-            0x0fc1_9dc6,
-            0x240c_a1cc,
-            0x2de9_2c6f,
-            0x4a74_84aa,
-            0x5cb0_a9dc,
-            0x76f9_88da,
-            0x983e_5152,
-            0xa831_c66d,
-            0xb003_27c8,
-            0xbf59_7fc7,
-            0xc6e0_0bf3,
-            0xd5a7_9147,
-            0x06ca_6351,
-            0x1429_2967,
-            0x27b7_0a85,
-            0x2e1b_2138,
-            0x4d2c_6dfc,
-            0x5338_0d13,
-            0x650a_7354,
-            0x766a_0abb,
-            0x81c2_c92e,
-            0x9272_2c85,
-            0xa2bf_e8a1,
-            0xa81a_664b,
-            0xc24b_8b70,
-            0xc76c_51a3,
-            0xd192_e819,
-            0xd699_0624,
-            0xf40e_3585,
-            0x106a_a070,
-            0x19a4_c116,
-            0x1e37_6c08,
-            0x2748_774c,
-            0x34b0_bcb5,
-            0x391c_0cb3,
-            0x4ed8_aa4a,
-            0x5b9c_ca4f,
-            0x682e_6ff3,
-            0x748f_82ee,
-            0x78a5_636f,
-            0x84c8_7814,
-            0x8cc7_0208,
-            0x90be_fffa,
-            0xa450_6ceb,
-            0xbef9_a3f7,
-            0xc671_78f2,
-        ];
-
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+        // Same FIPS 180-4 rounds, using the CPU's SHA instructions when present.
+        sha2::compress256(state, &[(*block).into()]);
     }
 
     pub(crate) fn write_u8(&mut self, v: u8) {
@@ -2461,6 +2508,21 @@ fn compute_event_checksum(
 }
 
 fn compute_segment_checksum(header: &SegmentHeader, events: &[RecordedEvent]) -> u64 {
+    segment_checksum_from_pairs(
+        header,
+        events.len() as u64,
+        events.iter().map(|ev| (ev.sequence, ev.checksum)),
+    )
+}
+
+/// The segment hash writes the event count before the events, so it cannot be
+/// updated while the count is still unknown. A streaming writer keeps one
+/// `u64` per event instead of the events themselves.
+fn segment_checksum_from_pairs(
+    header: &SegmentHeader,
+    event_count: u64,
+    pairs: impl Iterator<Item = (u64, u64)>,
+) -> u64 {
     let mut h = CanonicalHasher::new();
     h.write_str("flowsurface-replay-segment-v1");
     h.write_u32(header.schema_version);
@@ -2468,10 +2530,10 @@ fn compute_segment_checksum(header: &SegmentHeader, events: &[RecordedEvent]) ->
     h.write_instrument(header.instrument);
     h.write_history_kind(header.history_kind);
     h.write_u64(header.first_sequence);
-    h.write_u64(events.len() as u64);
-    for ev in events {
-        h.write_u64(ev.sequence);
-        h.write_u64(ev.checksum);
+    h.write_u64(event_count);
+    for (sequence, checksum) in pairs {
+        h.write_u64(sequence);
+        h.write_u64(checksum);
     }
     h.finish_u64()
 }
@@ -3006,6 +3068,7 @@ struct TimelineEntry {
     is_damage_gap: bool,
 }
 
+#[derive(Clone)]
 struct ReplayReducers {
     config: ReplayPlayerConfig,
     history_kind: HistoryKind,
@@ -3089,9 +3152,19 @@ impl ReplayReducers {
         })
     }
 
-    fn reset(&mut self, initial_history_kind: HistoryKind) -> Result<(), ReplayError> {
-        *self = Self::new(self.config.clone(), initial_history_kind)?;
-        Ok(())
+    /// Rough heap size, for bounding checkpoint memory. Errs high.
+    fn approximate_bytes(&self) -> usize {
+        // Trades are held here, in the ladder store and in every series.
+        let trade_copies = 2 + self.chart_series.len() + self.confirmed_series.len();
+        let levels = self
+            .raw_depth
+            .as_ref()
+            .map_or(0, |book| book.bids.len() + book.asks.len());
+        64 * 1024
+            + self.trades.len() * trade_copies * (std::mem::size_of::<Trade>() + 16)
+            + self.ledger.entries.len() * std::mem::size_of::<ReplayLedgerEntry>()
+            + self.confirmed_bars.len() * 4 * 1024
+            + levels * 4 * 48
     }
 
     fn ensure_series(&mut self, timeframe: Timeframe) {
@@ -3165,6 +3238,18 @@ impl ReplayReducers {
     }
 
     fn mark_gap(&mut self, marker: GapMarker, is_damage_gap: bool) {
+        let resumed_at = marker
+            .to_availability_time
+            .or(self.last_availability_time)
+            .unwrap_or(UnixMs::ZERO);
+        self.ladder_trades.mark_gap(resumed_at);
+        for series in self
+            .chart_series
+            .values_mut()
+            .chain(self.confirmed_series.values_mut())
+        {
+            series.mark_trade_gap(resumed_at);
+        }
         self.active_gaps.push(marker.clone());
         self.completeness = if is_damage_gap || self.completeness == ReplayCompleteness::Damaged {
             ReplayCompleteness::Damaged
@@ -3294,18 +3379,24 @@ impl ReplayReducers {
                 {
                     apply_delta_levels(&mut book.bids, bids);
                     apply_delta_levels(&mut book.asks, asks);
-                    self.grouped_bids.regroup_from_raw(
+                    let changed_bids = self.grouped_bids.regroup_changed(
                         &book.bids,
+                        bids.iter().map(|level| level.price),
                         Side::Bid,
                         self.config.price_step,
                     );
-                    self.grouped_asks.regroup_from_raw(
+                    let changed_asks = self.grouped_asks.regroup_changed(
                         &book.asks,
+                        asks.iter().map(|level| level.price),
                         Side::Ask,
                         self.config.price_step,
                     );
-                    self.book_tracker
-                        .derive_update(&self.grouped_bids.orders, &self.grouped_asks.orders);
+                    self.book_tracker.derive_changed(
+                        &self.grouped_bids.orders,
+                        &self.grouped_asks.orders,
+                        &changed_bids,
+                        &changed_asks,
+                    );
                     let chase_window = Duration::from_secs(30);
                     self.chase_bid.update(
                         book.bids.last_key_value().map(|(p, _)| *p),
@@ -3626,6 +3717,76 @@ impl ReplayReducers {
 /// installs a barrier hook to deterministically pause a worker job.
 pub type ReplayWorkerHook = Arc<dyn Fn(u64, UnixMs) + Send + Sync>;
 
+/// Reducer state after `cursor` timeline entries, applied from the start with
+/// `history_kind` as the initial kind.
+struct Checkpoint {
+    cursor: usize,
+    history_kind: HistoryKind,
+    bytes: usize,
+    reducers: ReplayReducers,
+}
+
+/// In-memory seek checkpoints, evenly spaced. When either bound is exceeded
+/// the spacing doubles and every other checkpoint is discarded.
+struct Checkpoints {
+    entries: Vec<Checkpoint>,
+    interval: usize,
+    max_count: usize,
+    max_bytes: usize,
+}
+
+impl Checkpoints {
+    const INTERVAL: usize = 1_000;
+    const MAX_COUNT: usize = 32;
+    /// Bound on the estimated size of all checkpoints together.
+    const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            interval: Self::INTERVAL,
+            max_count: Self::MAX_COUNT,
+            max_bytes: Self::MAX_BYTES,
+        }
+    }
+
+    fn offer(&mut self, cursor: usize, history_kind: HistoryKind, reducers: &ReplayReducers) {
+        if !cursor.is_multiple_of(self.interval) {
+            return;
+        }
+        let Err(position) = self
+            .entries
+            .binary_search_by_key(&(cursor, history_kind), |c| (c.cursor, c.history_kind))
+        else {
+            return;
+        };
+        self.entries.insert(
+            position,
+            Checkpoint {
+                cursor,
+                history_kind,
+                bytes: reducers.approximate_bytes(),
+                reducers: reducers.clone(),
+            },
+        );
+        while self.entries.len() > self.max_count
+            || self.entries.iter().map(|c| c.bytes).sum::<usize>() > self.max_bytes
+        {
+            self.interval = self.interval.saturating_mul(2);
+            let interval = self.interval;
+            self.entries.retain(|c| c.cursor.is_multiple_of(interval));
+        }
+    }
+
+    /// The latest checkpoint at or before `cursor`.
+    fn nearest(&self, cursor: usize, history_kind: HistoryKind) -> Option<&Checkpoint> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|c| c.cursor <= cursor && c.history_kind == history_kind)
+    }
+}
+
 struct ReplayWorkerJob {
     generation: u64,
     as_of: UnixMs,
@@ -3773,6 +3934,7 @@ fn spawn_replay_worker(
 /// generation-stamped bounded-worker cancellation on seek.
 pub struct ReplayPlayer {
     timeline: Vec<TimelineEntry>,
+    checkpoints: Checkpoints,
     segment_windows: Vec<(Option<UnixMs>, HistoryKind)>,
     stream_damage_gaps: Vec<GapMarker>,
     cursor: usize,
@@ -3957,6 +4119,7 @@ impl ReplayPlayer {
 
         Ok(Self {
             timeline,
+            checkpoints: Checkpoints::new(),
             segment_windows,
             stream_damage_gaps,
             cursor: 0,
@@ -4218,6 +4381,7 @@ impl ReplayPlayer {
         let scan_relevant = self.reducers.apply_entry(entry)?;
         self.cursor += 1;
         self.reducers.apply_history_kind(hk);
+        self.offer_playback_checkpoint();
 
         if scan_relevant {
             self.schedule_worker_scan();
@@ -4260,34 +4424,62 @@ impl ReplayPlayer {
     /// worker scan (via generation bump + stale-result discard) and rebuilding
     /// all production reducers identically to sequential playback to `as_of`.
     pub fn seek(&mut self, as_of: UnixMs) -> Result<usize, ReplayError> {
+        let end = self
+            .timeline
+            .partition_point(|entry| entry.event.event.availability_time <= as_of);
+        self.jump_to(as_of, end)
+    }
+
+    /// Set the clock to `as_of` and rebuild the reducers from the first `end`
+    /// timeline entries. Shared by [`Self::seek`] and `seek_to_event`.
+    fn jump_to(&mut self, as_of: UnixMs, end: usize) -> Result<usize, ReplayError> {
         // Cancel any outstanding or pending bounded-worker task first.
         self.cancel_pending_scan();
 
-        // Reset reducers and replay deterministically from start up to `as_of`.
         let initial_hk = history_kind_from_windows(&self.segment_windows, as_of);
-        self.reducers.reset(initial_hk)?;
-        self.cursor = 0;
         self.clock = as_of;
-        self.sub_ms_remainder = 0;
-
-        let mut applied = 0usize;
-        while self.cursor < self.timeline.len() {
-            let entry = &self.timeline[self.cursor];
-            if entry.event.event.availability_time > as_of {
-                break;
-            }
-            let _ = self.reducers.apply_entry(entry)?;
-            self.cursor += 1;
-            applied += 1;
-        }
-        self.reducers.apply_history_kind(initial_hk);
+        self.rebuild_to(end, initial_hk)?;
         if self.state == PlaybackState::Completed && self.cursor < self.timeline.len() {
             self.state = PlaybackState::Paused;
         }
 
         self.schedule_worker_scan();
         self.pump_worker();
-        Ok(applied)
+        Ok(end)
+    }
+
+    /// Leave the reducers exactly as if the first `end` entries had been
+    /// applied to new ones, starting from the nearest earlier checkpoint.
+    fn rebuild_to(&mut self, end: usize, initial_hk: HistoryKind) -> Result<(), ReplayError> {
+        if let Some(checkpoint) = self.checkpoints.nearest(end, initial_hk) {
+            self.reducers = checkpoint.reducers.clone();
+            self.cursor = checkpoint.cursor;
+        } else {
+            self.reducers = ReplayReducers::new(self.reducers.config.clone(), initial_hk)?;
+            self.cursor = 0;
+        }
+        self.sub_ms_remainder = 0;
+        while self.cursor < end {
+            self.reducers.apply_entry(&self.timeline[self.cursor])?;
+            self.cursor += 1;
+            self.checkpoints
+                .offer(self.cursor, initial_hk, &self.reducers);
+        }
+        self.reducers.apply_history_kind(initial_hk);
+        Ok(())
+    }
+
+    /// Checkpoint during playback, when the state equals a from-start rebuild:
+    /// only if every segment has full depth, so no kind change can intervene.
+    fn offer_playback_checkpoint(&mut self) {
+        if self
+            .segment_windows
+            .iter()
+            .all(|(_, kind)| *kind == HistoryKind::FullDepthAndTrades)
+        {
+            self.checkpoints
+                .offer(self.cursor, HistoryKind::FullDepthAndTrades, &self.reducers);
+        }
     }
 
     /// Poll the bounded background worker: discard any stale/cancelled results
@@ -4391,6 +4583,7 @@ impl ReplayPlayer {
             }
             self.cursor += 1;
             applied += 1;
+            self.offer_playback_checkpoint();
         }
         self.reducers.apply_history_kind(hk);
 
@@ -6766,3 +6959,8 @@ mod tests {
         release.wait();
     }
 }
+
+pub mod bookmarks;
+
+#[cfg(test)]
+mod bench_tests;

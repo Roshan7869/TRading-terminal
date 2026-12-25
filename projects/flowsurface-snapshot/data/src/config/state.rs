@@ -1,4 +1,5 @@
 use super::ScaleFactor;
+use super::recording::{RecordingSettings, deserialize_sanitised};
 use super::sidebar::Sidebar;
 use super::timezone::UserTimezone;
 use crate::config::network::Network;
@@ -54,6 +55,8 @@ pub struct State {
     pub network: Network,
     pub size_in_quote_ccy: exchange::SizeUnit,
     pub cache_market_metadata: bool,
+    #[serde(default, deserialize_with = "deserialize_sanitised")]
+    pub recording: RecordingSettings,
     #[serde(flatten)]
     pub boot: BootSettings,
 }
@@ -73,6 +76,7 @@ impl Default for State {
             network: Network::default(),
             size_in_quote_ccy: exchange::SizeUnit::default(),
             cache_market_metadata: false,
+            recording: RecordingSettings::default(),
             boot: BootSettings::default(),
         }
     }
@@ -91,6 +95,7 @@ impl State {
         network: Network,
         volume_size_unit: exchange::SizeUnit,
         cache_market_metadata: bool,
+        recording: RecordingSettings,
         boot: BootSettings,
     ) -> Self {
         State {
@@ -106,7 +111,51 @@ impl State {
             network,
             size_in_quote_ccy: volume_size_unit,
             cache_market_metadata,
+            recording,
             boot,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_without_recording_field_loads_with_defaults() {
+        let mut value = serde_json::to_value(State::default()).unwrap();
+        value.as_object_mut().unwrap().remove("recording");
+
+        let state: State = serde_json::from_value(value).unwrap();
+        assert_eq!(state.recording, RecordingSettings::default());
+        assert!(!state.recording.enabled);
+        assert!(!state.recording.raw_frames);
+    }
+
+    #[test]
+    fn recording_settings_round_trip_through_state() {
+        let mut state = State::default();
+        state.recording.enabled = true;
+        state.recording.raw_frames = true;
+
+        let json = serde_json::to_string(&state).unwrap();
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.recording, state.recording);
+    }
+
+    #[test]
+    fn invalid_recording_limits_in_state_are_sanitised_on_load() {
+        let mut value = serde_json::to_value(State::default()).unwrap();
+        value["recording"] = serde_json::json!({
+            "enabled": true,
+            "retention": { "max_total_bytes": 0 }
+        });
+
+        let state: State = serde_json::from_value(value).unwrap();
+        assert!(state.recording.enabled);
+        assert_eq!(
+            state.recording.retention,
+            crate::recorder::RetentionLimits::default()
+        );
     }
 }

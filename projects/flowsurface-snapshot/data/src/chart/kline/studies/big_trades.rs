@@ -177,7 +177,7 @@ struct OpenCluster {
 }
 
 /// Trades per second over the last minute of completed seconds.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct TradeRate {
     first_second: Option<u64>,
     seconds: VecDeque<(u64, u32)>,
@@ -230,6 +230,7 @@ impl TradeRate {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct BigTradesCache {
     threshold: u64,
     cluster: ClusterSettings,

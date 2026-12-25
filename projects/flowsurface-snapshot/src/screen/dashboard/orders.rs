@@ -21,18 +21,20 @@ use super::{
 use crate::{style, window};
 use data::layout::pane::LinkGroup;
 use data::paper::{
-    PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker, PaperConfig,
-    PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome, PaperLabel,
-    PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
+    FundingCharge, PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker,
+    PaperConfig, PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome,
+    PaperLabel, PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
     PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
     PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
 use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
 use data::scanner::OrderBlockState;
+use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
+use exchange::funding::{FundingSettlement, supports_funding};
 use exchange::{
-    InstrumentId, Kline, TickerInfo, Timeframe, UnixMs,
-    unit::{Price, Qty},
+    InstrumentId, Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs, Volume,
+    unit::{Price, Qty, qty::volume_size_unit},
 };
 use iced::{
     Alignment, Element, Length,
@@ -508,7 +510,21 @@ struct LiveFeed {
     books: BTreeMap<InstrumentId, BookTop>,
     /// Receive time of the last book quote given to the engine.
     last_book_quote: BTreeMap<InstrumentId, UnixMs>,
+    funding: BTreeMap<InstrumentId, FundingCheck>,
 }
+
+/// Progress of looking up published funding for one instrument.
+#[derive(Debug, Clone, Default)]
+struct FundingCheck {
+    /// Settlements up to here are in the ledger or known not to exist.
+    checked_through: UnixMs,
+    next_request: Option<std::time::Instant>,
+    error: Option<String>,
+}
+
+const FUNDING_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// A venue may publish a settlement late, so the latest hour stays open.
+const FUNDING_PUBLISH_DELAY_MS: u64 = 3_600_000;
 
 /// Without a price for this long, an instrument is treated as not streaming.
 const STALE_PRICE_MS: u64 = 60_000;
@@ -566,6 +582,83 @@ impl Default for PaperSession {
             desk: DeskState::default(),
         }
     }
+}
+
+/// Turns feed quantities into order quantities. Live feeds report the value in
+/// the quote currency or the coin amount, depending on a setting, while orders
+/// are in coins, or in contracts where the instrument has a contract size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeedUnits {
+    in_quote: bool,
+    contract_size: f64,
+}
+
+impl FeedUnits {
+    /// Quantities that already are order quantities.
+    const ORDER: Self = Self {
+        in_quote: false,
+        contract_size: 1.0,
+    };
+
+    /// Demo sizes follow the same setting as a live feed, but are never in
+    /// contracts.
+    fn new(ticker: &TickerInfo, demo: bool, unit: SizeUnit) -> Self {
+        Self {
+            in_quote: unit == SizeUnit::Quote,
+            contract_size: ticker
+                .contract_size
+                .filter(|_| !demo)
+                .map_or(1.0, |size| size.as_f64()),
+        }
+    }
+
+    fn order_qty(self, qty: Qty, price: Price) -> Qty {
+        let per_unit = if self.in_quote { price.to_f64() } else { 1.0 } * self.contract_size;
+        if per_unit == 1.0 {
+            qty
+        } else if per_unit > 0.0 {
+            Qty::from_f64(qty.to_f64() / per_unit)
+        } else {
+            Qty::ZERO
+        }
+    }
+}
+
+/// Whether settled funding can be looked up for `instrument`.
+fn charges_funding(instrument: &InstrumentId) -> bool {
+    instrument.market_kind == MarketKind::LinearPerps && supports_funding(instrument.venue)
+}
+
+pub(super) fn funding_text(paid_cents: i64) -> String {
+    if paid_cents < 0 {
+        format!(
+            "funding received {}",
+            paper_desk::format_dollars(-paid_cents)
+        )
+    } else {
+        format!("funding paid {}", paper_desk::format_dollars(paid_cents))
+    }
+}
+
+/// Size shown at `price`, or `None` beyond the last level of a partial book.
+fn displayed_at(depth: &Depth, side: PaperOrderSide, price: Price) -> Option<Qty> {
+    let (level, visible) = match side {
+        PaperOrderSide::Buy => (
+            depth.bids.get(&price),
+            depth
+                .bids
+                .first_key_value()
+                .is_some_and(|(p, _)| price >= *p),
+        ),
+        PaperOrderSide::Sell => (
+            depth.asks.get(&price),
+            depth
+                .asks
+                .last_key_value()
+                .is_some_and(|(p, _)| price <= *p),
+        ),
+    };
+    visible.then(|| level.copied().unwrap_or(Qty::ZERO))
 }
 
 impl LiveFeed {
@@ -795,6 +888,7 @@ impl PaperSession {
     pub fn sync_from_replay(
         &mut self,
         snapshot: &ReplayPlayerSnapshot,
+        units: FeedUnits,
         scanner: Option<&ScannerSnapshot>,
     ) -> Result<usize, String> {
         let Some(engine) = self.engine.as_ref() else {
@@ -805,7 +899,7 @@ impl PaperSession {
         }
         let result = self
             .engine_mut()?
-            .sync_from_replay_snapshot(snapshot)
+            .sync_from_replay_snapshot_with(snapshot, |qty, price| units.order_qty(qty, price))
             .map_err(|e| e.to_string());
         match result {
             Ok(_) => {
@@ -827,11 +921,12 @@ impl PaperSession {
     pub fn step_replay(
         &mut self,
         player: &mut ReplayPlayer,
+        units: FeedUnits,
         scanner: Option<&ScannerSnapshot>,
     ) -> Result<usize, String> {
         player.step().map_err(|e| e.to_string())?;
         let snapshot = player.snapshot();
-        self.sync_from_replay(&snapshot, scanner)
+        self.sync_from_replay(&snapshot, units, scanner)
     }
 
     /// Deliver an external fill idempotently, linking any newly applied
@@ -1132,6 +1227,129 @@ impl PaperSession {
             .into_iter()
             .filter_map(|instrument| self.stale_price(instrument, now))
             .collect()
+    }
+
+    /// Where the journal is kept, if it is saved at all.
+    pub(super) fn journal_path(&self) -> Option<&std::path::Path> {
+        self.autosave.path.as_deref()
+    }
+
+    /// Instruments whose published funding should be looked up now, with the
+    /// time to look from. Works for settlements missed while the app was closed.
+    fn due_funding(&mut self, now: std::time::Instant) -> Vec<(InstrumentId, UnixMs)> {
+        if !self.live.wall_clock {
+            return Vec::new();
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return Vec::new();
+        };
+        if engine.start_funding(UnixMs::now()) {
+            self.autosave.edits = self.autosave.edits.wrapping_add(1);
+        }
+        let mut due = Vec::new();
+        for position in engine.live_positions() {
+            let instrument = position.instrument;
+            if !charges_funding(&instrument) {
+                continue;
+            }
+            let check = self.live.funding.entry(instrument).or_default();
+            if check.next_request.is_some_and(|at| now < at) {
+                continue;
+            }
+            if let Some(since) = engine.funding_missing_since(&instrument, check.checked_through) {
+                check.next_request = Some(now + FUNDING_POLL_INTERVAL);
+                due.push((instrument, since));
+            }
+        }
+        due
+    }
+
+    /// Charges the settlements a lookup started at `asked_at` returned.
+    fn on_funding(
+        &mut self,
+        instrument: InstrumentId,
+        asked_at: UnixMs,
+        result: Result<Vec<FundingSettlement>, String>,
+    ) {
+        let applied = result.and_then(|settlements| {
+            // Charges go in order, so a settlement without a price holds back
+            // the ones after it.
+            let charges: Vec<_> = settlements
+                .iter()
+                .map_while(|s| {
+                    Some(FundingCharge {
+                        settled_at: s.settled_at,
+                        rate_e10: s.rate_e10,
+                        mark_price: s.mark_price?,
+                    })
+                })
+                .collect();
+            self.engine_mut()?
+                .apply_funding(instrument, &charges, UnixMs::now())
+                .map_err(|err| err.to_string())?;
+            if charges.len() < settlements.len() {
+                return Err("the price at a settlement is not published yet".to_owned());
+            }
+            Ok(())
+        });
+        let check = self.live.funding.entry(instrument).or_default();
+        match applied {
+            Ok(()) => {
+                let through = asked_at.as_u64().saturating_sub(FUNDING_PUBLISH_DELAY_MS);
+                check.checked_through = check.checked_through.max(UnixMs::from_millis(through));
+                check.error = None;
+            }
+            Err(err) => {
+                log::warn!("Paper funding for {instrument} not updated: {err}");
+                check.error = Some(err);
+            }
+        }
+    }
+
+    /// Held perpetuals whose funding is missing from the account, and why.
+    fn funding_gaps(&self) -> Vec<String> {
+        if !self.live.wall_clock {
+            return Vec::new();
+        }
+        self.live_positions()
+            .iter()
+            .filter(|p| p.instrument.market_kind == MarketKind::LinearPerps)
+            .filter_map(|p| {
+                let instrument = p.instrument;
+                if !charges_funding(&instrument) {
+                    return (p.signed_qty_units != 0).then(|| {
+                        format!(
+                            "Funding is not charged for {instrument}: {} history is not supported.",
+                            instrument.venue
+                        )
+                    });
+                }
+                let error = self.live.funding.get(&instrument)?.error.as_ref()?;
+                Some(format!(
+                    "Funding for {instrument} is not up to date, retrying: {error}"
+                ))
+            })
+            .collect()
+    }
+
+    /// Lets live trades work through the queue ahead of resting limit orders.
+    fn on_live_trades(
+        &mut self,
+        instrument: InstrumentId,
+        trades: &[Trade],
+        received_at: UnixMs,
+        scanner: impl FnOnce() -> Option<ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        let Some(engine) = self.engine.as_mut() else {
+            return Ok(0);
+        };
+        let fills = engine
+            .on_trade_prints(instrument, trades, received_at)
+            .map_err(|err| err.to_string())?;
+        if fills.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.observe_new_fills_with_position(scanner().as_ref(), None))
     }
 
     /// Feeds a live kline update. Only price action that is new since the
@@ -1769,6 +1987,10 @@ impl PaperSession {
                 .checked_add(row.net_realized_pnl_cents)
                 .ok_or_else(|| "journal net pnl overflow".to_string())?;
         }
+        // Funding belongs to a position, not to a fill.
+        total_net_pnl_cents = total_net_pnl_cents
+            .checked_sub(summary.total_funding_cents)
+            .ok_or_else(|| "journal net pnl overflow".to_string())?;
         if total_fees_cents != summary.total_fees_cents
             || total_gross_pnl_cents != summary.gross_realized_pnl_cents
             || total_net_pnl_cents != summary.net_realized_pnl_cents
@@ -1817,9 +2039,8 @@ impl PaperSession {
     /// Strict M5.5 review/export completeness: structural validity
     /// plus, for every fill, a valid scanner snapshot link and a
     /// replay position link (ambiguous tie-breaks are already
-    /// enforced structurally and re-checked per row). Enforced by
-    /// the production `PaperExportJournal` handler via
-    /// `export_validated_journal_csv`.
+    /// enforced structurally and re-checked per row). Drives the
+    /// review line on screen and `REVIEW_STATUS` in the journal CSV.
     pub fn validate_journal_review(&self) -> Result<Vec<JournalRow>, String> {
         let rows = self.validate_journal_structure()?;
         for row in &rows {
@@ -2023,16 +2244,42 @@ impl PaperSession {
                 position.transport.label(),
             ));
         }
+        for entry in &engine.ledger().entries {
+            if let PaperLedgerEventKind::FundingApplied {
+                instrument,
+                settled_at,
+                signed_qty_units,
+                mark_price,
+                notional_cents,
+                funding_cents,
+                ..
+            } = &entry.kind
+            {
+                out.push_str(&format!(
+                    "FUNDING,{},,,{},{},{},{},{:.8},{:.8},{notional_cents},0,0,{signed_qty_units},0,{},{},,,,,,,,,,,,,,,,,OK\n",
+                    entry.index,
+                    csv_escape(entry.paper_label.as_str()),
+                    settled_at.as_u64(),
+                    csv_escape(&instrument.to_string()),
+                    if *signed_qty_units > 0 { "Long" } else { "Short" },
+                    Qty::from_units(signed_qty_units.abs()).to_f64(),
+                    mark_price.to_f64(),
+                    -funding_cents,
+                    entry.transport.label(),
+                ));
+            }
+        }
         self.last_export = Some(out.clone());
         self.error = None;
         Ok(out)
     }
 
-    /// Strict M5.5 CSV export: enforces `validate_journal_review()` before
-    /// generating CSV, rejecting any fill with missing scanner snapshot,
-    /// missing replay position, missing tie-break, or label/fee errors.
+    /// CSV export behind the journal button. Label, fee, P&L and tie-break
+    /// errors reject it. A fill without a scanner snapshot or replay position,
+    /// which is normal for live trading, is exported and flagged `MISSING`
+    /// with a failed `REVIEW_STATUS`.
     pub fn export_validated_journal_csv(&mut self) -> Result<String, String> {
-        let _ = self.validate_journal_review()?;
+        self.validate_journal_structure()?;
         self.export_journal_csv()
     }
 }
@@ -2317,13 +2564,14 @@ impl Dashboard {
         let mut notices = Vec::new();
         if self.paper_accounts.parked_live.is_some() {
             notices.push(
-                "PRACTICE account for replay or demo data. Your live-data account is untouched."
+                "PRACTICE account for replay or demo data, without funding. Your live-data account is untouched."
                     .to_owned(),
             );
         }
         if let Some(err) = self.paper.save_error() {
             notices.push(err.to_owned());
         }
+        notices.extend(self.paper.funding_gaps());
         for missing in self.paper.unwatched_instruments(self.paper_action_time()) {
             notices.push(format!(
                 "Warning: {missing}. Its stop, target and orders are not checked until a chart or ladder for it is open."
@@ -2597,6 +2845,13 @@ impl Dashboard {
             return;
         }
         let instrument = ticker.instrument_id();
+        let volume = self
+            .feed_units(&ticker)
+            .order_qty(kline.volume.total(), kline.close);
+        let kline = Kline {
+            volume: Volume::TotalOnly(volume),
+            ..kline
+        };
         let scanner = self.paper_scanner_snapshot(instrument);
         let result =
             self.paper
@@ -2604,10 +2859,83 @@ impl Dashboard {
         self.finish_live_paper_update(result);
     }
 
+    /// Forward live trades into the simulated paper session.
+    pub(super) fn on_paper_live_trades(
+        &mut self,
+        ticker: TickerInfo,
+        trades: &[Trade],
+        received_at: UnixMs,
+    ) {
+        if !self.paper.is_initialized() || !self.accepts_paper_prices() {
+            return;
+        }
+        let instrument = ticker.instrument_id();
+        let mut paper = std::mem::take(&mut self.paper);
+        let resting = paper
+            .live_working_orders()
+            .iter()
+            .any(|order| order.instrument == instrument);
+        if !resting {
+            self.paper = paper;
+            return;
+        }
+        let units = self.feed_units(&ticker);
+        let trades: Vec<Trade> = trades
+            .iter()
+            .map(|trade| Trade {
+                qty: units.order_qty(trade.qty, trade.price),
+                ..*trade
+            })
+            .collect();
+        let result = paper.on_live_trades(instrument, &trades, received_at, || {
+            self.paper_scanner_snapshot(instrument)
+        });
+        self.paper = paper;
+        self.finish_live_paper_update(result);
+    }
+
+    /// Looks up published funding for the live account's perpetuals.
+    pub(super) fn poll_paper_funding(
+        &mut self,
+        now: std::time::Instant,
+        client: &reqwest::Client,
+    ) -> Vec<iced::Task<Message>> {
+        let asked_at = UnixMs::now();
+        self.paper
+            .due_funding(now)
+            .into_iter()
+            .map(|(instrument, since)| {
+                let client = client.clone();
+                iced::Task::perform(
+                    async move {
+                        exchange::funding::fetch_settled_funding(&client, instrument.ticker, since)
+                            .await
+                            .map_err(|err| err.to_string())
+                    },
+                    move |result| Message::PaperFunding(instrument, asked_at, result),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn on_paper_funding(
+        &mut self,
+        instrument: InstrumentId,
+        asked_at: UnixMs,
+        result: Result<Vec<FundingSettlement>, String>,
+    ) {
+        // A practice account may have taken over since; the live one asks again.
+        if self.paper.is_live_account() && self.paper.is_initialized() {
+            self.paper.on_funding(instrument, asked_at, result);
+        }
+    }
+
     /// Forward the live top of book into the simulated paper session.
     pub(super) fn on_paper_live_depth(
         &mut self,
         ticker: TickerInfo,
+        book_time: UnixMs,
+        grouped: bool,
         depth: &Depth,
         received_at: UnixMs,
     ) {
@@ -2623,16 +2951,42 @@ impl Dashboard {
             return;
         }
         let instrument = ticker.instrument_id();
+        let units = self.feed_units(&ticker);
         let top = BookTop {
             received_at,
-            bid: (bid, bid_qty),
-            ask: (ask, ask_qty),
+            bid: (bid, units.order_qty(bid_qty, bid)),
+            ask: (ask, units.order_qty(ask_qty, ask)),
         };
         let mut paper = std::mem::take(&mut self.paper);
+        // A book grouped by the venue cannot tell the size at one price.
+        if !grouped && let Some(engine) = paper.engine.as_mut() {
+            engine.observe_queue_book(instrument, book_time, received_at, |side, price| {
+                displayed_at(depth, side, price).map(|qty| units.order_qty(qty, price))
+            });
+        }
         let result =
             paper.on_live_book(instrument, top, || self.paper_scanner_snapshot(instrument));
         self.paper = paper;
         self.finish_live_paper_update(result);
+    }
+
+    fn feed_units(&self, ticker: &TickerInfo) -> FeedUnits {
+        let demo = self.active_dispatch_source == Some(super::demo::FeedSource::Demo);
+        FeedUnits::new(ticker, demo, volume_size_unit())
+    }
+
+    /// Units of the active replay. A recording holds sizes as the feed sent
+    /// them, read with the current size setting like the charts do; the demo
+    /// fixture and unlabelled streams are written in order quantities.
+    pub(super) fn replay_units(&self) -> FeedUnits {
+        let replay = self.replay_session();
+        let recorded = replay
+            .source_label()
+            .is_some_and(|label| label != super::DEMO_FIXTURE_LABEL);
+        match replay.ticker_info() {
+            Some(ticker) if recorded => FeedUnits::new(&ticker, false, volume_size_unit()),
+            _ => FeedUnits::ORDER,
+        }
     }
 
     /// Demo prices reach only a practice account and live prices only the live
@@ -2683,7 +3037,11 @@ impl Dashboard {
             return;
         }
         let scanner = self.paper_scanner_snapshot(snapshot.instrument);
-        if let Err(err) = self.paper.sync_from_replay(snapshot, scanner.as_ref()) {
+        let units = self.replay_units();
+        if let Err(err) = self
+            .paper
+            .sync_from_replay(snapshot, units, scanner.as_ref())
+        {
             self.paper.set_error(err);
         }
         self.push_paper_markers_to_charts();
@@ -2696,6 +3054,12 @@ impl Dashboard {
         let ticker = self
             .paper_ticket_instrument()
             .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
+        if ticker.market_type() == MarketKind::InversePerps {
+            return Err(
+                "coin-margined contracts are not supported: their profit is paid in the coin"
+                    .to_owned(),
+            );
+        }
         self.paper.set_ticket_ticker(Some(ticker));
         let replay_active = self.replay_session().is_active();
         let live_snapshot = if replay_active {
@@ -2839,13 +3203,14 @@ impl Dashboard {
     fn paper_summary_line(&self) -> Option<String> {
         let summary = self.paper.live_summary()?;
         Some(format!(
-            "{} [{}] · account {} · cash {} · equity {} · fees {} · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
+            "{} [{}] · account {} · cash {} · equity {} · fees {} · {} · {} working · {} fills · {} ledger events · tie-break {:?} · ambiguous bars {}",
             summary.paper_label,
             summary.transport.label(),
             summary.account_id,
             paper_desk::format_dollars(summary.cash_balance_cents),
             paper_desk::format_dollars(summary.equity_cents),
             paper_desk::format_dollars(summary.total_fees_cents),
+            funding_text(summary.total_funding_cents),
             summary.working_order_count,
             summary.fill_count,
             summary.ledger_event_count,
@@ -2865,7 +3230,7 @@ impl Dashboard {
                     PaperOrderType::StopMarket { .. } => "Stop",
                 };
                 let line = format!(
-                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}",
+                    "[{}] #{} {} {:?} {kind} {} of {} left @ {}{}{}",
                     order.paper_label,
                     order.order_id,
                     order.instrument,
@@ -2880,6 +3245,13 @@ impl Dashboard {
                     } else {
                         ""
                     },
+                    self.paper
+                        .engine()
+                        .and_then(|engine| engine.queue_ahead(order.order_id))
+                        .map_or_else(String::new, |ahead| match ahead.units {
+                            0 => " · first in queue".to_owned(),
+                            _ => format!(" · about {} ahead in queue", ahead.to_f64()),
+                        }),
                 );
                 (order.order_id, line)
             })
@@ -2903,13 +3275,18 @@ impl Dashboard {
                     );
                 };
                 format!(
-                    "[{}] {} {:?} {} @ {} · unrealized {} · total {}",
+                    "[{}] {} {:?} {} @ {} · unrealized {}{} · total {}",
                     position.paper_label,
                     position.instrument,
                     position.side,
                     position.abs_qty.to_f64(),
                     entry.to_f64(),
                     paper_desk::format_dollars(position.unrealized_pnl_cents),
+                    if position.funding_paid_cents == 0 {
+                        String::new()
+                    } else {
+                        format!(" · {}", funding_text(position.funding_paid_cents))
+                    },
                     paper_desk::format_dollars(position.total_pnl_cents),
                 )
             })
@@ -2922,6 +3299,9 @@ impl Dashboard {
         self.paper.desk.cached_rows(self.paper.render_key(), || {
             let review_line = match self.paper.validate_journal_review() {
                 Ok(rows) => format!("PAPER REVIEW: OK ({} verified fills)", rows.len()),
+                Err(err) if self.paper.validate_journal_structure().is_ok() => format!(
+                    "PAPER REVIEW_FAIL: {err} · amounts and fees are verified, only the audit link is missing"
+                ),
                 Err(err) => format!("PAPER REVIEW_FAIL: {err}"),
             };
             let rows = self.paper.journal_rows().map(|rows| {
@@ -3715,7 +4095,7 @@ mod tests {
         // 2. Replay bar 1 with linked scanner snapshot -> 0.4 BTC partial fill @ $50,000.00 (5 bps maker = 1,000c)
         let entry_zone = zone("m54-entry-ob", ticker, 49_800.0, 50_200.0);
         let fills_step1 = session
-            .step_replay(&mut player, Some(&entry_zone))
+            .step_replay(&mut player, FeedUnits::ORDER, Some(&entry_zone))
             .expect("step replay 1");
         assert_eq!(fills_step1, 1);
 
@@ -3771,7 +4151,7 @@ mod tests {
         // 7. Advance replay to bar 2 -> cancelled remainder does NOT fill; then market sell closes
         let exit_zone = zone("m54-exit-ob", ticker, 49_500.0, 50_100.0);
         let fills_step2 = restarted
-            .step_replay(&mut player, Some(&exit_zone))
+            .step_replay(&mut player, FeedUnits::ORDER, Some(&exit_zone))
             .expect("step replay 2");
         assert_eq!(fills_step2, 0, "cancelled remainder must not fill");
 
@@ -4176,7 +4556,7 @@ mod tests {
         let instrument = ticker.instrument_id();
 
         // Negative 1: Unlinked fill (missing scanner snapshot) driven through Dashboard
-        // fails review and strict CSV (but persists structurally), and is explicitly flagged in CSV and drawer UI.
+        // fails review (but persists and exports), and is explicitly flagged in CSV and drawer UI.
         let units = ticker.tick_lot_units();
         let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
             1,
@@ -4224,9 +4604,14 @@ mod tests {
             .validate_journal_review()
             .expect_err("fill with no snapshot must fail");
         assert!(err.contains("snapshot"), "{err}");
-        assert!(no_snap_dash.paper.export_validated_journal_csv().is_err());
+        assert!(
+            no_snap_dash
+                .paper
+                .export_validated_journal_csv()
+                .is_ok_and(|csv| csv.contains("REVIEW_STATUS=FAIL:"))
+        );
         // Structural persistence still succeeds (labels/fees/checksums
-        // are sound); only strict review/export reject the missing
+        // are sound); only the strict review rejects the missing
         // scanner link, before and after a save/reload round-trip.
         let no_snap_json = no_snap_dash
             .paper
@@ -4264,7 +4649,7 @@ mod tests {
         );
 
         // Negative 2: Fill with no replay position driven through Dashboard outside replay
-        // fails review and strict export (but persists structurally), and flags MISSING in CSV and drawer.
+        // fails review (but persists and exports), and flags MISSING in CSV and drawer.
         let mut no_replay_dash = Dashboard::blank();
         no_replay_dash
             .init_paper_session(
@@ -4288,7 +4673,12 @@ mod tests {
             .validate_journal_review()
             .expect_err("fill with no replay link must fail");
         assert!(err.contains("replay"), "{err}");
-        assert!(no_replay_dash.paper.export_validated_journal_csv().is_err());
+        assert!(
+            no_replay_dash
+                .paper
+                .export_validated_journal_csv()
+                .is_ok_and(|csv| csv.contains("REVIEW_STATUS=FAIL:"))
+        );
         // No-replay (live-path) fills still persist structurally so the
         // shutdown save in main.rs is not dropped; review keeps failing.
         let no_replay_json = no_replay_dash
@@ -5082,5 +5472,167 @@ mod tests {
             },
         );
         dash.submit_paper_ticket().expect("fills on the book");
+    }
+
+    fn live_session_long_one(ticker: TickerInfo, opened: UnixMs) -> PaperSession {
+        let mut session = PaperSession::default();
+        session
+            .init(PaperConfig::new(10_000_000, 0).unwrap(), opened)
+            .unwrap();
+        session.live.wall_clock = true;
+        let price = Price::from_f64(50_000.0);
+        let quote = PaperMarketQuote::mid_or_mark(ticker.instrument_id(), opened, price, price);
+        session.on_market_quote(quote, None, None).unwrap();
+        session
+            .submit_order(
+                PaperOrderRequest::market(
+                    ticker.instrument_id(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                ),
+                opened,
+                None,
+                None,
+            )
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn funding_is_looked_up_charged_and_retried() {
+        let hour = 3_600_000;
+        let now = UnixMs::now();
+        let opened = UnixMs::from_millis(now.as_u64() - 3 * hour);
+        let ticker = TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let instrument = ticker.instrument_id();
+        let mut session = live_session_long_one(ticker, opened);
+        session.engine_mut().unwrap().start_funding(opened);
+        let start = std::time::Instant::now();
+
+        assert_eq!(session.due_funding(start), [(instrument, opened)]);
+        assert!(session.due_funding(start).is_empty(), "asked just now");
+
+        session.on_funding(instrument, now, Err("offline".to_owned()));
+        assert!(session.funding_gaps()[0].contains("offline"));
+
+        let retry = start + FUNDING_POLL_INTERVAL;
+        assert_eq!(session.due_funding(retry), [(instrument, opened)]);
+        let settled = UnixMs::from_millis(now.as_u64() - 2 * hour);
+        session.on_funding(
+            instrument,
+            now,
+            Ok(vec![FundingSettlement {
+                settled_at: settled,
+                rate_e10: 1_000_000,
+                mark_price: Some(Price::from_f64(50_000.0)),
+            }]),
+        );
+        assert!(session.funding_gaps().is_empty());
+        assert_eq!(session.live_summary().unwrap().total_funding_cents, 500);
+        session.validate_journal_structure().unwrap();
+
+        let csv = session.export_journal_csv().unwrap();
+        let columns = |prefix: &str| {
+            let line = csv.lines().find(|line| line.starts_with(prefix)).unwrap();
+            line.matches(',').count()
+        };
+        assert_eq!(columns("FUNDING,"), columns("RECORD_TYPE,"));
+
+        // The last hour stays open for late settlements.
+        let through = UnixMs::from_millis(now.as_u64() - hour);
+        assert_eq!(
+            session.due_funding(retry + FUNDING_POLL_INTERVAL),
+            [(instrument, through)]
+        );
+        session.live.wall_clock = false;
+        assert!(
+            session
+                .due_funding(retry + 9 * FUNDING_POLL_INTERVAL)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_price_beyond_the_visible_book_has_no_known_size() {
+        let level = |p: f64, q: f64| (Price::from_f64(p), Qty::from_f64(q));
+        let depth = Depth {
+            bids: [level(98.0, 3.0), level(100.0, 2.0)].into_iter().collect(),
+            asks: [level(101.0, 4.0), level(103.0, 5.0)].into_iter().collect(),
+        };
+        let shown = |side, p| displayed_at(&depth, side, Price::from_f64(p)).map(|q| q.to_f64());
+        assert_eq!(shown(PaperOrderSide::Buy, 100.0), Some(2.0));
+        assert_eq!(shown(PaperOrderSide::Buy, 99.0), Some(0.0));
+        assert_eq!(shown(PaperOrderSide::Buy, 97.0), None);
+        assert_eq!(shown(PaperOrderSide::Sell, 102.0), Some(0.0));
+        assert_eq!(shown(PaperOrderSide::Sell, 104.0), None);
+    }
+
+    #[test]
+    fn coin_margined_contracts_are_refused_on_the_ticket() {
+        let mut dash = Dashboard::blank();
+        dash.start_paper_session().unwrap();
+        let ticker =
+            exchange::Ticker::new("BTCUSD_PERP", exchange::adapter::Exchange::BinanceInverse);
+        dash.paper
+            .set_ticket_ticker(Some(TickerInfo::new(ticker, 0.1, 1.0, Some(100.0))));
+        dash.paper.set_qty_input("1".to_owned());
+        let err = dash.submit_paper_ticket().unwrap_err();
+        assert!(err.contains("coin-margined"), "{err}");
+        assert!(dash.paper.live_working_orders().is_empty());
+    }
+
+    #[test]
+    fn feed_sizes_become_order_quantities() {
+        let ticker = |contract_size| {
+            let ticker =
+                exchange::Ticker::new("BTC-USDT-SWAP", exchange::adapter::Exchange::OkexLinear);
+            TickerInfo::new(ticker, 0.1, 0.01, contract_size)
+        };
+        let convert = |contract_size, demo, unit, qty| {
+            FeedUnits::new(&ticker(contract_size), demo, unit)
+                .order_qty(Qty::from_f64(qty), Price::from_f64(50_000.0))
+                .to_f64()
+        };
+        assert_eq!(convert(None, false, SizeUnit::Quote, 100_000.0), 2.0);
+        assert_eq!(convert(None, false, SizeUnit::Base, 2.0), 2.0);
+        // 0.01 BTC per contract.
+        assert_eq!(
+            convert(Some(0.01), false, SizeUnit::Quote, 100_000.0),
+            200.0
+        );
+        assert_eq!(convert(Some(0.01), false, SizeUnit::Base, 2.0), 200.0);
+        // Demo sizes follow the setting and are never in contracts.
+        assert_eq!(convert(Some(0.01), true, SizeUnit::Quote, 100_000.0), 2.0);
+        assert_eq!(convert(Some(0.01), true, SizeUnit::Base, 2.0), 2.0);
+    }
+
+    #[test]
+    fn demo_sizes_reach_paper_trading_as_order_quantities() {
+        let price = Price::from_f64(64_000.0);
+        let units = FeedUnits::new(&super::super::demo::demo_ticker(), true, volume_size_unit());
+        let sent = super::super::demo::demo_qty(2.5, price.to_f64());
+        assert!((units.order_qty(sent, price).to_f64() - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_a_recording_is_read_in_feed_units() {
+        let main = crate::window::Id::unique();
+        let mut dash = Dashboard::orderflow();
+        assert_eq!(dash.replay_units(), FeedUnits::ORDER);
+        dash.load_demo_replay_fixture(main).expect("fixture");
+        assert_eq!(dash.replay_units(), FeedUnits::ORDER);
+
+        let ticker = dash.replay_session().ticker_info().expect("ticker");
+        dash.replay
+            .set_source_label("Source: 1 local JSONL file".to_owned());
+        assert_eq!(
+            dash.replay_units(),
+            FeedUnits::new(&ticker, false, volume_size_unit())
+        );
     }
 }

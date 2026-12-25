@@ -1,6 +1,6 @@
 use data::chart::kline::OpenInterestSeries;
 use data::chart::kline::fetch_plan::supports_open_interest;
-use exchange::adapter::{AdapterError, AdapterHandles, Exchange, KlinePage, StreamKind};
+use exchange::adapter::{AdapterError, AdapterHandles, KlinePage, StreamKind, Venue};
 use exchange::{Kline, TickerInfo, Timeframe, Trade, UnixMs};
 use iced::{
     Task,
@@ -594,13 +594,13 @@ pub fn request_fetch(
                 });
 
             if let Some(trade_stream @ StreamKind::Trades { ticker_info }) = trade_stream {
-                let is_binance = matches!(
-                    ticker_info.exchange(),
-                    Exchange::BinanceSpot | Exchange::BinanceLinear | Exchange::BinanceInverse
-                );
                 let mode = trade_fetch_mode();
                 let server = sources.server.clone();
-                let data_path = data::data_path(Some("market_data/binance/"));
+                let cache_root = match ticker_info.exchange().venue() {
+                    Venue::Bybit => "market_data/bybit/",
+                    _ => "market_data/binance/",
+                };
+                let data_path = data::data_path(Some(cache_root));
 
                 if let Some(ref client) = server {
                     log::debug!(
@@ -617,20 +617,20 @@ pub fn request_fetch(
                         error: "Server mode selected but the server URL is invalid.".to_string(),
                         req_id: Some(req_id),
                     });
-                } else if is_binance {
+                } else if ticker_info.exchange().has_trade_history() {
                     log::debug!(
                         "Trade fetch: using direct exchange API for {}",
                         ticker_info.exchange()
                     );
                 } else {
                     log::warn!(
-                        "Trade fetch via exchange API is only supported for Binance, got {}",
+                        "Trade fetch via exchange API is only supported for Binance, Bybit and OKX, got {}",
                         ticker_info.exchange()
                     );
                     return Task::done(FetchUpdate::Error {
                         pane_id,
                         error: format!(
-                            "Trade fetch via exchange API is only supported for Binance, got {}",
+                            "Trade fetch via exchange API is only supported for Binance, Bybit and OKX, got {}",
                             ticker_info.exchange()
                         ),
                         req_id: Some(req_id),

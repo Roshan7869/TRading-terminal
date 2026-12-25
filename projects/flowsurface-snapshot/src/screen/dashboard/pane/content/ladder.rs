@@ -450,6 +450,14 @@ impl Ladder {
         self.invalidate(Some(Instant::now()));
     }
 
+    /// Flags that trades are missing before the batch about to be inserted.
+    pub fn mark_trade_gap(&mut self, resumed: &[Trade]) {
+        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).min() {
+            self.trades.mark_gap(resumed_at);
+            self.refresh_snapshot();
+        }
+    }
+
     pub fn insert_trades(&mut self, buffer: &[Trade]) {
         self.trades.insert_trades(buffer, self.step);
         if Self::tracks_liquidity(&self.config) {
@@ -634,6 +642,7 @@ impl Ladder {
                 summary.push_aggressor(trade.side, trade.qty);
             }
         }
+        summary.incomplete |= self.trades.has_gap();
         summary
     }
 

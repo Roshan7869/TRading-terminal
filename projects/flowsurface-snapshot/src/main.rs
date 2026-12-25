@@ -10,6 +10,7 @@ mod market_intel;
 mod modal;
 mod notify;
 mod perf;
+mod recording;
 mod screen;
 mod style;
 mod theme;
@@ -104,6 +105,7 @@ struct Flowsurface {
     notifications: Notifications,
     window_scale_factors: window::WindowScaleFactors,
     network: Deferred<data::Network>,
+    recording: recording::RecordingControl,
     boot_recovery_error: Option<String>,
     /// Corrupt saved state without a verified backup copy: every save of
     /// the saved state is inhibited so the original file stays untouched.
@@ -141,6 +143,7 @@ enum Message {
     Layouts(modal::layout_manager::Message),
     SharedChartResources(manifest::Message),
     AudioStream(modal::audio::Message),
+    Recording(recording::Message),
     Intel(market_intel::Message),
 }
 
@@ -182,6 +185,13 @@ impl Flowsurface {
             boot,
         );
         let network = Deferred::new(saved_state.network);
+        let perf = perf::Perf::new(perf::soak_from_env());
+        // A soak run ends without the normal shutdown, so it must not record.
+        let recording = recording::RecordingControl::new(if perf.is_soak() {
+            data::RecordingSettings::default()
+        } else {
+            saved_state.recording
+        });
 
         let boot_recovery_error = saved_state.boot_origin.recovery_error();
         let inhibit_saves = saved_state.boot_origin.saves_inhibited();
@@ -192,7 +202,7 @@ impl Flowsurface {
             theme_editor: ThemeEditor::new(saved_state.custom_theme),
             boot_recovery_error,
             inhibit_saves,
-            perf: perf::Perf::new(perf::soak_from_env()),
+            perf,
             autosave: autosave::Autosave::default(),
             window_scale_factors: window::WindowScaleFactors::new(main_window_id),
             audio_stream,
@@ -204,6 +214,7 @@ impl Flowsurface {
             notifications: Notifications::new(),
             network_editor: NetworkEditor::new(&network),
             network,
+            recording,
         };
 
         for diagnostic in data::chart::kline::indicators::catalog().diagnostics() {
@@ -297,6 +308,7 @@ impl Flowsurface {
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::MarketWsEvent(event) => {
+                self.recording.submit(&event);
                 let main_window_id = self.main_window.id;
                 if self.layout_manager.active_layout_id().is_none() {
                     return Task::none();
@@ -356,7 +368,8 @@ impl Flowsurface {
                     .active_dashboard_mut()
                     .tick(now, &data_sources, main_window_id);
                 let task = self.map_dashboard_task(task, None);
-                let mut tasks = vec![task, self.tick_intel()];
+                let recording = self.recording.tick(now).map(Message::Recording);
+                let mut tasks = vec![task, self.tick_intel(), recording];
                 if !self.inhibit_saves && !self.perf.is_soak() && self.autosave.is_due(now) {
                     tasks.push(self.collect_specs(Message::AutosaveRequested));
                 }
@@ -375,8 +388,21 @@ impl Flowsurface {
                 self.window_scale_factors.set(window, scale_factor);
             }
             Message::ExitRequested(windows) => {
+                self.recording.shutdown();
                 self.save_state_to_disk(&windows);
                 return iced::exit();
+            }
+            Message::Recording(message) => {
+                let persist = matches!(
+                    message,
+                    recording::Message::ToggleRecording | recording::Message::ToggleRawFrames
+                );
+                let task = self.recording.update(message).map(Message::Recording);
+                return if persist {
+                    task.chain(self.save_now())
+                } else {
+                    task
+                };
             }
             Message::SaveStateRequested(windows) => {
                 self.save_state_to_disk(&windows);
@@ -528,6 +554,9 @@ impl Flowsurface {
                         return self.update(Message::Layouts(
                             modal::layout_manager::Message::OpenDemoWorkspace,
                         ));
+                    }
+                    Some(dashboard::Event::Recording(message)) => {
+                        self.update(Message::Recording(message))
                     }
                     Some(dashboard::Event::Intel(message)) => self.update(Message::Intel(message)),
                     None => Task::none(),
@@ -913,6 +942,7 @@ impl Flowsurface {
                     &self.theme,
                     self.layout_manager.chart_resources(),
                     workspace_name,
+                    self.recording.view(),
                     &self.intel,
                 )
                 .map(move |msg| Message::Dashboard {
@@ -1466,6 +1496,7 @@ impl Flowsurface {
             self.network.wanted().for_persistence(),
             *self.settings.volume_size_unit.wanted(),
             self.sidebar.cache_enabled(),
+            *self.recording.settings(),
             *self.settings.boot.wanted(),
         );
 

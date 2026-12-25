@@ -5,7 +5,7 @@ use data::{
     layout::pane::{ContentKind, LinkGroup},
     replay::{
         GapMarker, NormalizedEvent, NormalizedEventPayload, PlaybackState, ReplayCompleteness,
-        ReplayPlayer, ReplayPlayerConfig, ReplayPlayerSnapshot, ReplayRecorder,
+        ReplayError, ReplayPlayer, ReplayPlayerConfig, ReplayPlayerSnapshot, ReplayRecorder,
         ReplayRecorderConfig, ReplaySegment, ReplaySpeed, ReplayStepMode, ReplayStream,
         ReplayWorkerScan, StreamLoadError,
     },
@@ -58,6 +58,9 @@ struct SavedPaneSource {
     kline_layout: Option<Box<data::chart::kline::Config>>,
 }
 
+/// Longest time one tick may play. A workspace left in the background gets no
+/// ticks, and its replay must not jump over the time it was away.
+const MAX_WALL_TICK_MS: u64 = 2_000;
 /// Maximum number of local JSONL segment files accepted per import.
 pub const MAX_REPLAY_IMPORT_FILES: usize = 32;
 /// Maximum byte size accepted for a single imported JSONL segment file (64 MiB).
@@ -72,6 +75,7 @@ pub struct ReplayImportBundle {
     pub default_timeframe: Timeframe,
     pub file_count: usize,
     pub source_label: String,
+    pub bookmarks: super::bookmarks::BookmarkImport,
 }
 
 #[derive(Default)]
@@ -94,6 +98,7 @@ pub struct ReplaySession {
     import_generation: u64,
     pending_import_id: Option<u64>,
     source_label: Option<String>,
+    pub(super) bookmarks: super::bookmarks::BookmarkState,
 }
 
 impl ReplaySession {
@@ -111,6 +116,11 @@ impl ReplaySession {
 
     pub fn source_label(&self) -> Option<&str> {
         self.source_label.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_source_label(&mut self, label: String) {
+        self.source_label = Some(label);
     }
 
     fn begin_import_request(&mut self) -> u64 {
@@ -217,6 +227,7 @@ impl ReplaySession {
         self.active_failure = None;
         self.pending_import_id = None;
         self.source_label = None;
+        self.bookmarks = self.bookmarks.carry_over();
     }
 }
 
@@ -252,6 +263,11 @@ fn parse_import_paths(raw: &str) -> Result<Vec<PathBuf>, String> {
         entries.push(PathBuf::from(trimmed));
     }
 
+    check_import_paths(entries)
+}
+
+/// Paths that may be imported, given as they are: no text parsing.
+pub(super) fn check_import_paths(entries: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     if entries.is_empty() {
         return Err("Enter one or more local .jsonl replay segment file paths".to_string());
     }
@@ -437,6 +453,7 @@ fn import_jsonl_files_blocking_with_limits(
         raw_segments.push(text);
     }
 
+    let bookmarks = super::bookmarks::import_recording_bookmarks(paths, &raw_segments);
     let load_result = ReplayStream::load_jsonl_segments(&raw_segments);
     let (ticker_info, default_timeframe) = resolve_import_metadata(&load_result)?;
     let source_label = if paths.len() == 1 {
@@ -455,10 +472,11 @@ fn import_jsonl_files_blocking_with_limits(
         default_timeframe,
         file_count: paths.len(),
         source_label,
+        bookmarks,
     })
 }
 
-fn import_jsonl_files_blocking(paths: &[PathBuf]) -> Result<ReplayImportBundle, String> {
+pub(super) fn import_jsonl_files_blocking(paths: &[PathBuf]) -> Result<ReplayImportBundle, String> {
     import_jsonl_files_blocking_with_limits(
         paths,
         MAX_REPLAY_IMPORT_FILES,
@@ -883,13 +901,14 @@ impl Dashboard {
                 .replay
                 .ticker_info
                 .and_then(|ticker| self.paper_scanner_snapshot(ticker.instrument_id()));
+            let units = self.replay_units();
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
             let prev_had_gap = player.completeness().has_gap_or_damage();
             let prev_clock = player.clock();
             let prev_events = player.snapshot().applied_event_count;
-            let res = self.paper.step_replay(player, scanner.as_ref());
+            let res = self.paper.step_replay(player, units, scanner.as_ref());
             let player_advanced = player.clock() != prev_clock
                 || player.snapshot().applied_event_count != prev_events;
             if res.is_ok() && !prev_had_gap && player.completeness().has_gap_or_damage() {
@@ -946,6 +965,19 @@ impl Dashboard {
     }
 
     pub fn replay_seek(&mut self, target: UnixMs) {
+        self.replay_seek_with(|player| player.seek(target));
+    }
+
+    /// Jumps to the recorded event `(segment_id, sequence)`. Bookmarks go
+    /// through here, so they share the seek path above.
+    pub(super) fn replay_seek_to_event(&mut self, segment_id: u64, sequence: u64) {
+        self.replay_seek_with(|player| player.seek_to_event(segment_id, sequence));
+    }
+
+    fn replay_seek_with<T>(
+        &mut self,
+        seek: impl FnOnce(&mut ReplayPlayer) -> Result<T, ReplayError>,
+    ) {
         self.replay.last_wall_tick = None;
         if self.replay.player.is_some() && !self.has_active_replay_targets() {
             if let Some(player) = self.replay.player.as_mut() {
@@ -961,7 +993,7 @@ impl Dashboard {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
-            let res = player.seek(target);
+            let res = seek(player);
             if res.is_ok()
                 && (player.completeness().has_gap_or_damage() || player.has_stream_damage())
             {
@@ -1078,7 +1110,8 @@ impl Dashboard {
         let prev = self.replay.last_wall_tick.replace(now);
         if let Some(prev_instant) = prev {
             let elapsed_ms = u64::try_from(now.saturating_duration_since(prev_instant).as_millis())
-                .unwrap_or(u64::MAX);
+                .unwrap_or(u64::MAX)
+                .min(MAX_WALL_TICK_MS);
             if elapsed_ms > 0 {
                 self.replay_tick_wall(elapsed_ms);
             }
@@ -1097,7 +1130,16 @@ impl Dashboard {
     }
 
     pub(super) fn start_replay_jsonl_import(&mut self) -> Task<Message> {
-        let paths = match parse_import_paths(&self.replay.import_path_input) {
+        self.start_import(parse_import_paths(&self.replay.import_path_input))
+    }
+
+    /// Imports recordings the Recording list named, without going through text.
+    pub(super) fn start_recording_import(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        self.start_import(check_import_paths(paths))
+    }
+
+    fn start_import(&mut self, paths: Result<Vec<PathBuf>, String>) -> Task<Message> {
+        let paths = match paths {
             Ok(paths) => paths,
             Err(err) => {
                 self.replay.pending_import_id = None;
@@ -1146,7 +1188,9 @@ impl Dashboard {
             config,
             None,
             Some(bundle.source_label),
-        )
+        )?;
+        self.replay.bookmarks.attach(bundle.bookmarks);
+        Ok(())
     }
 
     pub fn load_replay_stream(
@@ -1310,6 +1354,7 @@ impl Dashboard {
             import_generation,
             pending_import_id: None,
             source_label,
+            bookmarks: self.replay.bookmarks.carry_over(),
         };
 
         self.sync_replay_panes(true);
@@ -1389,9 +1434,13 @@ impl Dashboard {
                 );
             } else {
                 state.set_feed_source(restore_source, generation);
+                // Without a ticker there is no book to resync.
+                state.depth_sync = data::snapshot::DepthSyncStatus::Uninit;
+                state.refresh_ui_snapshot();
             }
         }
 
+        self.demo.resend_depth_snapshot();
         let _ = self.refresh_streams(window::Id::unique());
     }
 
@@ -1484,7 +1533,7 @@ impl Dashboard {
         let Some(player) = self.replay.player.as_ref() else {
             let mut body = column![
                 row![
-                    text("Unavailable — no replay recording is loaded in this build.")
+                    text("Unavailable — no replay loaded. Load a recording from the list above or import a JSONL path.")
                         .size(style::text_size::SMALL),
                     button(text("Load demo fixture").size(style::text_size::SMALL))
                         .on_press(Message::ReplayLoadDemoFixture),
@@ -1603,7 +1652,11 @@ impl Dashboard {
             status_row = status_row.push(text(source_label.as_str()).size(style::text_size::SMALL));
         }
 
-        let mut content = column![transport_row, import_row, status_row].spacing(4);
+        let mut content = column![transport_row.wrap(), import_row, status_row.wrap()].spacing(4);
+        content = content.push(super::bookmarks::bookmark_panel(
+            &self.replay.bookmarks,
+            player.position().is_some(),
+        ));
         if let Some(failure) = &self.replay.active_failure {
             content = content.push(container(
                 text(failure.as_str()).size(style::text_size::SMALL),
@@ -1973,6 +2026,62 @@ mod tests {
                 FeedSource::Demo
             );
         }
+    }
+
+    #[test]
+    fn replay_stays_active_while_another_drawer_is_open() {
+        let mut dash = Dashboard::orderflow();
+        dash.toggle_drawer(DrawerKind::Replay);
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+
+        dash.toggle_drawer(DrawerKind::PaperOrders);
+        assert!(dash.replay_is_active(), "practice orders need the replay");
+        dash.toggle_drawer(DrawerKind::Replay);
+        assert!(dash.replay_is_active());
+        dash.toggle_drawer(DrawerKind::Replay);
+        assert!(!dash.replay_is_active());
+    }
+
+    #[test]
+    fn replay_does_not_jump_over_time_spent_in_the_background() {
+        let mut dash = Dashboard::orderflow();
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+        let start = dash.replay_session().clock().unwrap();
+        dash.replay_play();
+        let t0 = Instant::now();
+        dash.tick_replay_wall_clock(t0);
+        dash.tick_replay_wall_clock(t0 + std::time::Duration::from_secs(3_600));
+        let played = dash.replay_session().clock().unwrap().as_u64() - start.as_u64();
+        assert!(played <= MAX_WALL_TICK_MS, "played {played} ms");
+    }
+
+    #[test]
+    fn demo_book_returns_after_replay() {
+        let mut dash = Dashboard::demo();
+        let main = window::Id::unique();
+        let ladder = |dash: &Dashboard| {
+            dash.panes
+                .iter()
+                .find(|(_, state)| state.content.kind() == ContentKind::Ladder)
+                .map(|(_, state)| state.depth_sync)
+                .expect("ladder")
+        };
+        let mut now = Instant::now();
+        let mut run = |dash: &mut Dashboard| {
+            for _ in 0..8 {
+                now += std::time::Duration::from_millis(300);
+                dash.step_demo(main, now);
+            }
+        };
+        run(&mut dash);
+        assert_eq!(ladder(&dash), data::snapshot::DepthSyncStatus::Synced);
+        dash.load_demo_replay_fixture(main).expect("demo fixture");
+        run(&mut dash);
+        dash.exit_replay_session();
+        run(&mut dash);
+        assert_eq!(ladder(&dash), data::snapshot::DepthSyncStatus::Synced);
     }
 
     #[test]
@@ -2676,6 +2785,19 @@ mod tests {
         assert_eq!(
             dash.panes.get(tape_id).unwrap().feed_source(),
             FeedSource::Paper
+        );
+    }
+
+    #[test]
+    fn exiting_replay_leaves_no_resync_notice_on_a_pane_without_a_ticker() {
+        let mut dash = Dashboard::orderflow();
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+        dash.exit_replay_session();
+        assert!(
+            dash.panes
+                .iter()
+                .all(|(_, state)| state.depth_sync != DepthSyncStatus::ResyncingFromSnapshot)
         );
     }
 
