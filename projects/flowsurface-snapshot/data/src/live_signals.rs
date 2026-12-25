@@ -32,6 +32,8 @@ const VERSION_PREFIX_LEN: usize = 12;
 const MAX_PRICE_DEVIATION: f64 = 0.02;
 const MAX_ENTRY_AGE_MS: u64 = 5 * 60_000;
 const FUTURE_TOLERANCE_MS: u64 = 5_000;
+/// A candle that closes further ahead than this is a broken clock, not a candle.
+const MAX_FUTURE_CANDLE_MS: u64 = 5 * 60_000;
 const LATE_GRACE_MS: u64 = 2 * 60_000;
 /// The only data source whose prices may trade the live paper account.
 pub const LIVE_SOURCE: &str = "binance-usdm";
@@ -175,8 +177,9 @@ impl LiveSignalFile {
 
     /// Reads the complete lines appended since the last poll, at most 1 MiB.
     /// A partial last line waits for its newline. A truncated or replaced file
-    /// is read again from the start.
-    pub fn poll(&mut self) -> std::io::Result<PollReport> {
+    /// is read again from the start. `now` is the time in ms, for candles that
+    /// close in the future.
+    pub fn poll(&mut self, now: u64) -> std::io::Result<PollReport> {
         let meta = std::fs::symlink_metadata(&self.path)?;
         if !meta.is_file() {
             return Err(std::io::Error::new(
@@ -229,7 +232,7 @@ impl LiveSignalFile {
                 self.reject("line is longer than 64 KiB");
                 continue;
             }
-            match self.handle_line(&rest[..end]) {
+            match self.handle_line(&rest[..end], now) {
                 Ok(true) => new_candles += 1,
                 Ok(false) => {}
                 Err(reason) => self.reject(&reason),
@@ -282,7 +285,7 @@ impl LiveSignalFile {
     }
 
     /// Returns `Ok(true)` when the line was a new candle.
-    fn handle_line(&mut self, line: &[u8]) -> Result<bool, String> {
+    fn handle_line(&mut self, line: &[u8], now: u64) -> Result<bool, String> {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(false);
         }
@@ -312,6 +315,12 @@ impl LiveSignalFile {
                     .clone()
                     .ok_or_else(|| "candle line comes before a valid session line".to_owned())?;
                 let candle = parse_candle(value, session.timeframe)?;
+                if candle.close_time > now.saturating_add(MAX_FUTURE_CANDLE_MS) {
+                    return Err(
+                        "candle closes more than 5 minutes in the future, so the clock is wrong"
+                            .to_owned(),
+                    );
+                }
                 if self.newest.as_ref().is_some_and(|n| candle.t <= n.candle.t) {
                     return Err("candle time does not increase".to_owned());
                 }
@@ -466,8 +475,8 @@ fn valid_pair(pair: &str) -> bool {
 pub struct LiveSignalInbox {
     folder: PathBuf,
     files: BTreeMap<PathBuf, LiveSignalFile>,
-    /// Newest open time already returned, per strategy, pair and timeframe.
-    delivered: BTreeMap<String, u64>,
+    /// Newest open time already returned, per file.
+    delivered: BTreeMap<PathBuf, u64>,
 }
 
 /// What one [`LiveSignalInbox::poll`] found.
@@ -492,8 +501,12 @@ impl LiveSignalInbox {
     }
 
     /// A missing folder is empty, not an error. Per-file read problems are
-    /// reported in that file's status.
-    pub fn poll(&mut self) -> std::io::Result<LiveInboxUpdate> {
+    /// reported in that file's status. `now` is the time in ms.
+    ///
+    /// Each file is read to its end before its newest candle is returned. When
+    /// two files hold the same strategy, pair and timeframe, both are reported
+    /// as a problem and their entries are dropped; their exits are still returned.
+    pub fn poll(&mut self, now: u64) -> std::io::Result<LiveInboxUpdate> {
         let paths = self.list_files()?;
         self.files.retain(|path, _| paths.contains(path));
         for path in &paths {
@@ -501,29 +514,56 @@ impl LiveSignalInbox {
                 .files
                 .entry(path.clone())
                 .or_insert_with(|| LiveSignalFile::new(path));
-            if let Err(error) = file.poll() {
-                file.problem = Some(format!("cannot read the file: {error}"));
+            loop {
+                match file.poll(now) {
+                    Ok(report) if report.more_pending => continue,
+                    Ok(_) => break,
+                    Err(error) => {
+                        file.problem = Some(format!("cannot read the file: {error}"));
+                        break;
+                    }
+                }
             }
         }
 
-        let mut update = LiveInboxUpdate::default();
+        let mut files_per_row: BTreeMap<String, usize> = BTreeMap::new();
         for file in self.files.values() {
-            update.files.push(file.status());
+            if let Some(session) = file.session() {
+                *files_per_row.entry(row_of(session)).or_default() += 1;
+            }
+        }
+        let mut update = LiveInboxUpdate::default();
+        for (path, file) in &self.files {
+            let shared = file
+                .session()
+                .is_some_and(|session| files_per_row[&row_of(session)] > 1);
+            let mut status = file.status();
+            if shared {
+                status.problem = Some(
+                    "two files hold this strategy, pair and timeframe: no entries are placed until one is removed"
+                        .to_owned(),
+                );
+            }
+            update.files.push(status);
             let Some(event) = file.newest() else {
                 continue;
             };
-            let key = format!(
-                "{}|{}|{}",
-                event.session.strategy, event.session.pair, event.session.timeframe
-            );
-            if self
+            let is_new = self
                 .delivered
-                .get(&key)
-                .is_none_or(|&last| event.candle.t > last)
-            {
-                self.delivered.insert(key, event.candle.t);
-                update.candles.push(event.clone());
+                .get(path)
+                .is_none_or(|&last| event.candle.t > last);
+            if !is_new {
+                continue;
             }
+            self.delivered.insert(path.clone(), event.candle.t);
+            let mut event = event.clone();
+            if shared {
+                event
+                    .candle
+                    .signals
+                    .retain(|signal| signal.kind == SignalKind::Exit);
+            }
+            update.candles.push(event);
         }
         Ok(update)
     }
@@ -550,6 +590,14 @@ impl LiveSignalInbox {
         paths.truncate(MAX_FILES);
         Ok(paths)
     }
+}
+
+/// Strategy, pair and timeframe of a session, the identity of a row in the UI.
+fn row_of(session: &LiveSession) -> String {
+    format!(
+        "{}|{}|{}",
+        session.strategy, session.pair, session.timeframe
+    )
 }
 
 /// Approval mode. `ShowOnly` shows the signal and places nothing.
@@ -1021,6 +1069,17 @@ pub fn pair_matches_ticker(pair: &str, ticker: &TickerInfo) -> bool {
     ticker.ticker.as_str() == format!("{base}{quote}")
 }
 
+/// Whether a client key was made for this strategy, pair and timeframe by any
+/// version of it: `sig1|<strategy>|<version>|<pair>|<timeframe>|...`.
+pub fn key_belongs_to(key: &str, session: &LiveSession) -> bool {
+    let mut parts = key.split('|');
+    parts.next() == Some("sig1")
+        && parts.next() == Some(session.strategy.as_str())
+        && parts.next().is_some()
+        && parts.next() == Some(session.pair.as_str())
+        && parts.next() == Some(session.timeframe.to_string().as_str())
+}
+
 /// Strategy name inside a client key such as `sig1|EmaTrendFollowing|...`.
 pub fn strategy_of_key(key: &str) -> Option<&str> {
     let mut parts = key.split('|');
@@ -1064,6 +1123,8 @@ mod tests {
 
     const H1: u64 = 3_600_000;
     const T0: u64 = 1_704_067_200_000;
+    /// A clock far after every test candle, so no candle is dated in the future.
+    const POLL_AT: u64 = u64::MAX / 4;
     const VERSION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     struct TempDir(PathBuf);
@@ -1128,7 +1189,7 @@ mod tests {
     }
 
     fn poll_ok(file: &mut LiveSignalFile) -> PollReport {
-        file.poll().expect("poll")
+        file.poll(POLL_AT).expect("poll")
     }
 
     fn session() -> LiveSession {
@@ -1476,9 +1537,9 @@ mod tests {
     fn non_regular_path_is_an_error_not_a_panic() {
         let dir = TempDir::new("notfile");
         let mut file = LiveSignalFile::new(dir.0.clone());
-        assert!(file.poll().is_err());
+        assert!(file.poll(POLL_AT).is_err());
         let mut missing = LiveSignalFile::new(dir.file("missing.live.jsonl"));
-        assert!(missing.poll().is_err());
+        assert!(missing.poll(POLL_AT).is_err());
     }
 
     // ---- inbox -------------------------------------------------------------
@@ -1493,7 +1554,7 @@ mod tests {
         );
         let mut inbox = LiveSignalInbox::new(&dir.0);
 
-        let first = inbox.poll().expect("poll");
+        let first = inbox.poll(POLL_AT).expect("poll");
         assert_eq!(first.candles.len(), 1);
         assert_eq!(first.files.len(), 1);
         assert_eq!(
@@ -1503,13 +1564,13 @@ mod tests {
         assert_eq!(first.files[0].last_candle_time, Some(T0));
         assert_eq!(first.files[0].last_evaluated_at, Some(T0 + H1 + 1_000));
 
-        assert!(inbox.poll().expect("poll").candles.is_empty());
+        assert!(inbox.poll(POLL_AT).expect("poll").candles.is_empty());
 
         append(
             &path,
             &format!("{}\n", candle_line(T0 + H1, 101.0, LONG_ENTRY)),
         );
-        let third = inbox.poll().expect("poll");
+        let third = inbox.poll(POLL_AT).expect("poll");
         assert_eq!(third.candles.len(), 1);
         assert_eq!(third.candles[0].candle.t, T0 + H1);
     }
@@ -1528,7 +1589,7 @@ mod tests {
         }
 
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        let update = inbox.poll().expect("poll");
+        let update = inbox.poll(POLL_AT).expect("poll");
         assert_eq!(update.files.len(), 1);
         assert!(update.files[0].path.ends_with("a.live.jsonl"));
     }
@@ -1543,14 +1604,17 @@ mod tests {
             );
         }
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        assert_eq!(inbox.poll().expect("poll").files.len(), 50);
+        assert_eq!(inbox.poll(POLL_AT).expect("poll").files.len(), 50);
     }
 
     #[test]
     fn missing_folder_is_empty() {
         let dir = TempDir::new("nofolder");
         let mut inbox = LiveSignalInbox::new(dir.file("absent"));
-        assert_eq!(inbox.poll().expect("poll"), LiveInboxUpdate::default());
+        assert_eq!(
+            inbox.poll(POLL_AT).expect("poll"),
+            LiveInboxUpdate::default()
+        );
     }
 
     #[test]
@@ -1562,11 +1626,11 @@ mod tests {
             &[session_line(VERSION, T0), candle_line(T0, 100.0, "")],
         );
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        inbox.poll().expect("poll");
+        inbox.poll(POLL_AT).expect("poll");
         // Make the file look replaced by a directory of the same name: poll fails.
         std::fs::remove_file(&path).expect("remove");
         std::fs::create_dir_all(&path).expect("dir");
-        let update = inbox.poll().expect("poll");
+        let update = inbox.poll(POLL_AT).expect("poll");
         assert!(update.candles.is_empty());
         assert!(update.files.is_empty(), "directories are not listed");
     }
@@ -2171,7 +2235,7 @@ mod tests {
             .expect("quote");
 
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        let update = inbox.poll().expect("poll");
+        let update = inbox.poll(POLL_AT).expect("poll");
         let event = update.candles.first().expect("candle");
         let key_used = |k: &str| engine.client_order_id(k).is_some();
         let context = AccountContext {
@@ -2206,7 +2270,7 @@ mod tests {
         // Restart: a new engine from the saved journal, and a new reader of the same file.
         let restarted = PaperEngine::load_journal_from_path(&journal).expect("load");
         let mut inbox = LiveSignalInbox::new(&dir.0);
-        let update = inbox.poll().expect("poll");
+        let update = inbox.poll(POLL_AT).expect("poll");
         let event = update.candles.first().expect("candle again");
         let key_used = |k: &str| restarted.client_order_id(k).is_some();
         let context = AccountContext {
@@ -2228,5 +2292,122 @@ mod tests {
         );
         assert_eq!(refusal(&decisions), RefusalReason::AlreadySent);
         assert_eq!(restarted.ledger().entries.len(), orders_before);
+    }
+
+    #[test]
+    fn candle_dated_more_than_five_minutes_ahead_is_a_file_problem_and_not_delivered() {
+        let dir = TempDir::new("future-file");
+        let path = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h.live.jsonl");
+        // The first candle closed a minute ago; the second closes an hour from now.
+        let now = T0 + H1 + 60_000;
+        write_lines(
+            &path,
+            &[
+                session_line(VERSION, T0),
+                candle_line(T0, 100.0, LONG_ENTRY),
+                candle_line(T0 + H1, 100.0, LONG_ENTRY),
+            ],
+        );
+        let mut file = LiveSignalFile::new(&path);
+        let report = file.poll(now).expect("poll");
+        assert_eq!(report.malformed_lines, 1);
+        assert_eq!(file.newest().expect("newest").candle.t, T0);
+        assert!(file.status().problem.unwrap_or_default().contains("future"));
+
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let update = inbox.poll(now).expect("poll");
+        assert_eq!(update.candles.len(), 1);
+        assert_eq!(update.candles[0].candle.t, T0);
+        // The later poll returns nothing new: the marker stayed at the first candle.
+        assert!(inbox.poll(now).expect("poll").candles.is_empty());
+    }
+
+    #[test]
+    fn two_files_for_one_row_drop_entries_but_keep_exits() {
+        let dir = TempDir::new("two-files");
+        let first = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h.live.jsonl");
+        let second = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h_b.live.jsonl");
+        write_lines(
+            &first,
+            &[
+                session_line(VERSION, T0),
+                candle_line(T0, 100.0, LONG_ENTRY),
+            ],
+        );
+        let other_version = session_line(&VERSION.replace('0', "1"), T0);
+        write_lines(
+            &second,
+            &[
+                other_version,
+                candle_line(T0, 100.0, &format!("{LONG_ENTRY},{LONG_EXIT}")),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let update = inbox.poll(POLL_AT).expect("poll");
+        assert_eq!(update.files.len(), 2);
+        assert!(
+            update
+                .files
+                .iter()
+                .all(|f| f.problem.as_deref().unwrap_or("").contains("two files"))
+        );
+        let kinds: Vec<SignalKind> = update
+            .candles
+            .iter()
+            .flat_map(|e| e.candle.signals.iter().map(|s| s.kind))
+            .collect();
+        assert!(!kinds.contains(&SignalKind::Entry));
+        assert!(kinds.contains(&SignalKind::Exit));
+    }
+
+    #[test]
+    fn only_the_newest_candle_of_a_long_file_is_returned() {
+        let dir = TempDir::new("long");
+        let path = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h.live.jsonl");
+        let mut lines = vec![session_line(VERSION, T0)];
+        // More than the 1 MiB one poll reads, so the file needs several reads.
+        for k in 0..6_000u64 {
+            lines.push(candle_line(T0 + k * H1, 100.0, ""));
+        }
+        write_lines(&path, &lines);
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let update = inbox.poll(POLL_AT).expect("poll");
+        assert_eq!(update.candles.len(), 1);
+        assert_eq!(update.candles[0].candle.t, T0 + 5_999 * H1);
+    }
+
+    #[test]
+    fn key_belongs_to_matches_strategy_pair_and_timeframe_for_any_version() {
+        let session = session();
+        let key = |strategy: &str, version: &str, pair: &str, tf: &str| {
+            format!("sig1|{strategy}|{version}|{pair}|{tf}|{T0}|long|entry")
+        };
+        let short_version = &VERSION[..12];
+        assert!(key_belongs_to(
+            &key("EmaTrendFollowing", short_version, "BTC/USDT:USDT", "1h"),
+            &session
+        ));
+        assert!(key_belongs_to(
+            &key(
+                "EmaTrendFollowing",
+                "f".repeat(12).as_str(),
+                "BTC/USDT:USDT",
+                "1h"
+            ),
+            &session
+        ));
+        assert!(!key_belongs_to(
+            &key("EmaTrendFollowing", short_version, "BTC/USDT:USDT", "4h"),
+            &session
+        ));
+        assert!(!key_belongs_to(
+            &key("EmaTrendFollowing", short_version, "ETH/USDT:USDT", "1h"),
+            &session
+        ));
+        assert!(!key_belongs_to(
+            &key("EmaTrend", short_version, "BTC/USDT:USDT", "1h"),
+            &session
+        ));
+        assert!(!key_belongs_to("manual|EmaTrendFollowing", &session));
     }
 }

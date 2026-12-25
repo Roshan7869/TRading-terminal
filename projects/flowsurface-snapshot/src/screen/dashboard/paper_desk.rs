@@ -243,8 +243,6 @@ pub struct DeskState {
     journal_computes: AtomicU64,
     /// Chart snapshots of closed trades (see `trade_snapshots`).
     pub(super) snapshots: super::trade_snapshots::SnapshotState,
-    /// Strategy signals placed on this account (see `strategy_link`).
-    pub(super) strategies: super::strategy_link::StrategyLink,
 }
 
 impl DeskState {

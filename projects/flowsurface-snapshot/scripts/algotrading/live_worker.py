@@ -47,10 +47,16 @@ RETRY_DELAYS = (2, 4, 8, 16)  # seconds before each new try at a candle that is 
 DEFAULT_HISTORY = 1000
 MAX_KLINES = 1500
 CHILD_TIMEOUT = {"load": 120, "analyse": 600}
+RECENT_MIN = 50  # newest candles that must have no gap, at least
+RETRY_EVERY_SECONDS = 15  # between tries at a candle that failed on the network
 
 
 class LiveError(Exception):
     pass
+
+
+class NetworkError(LiveError):
+    """Binance could not be reached or did not answer; a later try may work."""
 
 
 def local_ms():
@@ -90,15 +96,26 @@ def frame_from_rows(rows):
     return make_frame(times, values)
 
 
-def check_frame(frame, step):
-    """Refuse candles that repeat, skip a candle or hold a value that is not a number."""
+def check_frame(frame, step, recent, reported):
+    """Refuse candles that repeat, skip a candle or hold a value that is not a number.
+
+    Only the newest `recent` candles must be clean: an older gap or repeat is reported once
+    (its open time is added to `reported`) and does not stop the worker.
+    """
     times = open_ms(frame)
     steps = np.diff(times)
-    if (steps == 0).any():
-        raise LiveError(f"duplicate candle at {iso(times[int(np.argmax(steps == 0))])}")
-    gaps = np.flatnonzero(steps != step)
-    if len(gaps):
-        i = int(gaps[0])
+    irregular = np.flatnonzero(steps != step)
+    first_checked = max(len(times) - recent, 0)
+    for i in irregular:
+        i = int(i)
+        if i + 1 < first_checked:
+            if int(times[i]) not in reported:
+                reported.add(int(times[i]))
+                print(f"warning: the candles have a gap at {iso(times[i])}, before the newest {recent}; "
+                      "the worker keeps running", file=sys.stderr, flush=True)
+            continue
+        if steps[i] == 0:
+            raise LiveError(f"duplicate candle at {iso(times[i])}")
         raise LiveError(f"gap in the candles: {iso(times[i])} is followed by {iso(times[i + 1])}, "
                         "not by the next candle")
     if not np.isfinite(frame[OHLCV[1:]].to_numpy(dtype=float)).all():
@@ -136,7 +153,7 @@ def http_json(url):
                 return json.loads(reply.read().decode("utf-8"))
         except (OSError, ValueError) as error:
             failure = error
-    raise LiveError(f"Binance did not answer ({type(failure).__name__}: {failure})")
+    raise NetworkError(f"Binance did not answer ({type(failure).__name__}: {failure})")
 
 
 class BinanceSource:
@@ -149,6 +166,7 @@ class BinanceSource:
         self.get_json = get_json or http_json
         self.clock = clock
         self.offset = 0
+        self.reported_gaps = set()
 
     def refresh(self):
         before = self.clock()
@@ -178,14 +196,14 @@ class BinanceSource:
                 break
         return rows
 
-    def fetch(self, pair, timeframe, count):
+    def fetch(self, pair, timeframe, count, recent):
         self.refresh()
         now = self.now_ms()
         step = timeframe_ms(timeframe)
         # One extra candle: the newest one Binance returns is usually still forming.
         frame = closed_only(frame_from_rows(self.klines(binance_symbol(pair), timeframe, count + 1)),
                             now, step).tail(count).reset_index(drop=True)
-        check_frame(frame, step)
+        check_frame(frame, step, recent, self.reported_gaps)
         expected = newest_open(now, step)
         if frame.empty or open_ms(frame)[-1] < expected:
             raise LiveError(f"the {iso(expected)} candle is not on Binance yet")
@@ -201,6 +219,7 @@ class FolderSource:
     def __init__(self, root, timeframe):
         self.root = Path(root)
         self.store = CandleStore(self.root, timeframe)
+        self.reported_gaps = set()
 
     def refresh(self):
         pass
@@ -208,12 +227,12 @@ class FolderSource:
     def now_ms(self):
         return local_ms()
 
-    def fetch(self, pair, timeframe, count):
+    def fetch(self, pair, timeframe, count, recent):
         frame = self.store.get(pair, timeframe)
         if frame.empty:
             raise LiveError(f"no {timeframe} candles for {pair} under {self.root}/user_data/data")
         frame = frame.tail(count).reset_index(drop=True)
-        check_frame(frame, timeframe_ms(timeframe))
+        check_frame(frame, timeframe_ms(timeframe), recent, self.reported_gaps)
         return None, frame
 
 
@@ -521,8 +540,12 @@ class Live:
                   "lookahead_points": lookahead}
         return run_child(fields, frames or {}, CHILD_TIMEOUT[mode])
 
-    def fetch(self, pair, timeframe, count):
-        return with_retries(lambda: self.source.fetch(pair, timeframe, count), self.delays, self.sleep)
+    def fetch(self, pair, timeframe, count, recent):
+        return with_retries(lambda: self.source.fetch(pair, timeframe, count, recent), self.delays, self.sleep)
+
+    def recent_checked(self, meta):
+        """Newest candles that must have no gap: the warm-up of the strategy, at least RECENT_MIN."""
+        return max(RECENT_MIN, meta["startup"])
 
     def refresh(self):
         try:
@@ -546,12 +569,36 @@ class Live:
         try:
             step()
             return True
-        except LiveError as error:
-            print(f"skipped: {error}; nothing written for this candle", file=sys.stderr, flush=True)
         except Exception as error:  # noqa: BLE001 - one bad candle must not stop the worker
+            self.skipped(error)
+        return False
+
+    def skipped(self, error):
+        if isinstance(error, LiveError):
+            print(f"skipped: {error}; nothing written for this candle", file=sys.stderr, flush=True)
+        else:
             print(f"skipped: unexpected {type(error).__name__}: {error}; nothing written for this candle",
                   file=sys.stderr, flush=True)
-        return False
+
+    def evaluate_candle(self, close_ms):
+        """Evaluate the candle that closed at `close_ms`. A network failure is tried again every
+        RETRY_EVERY_SECONDS until the next candle closes; then the candle is logged as missed."""
+        while True:
+            try:
+                self.evaluate()
+                return
+            except NetworkError as error:
+                last_try = self.source.now_ms() + RETRY_EVERY_SECONDS * 1000
+                if self.stop_requested or last_try >= close_ms + self.step_ms:
+                    print(f"missed: the {iso(close_ms - self.step_ms)} candle could not be evaluated ({error}); "
+                          "nothing written for it", file=sys.stderr, flush=True)
+                    return
+                print(f"retrying the {iso(close_ms - self.step_ms)} candle in {RETRY_EVERY_SECONDS} s ({error})",
+                      file=sys.stderr, flush=True)
+                self.sleep(RETRY_EVERY_SECONDS)
+            except Exception as error:  # noqa: BLE001 - one bad candle must not stop the worker
+                self.skipped(error)
+                return
 
     # session and candles
 
@@ -563,7 +610,8 @@ class Live:
         history = self.history or max(DEFAULT_HISTORY, 4 * meta["startup"])
         if history <= meta["startup"]:
             raise LiveError(f"--history must be more than the strategy's startup_candle_count ({meta['startup']})")
-        frames = {(self.pair, self.timeframe): self.fetch(self.pair, self.timeframe, history)[1]}
+        recent = self.recent_checked(meta)
+        frames = {(self.pair, self.timeframe): self.fetch(self.pair, self.timeframe, history, recent)[1]}
         series, unavailable = [(self.pair, self.timeframe, history)], []
 
         found = self.child("analyse", frames)
@@ -575,7 +623,7 @@ class Live:
         for pair, timeframe in keys:
             count = informative_count(history, base_ms, timeframe_ms(timeframe), meta["startup"])
             try:
-                frames[(pair, timeframe)] = self.fetch(pair, timeframe, count)[1]
+                frames[(pair, timeframe)] = self.fetch(pair, timeframe, count, recent)[1]
                 series.append((pair, timeframe, count))
             except LiveError as error:
                 unavailable.append(f"{pair} {timeframe}")
@@ -618,7 +666,8 @@ class Live:
         """Evaluate the newest closed candle and append its line."""
         self.ensure_session()
         state = self.state
-        frames = {(p, t): self.fetch(p, t, count)[1] for p, t, count in state.series}
+        recent = self.recent_checked(state.meta)
+        frames = {(p, t): self.fetch(p, t, count, recent)[1] for p, t, count in state.series}
         traded = frames[(self.pair, self.timeframe)]
         opened = int(open_ms(traded)[-1])
         if self.journal.last_t is not None and opened <= self.journal.last_t:
@@ -662,7 +711,7 @@ class Live:
                 if action == "wait":
                     self.sleep_until(when)
                     continue
-                self.safely(self.evaluate)
+                self.evaluate_candle(when)
                 done = when
             print("stopped", flush=True)
             return 0

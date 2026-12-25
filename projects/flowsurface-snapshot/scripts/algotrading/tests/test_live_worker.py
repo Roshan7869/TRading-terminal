@@ -174,7 +174,7 @@ def test_closed_candles_follow_server_time_not_the_laptop_clock(skew_ms):
     rows = [kline(T0 + k * TF) for k in range(6)]
     source = BinanceSource(get_json=FakeBinance(rows, server_now),
                            clock=lambda: server_now + skew_ms)
-    now, frame = source.fetch("BTC/USDT:USDT", "1h", 10)
+    now, frame = source.fetch("BTC/USDT:USDT", "1h", 10, 5)
     assert now == server_now
     assert live_worker.open_ms(frame)[-1] == T0 + 4 * TF
     assert len(frame) == 5
@@ -185,7 +185,7 @@ def test_gap_is_refused_after_the_retry_budget():
     source = BinanceSource(get_json=FakeBinance(rows, T0 + 8 * TF + 1000), clock=lambda: T0 + 8 * TF + 1000)
     sleeps = []
     with pytest.raises(LiveError, match="gap in the candles"):
-        with_retries(lambda: source.fetch("BTC/USDT:USDT", "1h", 6), (1, 1), sleeps.append)
+        with_retries(lambda: source.fetch("BTC/USDT:USDT", "1h", 6, 6), (1, 1), sleeps.append)
     assert sleeps == [1, 1]
 
 
@@ -194,7 +194,7 @@ def test_candle_not_on_exchange_yet_is_retried():
     fake = FakeBinance(rows, T0 + 5 * TF + 1000, stale_calls=2)
     source = BinanceSource(get_json=fake, clock=lambda: T0 + 5 * TF + 1000)
     sleeps = []
-    now, frame = with_retries(lambda: source.fetch("BTC/USDT:USDT", "1h", 3), (2, 4, 8), sleeps.append)
+    now, frame = with_retries(lambda: source.fetch("BTC/USDT:USDT", "1h", 3, 3), (2, 4, 8), sleeps.append)
     assert sleeps == [2, 4]
     assert live_worker.open_ms(frame)[-1] == T0 + 4 * TF
 
@@ -202,10 +202,97 @@ def test_candle_not_on_exchange_yet_is_retried():
 def test_finite_values_and_unique_times_are_checked():
     bad = live_worker.make_frame([T0, T0 + TF], [[1, 1, 1, 1, 1], [1, 1, float("nan"), 1, 1]])
     with pytest.raises(LiveError, match="not a finite number"):
-        check_frame(bad, TF)
+        check_frame(bad, TF, 2, set())
     twice = live_worker.make_frame([T0, T0], [[1, 1, 1, 1, 1], [1, 1, 1, 1, 1]])
     with pytest.raises(LiveError, match="duplicate"):
-        check_frame(twice, TF)
+        check_frame(twice, TF, 2, set())
+
+
+def test_gap_among_the_newest_candles_is_refused():
+    times = [T0 + k * TF for k in range(12) if k != 10]
+    frame = live_worker.make_frame(times, [[1, 1, 1, 1, 1]] * len(times))
+    with pytest.raises(LiveError, match="gap in the candles"):
+        check_frame(frame, TF, 5, set())
+
+
+def test_gap_older_than_the_newest_candles_is_reported_once_and_does_not_stop(capsys):
+    times = [T0 + k * TF for k in range(12) if k != 3]
+    frame = live_worker.make_frame(times, [[1, 1, 1, 1, 1]] * len(times))
+    reported = set()
+    check_frame(frame, TF, 5, reported)
+    check_frame(frame, TF, 5, reported)
+    assert capsys.readouterr().err.count("gap at") == 1
+    assert len(reported) == 1
+
+
+class NowSource:
+    """A source whose only job here is to tell the time, moved by the test."""
+
+    name = "fake"
+    offline = False
+
+    def __init__(self, now):
+        self.now = now
+
+    def now_ms(self):
+        return self.now
+
+
+def live_for_retries(tmp_path, source, sleep):
+    return Live(root=tmp_path, strategy_file=tmp_path / "clean.py", name="Clean", pair="BTC/USDT:USDT",
+                timeframe="1h", source=source, out_file=tmp_path / "out.live.jsonl", history=None,
+                settle_ms=3_000, lookahead_points=0, allow_missing=False, sleep=sleep, delays=(0,))
+
+
+def test_network_failure_is_tried_every_15_s_until_the_next_candle_closes(tmp_path, capsys):
+    source = NowSource(T0 + TF + 5_000)  # the candle opened at T0 closed at T0+1h, 5 s ago
+    tries = []
+
+    def evaluate():
+        tries.append(source.now)
+        raise live_worker.NetworkError("Binance did not answer")
+
+    live = live_for_retries(tmp_path, source, lambda s: setattr(source, "now", source.now + int(s * 1000)))
+    live.evaluate = evaluate
+    live.evaluate_candle(T0 + TF)
+    assert tries[0] == T0 + TF + 5_000
+    assert {b - a for a, b in zip(tries, tries[1:])} == {15_000}
+    assert T0 + 2 * TF - 15_000 <= tries[-1] < T0 + 2 * TF
+    err = capsys.readouterr().err
+    assert "missed" in err and err.count("retrying") == len(tries) - 1
+
+
+def test_network_failure_that_clears_is_evaluated_and_not_missed(tmp_path, capsys):
+    source = NowSource(T0 + TF + 5_000)
+    outcomes = [live_worker.NetworkError("down"), live_worker.NetworkError("down"), None]
+    done = []
+
+    def evaluate():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+        done.append(source.now)
+
+    live = live_for_retries(tmp_path, source, lambda s: setattr(source, "now", source.now + int(s * 1000)))
+    live.evaluate = evaluate
+    live.evaluate_candle(T0 + TF)
+    assert len(done) == 1 and not outcomes
+    assert "missed" not in capsys.readouterr().err
+
+
+def test_other_failures_are_skipped_at_once(tmp_path, capsys):
+    source = NowSource(T0 + TF + 5_000)
+    tries = []
+
+    def evaluate():
+        tries.append(1)
+        raise LiveError("the strategy did not finish")
+
+    live = live_for_retries(tmp_path, source, lambda s: None)
+    live.evaluate = evaluate
+    live.evaluate_candle(T0 + TF)
+    assert tries == [1]
+    assert "skipped: the strategy did not finish" in capsys.readouterr().err
 
 
 def test_only_usdt_margined_futures_are_fetched():
@@ -275,8 +362,8 @@ class ClockSource(FolderSource):
     def now_ms(self):
         return self.clock["now"]
 
-    def fetch(self, pair, timeframe, count):
-        _, frame = super().fetch(pair, timeframe, count)
+    def fetch(self, pair, timeframe, count, recent):
+        _, frame = super().fetch(pair, timeframe, count, recent)
         now = self.clock["now"]
         return now, closed_only(frame, now, TF)
 
