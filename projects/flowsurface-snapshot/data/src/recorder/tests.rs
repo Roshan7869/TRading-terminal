@@ -1115,3 +1115,109 @@ fn listing_reports_the_segment_and_its_sequence_range() {
     assert_eq!(listed[0].last_sequence, Some(3));
     assert_eq!(listed[0].events, 3);
 }
+
+/// Best bid, first trade and first completed bar volume, read in `unit`.
+fn sizes_in(jsonl: &str, unit: exchange::SizeUnit) -> [f64; 3] {
+    let mut config = ReplayPlayerConfig::new(ticker());
+    config.size_unit = unit;
+    let mut player =
+        ReplayPlayer::from_jsonl_segments_allow_damaged([jsonl], config).expect("player");
+    player.seek(at(60_500)).expect("seek");
+    let snapshot = player.snapshot();
+    let crate::replay::ReplayVolume::TotalOnly(volume) = snapshot.confirmed_bars[0].kline.volume
+    else {
+        panic!("total volume");
+    };
+    [
+        replayed_book(&player).bids[&price(100.0)].to_f64(),
+        snapshot.trades[0].qty.to_f64(),
+        volume.to_f64(),
+    ]
+}
+
+#[test]
+fn recorded_sizes_follow_the_current_size_setting() {
+    use exchange::SizeUnit::{Base, Quote};
+
+    let dir = TempDir::new();
+    let mut core = core(config(&dir));
+    feed(
+        &mut core,
+        &[
+            (
+                100,
+                depth_event(100, &book(&[(100.0, 4.0)], &[(101.0, 1.0)])),
+            ),
+            (200, trade_event(200, 101.0)),
+            (300, kline_event(0, 300, 104.0)),
+            (60_200, kline_event(60_000, 60_200, 104.0)),
+        ],
+    );
+    core.seal_all(at(61_000));
+    let recorded = segments(&dir).remove(0);
+    // Tests never change the process-wide setting from its default.
+    assert_eq!(recorded.header.size_unit, Some(Quote));
+
+    let with_unit = |unit| {
+        let mut header = recorded.header.clone();
+        header.size_unit = unit;
+        ReplaySegment::seal(header, recorded.events.clone())
+            .to_jsonl()
+            .expect("jsonl")
+    };
+    let raw = [4.0, 0.5, 2.0];
+    let quote = with_unit(Some(Quote));
+    assert_eq!(sizes_in(&quote, Quote), raw);
+    for (size, expected) in
+        sizes_in(&quote, Base)
+            .into_iter()
+            .zip([4.0 / 100.0, 0.5 / 101.0, 2.0 / 104.0])
+    {
+        assert!((size - expected).abs() < 1e-7, "{size} {expected}");
+    }
+
+    let base = with_unit(Some(Base));
+    let in_quote = [400.0, 50.5, 208.0];
+    assert_eq!(sizes_in(&base, Base), raw);
+    assert_eq!(sizes_in(&base, Quote), in_quote);
+    // A segment that lost its footer is still converted.
+    let damaged = base.trim_end().rsplit_once('\n').expect("footer").0;
+    let mut config = ReplayPlayerConfig::new(ticker());
+    config.size_unit = Quote;
+    let mut player =
+        ReplayPlayer::from_jsonl_segments_allow_damaged([damaged], config).expect("player");
+    player.seek(at(250)).expect("seek");
+    assert_eq!(replayed_book(&player).bids[&price(100.0)].to_f64(), 400.0);
+    assert_eq!(player.snapshot().trades[0].qty.to_f64(), 50.5);
+
+    // Recordings made before the unit was stored are read as they are.
+    let unknown = with_unit(None);
+    assert!(!unknown.contains("size_unit"));
+    assert_eq!(sizes_in(&unknown, Base), raw);
+    assert_eq!(sizes_in(&unknown, Quote), raw);
+
+    // The unit is covered by the segment checksum.
+    let edited = base.replace("\"size_unit\":\"Base\"", "\"size_unit\":\"Quote\"");
+    assert_ne!(edited, base);
+    assert!(ReplaySegment::from_jsonl_checked(&edited).is_err());
+}
+
+#[test]
+fn a_tiny_level_does_not_convert_to_a_removed_one() {
+    use exchange::SizeUnit;
+
+    let dir = TempDir::new();
+    let mut core = core(config(&dir));
+    let tiny = book(&[(90_000.0, 0.0001)], &[(90_001.0, 1.0)]);
+    feed(&mut core, &[(100, depth_event(100, &tiny))]);
+    core.seal_all(at(1_000));
+    let mut config = ReplayPlayerConfig::new(ticker());
+    config.size_unit = SizeUnit::Base;
+    let mut player =
+        ReplayPlayer::from_jsonl_segments_allow_damaged(dir.sealed(), config).expect("player");
+    player.seek(at(500)).expect("seek");
+    assert_eq!(
+        replayed_book(&player).bids.get(&price(90_000.0)),
+        Some(&Qty::from_units(1))
+    );
+}

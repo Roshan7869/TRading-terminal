@@ -4044,6 +4044,7 @@ mod tests {
             scanner_config: OrderBlockConfig::default(),
             step_mode: ReplayStepMode::Event,
             initial_speed: ReplaySpeed::X1,
+            size_unit: exchange::SizeUnit::default(),
         };
         let player = ReplayPlayer::new(stream.clone(), player_cfg.clone()).expect("replay player");
 
@@ -4329,6 +4330,7 @@ mod tests {
             scanner_config: OrderBlockConfig::default(),
             step_mode: ReplayStepMode::Event,
             initial_speed: ReplaySpeed::X1,
+            size_unit: exchange::SizeUnit::default(),
         };
         dash.set_focus(main, linked_chart);
         dash.load_replay_stream(main, stream, player_cfg)
