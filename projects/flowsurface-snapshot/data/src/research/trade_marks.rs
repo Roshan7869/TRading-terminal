@@ -42,7 +42,7 @@ pub struct TradeMarks {
 }
 
 impl TradeMark {
-    fn from_trade(trade: &SimulatedTrade, notional: f64, bar_ms: u64) -> Self {
+    pub(super) fn from_trade(trade: &SimulatedTrade, notional: f64, bar_ms: u64) -> Self {
         let (entry, exit) = (trade.entry_time.as_u64(), trade.exit_time.as_u64());
         // Same rule as `left_at_open` in the lab: a trade left at its open was
         // held for one bar fewer than the bars between its entry and exit.

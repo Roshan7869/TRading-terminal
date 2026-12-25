@@ -6,9 +6,13 @@
 //! strict chronological holdout isolation and multiple-test significance rules.
 
 pub mod dataset_io;
+pub mod export_runner;
+pub mod flow;
 pub mod grid;
 pub mod lab;
+pub mod manual;
 pub mod signals;
+pub mod signals_walk;
 pub mod similar;
 pub mod stats;
 pub mod trade_marks;

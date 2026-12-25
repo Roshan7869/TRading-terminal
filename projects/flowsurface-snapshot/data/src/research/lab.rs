@@ -11,7 +11,7 @@
 use super::stats::{self, BootstrapKind, StatsError};
 use super::{
     CostModel, MILLIS_PER_DAY_F64, MetricScope, ResearchBar, ResearchDataset, ResearchError,
-    ResearchRunConfig, SimulatedTrade, StrategyParams, TimeWindow, TradeDirection,
+    ResearchRunConfig, SimulatedTrade, TimeWindow, TradeDirection,
     simulate_strategy_window_interruptible,
 };
 use exchange::unit::UnixMs;
@@ -1261,31 +1261,59 @@ pub fn walk_forward(
             "config instrument or timeframe does not match dataset",
         ));
     }
-    if spec.train_bars < 2 || spec.test_bars < 2 || spec.step_bars < spec.test_bars {
-        return Err(bad_config(
-            "walk-forward needs train >= 2, test >= 2 and step >= test",
-        ));
-    }
     let bars: Vec<ResearchBar> = dataset
         .bars
         .iter()
         .copied()
         .filter(|bar| config.calendar.is_active(bar.time))
         .collect();
-    let mut simulate = |end: usize, start: usize, params: StrategyParams, scope| {
-        simulate_strategy_window_interruptible(
-            &bars[..end],
-            start,
-            end,
-            params,
-            scope,
-            time_window(&bars[start..end]),
-            config.costs,
-            config.initial_capital,
-            config.position_notional,
-            should_cancel,
-        )
-    };
+    walk_forward_windows(
+        &bars,
+        config.candidate_grid.len(),
+        config.position_notional,
+        spec,
+        |candidate, range| {
+            let Some(&params) = config.candidate_grid.get(candidate) else {
+                return Ok(None);
+            };
+            // The scope only tags the metrics, and only their trades are kept here.
+            let metrics = simulate_strategy_window_interruptible(
+                &bars[..range.end],
+                range.start,
+                range.end,
+                params,
+                MetricScope::InSampleOnly,
+                time_window(&bars[range.start..range.end]),
+                config.costs,
+                config.initial_capital,
+                config.position_notional,
+                should_cancel,
+            )?;
+            Ok(Some(metrics.trades))
+        },
+    )
+}
+
+fn net_pnl_sum(trades: &[SimulatedTrade]) -> f64 {
+    trades.iter().fold(0.0, |sum, trade| sum + trade.net_pnl)
+}
+
+/// Shared walk-forward loop over calendar-active `bars`. `simulate(candidate,
+/// range)` gives the trades of `candidate` over that bar range, or `None` when
+/// the candidate has no data there. Each window picks the candidate with the
+/// highest train net PnL among those with trades in train, the lower index
+/// winning ties. A candidate without test data cannot be chosen there, so the
+/// next best one is tried.
+pub(super) fn walk_forward_windows<E: From<ResearchError>>(
+    bars: &[ResearchBar],
+    candidates: usize,
+    notional: f64,
+    spec: &WalkForwardSpec,
+    mut simulate: impl FnMut(usize, std::ops::Range<usize>) -> Result<Option<Vec<SimulatedTrade>>, E>,
+) -> Result<WalkForwardReport, E> {
+    if spec.train_bars < 2 || spec.test_bars < 2 || spec.step_bars < spec.test_bars {
+        return Err(bad_config("walk-forward needs train >= 2, test >= 2 and step >= test").into());
+    }
 
     let mut windows: Vec<WalkForwardWindow> = Vec::new();
     let mut oos_trades = Vec::new();
@@ -1298,38 +1326,47 @@ pub fn walk_forward(
         if test_end > bars.len() {
             break;
         }
-        let mut best: Option<(usize, f64)> = None;
-        for (index, &params) in config.candidate_grid.iter().enumerate() {
-            let metrics = simulate(train_end, train_start, params, MetricScope::InSampleOnly)?;
-            if metrics.trade_count > 0 && best.is_none_or(|(_, s)| metrics.total_net_pnl > s) {
-                best = Some((index, metrics.total_net_pnl));
+        let mut trained: Vec<(usize, f64)> = Vec::new();
+        for candidate in 0..candidates {
+            if let Some(trades) = simulate(candidate, train_start..train_end)?
+                && !trades.is_empty()
+            {
+                trained.push((candidate, net_pnl_sum(&trades)));
             }
         }
-        let (mut test_net, mut test_count) = (0.0, 0);
-        if let Some((index, _)) = best {
-            let metrics = simulate(
-                test_end,
-                test_start,
-                config.candidate_grid[index],
-                MetricScope::HoldoutOnly,
-            )?;
-            test_net = metrics.total_net_pnl;
-            test_count = metrics.trade_count;
-            oos_trades.extend(metrics.trades);
+        let mut chosen: Option<(usize, f64, Vec<SimulatedTrade>)> = None;
+        while !trained.is_empty() {
+            let mut top = 0;
+            for position in 1..trained.len() {
+                if trained[position].1 > trained[top].1 {
+                    top = position;
+                }
+            }
+            let (candidate, train_net) = trained.remove(top);
+            if let Some(test) = simulate(candidate, test_start..test_end)? {
+                chosen = Some((candidate, train_net, test));
+                break;
+            }
         }
-        windows.push(WalkForwardWindow {
+        let mut window = WalkForwardWindow {
             train: time_window(&bars[train_start..train_end]),
             test: time_window(&bars[test_start..test_end]),
-            choice: best.map(|(i, _)| i),
-            train_net_pnl: best.map_or(0.0, |(_, s)| s),
-            test_net_pnl: test_net,
-            test_trades: test_count,
-        });
+            choice: None,
+            train_net_pnl: 0.0,
+            test_net_pnl: 0.0,
+            test_trades: 0,
+        };
+        if let Some((candidate, train_net, test)) = chosen {
+            window.choice = Some(candidate);
+            window.train_net_pnl = train_net;
+            window.test_net_pnl = net_pnl_sum(&test);
+            window.test_trades = test.len();
+            oos_trades.extend(test);
+        }
+        windows.push(window);
     }
     if windows.is_empty() {
-        return Err(bad_config(
-            "dataset is too short for one walk-forward window",
-        ));
+        return Err(bad_config("dataset is too short for one walk-forward window").into());
     }
 
     let chosen: Vec<&WalkForwardWindow> = windows.iter().filter(|w| w.choice.is_some()).collect();
@@ -1345,7 +1382,7 @@ pub fn walk_forward(
     Ok(WalkForwardReport {
         oos_expectancy_bps: (!oos_trades.is_empty()).then(|| {
             let total: f64 = oos_trades.iter().map(|t: &SimulatedTrade| t.net_pnl).sum();
-            bps(total / oos_trades.len() as f64, config.position_notional)
+            bps(total / oos_trades.len() as f64, notional)
         }),
         positive_window_share: Some(
             windows.iter().filter(|w| w.test_net_pnl > 0.0).count() as f64 / windows.len() as f64,
@@ -1865,7 +1902,8 @@ pub fn family_stability(family: &str, settings: &[(String, Option<f64>)]) -> Fam
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CodeRevision, HoldoutSpec, MultipleTestCorrectionMethod, SplitMix64, TradingCalendar,
+        CodeRevision, HoldoutSpec, MultipleTestCorrectionMethod, SplitMix64, StrategyParams,
+        TradingCalendar,
     };
     use super::*;
     use exchange::{InstrumentId, Ticker, TickerInfo, Timeframe, adapter::Exchange};
@@ -2214,6 +2252,37 @@ mod tests {
             assert_eq!(base.windows.len(), 6);
             assert!(base.choice_change_rate.is_some());
         }
+    }
+
+    /// Digest of the serialized reports captured before walk-forward windows were
+    /// shared with signal files. Any change to `walk_forward` output breaks it.
+    const WALK_FORWARD_GOLDEN: &str =
+        "4f3f4e6d4f63df3dd67ef3c4806fea9814fce2e275a90f33377e9092b9399f3b";
+
+    #[test]
+    fn walk_forward_output_is_byte_identical() {
+        let data = walk(5, 900, 0.1);
+        let config = run_config(CostModel::new(2.0, 1.0, 0.0, 0.0).unwrap());
+        let mut hasher = crate::replay::CanonicalHasher::new();
+        for anchored in [false, true] {
+            for purge_bars in [0, 5] {
+                let spec = WalkForwardSpec {
+                    train_bars: 200,
+                    test_bars: 100,
+                    step_bars: 100,
+                    purge_bars,
+                    anchored,
+                };
+                let report = walk_forward(&data, &config, &spec, &mut || false).unwrap();
+                hasher.write_str(&serde_json::to_string(&report).unwrap());
+            }
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(digest, WALK_FORWARD_GOLDEN);
     }
 
     #[test]

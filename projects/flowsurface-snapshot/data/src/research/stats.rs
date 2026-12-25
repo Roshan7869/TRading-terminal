@@ -232,7 +232,7 @@ fn block_probability(mean_block: f64) -> Result<f64, StatsError> {
 }
 
 /// Quantile of sorted data with linear interpolation (Hyndman and Fan type 7).
-fn quantile(sorted: &[f64], p: f64) -> f64 {
+pub(super) fn quantile(sorted: &[f64], p: f64) -> f64 {
     let h = (sorted.len() - 1) as f64 * p.clamp(0.0, 1.0);
     let lo = h.floor() as usize;
     let hi = (lo + 1).min(sorted.len() - 1);

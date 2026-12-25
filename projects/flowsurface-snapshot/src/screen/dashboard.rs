@@ -8,7 +8,11 @@ pub mod preset;
 mod recording;
 pub mod replay;
 pub mod research;
+<<<<<< claude/project-thread-fsftbl
+mod research_export;
+=======
 mod strategy_link;
+>>>>>> main
 mod tape_links;
 pub mod workspace_presets;
 
@@ -830,6 +834,9 @@ impl Dashboard {
         if self.drawer_open == Some(DrawerKind::Replay) && next.is_none() {
             self.exit_replay_session();
         }
+        if self.drawer_open == Some(DrawerKind::Research) && next != Some(DrawerKind::Research) {
+            self.research_lab.stop_export();
+        }
         if next == Some(DrawerKind::Research) {
             self.research_lab.restore_folders();
         }
@@ -1572,6 +1579,10 @@ impl Dashboard {
             Message::ResearchCancel => {
                 // Non-blocking by construction: flag/generation only.
                 self.research.cancel();
+            }
+            Message::Research(research::Message::ManualPicked(choice)) => {
+                let trades = self.manual_trades();
+                self.research_lab.compare_manual(choice, trades);
             }
             Message::Research(message) => {
                 return (

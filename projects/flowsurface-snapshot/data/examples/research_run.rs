@@ -1,7 +1,8 @@
 //! Run the offline research lab on one candle file and print the common table.
 //!
 //! `research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N]
-//!   [--signals DIR] [--grid file.json] [--report-dir DIR] [--out run.json]`
+//!   [--signals DIR] [--grid file.json] [--flow FILE_OR_DIR] [--report-dir DIR]
+//!   [--out run.json]`
 //!
 //! Progress steps go to stderr; the table and verdicts go to stdout.
 
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--signals DIR] [--grid file.json] [--report-dir DIR] [--out run.json]";
+const USAGE: &str = "usage: research_run <folder-or-file> [--pair BTCUSDT] [--tf 1h] [--seed N] [--signals DIR] [--grid file.json] [--flow FILE_OR_DIR] [--report-dir DIR] [--out run.json]";
 
 struct Args {
     path: PathBuf,
@@ -22,6 +23,7 @@ struct Args {
     seed: u64,
     signals: Option<PathBuf>,
     grid: Option<PathBuf>,
+    flow: Option<PathBuf>,
     report_dir: Option<PathBuf>,
     out: Option<PathBuf>,
 }
@@ -34,6 +36,7 @@ fn parse_args() -> Result<Args, String> {
     let mut seed = 42;
     let mut signals = None;
     let mut grid = None;
+    let mut flow = None;
     let mut report_dir = None;
     let mut out = None;
     while let Some(arg) = args.next() {
@@ -44,6 +47,7 @@ fn parse_args() -> Result<Args, String> {
             "--seed" => seed = value()?.parse().map_err(|_| "--seed needs a number")?,
             "--signals" => signals = Some(PathBuf::from(value()?)),
             "--grid" => grid = Some(PathBuf::from(value()?)),
+            "--flow" => flow = Some(PathBuf::from(value()?)),
             "--report-dir" => report_dir = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             _ if path.is_none() && !arg.starts_with("--") => path = Some(PathBuf::from(&arg)),
@@ -57,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
         seed,
         signals,
         grid,
+        flow,
         report_dir,
         out,
     })
@@ -244,6 +249,16 @@ fn print_run(run: &LabRun) {
         ),
         None => println!("Walk-forward: not run."),
     }
+    for walk in &run.python_walk_forward {
+        println!(
+            "Walk-forward, {} ({} files): out-of-sample {} bps per trade over {} trades.",
+            walk.family,
+            walk.settings.len(),
+            num(walk.report.oos_expectancy_bps, 2),
+            walk.report.oos_trades.len()
+        );
+    }
+    println!("Order flow: {}", run.flow_note);
     for item in &run.skipped {
         println!("Skipped: {} ({})", item.file, item.reason);
     }
@@ -284,6 +299,7 @@ fn run() -> Result<(), String> {
         costs: CostModel::new(5.0, 5.0, 1.0, 0.0).map_err(|e| e.to_string())?,
         seed: args.seed,
         grid,
+        flow: args.flow.clone(),
     };
     let started = Instant::now();
     let run = run_lab(&job, |step| eprintln!("  {step}"), || false).map_err(|e| e.to_string())?;

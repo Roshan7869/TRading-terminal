@@ -71,6 +71,16 @@ run. Each file covers one pair, so export again for every pair you want to test.
 After a run, "Show trades on chart" draws one strategy's simulated trades on any live
 candlestick chart of the same market and timeframe.
 
+### Order-flow data
+
+The Research drawer can also check whether aggressive buying or selling agreed with
+each entry. It finds `user_data/data/binance/cvd/BTCUSDT_cvd_1h.feather` by itself,
+but that file covers only 30 days, which is too short for a test. For a longer check,
+download the monthly kline files of the same market from Binance's public data site
+(https://data.binance.vision, folder `data/futures/um/monthly/klines/BTCUSDT/1h`),
+unzip them into one folder and enter that folder under "Order-flow data". They hold
+the taker buy volume of every candle.
+
 ## 5. What the look-ahead check means
 
 A strategy may only use candles that had already closed when it made a decision. The
@@ -113,7 +123,65 @@ features are not modelled:
 The header of each file lists under `not_modelled` which of these the strategy
 defines.
 
-## 7. Safety
+## 7. Test other settings
+
+A strategy's tunable values (the `IntParameter`, `DecimalParameter`,
+`CategoricalParameter` and `BooleanParameter` lines in its code) can be run with
+other values than the coded defaults. One such run is a **variant**.
+
+Every variant counts as one more test. If you try twenty settings and keep the one
+that looks best, that result has had twenty chances to look good by luck. Compare a
+variant with the default, and treat a result that appears for one setting only as
+doubtful. A variant that passes is not a proof that the settings work. In the terminal
+each variant is its own export file, so it is one more test there too.
+
+From the command line, one variant:
+
+```
+~/venv-ft/bin/python export_signals.py \
+  --algotrading /home/roshan/Downloads/Algotrading \
+  --strategy EmaTrendFollowing --pair BTC/USDT:USDT --timerange 20240101- \
+  --set ema_fast=7 --set atr_multiplier=2.0 --out ~/signals/EmaTrendFollowing_fast7.jsonl
+```
+
+`--set NAME=JSON` can be repeated. The value is JSON: `7`, `2.0`, `true` or `"fast"`.
+`--variant-file FILE` reads the same settings from a JSON object. The header records
+the values in `variant`, and the full parameter list with ranges in `param_space`.
+
+For a grid of settings, write a file:
+
+```
+{"strategy": "EmaTrendFollowing", "params": {"ema_fast": [7, 9], "atr_multiplier": [1.5, 2.0]}}
+```
+
+then run:
+
+```
+~/venv-ft/bin/python export_batch.py \
+  --algotrading /home/roshan/Downloads/Algotrading \
+  --out ~/signals --pairs BTC/USDT:USDT --timerange 20240101- --grid grid.json
+```
+
+The grid runs every combination, here four variants. The files are named
+`EmaTrendFollowing__v-<code>__BTC_USDT_USDT__1h.jsonl`, next to the default export,
+which is not touched. The summary goes to `summary-grid.txt` and `summary-grid.json`.
+Each finished export prints a line `PROGRESS done/total`.
+
+The limits:
+
+- A grid holds at most 64 distinct combinations. Repeated values are counted once.
+- A grid is for one strategy. `--grid` replaces `--strategies`.
+- Only the strategy's own parameters can be changed, plus `stoploss` (from -1 up to 0)
+  and `trailing_stop_positive` (above 0 and below 1). A parameter the strategy fixes
+  (`load=False`) cannot be changed. Values outside the parameter's range are refused.
+- Each variant gets its own look-ahead and warm-up checks. The fingerprint includes the
+  variant, so a changed setting re-runs only that variant.
+- If the strategy changes a value during its own start-up or indicator code, the
+  variant is refused, because it would not be the one asked for.
+- A timeout (`--timeout`) applies to each export, not to the whole grid.
+- Stopping the batch with SIGTERM kills the exports that are running and exits with 143.
+
+## 8. Safety
 
 Exporting runs the strategy's own Python code on your computer. Export only strategies
 you trust. The exporter refuses network access inside its own process, replaces the

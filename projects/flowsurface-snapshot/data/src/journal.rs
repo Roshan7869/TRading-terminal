@@ -764,6 +764,27 @@ fn notional_cents(price_units: i64, qty_units: i64, scale: Option<i128>) -> i64 
     }
 }
 
+/// Net P&L of a closed episode in basis points of its entry notional, using the
+/// same cent conversion as [`compute_excursions`]. `None` while the episode is
+/// open, when its entry notional is not positive, or when its contract size is
+/// invalid.
+pub fn net_bps(episode: &TradeEpisode) -> Option<f64> {
+    if !episode.is_closed() {
+        return None;
+    }
+    let contract_size = episode.instrument.contract_size.map(|cs| cs.as_f64());
+    let scale = contract_scale(contract_size)?;
+    let notional = notional_cents(
+        episode.avg_entry_price.units,
+        episode.entry_qty.units,
+        scale,
+    );
+    if notional <= 0 {
+        return None;
+    }
+    Some(episode.net_pnl_cents as f64 / notional as f64 * BPS_DENOMINATOR as f64)
+}
+
 // --- CSV export ---
 
 /// Exports episodes as CSV with a header row and one row per episode.
@@ -936,6 +957,51 @@ mod tests {
             ambiguity_flags: Vec::new(),
             strategy: None,
         }
+    }
+
+    fn closed_with_net(mut episode: TradeEpisode, net_pnl_cents: i64) -> TradeEpisode {
+        episode.close_time = Some(UnixMs::from_millis(2_000));
+        episode.net_pnl_cents = net_pnl_cents;
+        episode
+    }
+
+    fn instrument_with_contract_size(contract_size: Option<f32>) -> InstrumentId {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            contract_size,
+        )
+        .instrument_id()
+    }
+
+    #[test]
+    fn net_bps_is_net_pnl_over_entry_notional() {
+        // Entry notional 100.0 * 2.0 = 200.00 = 20_000 cents; 150 cents is 75 bps.
+        let episode = closed_with_net(manual_episode(PaperPositionSide::Long, 100.0, 2.0), 150);
+        let bps = net_bps(&episode).expect("bps");
+        assert!((bps - 75.0).abs() < 1e-9);
+
+        let losing = closed_with_net(manual_episode(PaperPositionSide::Short, 100.0, 2.0), -50);
+        assert!((net_bps(&losing).expect("bps") + 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn net_bps_uses_contract_size_in_notional() {
+        // Contract size 10 multiplies notional to 200_000 cents; 150 cents is 7.5 bps.
+        let mut episode = manual_episode(PaperPositionSide::Long, 100.0, 2.0);
+        episode.instrument = instrument_with_contract_size(Some(10.0));
+        let bps = net_bps(&closed_with_net(episode, 150)).expect("bps");
+        assert!((bps - 7.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn net_bps_is_none_for_open_or_zero_notional() {
+        let open = manual_episode(PaperPositionSide::Long, 100.0, 2.0);
+        assert_eq!(net_bps(&open), None);
+
+        let no_qty = closed_with_net(manual_episode(PaperPositionSide::Long, 100.0, 0.0), 150);
+        assert_eq!(net_bps(&no_qty), None);
     }
 
     #[test]

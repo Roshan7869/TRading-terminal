@@ -6,6 +6,7 @@ use super::dataset_io::{
     CandleFile, DataMarket, DataQuality, DatasetIoError, FundingPoint, default_run_config,
     expectancy_bps, load_candles, load_funding, scanner_price_step, strategy_label,
 };
+use super::flow::{FlowReport, find_flow, flow_report, load_flow};
 use super::grid::{GridError, GridSpec};
 use super::lab::{
     Combination, CombinationCandidate, FactorAnalysis, FamilyStability, LabConfig, LabInput,
@@ -14,9 +15,10 @@ use super::lab::{
     walk_forward, with_actual_funding,
 };
 use super::signals::{
-    ExitModel, LookaheadStatus, SignalError, SignalHoldoutReport, SignalSet, evaluate_signals,
-    evaluate_signals_holdout,
+    ExitModel, LookaheadStatus, SignalError, SignalHeader, SignalHoldoutReport, SignalSet,
+    evaluate_signals, evaluate_signals_holdout,
 };
+use super::signals_walk::{SignalWalkForward, walk_forward_signals};
 use super::stats::{
     BootstrapKind, ConfidenceInterval, StatsError, bootstrap_mean_ci, default_mean_block,
 };
@@ -38,6 +40,9 @@ pub struct LabJob {
     pub seed: u64,
     /// Which strategy settings to test.
     pub grid: GridSpec,
+    /// Order-flow file or folder. `None` looks for the algotrading CVD file
+    /// that belongs to the candles.
+    pub flow: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +141,13 @@ pub struct LabRun {
     /// Full evidence for the built-in candidate picked on in-sample data.
     pub picked: LabReport,
     pub walk_forward: Option<WalkForwardReport>,
+    /// Walk-forward over the Python exports: first the choice among all clean
+    /// files, then the choice among the settings of each strategy.
+    pub python_walk_forward: Vec<SignalWalkForward>,
+    /// Entries confirmed by order flow against those it contradicts.
+    pub flow: Option<FlowReport>,
+    /// The flow result in one sentence, or why there is none.
+    pub flow_note: String,
     /// Equal-weight combination of up to eight strategies picked in sample.
     pub combination: Option<Combination>,
     /// Why there is no combination, or how the one above was made.
@@ -146,12 +158,28 @@ pub struct LabRun {
     pub parameter_stability: Vec<FamilyStability>,
     /// Best in-sample settings per family that varies two or more parameters.
     pub rankings: Vec<FamilyRanking>,
+    /// Holdout trades of every row with actual funding, as the rows count them.
+    #[serde(skip)]
+    pub row_trades: Vec<Vec<SimulatedTrade>>,
+    /// Changed Python parameters that altered no signal, so nothing was learned.
+    pub setting_notes: Vec<String>,
     /// The grid the run was asked to test.
     pub grid: GridSpec,
     /// Settings actually tested, after drops and duplicates removed.
     pub settings_tested: usize,
     pub python: Vec<SignalRun>,
     pub skipped: Vec<SkippedFile>,
+}
+
+/// Name of the walk-forward that chooses among every clean Python file.
+const ALL_PYTHON: &str = "All Python strategies";
+
+impl LabRun {
+    /// Label and holdout trades of one row, on the same costs as the row.
+    pub fn holdout_trades(&self, row: usize) -> Option<(&str, &[SimulatedTrade])> {
+        let label = self.rows.get(row)?.label.as_str();
+        Some((label, self.row_trades.get(row)?))
+    }
 }
 
 /// Most rows shown per family in the in-sample ranking.
@@ -306,11 +334,9 @@ pub fn run_lab(
         })
         .collect();
 
-    let names: Vec<String> = sets
-        .iter()
-        .map(|(_, set)| set.header().strategy.clone())
-        .collect();
+    let names: Vec<String> = sets.iter().map(|(_, set)| set_name(set)).collect();
     let mut python: Vec<Replayed> = Vec::new();
+    let mut clean: Vec<CleanSet> = Vec::new();
     for (file, set) in sets {
         checkpoint(&mut should_cancel)?;
         progress(&format!("Replaying {}", set.header().strategy));
@@ -330,10 +356,11 @@ pub fn run_lab(
         match result {
             Ok(holdout) => {
                 // The file name is only needed when two files hold one strategy.
-                let label = if names.iter().filter(|n| **n == holdout.strategy).count() > 1 {
-                    format!("{} ({file})", holdout.strategy)
+                let name = set_name(&set);
+                let label = if names.iter().filter(|n| **n == name).count() > 1 {
+                    format!("{name} ({file})")
                 } else {
-                    holdout.strategy.clone()
+                    name
                 };
                 // Only a clean file can be judged on its in-sample trades.
                 let in_sample = if holdout.lookahead == LookaheadStatus::Clean {
@@ -356,12 +383,20 @@ pub fn run_lab(
                 } else {
                     None
                 };
-                pool.push(CombinationCandidate {
+                let entry = CombinationCandidate {
                     label: label.clone(),
                     eligible: in_sample.is_some(),
                     in_sample: in_sample.as_deref().map_or_else(Vec::new, funded),
                     holdout: funded(&holdout.holdout.trades),
-                });
+                };
+                if holdout.lookahead == LookaheadStatus::Clean {
+                    clean.push(CleanSet {
+                        label: label.clone(),
+                        in_sample_bps: in_sample_bps(&entry, notional, min_trades),
+                        set,
+                    });
+                }
+                pool.push(entry);
                 let twin = python.iter_mut().find(|run| {
                     !holdout.holdout.trades.is_empty()
                         && run.holdout.lookahead == holdout.lookahead
@@ -437,7 +472,7 @@ pub fn run_lab(
 
     // Walk-forward first, so the long run is not interrupted by a skip message.
     let candles_name = file_label(&job.candles.path);
-    let walk_forward_report = if bars.len() > WALK_FORWARD_MAX_BARS {
+    let (walk_forward_report, python_walk_forward) = if bars.len() > WALK_FORWARD_MAX_BARS {
         skipped.push(SkippedFile {
             file: candles_name,
             reason: format!(
@@ -445,10 +480,13 @@ pub fn run_lab(
                 bars.len()
             ),
         });
-        None
+        (None, Vec::new())
     } else {
         progress("Walk-forward test");
-        run_walk_forward(dataset, &config, &mut should_cancel)?
+        let built_in = run_walk_forward(dataset, &config, &mut should_cancel)?;
+        progress("Walk-forward test of the Python strategies");
+        let python = walk_python(dataset, &config, &clean, &mut skipped, &mut should_cancel)?;
+        (built_in, python)
     };
 
     progress(&format!(
@@ -458,9 +496,11 @@ pub fn run_lab(
     let picked = judge.run(&picked_candidate.holdout_metrics.trades, &mut should_cancel)?;
 
     let mut rows = Vec::with_capacity(raw.len());
+    let mut row_trades = Vec::with_capacity(raw.len());
     for (index, candidate) in report.candidates.iter().enumerate() {
         checkpoint(&mut should_cancel)?;
         let metrics = &judge.funded(&candidate.holdout_metrics);
+        row_trades.push(metrics.trades.clone());
         let p = corrected[index];
         let label = strategy_label(&candidate.params);
         let trades = &candidate.holdout_metrics.trades;
@@ -528,6 +568,7 @@ pub fn run_lab(
         let p = corrected[report.candidates.len() + offset];
         let ci = ci_from_lab(&lab);
         let metrics = &judge.funded(&holdout.holdout);
+        row_trades.push(metrics.trades.clone());
         let passed = p < ALPHA
             && metrics.net_expectancy > 0.0
             && ci.is_some_and(|v| v > 0.0)
@@ -593,18 +634,40 @@ pub fn run_lab(
 
     checkpoint(&mut should_cancel)?;
     progress("Checking parameter stability");
-    let parameter_stability = stability_by_family(
+    let mut parameter_stability = stability_by_family(
         &report.candidates,
         &pool[..report.candidates.len()],
         notional,
         min_trades,
     );
-    let rankings = rankings_by_family(
+    let mut rankings = rankings_by_family(
         &report.candidates,
         &pool[..report.candidates.len()],
         notional,
         min_trades,
     );
+    let mut setting_notes = Vec::new();
+    for (family, members) in setting_families(&clean) {
+        setting_notes.extend(ineffective_parameters(&family, &members));
+        let settings: FamilySettings = members
+            .iter()
+            .map(|m| (m.label.clone(), m.in_sample_bps))
+            .collect();
+        parameter_stability.push(family_stability(&family, &settings));
+        rankings.extend(rank_python(&family, &members));
+    }
+
+    checkpoint(&mut should_cancel)?;
+    progress("Checking order flow");
+    let (flow, flow_note) = judge_flow(
+        job,
+        dataset,
+        &rows,
+        report.candidates.len(),
+        &pool,
+        notional,
+        &mut should_cancel,
+    )?;
 
     let first_bar = bars[0].time;
     let last_bar = bars[bars.len() - 1].time;
@@ -621,16 +684,257 @@ pub fn run_lab(
         report,
         picked,
         walk_forward: walk_forward_report,
+        python_walk_forward,
+        flow,
+        flow_note,
         combination,
         combination_note,
         picked_factors,
         parameter_stability,
         rankings,
+        setting_notes,
+        row_trades,
         grid: job.grid.clone(),
         settings_tested,
         python: python_runs,
         skipped,
     })
+}
+
+/// One export that passed the look-ahead check.
+struct CleanSet {
+    label: String,
+    in_sample_bps: Option<f64>,
+    set: SignalSet,
+}
+
+/// Strategy name, with the changed parameters when the file is a variant.
+fn set_name(set: &SignalSet) -> String {
+    let header = set.header();
+    match header.variant_label() {
+        Some(variant) => format!("{} [{variant}]", header.strategy),
+        None => header.strategy.clone(),
+    }
+}
+
+/// Strategies exported with two or more settings. The code, its helpers and every
+/// parameter that no variant changes must be the same.
+fn setting_families(clean: &[CleanSet]) -> Vec<(String, Vec<&CleanSet>)> {
+    let changed: std::collections::BTreeSet<(&str, &str)> = clean
+        .iter()
+        .flat_map(|item| {
+            let header = item.set.header();
+            header
+                .variant
+                .keys()
+                .map(|name| (header.strategy.as_str(), name.as_str()))
+        })
+        .collect();
+    let same_base = |a: &SignalHeader, b: &SignalHeader| {
+        let kept = |header: &SignalHeader| {
+            let mut params = header.params.clone();
+            params.retain(|name, _| !changed.contains(&(a.strategy.as_str(), name.as_str())));
+            params
+        };
+        a.strategy == b.strategy
+            && a.strategy_sha256 == b.strategy_sha256
+            && a.helper_sha256 == b.helper_sha256
+            && kept(a) == kept(b)
+    };
+    let mut families: Vec<Vec<&CleanSet>> = Vec::new();
+    for item in clean {
+        match families
+            .iter_mut()
+            .find(|members| same_base(members[0].set.header(), item.set.header()))
+        {
+            Some(members) => members.push(item),
+            None => families.push(vec![item]),
+        }
+    }
+    families
+        .into_iter()
+        .filter(|members| {
+            members.len() > 1 && members.iter().any(|m| !m.set.header().variant.is_empty())
+        })
+        .map(|members| (members[0].set.header().strategy.clone(), members))
+        .collect()
+}
+
+fn walk_python(
+    dataset: &ResearchDataset,
+    config: &ResearchRunConfig,
+    clean: &[CleanSet],
+    skipped: &mut Vec<SkippedFile>,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Vec<SignalWalkForward>, WorkbenchError> {
+    // Every slice closes its own position, so no train trade reaches the test.
+    let Some(spec) = walk_forward_spec(dataset, 0) else {
+        return Ok(Vec::new());
+    };
+    let mut groups: Vec<(String, Vec<&CleanSet>)> = Vec::new();
+    if clean.len() > 1 {
+        groups.push((ALL_PYTHON.to_owned(), clean.iter().collect()));
+    }
+    groups.extend(
+        setting_families(clean)
+            .into_iter()
+            .map(|(name, members)| (format!("Settings of {name}"), members)),
+    );
+    let mut reports = Vec::with_capacity(groups.len());
+    for (family, members) in groups {
+        checkpoint(should_cancel)?;
+        let candidates: Vec<(String, &SignalSet)> =
+            members.iter().map(|m| (m.label.clone(), &m.set)).collect();
+        match walk_forward_signals(
+            dataset,
+            &candidates,
+            &family,
+            config.costs,
+            config.position_notional,
+            ExitModel::StrategyRules,
+            &config.calendar,
+            &spec,
+            should_cancel,
+        ) {
+            Ok(report) => reports.push(report),
+            Err(SignalError::Research(ResearchError::Cancelled)) => {
+                return Err(ResearchError::Cancelled.into());
+            }
+            Err(error) => skipped.push(SkippedFile {
+                file: format!("walk-forward: {family}"),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    Ok(reports)
+}
+
+/// Parameters whose value never changed a signal or an exit rule. Often they
+/// feed a custom stoploss, which the export leaves out.
+fn ineffective_parameters(family: &str, members: &[&CleanSet]) -> Vec<String> {
+    let variants: Vec<&SignalSet> = members
+        .iter()
+        .map(|m| &m.set)
+        .filter(|set| !set.header().variant.is_empty())
+        .collect();
+    let names: std::collections::BTreeSet<&String> = variants
+        .iter()
+        .flat_map(|set| set.header().variant.keys())
+        .collect();
+    let others = |set: &SignalSet, name: &str| {
+        let mut variant = set.header().variant.clone();
+        variant.remove(name);
+        variant
+    };
+    // The header holds every exit rule; blank what differs by definition.
+    let rules = |set: &SignalSet| SignalHeader {
+        variant: Default::default(),
+        params: Default::default(),
+        lookahead: members[0].set.header().lookahead.clone(),
+        ..set.header().clone()
+    };
+    let mut notes = Vec::new();
+    for name in names {
+        let mut compared = 0;
+        let mut changed = false;
+        for (index, a) in variants.iter().enumerate() {
+            // One partner per file is enough: equality carries over.
+            let partner = variants[index + 1..].iter().find(|b| {
+                a.header().variant.get(name) != b.header().variant.get(name)
+                    && others(a, name) == others(b, name)
+            });
+            if let Some(b) = partner {
+                compared += 1;
+                changed |= a.signals() != b.signals() || rules(a) != rules(b);
+            }
+        }
+        if compared > 0 && !changed {
+            notes.push(format!(
+                "{family}: changing {name} altered no signal. It may only feed a custom stoploss or another part that the export leaves out, so this run says nothing about it."
+            ));
+        }
+    }
+    notes
+}
+
+/// Best in-sample settings of one Python strategy whose variants change two or
+/// more parameters.
+fn rank_python(family: &str, members: &[&CleanSet]) -> Option<FamilyRanking> {
+    let names: std::collections::BTreeSet<&String> = members
+        .iter()
+        .flat_map(|m| m.set.header().variant.keys())
+        .collect();
+    if names.len() < 2 {
+        return None;
+    }
+    let mut rows: Vec<RankedSetting> = members
+        .iter()
+        .filter_map(|m| {
+            m.in_sample_bps.map(|bps| RankedSetting {
+                label: m.label.clone(),
+                in_sample_bps: bps,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.in_sample_bps.total_cmp(&a.in_sample_bps));
+    rows.truncate(RANKING_ROWS);
+    Some(FamilyRanking {
+        family: family.to_owned(),
+        varying_parameters: names.len(),
+        rows,
+    })
+}
+
+/// Splits each row's holdout trades by order flow. Rows that use future data or
+/// were not checked are left out.
+fn judge_flow(
+    job: &LabJob,
+    dataset: &ResearchDataset,
+    rows: &[ResultRow],
+    built_in: usize,
+    pool: &[CombinationCandidate],
+    notional: f64,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<(Option<FlowReport>, String), WorkbenchError> {
+    let Some(path) = job.flow.clone().or_else(|| find_flow(&job.candles)) else {
+        return Ok((
+            None,
+            "No order-flow file was given or found, so entries were not checked against it."
+                .to_owned(),
+        ));
+    };
+    let series = match load_flow(&path, &job.candles.symbol, dataset.timeframe) {
+        Ok(series) => series,
+        Err(error) => {
+            return Ok((
+                None,
+                format!("The order-flow data could not be used: {error}"),
+            ));
+        }
+    };
+    let strategies: Vec<(String, &[SimulatedTrade])> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.trades > 0
+                && row
+                    .lookahead
+                    .is_none_or(|status| status == LookaheadStatus::Clean)
+        })
+        .filter_map(|(index, row)| {
+            let entry = if index < built_in {
+                pool.get(index)
+            } else {
+                pool.iter()
+                    .skip(built_in)
+                    .find(|entry| entry.label == row.label)
+            };
+            entry.map(|entry| (row.label.clone(), entry.holdout.as_slice()))
+        })
+        .collect();
+    let report = flow_report(&series, &strategies, notional, job.seed, should_cancel)?;
+    let note = report.summary();
+    Ok((Some(report), note))
 }
 
 /// Family name for the parameter-stability table.
@@ -886,7 +1190,7 @@ fn list_signal_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<SkippedFile>), Wor
 
 /// Pair, market and timeframe must match the candles. `BTC/USDT:USDT` matches
 /// the `BTCUSDT` perpetual, `BTC/USDT` the spot pair.
-fn same_market(
+pub(super) fn same_market(
     pair: &str,
     signal_timeframe: &str,
     candles: &CandleFile,
@@ -912,30 +1216,36 @@ fn hold_length(params: &StrategyParams) -> usize {
     }
 }
 
-/// Train about a year, test and step one month, purge the longest hold.
-/// `None` when the data is too short for one window.
-fn run_walk_forward(
-    dataset: &ResearchDataset,
-    config: &ResearchRunConfig,
-    should_cancel: &mut impl FnMut() -> bool,
-) -> Result<Option<WalkForwardReport>, WorkbenchError> {
+/// Train about a year, test and step one month. `None` when the data is too
+/// short for one window.
+fn walk_forward_spec(dataset: &ResearchDataset, purge_bars: usize) -> Option<WalkForwardSpec> {
     let bar_ms = dataset.timeframe.to_milliseconds().max(1);
     let per_day = usize::try_from(86_400_000 / bar_ms).unwrap_or(1).max(1);
     let spec = WalkForwardSpec {
         train_bars: per_day * WALK_FORWARD_TRAIN_DAYS,
         test_bars: per_day * WALK_FORWARD_TEST_DAYS,
         step_bars: per_day * WALK_FORWARD_TEST_DAYS,
-        purge_bars: config
-            .candidate_grid
-            .iter()
-            .map(hold_length)
-            .max()
-            .unwrap_or(0),
+        purge_bars,
         anchored: false,
     };
-    if dataset.bars.len() < spec.train_bars + spec.purge_bars + spec.test_bars {
+    (dataset.bars.len() >= spec.train_bars + purge_bars + spec.test_bars).then_some(spec)
+}
+
+/// Walk-forward over the built-in settings, purging the longest hold.
+fn run_walk_forward(
+    dataset: &ResearchDataset,
+    config: &ResearchRunConfig,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Option<WalkForwardReport>, WorkbenchError> {
+    let purge_bars = config
+        .candidate_grid
+        .iter()
+        .map(hold_length)
+        .max()
+        .unwrap_or(0);
+    let Some(spec) = walk_forward_spec(dataset, purge_bars) else {
         return Ok(None);
-    }
+    };
     Ok(Some(walk_forward(dataset, config, &spec, should_cancel)?))
 }
 
@@ -1303,6 +1613,69 @@ pub fn render_markdown(run: &LabRun) -> String {
     }
     line!();
 
+    line!("## Walk-forward of the Python strategies");
+    line!(
+        "Each month the best performer of the year before is picked and traded for that month. Only files with a clean look-ahead check take part. The test months overlap the holdout, so this is a second view of the same data, not extra proof. Walk-forward uses the flat funding rate, not the actual one."
+    );
+    line!();
+    if run.python_walk_forward.is_empty() {
+        line!("Not run. It needs two or more clean exports and enough data for one window.");
+    } else {
+        line!(
+            "| Choice among | Files | Windows | Trades | Out-of-sample bps per trade | Months with a profit | Choice changes |"
+        );
+        line!("|---|---:|---:|---:|---:|---:|---:|");
+        for walk in &run.python_walk_forward {
+            line!(
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                cell(&walk.family),
+                walk.settings.len(),
+                walk.report.windows.len(),
+                walk.report.oos_trades.len(),
+                num(walk.report.oos_expectancy_bps, 2),
+                pct_opt(walk.report.positive_window_share),
+                pct_opt(walk.report.choice_change_rate)
+            );
+        }
+    }
+    line!();
+
+    line!("## Order-flow confirmation (holdout)");
+    line!("{}", cell(&run.flow_note));
+    line!();
+    if let Some(flow) = &run.flow {
+        line!(
+            "Entries are split by whether aggressive buying or selling agreed with them, using only bars closed before the entry. Skipping an entry would free the strategy for a later one, so this measures what the filter knows, not the result of trading with it. The difference compares longs with longs and shorts with shorts. The test treats trades as independent; close entries share flow, so read a p-value just below 0.05 as weak."
+        );
+        line!();
+        line!("- Data: {}", cell(&flow.source));
+        line!("- {}", cell(&flow.market_note));
+        line!();
+        line!(
+            "| Strategy | Rule | Confirmed | Against | No data | Confirmed bps | Against bps | Difference | Corrected p |"
+        );
+        line!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+        for row in &flow.rows {
+            for split in row.splits.iter().filter(|s| s.confirmed + s.against > 0) {
+                line!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    cell(&row.label),
+                    split.rule.label(),
+                    split.confirmed,
+                    split.against,
+                    split.unknown,
+                    num(split.confirmed_bps, 2),
+                    num(split.against_bps, 2),
+                    num(split.difference_bps, 2),
+                    split
+                        .corrected_p
+                        .map_or("too few trades".to_owned(), |p| num(Some(p), 4))
+                );
+            }
+        }
+        line!();
+    }
+
     line!("## Combination (holdout, equal weight)");
     line!(
         "Members are picked on in-sample results only: a clean look-ahead check, enough in-sample trades, one per identical trade list, at most {MAX_MEMBERS}. Figures below are holdout only, after costs and funding."
@@ -1405,7 +1778,7 @@ pub fn render_markdown(run: &LabRun) -> String {
 
     line!("## Settings tested");
     line!(
-        "{} settings were tested. Every one counts in the multiple-testing correction.",
+        "{} built-in settings were tested. Every one counts in the multiple-testing correction.",
         run.settings_tested
     );
     line!();
@@ -1434,6 +1807,10 @@ pub fn render_markdown(run: &LabRun) -> String {
             pct_opt(family.positive_share),
             family.verdict.label()
         );
+    }
+    line!();
+    for note in &run.setting_notes {
+        line!("- {}", cell(note));
     }
     line!();
 
@@ -1740,6 +2117,7 @@ pub(crate) mod tests {
             costs: CostModel::new(5.0, 5.0, 1.0, 0.0).unwrap(),
             seed: 42,
             grid: GridSpec::default(),
+            flow: None,
         }
     }
 
@@ -1761,6 +2139,71 @@ pub(crate) mod tests {
             .iter()
             .find(|r| r.label.contains(needle))
             .unwrap_or_else(|| panic!("no row containing {needle}"))
+    }
+
+    #[test]
+    fn setting_variants_get_their_own_rows_walk_and_stability() {
+        let job = fixture("variants");
+        let dir = job.signals_dir.clone().unwrap();
+        for (value, status) in [("7", "clean"), ("9", "biased")] {
+            let plain = planted_signals("Planted|Edge", "BTC/USDT:USDT", status);
+            let (header, rest) = plain.split_once('\n').unwrap();
+            let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+            header["variant"] = serde_json::json!({ "fast": value.parse::<u32>().unwrap() });
+            // Every other signal, so that the trades differ from the plain file.
+            let half: Vec<&str> = rest.lines().step_by(2).collect();
+            std::fs::write(
+                dir.join(format!("v{value}.jsonl")),
+                format!("{header}\n{}\n", half.join("\n")),
+            )
+            .unwrap();
+        }
+        let run = run_once(&job);
+        assert_eq!(
+            row(&run, "[fast=7]").lookahead,
+            Some(LookaheadStatus::Clean)
+        );
+        assert_eq!(row(&run, "[fast=9]").verdict, RowVerdict::LooksAhead);
+        let family = run
+            .parameter_stability
+            .iter()
+            .find(|f| f.family == "Planted|Edge")
+            .unwrap();
+        assert!(run.setting_notes.is_empty());
+        // The biased variant takes no part.
+        assert_eq!(family.settings, 2);
+        for walk in &run.python_walk_forward {
+            assert!(walk.settings.iter().all(|s| !s.contains("fast=9")));
+        }
+        let markdown = render_markdown(&run);
+        assert!(markdown.contains("## Walk-forward of the Python strategies"));
+        assert!(markdown.contains("No order-flow file was given or found"));
+    }
+
+    #[test]
+    fn a_parameter_that_changes_nothing_is_named() {
+        let plain = planted_signals("S", "BTC/USDT:USDT", "clean");
+        let (header, rest) = plain.split_once('\n').unwrap();
+        let set = |fast: u32, atr: f64, step: usize| {
+            let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+            header["variant"] = serde_json::json!({ "atr": atr, "fast": fast });
+            let lines: Vec<&str> = rest.lines().step_by(step).collect();
+            let text = format!("{header}\n{}\n", lines.join("\n"));
+            CleanSet {
+                label: format!("{fast} {atr}"),
+                in_sample_bps: None,
+                set: SignalSet::from_reader(text.as_bytes()).unwrap(),
+            }
+        };
+        let sets = [
+            set(7, 1.5, 1),
+            set(7, 2.0, 1),
+            set(9, 1.5, 2),
+            set(9, 2.0, 2),
+        ];
+        let notes = ineffective_parameters("S", &sets.iter().collect::<Vec<_>>());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("changing atr altered no signal"));
     }
 
     #[test]
@@ -1804,7 +2247,7 @@ pub(crate) mod tests {
         for candidate in &run.report.candidates {
             assert_eq!(candidate.multiple_test.num_hypotheses, 2);
         }
-        assert!(render_markdown(&run).contains("2 settings were tested"));
+        assert!(render_markdown(&run).contains("2 built-in settings were tested"));
         let json = serde_json::to_value(&run).unwrap();
         assert_eq!(json["settings_tested"], 2);
         assert_eq!(json["grid"]["use_default_settings"], false);

@@ -15,9 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use data::research::CostModel;
 use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
+use data::research::flow::FlowReport;
 use data::research::grid::{self, Field, GridSpec};
-use data::research::lab::{Combination, FactorAnalysis, FamilyStability};
+use data::research::lab::{Combination, FactorAnalysis, FamilyStability, WalkForwardReport};
+use data::research::manual::{ManualTrade, compare_with_manual, manual_trades};
 use data::research::signals::LookaheadStatus;
+use data::research::signals_walk::SignalWalkForward;
 use data::research::trade_marks::TradeMarks;
 use data::research::workbench::{
     self, LabJob, LabRun, ResultRow, RowSource, RowVerdict, SkippedFile, WorkbenchError,
@@ -33,6 +36,7 @@ use iced::{Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
 
 use super::demo::FeedSource;
+use super::research_export;
 use super::{Dashboard, pane};
 use crate::style::text_size;
 
@@ -50,6 +54,8 @@ const FOLDERS_FILE: &str = "research/folders.json";
 const FUNDING_BPS_PER_DAY: f64 = 1.0;
 const COST_RANGE_TEXT: &str = "Enter a number from 0 to 100.";
 const GRID_CORRECTION_TEXT: &str = "More settings make a lucky result more likely, so the correction gets stricter. It covers this run only: trying many lists until one passes is luck too.";
+/// Flow splits shown in the drawer; the saved report lists all of them.
+const MAX_FLOW_LINES: usize = 12;
 pub(super) const REPORT_DIR: &str = "research";
 
 /// A candle file as shown in the dataset pick list, for example
@@ -83,6 +89,7 @@ impl fmt::Display for DatasetChoice {
 pub enum Message {
     FolderChanged(String),
     SignalsFolderChanged(String),
+    FlowPathChanged(String),
     FeeChanged(String),
     SlippageChanged(String),
     FindData,
@@ -104,10 +111,13 @@ pub enum Message {
     SaveReport,
     ReportSaved(Result<(PathBuf, PathBuf), String>),
     TradeMarksPicked(MarkChoice),
+    /// Compare the picked row with the paper trades of the same market.
+    ManualPicked(MarkChoice),
     SettingsToggled,
     GridModePicked(GridMode),
     GridFamilyToggled(GridFamily, bool),
     GridFieldChanged(GridField, String),
+    Export(research_export::Message),
 }
 
 /// Built-in settings, or the family lists the user typed.
@@ -304,6 +314,11 @@ pub struct ResultsView {
     pub combination_summary: Vec<String>,
     pub factor_lines: Vec<String>,
     pub stability_lines: Vec<String>,
+    /// Walk-forward results, built-in first.
+    pub walk_lines: Vec<String>,
+    pub flow_note: String,
+    /// Only splits with trades on both sides.
+    pub flow_lines: Vec<String>,
     /// The settings tested and how the grid was set.
     pub settings_lines: Vec<String>,
     /// In-sample best settings per family that varies two or more parameters.
@@ -362,9 +377,22 @@ impl ResultsView {
                         .flat_map(|c| c.members.iter().map(|m| factor_line(&m.label, &m.factors))),
                 )
                 .collect(),
-            stability_lines: run.parameter_stability.iter().map(stability_line).collect(),
+            stability_lines: run
+                .parameter_stability
+                .iter()
+                .map(stability_line)
+                .chain(run.setting_notes.iter().cloned())
+                .collect(),
+            walk_lines: run
+                .walk_forward
+                .iter()
+                .map(|w| walk_line("Built-in settings", w))
+                .chain(run.python_walk_forward.iter().map(python_walk_line))
+                .collect(),
+            flow_note: run.flow_note.clone(),
+            flow_lines: run.flow.as_ref().map_or_else(Vec::new, flow_lines),
             settings_lines: std::iter::once(format!(
-                "{} settings were tested.",
+                "{} built-in settings were tested.",
                 run.settings_tested
             ))
             .chain(run.grid.describe())
@@ -430,6 +458,50 @@ fn factor_line(label: &str, factors: &FactorAnalysis) -> String {
     )
 }
 
+fn walk_line(name: &str, walk: &WalkForwardReport) -> String {
+    format!(
+        "{name} · {} bps per trade out of sample · {} trades · {}% of {} months in profit",
+        fmt_num(walk.oos_expectancy_bps, 2),
+        walk.oos_trades.len(),
+        fmt_num(walk.positive_window_share.map(|s| s * 100.0), 0),
+        walk.windows.len()
+    )
+}
+
+fn python_walk_line(walk: &SignalWalkForward) -> String {
+    walk_line(
+        &format!("{} ({} files)", walk.family, walk.settings.len()),
+        &walk.report,
+    )
+}
+
+fn flow_lines(flow: &FlowReport) -> Vec<String> {
+    let splits = flow.rows.iter().flat_map(|row| {
+        row.splits
+            .iter()
+            .filter(|s| s.confirmed > 0 && s.against > 0)
+            .map(move |s| (row, s))
+    });
+    splits
+        .map(|(row, s)| {
+            format!(
+                "{} · {} · confirmed {} bps ({} trades) · against {} bps ({} trades) · {}",
+                row.label,
+                s.rule.label(),
+                fmt_num(s.confirmed_bps, 2),
+                s.confirmed,
+                fmt_num(s.against_bps, 2),
+                s.against,
+                s.corrected_p.map_or_else(
+                    || "too few trades to test".to_owned(),
+                    |p| format!("corrected p {}", fmt_num(Some(p), 3))
+                )
+            )
+        })
+        .take(MAX_FLOW_LINES)
+        .collect()
+}
+
 fn stability_line(family: &FamilyStability) -> String {
     format!(
         "{} · {} · best {} at {} bps · median {} bps · {}% of settings positive",
@@ -462,6 +534,8 @@ enum RunState {
 pub struct ResearchLab {
     folder: String,
     signals_folder: String,
+    /// Optional order-flow file or folder. Empty looks beside the candles.
+    flow_path: String,
     fee: String,
     slippage: String,
     scan_generation: u64,
@@ -479,6 +553,9 @@ pub struct ResearchLab {
     mark_pick: Option<MarkChoice>,
     /// The picked row's holdout trades, built when it is picked.
     trade_marks: Option<Arc<TradeMarks>>,
+    /// The row compared with the paper trades, and the result in plain text.
+    manual_pick: Option<MarkChoice>,
+    manual_lines: Vec<String>,
     /// What the open charts show of `trade_marks`, set by the dashboard.
     mark_targets: Option<MarkTargets>,
     settings_open: bool,
@@ -487,6 +564,7 @@ pub struct ResearchLab {
     grid_text: [String; 10],
     /// Saved settings are read once per session, so unsaved edits survive.
     restored: bool,
+    export: research_export::ExportPanel,
 }
 
 /// Folders and strategy settings as remembered on disk. An older file holds
@@ -496,7 +574,9 @@ pub struct ResearchLab {
 struct SavedSettings {
     folder: String,
     signals_folder: String,
+    flow_path: String,
     grid: GridSpec,
+    export: research_export::SavedPaths,
 }
 
 fn parse_saved(bytes: &[u8]) -> Option<SavedSettings> {
@@ -508,7 +588,9 @@ fn parse_saved(bytes: &[u8]) -> Option<SavedSettings> {
                 .map(|[folder, signals_folder]| SavedSettings {
                     folder,
                     signals_folder,
+                    flow_path: String::new(),
                     grid: GridSpec::default(),
+                    ..SavedSettings::default()
                 })
         })
 }
@@ -517,6 +599,7 @@ impl Default for ResearchLab {
     fn default() -> Self {
         let grid = GridSpec::default();
         Self {
+            export: research_export::ExportPanel::default(),
             settings_open: false,
             grid_text: texts_for(&grid),
             grid,
@@ -524,6 +607,7 @@ impl Default for ResearchLab {
             run: RunState::Idle,
             folder: String::new(),
             signals_folder: String::new(),
+            flow_path: String::new(),
             fee: "5".to_owned(),
             slippage: "5".to_owned(),
             scan_generation: 0,
@@ -538,6 +622,8 @@ impl Default for ResearchLab {
             save_status: None,
             mark_pick: None,
             trade_marks: None,
+            manual_pick: None,
+            manual_lines: Vec::new(),
             mark_targets: None,
         }
     }
@@ -808,6 +894,12 @@ impl ResearchLab {
                 self.signals_folder = value;
                 Task::none()
             }
+            Message::FlowPathChanged(value) => {
+                self.flow_path = value;
+                Task::none()
+            }
+            // The dashboard answers this one, because it holds the paper trades.
+            Message::ManualPicked(_) => Task::none(),
             Message::FeeChanged(value) => {
                 self.fee = value;
                 Task::none()
@@ -869,6 +961,13 @@ impl ResearchLab {
                 family.set_enabled(&mut self.grid, on);
                 Task::none()
             }
+            Message::Export(message) => {
+                if matches!(message, research_export::Message::ExportPressed) && !cfg!(test) {
+                    self.remember_folders();
+                }
+                let context = self.export_context();
+                self.export.update(message, &context).map(Message::Export)
+            }
             Message::GridFieldChanged(field, text) => {
                 // Text that does not parse stays in the box with its error; the
                 // last valid lists stay in the grid.
@@ -898,8 +997,12 @@ impl ResearchLab {
             self.folder = saved.folder;
             self.signals_folder = saved.signals_folder;
         }
+        if self.flow_path.is_empty() {
+            self.flow_path = saved.flow_path;
+        }
         self.grid_text = texts_for(&saved.grid);
         self.grid = saved.grid;
+        self.export.restore_paths(saved.export);
     }
 
     /// Losing this file only means typing the folders and settings again.
@@ -908,7 +1011,9 @@ impl ResearchLab {
         let saved = SavedSettings {
             folder: self.folder.trim().to_owned(),
             signals_folder: self.signals_folder.trim().to_owned(),
+            flow_path: self.flow_path.trim().to_owned(),
             grid: self.grid.clone(),
+            export: self.export.saved_paths(),
         };
         let written = serde_json::to_vec(&saved)
             .map_err(std::io::Error::from)
@@ -921,6 +1026,27 @@ impl ResearchLab {
         if let Err(error) = written {
             log::warn!("Could not remember the research folders: {error}");
         }
+    }
+
+    /// What the Python parameter section works on: the signals folder and the
+    /// chosen dataset.
+    fn export_context(&self) -> research_export::Context {
+        research_export::Context {
+            signals_dir: self.signals_path().ok().flatten(),
+            dataset: self.selected.as_ref().map(|choice| choice.0.clone()),
+        }
+    }
+
+    /// Stops the run and the export. The app waits for its worker threads when it
+    /// closes, so they must be told first.
+    pub fn shut_down(&mut self) {
+        self.cancel_run();
+        self.export.stop();
+    }
+
+    /// Stops a Python export that is running. Called when the drawer closes.
+    pub fn stop_export(&mut self) {
+        self.export.stop();
     }
 
     fn find_data(&mut self) -> Task<Message> {
@@ -1019,6 +1145,7 @@ impl ResearchLab {
             costs,
             seed: RUN_SEED,
             grid: self.grid.clone(),
+            flow: (!self.flow_path.trim().is_empty()).then(|| PathBuf::from(self.flow_path.trim())),
         };
         let (task, handle) = Task::sip(
             run_sipper(job, cancel),
@@ -1038,6 +1165,8 @@ impl ResearchLab {
         self.mark_pick = None;
         self.trade_marks = None;
         self.mark_targets = None;
+        self.manual_pick = None;
+        self.manual_lines.clear();
         task
     }
 
@@ -1118,6 +1247,24 @@ impl ResearchLab {
         self.mark_targets = None;
     }
 
+    /// Instrument of the results on screen, for picking the paper trades.
+    pub fn compared_ticker(&self) -> Option<exchange::Ticker> {
+        self.latest_run()
+            .map(|run| run.report.run_config.instrument.ticker)
+    }
+
+    /// Compares one row with the closed paper trades of its market.
+    pub fn compare_manual(&mut self, choice: MarkChoice, trades: Result<Vec<ManualTrade>, String>) {
+        self.manual_lines = match (choice.row, self.latest_run()) {
+            (Some(row), Some(run)) => match trades {
+                Ok(trades) => manual_lines(&run, row, &trades),
+                Err(reason) => vec![reason],
+            },
+            _ => Vec::new(),
+        };
+        self.manual_pick = Some(choice);
+    }
+
     /// The run behind the results on screen, if a run has finished. The
     /// assistant reads it to answer questions about the latest report.
     pub fn latest_run(&self) -> Option<Arc<LabRun>> {
@@ -1176,6 +1323,14 @@ impl ResearchLab {
             &self.signals_folder,
         )
         .on_input(Message::SignalsFolderChanged)
+        .size(text_size::SMALL)
+        .width(Length::Fill);
+
+        let flow_input = text_input(
+            "Optional: order-flow file or folder; empty looks beside the candles",
+            &self.flow_path,
+        )
+        .on_input(Message::FlowPathChanged)
         .size(text_size::SMALL)
         .width(Length::Fill);
 
@@ -1245,6 +1400,10 @@ impl ResearchLab {
             .on_press_maybe(can_save.then_some(Message::SaveReport));
         let actions = row![run_button, cancel_button, save_button].spacing(8);
         let settings = self.settings_view();
+        let export = self
+            .export
+            .view(&self.export_context())
+            .map(Message::Export);
 
         let mut body = column![
             small(
@@ -1254,11 +1413,14 @@ impl ResearchLab {
             folder_input,
             label("Exported strategy signals folder (optional)"),
             signals_input,
+            label("Order-flow data (optional)"),
+            flow_input,
             scan_status,
             label("Dataset"),
             dataset_pick,
             costs,
             settings,
+            export,
             actions,
         ]
         .spacing(6)
@@ -1317,6 +1479,26 @@ fn mark_choices(rows: &[ResultRow]) -> Vec<MarkChoice> {
                 }),
         )
         .collect()
+}
+
+fn manual_lines(run: &LabRun, row: usize, manual: &[ManualTrade]) -> Vec<String> {
+    let Some((label, trades)) = run.holdout_trades(row) else {
+        return vec!["This strategy has no trades to compare.".to_owned()];
+    };
+    let config = &run.report.run_config;
+    match compare_with_manual(
+        label,
+        trades,
+        config.timeframe.to_milliseconds(),
+        config.position_notional,
+        run.report.holdout_window,
+        manual,
+        RUN_SEED,
+        || false,
+    ) {
+        Ok(comparison) => comparison.lines(),
+        Err(error) => vec![error.to_string()],
+    }
 }
 
 fn trade_marks_line(marks: &TradeMarks) -> String {
@@ -1400,6 +1582,18 @@ impl ResearchLab {
             for line in trade_marks_status(marks, self.mark_targets) {
                 section = section.push(small(line));
             }
+        }
+        let compared = self.manual_pick.clone().unwrap_or_else(|| MarkChoice {
+            row: None,
+            label: "None".to_owned(),
+        });
+        section = section.push(label("Compare with your paper trades")).push(
+            pick_list(mark_choices(rows), Some(compared), Message::ManualPicked)
+                .text_size(text_size::SMALL)
+                .width(Length::Fill),
+        );
+        for line in &self.manual_lines {
+            section = section.push(small(line.clone()));
         }
         section.into()
     }
@@ -1523,6 +1717,22 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
     .spacing(6)
     .width(Length::Fill);
 
+    section = section.push(label(
+        "Walk-forward (picked on the past year, traded the next month)",
+    ));
+    if results.walk_lines.is_empty() {
+        section = section.push(small("Not run. The data may be too short or too large."));
+    }
+    for line in &results.walk_lines {
+        section = section.push(small(line.clone()));
+    }
+
+    section = section.push(label("Order-flow confirmation (holdout)"));
+    section = section.push(small(results.flow_note.clone()));
+    for line in &results.flow_lines {
+        section = section.push(small(line.clone()));
+    }
+
     section = section.push(label("Combination of strategies (holdout, equal weight)"));
     section = section.push(small(results.combination_note.clone()));
     for line in results
@@ -1544,7 +1754,7 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
         "Alpha is the return left after the market move and volatility changes. A t-value above 2 would be the interesting case.",
     ));
 
-    section = section.push(label("Parameter stability (built-in grid, in sample)"));
+    section = section.push(label("Parameter stability (in sample)"));
     for line in &results.stability_lines {
         section = section.push(small(line.clone()));
     }
@@ -1596,6 +1806,29 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
 }
 
 impl Dashboard {
+    pub fn shut_down_research(&mut self) {
+        self.research_lab.shut_down();
+    }
+
+    /// Closed paper trades in the market of the research results. Only the
+    /// account that trades live prices counts, never a practice account.
+    pub(super) fn manual_trades(&self) -> Result<Vec<ManualTrade>, String> {
+        let ticker = self
+            .research_lab
+            .compared_ticker()
+            .ok_or("Run research first.")?;
+        if !self.paper.is_live_account() {
+            return Err(
+                "Demo or replay data is on screen, so a practice account is in use. Switch to live data to compare your paper trades."
+                    .to_owned(),
+            );
+        }
+        let journal = self
+            .desk_journal()
+            .map_err(|_| "Paper trading has not started, so there are no trades to compare.")?;
+        Ok(manual_trades(&journal.episodes, ticker))
+    }
+
     /// Gives every open kline chart on a live feed the picked trades, and
     /// reports to the drawer how many charts show them. Demo and replay panes
     /// never get trade marks.
@@ -1697,6 +1930,9 @@ mod tests {
     fn finished_fixture() -> FinishedRun {
         FinishedRun {
             results: ResultsView {
+                walk_lines: Vec::new(),
+                flow_note: String::new(),
+                flow_lines: Vec::new(),
                 pair: "BTCUSDT perp".to_owned(),
                 timeframe: "1h".to_owned(),
                 period: "2023-01-01 to 2024-12-31".to_owned(),
@@ -1858,14 +2094,24 @@ mod tests {
         grid.momentum_breakout.enabled = false;
         grid.order_block.hold = vec![6.0, 9.0];
         let saved = SavedSettings {
+            flow_path: "/data/flow".to_owned(),
             folder: "/data".to_owned(),
             signals_folder: String::new(),
             grid: grid.clone(),
+            export: research_export::SavedPaths::default(),
         };
         let bytes = serde_json::to_vec(&saved).unwrap();
         let loaded = parse_saved(&bytes).unwrap();
         assert_eq!(loaded.grid, grid);
         assert_eq!(loaded.folder, "/data");
+    }
+
+    #[test]
+    fn settings_saved_before_the_python_section_still_load() {
+        let old = br#"{"folder":"/data","signals_folder":"/signals","grid":{"use_default_settings":true}}"#;
+        let loaded = parse_saved(old).expect("an older settings file loads");
+        assert_eq!(loaded.folder, "/data");
+        assert_eq!(loaded.export, research_export::SavedPaths::default());
     }
 
     #[test]
