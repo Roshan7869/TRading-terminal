@@ -120,6 +120,61 @@ you trust. The exporter refuses network access inside its own process, replaces 
 signal bus with neutral values, and reads only strategy files, their parameter files
 and candle data. It is not a sandbox against hostile code.
 
+## 8. Live signals
+
+`live_worker.py` runs one strategy on each newly closed candle and appends one JSON
+line per candle to `<out>/<Strategy>__<PAIR>__<tf>.live.jsonl`. The paper-trading
+terminal reads that file. Nothing here places orders or reads API keys.
+
+```
+~/venv-ft/bin/python live_worker.py \
+  --algotrading /home/roshan/Downloads/Algotrading \
+  --strategy EmaTrendFollowing --pair BTC/USDT:USDT --out ~/live
+```
+
+Without `--once` it keeps running: it waits for each candle to close, waits
+`--settle-seconds` (default 3), then evaluates the newest closed candle. `--once`
+evaluates that candle and exits. `--history` sets how many candles are loaded (default
+the larger of 1000 and 4 times the strategy's `startup_candle_count`).
+
+- **Network.** Only the parent process talks to Binance: public USDT-M klines from
+  `fapi.binance.com`, no key, a timeout, and a bounded number of retries. Binance server
+  time decides which candles are closed, so a wrong laptop clock cannot show a candle
+  that is still forming. Candles must be sorted, unique, contiguous and finite.
+- **Not ready or gap.** A candle that is not on Binance yet, or a gap in the candles,
+  is retried after 2, 4, 8 and 16 seconds. If it is still wrong, nothing is written for
+  that candle and the reason is printed. The worker goes on with the next candle.
+- **Other data the strategy uses.** The worker first finds the other pairs and
+  timeframes the strategy asks for (its `informative_pairs()` and the data it reads in
+  `populate_indicators`), fetches them as closed candles only, and refuses to start if
+  some stay missing. `--allow-missing` runs anyway and records them in the session line.
+- **Offline check.** `--candles <tree>` reads feather files from an algotrading-style
+  folder instead of the network. The newest row of each file counts as closed, and the
+  session line says `"source": "local-candles"`. It is for tests and dry checks.
+- **Strategy code.** It runs in a child process with network access refused, the same
+  way the exporter runs it. This is not a sandbox against hostile code.
+
+The file has two kinds of line. A `session` line is written at every start and whenever
+the strategy, its parameter file or a helper file changes. Each `candle` line has an
+open time `t` that is larger than the one before it, including after a restart.
+
+```
+{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"<sha256>", ...,"lookahead":{"status":"clean"}, ...}
+{"type":"candle","t":<open ms>,"close_time":<ms>,"evaluated_at":<ms>,"close":<price>,"signals":[{"side":"long","kind":"entry","tag":"ema_trend_long"}]}
+```
+
+- `version` is a sha256 over the strategy file, its parameter file and its local helper
+  modules. The terminal compares it with the approved version.
+- `lookahead` is the same check the exporter runs, on the loaded history at each start.
+- Restart: the worker cuts an unfinished last line, never writes a candle time that is
+  not newer than the file's last one, and does not evaluate candles it missed while it
+  was down. A lock file (`<out file>.lock`) stops a second worker on the same file.
+- Stop with Ctrl-C or SIGTERM; the current step finishes first.
+
+The session line also carries `stoploss`, `minimal_roi`, `trailing_stop` and
+`not_modelled`. The worker itself applies none of ROI, trailing stop or custom
+callbacks; the signals are the raw entry and exit columns only.
+
 ## Tests
 
 ```
