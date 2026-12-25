@@ -1,3 +1,4 @@
+pub mod assistant;
 mod bookmarks;
 pub mod demo;
 pub mod orders;
@@ -6,6 +7,7 @@ mod paper_desk;
 pub mod preset;
 mod recording;
 pub mod replay;
+pub mod research;
 mod tape_links;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
@@ -62,6 +64,9 @@ use std::{
     vec,
 };
 
+/// Source label that the built-in replay demo fixture is loaded with (see replay.rs).
+const DEMO_FIXTURE_LABEL: &str = "Source: Demo fixture";
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Pane(window::Id, pane::Message),
@@ -111,6 +116,10 @@ pub enum Message {
     /// Cancel the in-flight bounded research run without blocking the UI
     /// thread (cooperative cancel flag; stale results are discarded).
     ResearchCancel,
+    /// Messages of the Research drawer's candle-file lab.
+    Research(research::Message),
+    /// Messages of the Assistant drawer.
+    Assistant(assistant::Message),
     /// Start the simulated paper session (ledger-only; no broker).
     PaperStartSession,
     PaperQtyChanged(String),
@@ -150,10 +159,11 @@ pub enum DrawerKind {
     Positions,
     Journal,
     Research,
+    Assistant,
 }
 
 impl DrawerKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Alerts,
         Self::MarketScan,
         Self::Options,
@@ -162,6 +172,7 @@ impl DrawerKind {
         Self::Positions,
         Self::Journal,
         Self::Research,
+        Self::Assistant,
     ];
 }
 
@@ -590,6 +601,8 @@ pub struct Dashboard {
     drawer_open: Option<DrawerKind>,
     replay: replay::ReplaySession,
     research: ResearchSession,
+    research_lab: research::ResearchLab,
+    assistant: assistant::AssistantPanel,
     paper: orders::PaperSession,
     paper_accounts: orders::PaperAccounts,
 }
@@ -759,24 +772,32 @@ impl Dashboard {
                 DrawerKind::Research if self.research.is_running() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research run active",
-                    detail: "Bounded research worker is evaluating the candidate grid; \
-                             use Cancel research below to stop without blocking charts.",
+                    availability: "Available — demo run active",
+                    detail: "A demo run on generated data is in progress; use Cancel demo \
+                             run below to stop it without blocking charts.",
                 },
                 DrawerKind::Research if self.research.ledger().is_some() => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available — research ledger delivered",
-                    detail: "Completed deterministic fixture research run; start another \
-                             run or review the summary below.",
+                    availability: "Available — demo run finished",
+                    detail: "The demo run on generated data finished. Results on your own \
+                             candle files are shown above.",
                 },
                 DrawerKind::Research => DrawerSurface {
                     kind,
                     title: "Research",
-                    availability: "Available (fixture runner) — no active research run; \
+                    availability: "Available — choose a folder of candle files; \
                                    live/broker feeds unavailable",
-                    detail: "Start a deterministic fixture research run from the controls \
-                             below; no live data or broker connection is wired.",
+                    detail: "Find your candle files, then run research on them. No live \
+                             data or broker connection is wired.",
+                },
+                DrawerKind::Assistant => DrawerSurface {
+                    kind,
+                    title: "Assistant",
+                    availability: "Available — searches your reports, journal and chart; \
+                                   Claude answers only after a second press",
+                    detail: "Find sources works offline. Ask Claude sends the question and \
+                             the listed sources to Anthropic. The assistant cannot place orders.",
                 },
             })
             .collect()
@@ -796,6 +817,9 @@ impl Dashboard {
         // replay session, restoring the linked panes' pre-replay sources.
         if self.drawer_open == Some(DrawerKind::Replay) && next != Some(DrawerKind::Replay) {
             self.exit_replay_session();
+        }
+        if next == Some(DrawerKind::Research) {
+            self.research_lab.restore_folders();
         }
         self.drawer_open = next;
     }
@@ -950,6 +974,8 @@ impl Dashboard {
             drawer_open: None,
             replay: replay::ReplaySession::default(),
             research: ResearchSession::default(),
+            research_lab: research::ResearchLab::default(),
+            assistant: assistant::AssistantPanel::default(),
             paper: orders::PaperSession::default(),
             paper_accounts: orders::PaperAccounts::default(),
         }
@@ -1109,6 +1135,18 @@ impl Dashboard {
     }
 
     pub fn update(
+        &mut self,
+        message: Message,
+        main_window: &Window,
+        data_sources: &DataSources,
+        chart_resources: &SharedChartResources,
+    ) -> (Task<Message>, Option<Event>) {
+        let result = self.apply_update(message, main_window, data_sources, chart_resources);
+        self.sync_research_trade_marks();
+        result
+    }
+
+    fn apply_update(
         &mut self,
         message: Message,
         main_window: &Window,
@@ -1436,6 +1474,10 @@ impl Dashboard {
                         );
                     }
                 }
+                if kind == DrawerKind::Assistant && self.drawer_open == Some(DrawerKind::Assistant)
+                {
+                    return (self.assistant.open().map(Message::Assistant), None);
+                }
             }
             Message::Recording(message) => {
                 return (Task::none(), Some(Event::Recording(message)));
@@ -1518,6 +1560,23 @@ impl Dashboard {
             Message::ResearchCancel => {
                 // Non-blocking by construction: flag/generation only.
                 self.research.cancel();
+            }
+            Message::Research(message) => {
+                return (
+                    self.research_lab.update(message).map(Message::Research),
+                    None,
+                );
+            }
+            Message::Assistant(message) => {
+                let live = if message.needs_context() {
+                    self.assistant_context(main_window.id)
+                } else {
+                    assistant::Live::default()
+                };
+                return (
+                    self.assistant.update(message, live).map(Message::Assistant),
+                    None,
+                );
             }
             Message::PaperStartSession => {
                 if let Err(err) = self.start_paper_session() {
@@ -2012,6 +2071,8 @@ impl Dashboard {
                 drawer = drawer.push(self.replay_drawer_content());
             } else if kind == DrawerKind::Research {
                 drawer = drawer.push(self.research_drawer_content());
+            } else if kind == DrawerKind::Assistant {
+                drawer = drawer.push(self.assistant.view().map(Message::Assistant));
             } else if matches!(
                 kind,
                 DrawerKind::PaperOrders | DrawerKind::Positions | DrawerKind::Journal
@@ -2032,44 +2093,30 @@ impl Dashboard {
     }
 
     pub(super) fn research_drawer_content<'a>(&'a self) -> Element<'a, Message> {
-        let surface = self
-            .drawer_surfaces()
-            .into_iter()
-            .find(|s| s.kind == DrawerKind::Research)
-            .expect("research drawer surface exists");
-
         let running = self.research.is_running();
         let start_btn = button(
             text(if running {
-                "Restart fixture research"
+                "Restart demo run"
             } else {
-                "Start fixture research"
+                "Demo run on generated data"
             })
             .size(style::text_size::SMALL),
         )
         .on_press(Message::ResearchStartFixture);
 
-        let cancel_btn = button(text("Cancel research").size(style::text_size::SMALL))
+        let cancel_btn = button(text("Cancel demo run").size(style::text_size::SMALL))
             .on_press_maybe(running.then_some(Message::ResearchCancel));
 
-        let mut controls = row![
-            text(format!("{}: {}", surface.availability, surface.detail))
-                .size(style::text_size::SMALL),
-            start_btn,
-            cancel_btn,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8);
-
+        let mut demo = column![row![start_btn, cancel_btn].spacing(8)].spacing(4);
         if running && let Some(gen_id) = self.research.in_flight_generation() {
-            controls = controls
-                .push(text(format!("In flight: gen {gen_id}")).size(style::text_size::SMALL));
+            demo =
+                demo.push(text(format!("Demo run {gen_id} working")).size(style::text_size::SMALL));
         } else if let (Some(report), Some(ledger)) =
             (self.research.report(), self.research.ledger())
         {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
-                    "Delivered: {} candidates, {} ledger entries",
+                    "Demo finished: {} candidates checked, {} trade records",
                     report.candidates.len(),
                     ledger.entries.len(),
                 ))
@@ -2077,20 +2124,116 @@ impl Dashboard {
             );
         }
         if self.research.cancelled_jobs_count() > 0 {
-            controls = controls.push(
+            demo = demo.push(
                 text(format!(
-                    "Cancelled: {}",
+                    "Cancelled demo runs: {}",
                     self.research.cancelled_jobs_count()
                 ))
                 .size(style::text_size::SMALL),
             );
         }
-
-        let mut body = column![controls].spacing(4);
         if let Some(err) = self.research.last_error() {
-            body = body.push(text(err).size(style::text_size::SMALL));
+            demo = demo.push(text(err).size(style::text_size::SMALL));
         }
-        body.into()
+
+        column![self.research_lab.view().map(Message::Research), demo]
+            .spacing(8)
+            .into()
+    }
+
+    /// What the assistant may read from the app: the focused chart (or the
+    /// first chart), the paper journal and the latest research run. Only
+    /// collected when the user searches or asks.
+    fn assistant_context(&self, main_window: window::Id) -> assistant::Live {
+        let mut live = assistant::Live {
+            collected_at: Some(UnixMs::now()),
+            ..Default::default()
+        };
+
+        let chart_pane = self
+            .focused_pane(main_window)
+            .filter(|state| is_kline_chart(state))
+            .or_else(|| {
+                self.panes
+                    .iter()
+                    .map(|(_, state)| state)
+                    .find(|state| is_kline_chart(state))
+            });
+        if let Some(state) = chart_pane
+            && let pane::Content::Kline {
+                chart: Some(kline), ..
+            } = &state.content
+        {
+            let source = match state.feed_source() {
+                FeedSource::Demo => "DEMO data (generated, not real prices)",
+                FeedSource::Replay if self.replay.source_label() == Some(DEMO_FIXTURE_LABEL) => {
+                    "REPLAY data (built-in demo fixture, generated, not real prices)"
+                }
+                FeedSource::Replay => "REPLAY data",
+                FeedSource::Paper => "PAPER data",
+                FeedSource::Live { connected: true } => "live data",
+                FeedSource::Live { connected: false } => "live data, feed disconnected",
+                FeedSource::None => "data of unknown source",
+            };
+            let ticker = kline.base_ticker_info();
+            let info = assistant::ChartInfo {
+                ticker: ticker.ticker.to_string(),
+                timeframe: kline.basis().to_string(),
+                source,
+            };
+            let bars: Vec<assistant::ChartBar> = kline
+                .series()
+                .first()
+                .map(|series| {
+                    series
+                        .committed_points()
+                        .map(|point| assistant::ChartBar {
+                            time: point.kline.time,
+                            open: point.kline.open.to_f64(),
+                            high: point.kline.high.to_f64(),
+                            low: point.kline.low.to_f64(),
+                            close: point.kline.close.to_f64(),
+                            volume: point.kline.volume.total().to_f64(),
+                            native: assistant::native_buy_sell(point.kline.volume),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            live.items.extend(assistant::chart_context(&info, &bars));
+            if let data::chart::Basis::Time(timeframe) = kline.basis() {
+                let label = format!("{} {timeframe}", info.ticker);
+                match assistant::similar_input(
+                    label,
+                    info.source,
+                    ticker.instrument_id(),
+                    timeframe,
+                    &bars,
+                ) {
+                    Ok(input) => live.similar = input,
+                    Err(error) => live
+                        .notes
+                        .push(format!("Similar setups were not checked: {error}.")),
+                }
+            }
+        }
+
+        if let Some(engine) = self.paper.engine() {
+            let ledger = engine.ledger();
+            let episodes = data::journal::build_episodes(ledger);
+            let equity = data::journal::equity_curve(ledger, engine.config().initial_cash_cents);
+            let drawdown = data::journal::max_drawdown_cents(&equity);
+            let companion = engine.companion();
+            live.items.extend(assistant::journal_context(
+                episodes,
+                &companion.annotations,
+                &companion.excursions,
+                drawdown,
+            ));
+        }
+
+        // The run is turned into text on the search thread, not here.
+        live.research = self.research_lab.latest_run();
+        live
     }
 
     pub fn view_window<'a>(
@@ -3678,6 +3821,10 @@ impl From<fetcher::FetchUpdate> for Message {
             } => Message::ErrorOccurred(Some(pane_id), DashboardError::Fetch(error, req_id)),
         }
     }
+}
+
+fn is_kline_chart(state: &pane::State) -> bool {
+    matches!(&state.content, pane::Content::Kline { chart: Some(_), .. })
 }
 
 fn build_research_fixture_with(
@@ -8612,5 +8759,91 @@ mod tests {
             snap.analytics_status,
             data::snapshot::AnalyticsStatus::Active
         );
+    }
+
+    fn research_marks_requested(
+        dash: &Dashboard,
+        main: window::Id,
+        pane_id: pane_grid::Pane,
+    ) -> bool {
+        let state = dash.get_pane(main, main, pane_id).expect("pane exists");
+        matches!(
+            &state.content,
+            pane::Content::Kline { chart: Some(chart), .. } if chart.research_trade_marks().is_some()
+        )
+    }
+
+    #[test]
+    fn research_trade_marks_reach_only_live_charts() {
+        use data::chart::Basis;
+        use data::research::TradeDirection;
+        use data::research::trade_marks::{TradeMark, TradeMarks};
+        use exchange::adapter::{MarketKind, Venue};
+
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let (_scanner, live_chart, demo_chart, _, _, _) =
+            setup_scanner_with_btc_and_eth_zones(&mut dash, &ds, main);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            demo_chart,
+            binance_btc(),
+            ContentKind::CandlestickChart,
+        );
+        let basis = match &dash.get_pane(main, main, live_chart).expect("pane").content {
+            pane::Content::Kline {
+                chart: Some(chart), ..
+            } => chart.basis(),
+            _ => panic!("kline chart expected"),
+        };
+        let Basis::Time(timeframe) = basis else {
+            panic!("time chart expected");
+        };
+        let mark = TradeMark {
+            entry_time: UnixMs::new(3_600_000),
+            entry_price: 100.0,
+            exit_time: UnixMs::new(7_200_000),
+            exit_price: 101.0,
+            exit_at_open: false,
+            direction: TradeDirection::Long,
+            net_bps: 4.0,
+        };
+        let marks = TradeMarks::new(
+            "Test".to_owned(),
+            "BTCUSDT",
+            MarketKind::LinearPerps,
+            Venue::Binance,
+            timeframe,
+            false,
+            vec![mark],
+        );
+        dash.research_lab
+            .set_trade_marks_for_test(Some(Arc::new(marks)));
+
+        let set_feed = |dash: &mut Dashboard, pane_id, source: FeedSource| {
+            let state = dash.get_mut_pane(main, main, pane_id).expect("pane exists");
+            state.set_feed_source(source, 1);
+        };
+        set_feed(&mut dash, live_chart, FeedSource::Live { connected: true });
+        set_feed(&mut dash, demo_chart, FeedSource::Demo);
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Replay);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, demo_chart));
+
+        set_feed(&mut dash, demo_chart, FeedSource::Live { connected: true });
+        dash.sync_research_trade_marks();
+        assert!(research_marks_requested(&dash, main, demo_chart));
+
+        dash.research_lab.set_trade_marks_for_test(None);
+        dash.sync_research_trade_marks();
+        assert!(!research_marks_requested(&dash, main, live_chart));
+        assert!(!research_marks_requested(&dash, main, demo_chart));
     }
 }

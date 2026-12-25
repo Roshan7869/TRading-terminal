@@ -1,5 +1,6 @@
 pub mod aggr;
 pub mod alerts;
+pub mod assistant;
 pub mod audio;
 pub mod chart;
 pub mod config;
