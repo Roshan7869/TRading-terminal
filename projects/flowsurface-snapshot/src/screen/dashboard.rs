@@ -8,11 +8,8 @@ pub mod preset;
 mod recording;
 pub mod replay;
 pub mod research;
-<<<<<< claude/project-thread-fsftbl
 mod research_export;
-=======
 mod strategy_link;
->>>>>> main
 mod tape_links;
 pub mod workspace_presets;
 
