@@ -14,6 +14,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -115,7 +116,17 @@ def candle_files(root, pair):
     return sorted(set(found))
 
 
-def fingerprint(root, strategy_file, name, pair, timeframe, timerange, lookahead_points):
+def canonical_variant(variant):
+    """The one text form of a parameter variant, used for hashes and file names."""
+    return json.dumps(variant, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def variant_key(variant):
+    return hashlib.sha256(canonical_variant(variant).encode()).hexdigest()[:10]
+
+
+def fingerprint(root, strategy_file, name, pair, timeframe, timerange, lookahead_points,
+                variant=None):
     """Hash of everything that decides an export's result, computed without running it.
 
     The batch runner compares this with the fingerprint stored in an existing
@@ -144,6 +155,8 @@ def fingerprint(root, strategy_file, name, pair, timeframe, timerange, lookahead
         "lookahead_points": int(lookahead_points),
         "freqtrade_version": freqtrade_version,
     }
+    if variant:
+        material["variant"] = variant
     text = json.dumps(material, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -423,6 +436,176 @@ def find_strategy(root, name, include_generated=False, include_archived=False, f
     return base / matches[0]["file"], matches[0]
 
 
+MAX_VARIANT_BYTES = 1 << 16
+SPECIAL_OVERRIDES = {
+    "stoploss": "a number from -1 up to, but not including, 0",
+    "trailing_stop_positive": "a number above 0 and below 1",
+}
+PARAM_KINDS = {"IntParameter": "int", "DecimalParameter": "decimal", "RealParameter": "real",
+               "BooleanParameter": "bool", "CategoricalParameter": "categorical"}
+NUMERIC_KINDS = ("int", "decimal", "real")
+
+
+def parse_overrides(set_items, variant_file):
+    """Raw {name: value} from --variant-file and --set NAME=JSON, each name given once."""
+    overrides = {}
+    if variant_file:
+        path = Path(variant_file)
+        try:
+            if path.stat().st_size > MAX_VARIANT_BYTES:
+                raise ExportError("--variant-file is larger than 64 KB")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ExportError(f"cannot read --variant-file: {error.strerror or error}") from error
+        except ValueError as error:
+            raise ExportError("--variant-file must hold one JSON object") from error
+        if not isinstance(data, dict):
+            raise ExportError("--variant-file must hold one JSON object")
+        overrides.update(data)
+    for item in set_items or []:
+        name, sep, text = item.partition("=")
+        if not sep or not name.strip():
+            raise ExportError(f"--set must look like NAME=VALUE, for example --set ema_fast=7 "
+                              f"(got {item!r})")
+        if name in overrides:
+            raise ExportError(f"{name} is set more than once")
+        try:
+            overrides[name] = json.loads(text, parse_constant=_reject_constant)
+        except ValueError as error:
+            raise ExportError(f"--set {name}: the value must be JSON, such as 7, 0.5, true or "
+                              f'"text"') from error
+    return overrides
+
+
+def _reject_constant(text):
+    raise ValueError(f"{text} is not a usable value")
+
+
+def kind_of(param):
+    for cls in type(param).__mro__:
+        if cls.__name__ in PARAM_KINDS:
+            return PARAM_KINDS[cls.__name__]
+    return "other"
+
+
+def parameter_spec(strategy, name, param):
+    """What the terminal needs to offer a parameter: its type, range and options."""
+    kind = kind_of(param)
+    spec = {"type": kind, "space": param.space,
+            "default": getattr(getattr(type(strategy), name, None), "value", None)}
+    if kind in NUMERIC_KINDS:
+        spec.update(low=param.low, high=param.high)
+    if kind == "decimal":
+        spec["decimals"] = param.decimals
+    if kind == "categorical":
+        spec["options"] = list(param.opt_range)
+    if kind == "bool":
+        spec["options"] = [False, True]
+    return spec
+
+
+def normalise_override(name, param, value):
+    kind = kind_of(param)
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ExportError(f"{name} is true or false, not {value!r}")
+        return value
+    if kind == "categorical":
+        options = list(param.opt_range)
+        if not any(type(value) is type(o) and value == o for o in options):
+            raise ExportError(f"{name} must be one of {options}, not {value!r}")
+        return value
+    if kind not in NUMERIC_KINDS:
+        raise ExportError(f"{name} cannot be set from the command line")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ExportError(f"{name} must be a number, not {value!r}")
+    if kind == "int" and not isinstance(value, int):
+        raise ExportError(f"{name} must be a whole number, not {value!r}")
+    if not param.low <= value <= param.high:
+        raise ExportError(f"{name} must be between {param.low} and {param.high}, not {value}")
+    return round(value, param.decimals) if kind == "decimal" else value
+
+
+def normalise_special(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ExportError(f"{name} must be {SPECIAL_OVERRIDES[name]}, not {value!r}")
+    value = float(value)
+    if name == "stoploss":
+        ok = -1.0 <= value < 0.0
+    else:
+        ok = 0.0 < value < 1.0
+    if not ok:
+        raise ExportError(f"{name} must be {SPECIAL_OVERRIDES[name]}, not {value}")
+    return value
+
+
+def resolve_overrides(strategy, raw):
+    """Check raw overrides against a strategy whose parameters are loaded. Returns the
+    values as the strategy will hold them."""
+    params = dict(strategy.enumerate_parameters())
+    resolved = {}
+    for name, value in raw.items():
+        if name in params:
+            if not params[name].load:
+                raise ExportError(f"{name} is fixed in the strategy and cannot be changed")
+            resolved[name] = normalise_override(name, params[name], value)
+        elif name in SPECIAL_OVERRIDES:
+            resolved[name] = normalise_special(name, value)
+        else:
+            allowed = sorted(set(params) | set(SPECIAL_OVERRIDES))
+            raise ExportError(f"{name} is not a parameter of {type(strategy).__name__}; "
+                              f"allowed: {', '.join(allowed)}")
+    return resolved
+
+
+def set_overrides(strategy, overrides):
+    params = dict(strategy.enumerate_parameters())
+    for name, value in overrides.items():
+        if name in params:
+            params[name].value = value
+        else:
+            setattr(strategy, name, value)
+
+
+def install_overrides(strategy, overrides):
+    """Hold the overrides through freqtrade's own parameter loading.
+
+    ft_bot_start runs bot_start first and loads the parameter file afterwards, so both
+    steps are wrapped: the values are set again after each load and before bot_start.
+    """
+    changed = []  # what bot_start did to the values, before freqtrade's second load
+    if not overrides:
+        return changed
+    load = strategy.ft_load_hyper_params
+    start = strategy.bot_start
+
+    def load_then_set(*args, **kwargs):
+        load(*args, **kwargs)
+        set_overrides(strategy, overrides)
+
+    def set_then_start(*args, **kwargs):
+        load_then_set()
+        result = start(*args, **kwargs)
+        changed.extend(differences(strategy, overrides))
+        return result
+
+    strategy.ft_load_hyper_params = load_then_set
+    strategy.bot_start = set_then_start
+    return changed
+
+
+def differences(strategy, overrides):
+    """Messages for each override the strategy no longer holds."""
+    params = dict(strategy.enumerate_parameters())
+    found = []
+    for name, value in overrides.items():
+        now = params[name].value if name in params else getattr(strategy, name, None)
+        if now != value:
+            found.append(f"the strategy changed {name} to {now} after the variant set {value}; "
+                         "this variant was not run as asked")
+    return found
+
+
 class Runner:
     def __init__(self, root, strategy_file, name, pair, timeframe, workdir):
         self.root = Path(root)
@@ -443,6 +626,7 @@ class Runner:
         (self.stage / "signal_bus_mixin.py").write_text(SIGNAL_BUS_STUB)
         sys.path.insert(0, str(self.stage))
         self.timeframe = timeframe
+        self.overrides = {}
 
     def load(self):
         """A fresh strategy instance, so that no state carries between runs."""
@@ -478,6 +662,7 @@ class Runner:
         strategy.wallets = None
         if hasattr(strategy, "_load_signals"):
             strategy._load_signals = lambda: dict(NEUTRAL_SIGNALS)
+        changed = install_overrides(strategy, self.overrides)
         strategy.ft_bot_start()
         meta = {"pair": self.pair}
         result = strategy.advise_indicators(frame.copy().reset_index(drop=True), meta)
@@ -485,6 +670,9 @@ class Runner:
         result = strategy.advise_exit(result, meta)
         if len(result) != len(frame):
             raise ExportError(f"strategy changed the row count ({len(frame)} -> {len(result)})")
+        problems = changed + differences(strategy, self.overrides)
+        if problems:
+            raise ExportError(problems[0])
         self.last = strategy  # parameters are only applied once it has started
         return result.reset_index(drop=True)
 
@@ -674,6 +862,10 @@ def export(args):
             raise
         except Exception as error:  # noqa: BLE001 - every load failure gets a plain reason
             raise ExportError(load_error_reason(error)) from error
+        variant = parse_overrides(args.set, args.variant_file)
+        if variant:
+            strategy.ft_load_hyper_params()  # same loading as bot_start, to see the parameters
+            runner.overrides = resolve_overrides(strategy, variant)
         timeframe = strategy.timeframe
         runner.timeframe = timeframe
         startup = int(strategy.startup_candle_count or 0)
@@ -714,7 +906,10 @@ def export(args):
             "algotrading_revision": git_revision(root),
             "freqtrade_version": freqtrade.__version__,
             "fingerprint": fingerprint(root, strategy_file, args.strategy, args.pair, timeframe,
-                                       args.timerange, args.lookahead_points),
+                                       args.timerange, args.lookahead_points, variant),
+            "variant": variant,
+            "param_space": {name: parameter_spec(strategy, name, parameter)
+                            for name, parameter in strategy.enumerate_parameters()},
             "archived": info["archived"],
             "quarantined": info["quarantined"],
             "pair": args.pair,
@@ -779,6 +974,10 @@ def build_parser():
                         help="cut points for the check; 0 records 'unchecked'")
     parser.add_argument("--include-generated", action="store_true")
     parser.add_argument("--include-archived", action="store_true")
+    parser.add_argument("--set", action="append", metavar="NAME=JSON",
+                        help="run with one parameter changed, for example --set ema_fast=7; "
+                             "repeat for more; the value is JSON")
+    parser.add_argument("--variant-file", help="JSON object of parameter changes, as --set")
     return parser
 
 

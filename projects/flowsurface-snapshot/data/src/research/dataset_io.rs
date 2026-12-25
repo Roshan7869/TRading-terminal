@@ -21,7 +21,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ROWS: usize = 5_000_000;
+pub(super) const MAX_ROWS: usize = 5_000_000;
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_SCAN_ENTRIES: usize = 100_000;
 /// Longest symbol a [`Ticker`] can hold.
@@ -107,26 +107,26 @@ pub struct FundingPoint {
 /// One row as read from disk, before any validation. `None` marks a value
 /// that was null or unreadable.
 #[derive(Debug, Clone, Copy)]
-struct RawRow {
-    time_ms: Option<i64>,
-    values: [Option<f64>; 5],
+pub(super) struct RawRow {
+    pub(super) time_ms: Option<i64>,
+    pub(super) values: [Option<f64>; 5],
 }
 
-fn io_error(path: &Path, error: impl std::fmt::Display) -> DatasetIoError {
+pub(super) fn io_error(path: &Path, error: impl std::fmt::Display) -> DatasetIoError {
     DatasetIoError::Io {
         path: path.to_path_buf(),
         reason: error.to_string(),
     }
 }
 
-fn extension(path: &Path) -> String {
+pub(super) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, DatasetIoError> {
+pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>, DatasetIoError> {
     let file = std::fs::File::open(path).map_err(|e| io_error(path, e))?;
     let meta = file.metadata().map_err(|e| io_error(path, e))?;
     if !meta.is_file() {
@@ -155,22 +155,58 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, DatasetIoError> {
     Ok(bytes)
 }
 
+/// Where the value columns of a table sit. Candles and order flow share the
+/// readers; only the columns they pick differ.
+pub(super) struct ColumnSpec {
+    /// Feather column names for the value slots, in slot order.
+    pub(super) feather: &'static [&'static str],
+    /// CSV header names for the value slots, in slot order.
+    pub(super) header: &'static [&'static str],
+    /// Zero-based CSV positions of the value slots when there is no header.
+    pub(super) positions: &'static [usize],
+}
+
+/// Open, high, low, close and volume, as in Freqtrade and Binance candle files.
+pub(super) const CANDLE_COLUMNS: ColumnSpec = ColumnSpec {
+    feather: &["open", "high", "low", "close", "volume"],
+    header: &["open", "high", "low", "close", "volume"],
+    positions: &[1, 2, 3, 4, 5],
+};
+
+/// Total volume, taker buy volume and (CVD feathers only) taker sell volume.
+/// A Binance kline CSV has no sell column, so its sell side is derived later.
+pub(super) const FLOW_COLUMNS: ColumnSpec = ColumnSpec {
+    feather: &["volume", "taker_buy_vol", "taker_sell_vol"],
+    header: &["volume", "taker_buy_volume"],
+    positions: &[5, 9],
+};
+
 fn read_rows(path: &Path, bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
+    read_rows_with(path, bytes, &CANDLE_COLUMNS)
+}
+
+pub(super) fn read_rows_with(
+    path: &Path,
+    bytes: &[u8],
+    spec: &ColumnSpec,
+) -> Result<Vec<RawRow>, DatasetIoError> {
     match extension(path).as_str() {
         // The Arrow decoder can panic on some corrupt inputs.
-        "feather" => std::panic::catch_unwind(|| feather_rows(bytes)).unwrap_or_else(|_| {
-            Err(DatasetIoError::Malformed(
-                "the feather file is corrupt".to_owned(),
-            ))
-        }),
-        "csv" => csv_rows(bytes),
+        "feather" => {
+            std::panic::catch_unwind(|| feather_rows(bytes, spec.feather)).unwrap_or_else(|_| {
+                Err(DatasetIoError::Malformed(
+                    "the feather file is corrupt".to_owned(),
+                ))
+            })
+        }
+        "csv" => csv_rows(bytes, spec),
         other => Err(DatasetIoError::Unsupported(format!(
             "only .feather and .csv files are supported, not '.{other}'"
         ))),
     }
 }
 
-fn feather_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
+fn feather_rows(bytes: &[u8], names: &[&str]) -> Result<Vec<RawRow>, DatasetIoError> {
     let malformed = |e: arrow_schema::ArrowError| DatasetIoError::Malformed(e.to_string());
     let reader = FileReader::try_new(Cursor::new(bytes), None).map_err(malformed)?;
     let mut rows = Vec::new();
@@ -179,12 +215,16 @@ fn feather_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
         if rows.len().saturating_add(batch.num_rows()) > MAX_ROWS {
             return Err(DatasetIoError::TooLarge(format!("over {MAX_ROWS} rows")));
         }
-        append_batch(&batch, &mut rows)?;
+        append_batch(&batch, &mut rows, names)?;
     }
     Ok(rows)
 }
 
-fn append_batch(batch: &RecordBatch, rows: &mut Vec<RawRow>) -> Result<(), DatasetIoError> {
+fn append_batch(
+    batch: &RecordBatch,
+    rows: &mut Vec<RawRow>,
+    names: &[&str],
+) -> Result<(), DatasetIoError> {
     let column = |name: &str| {
         batch
             .column_by_name(name)
@@ -221,8 +261,8 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<RawRow>) -> Result<(), Datas
             ),
         }
     };
-    let mut values = Vec::with_capacity(5);
-    for name in ["open", "high", "low", "close", "volume"] {
+    let mut values = Vec::with_capacity(names.len());
+    for name in names {
         let array = column(name)?
             .as_any()
             .downcast_ref::<Float64Array>()
@@ -232,7 +272,11 @@ fn append_batch(batch: &RecordBatch, rows: &mut Vec<RawRow>) -> Result<(), Datas
     for i in 0..batch.num_rows() {
         rows.push(RawRow {
             time_ms: time_at(i),
-            values: std::array::from_fn(|k| (!values[k].is_null(i)).then(|| values[k].value(i))),
+            values: std::array::from_fn(|k| {
+                values
+                    .get(k)
+                    .and_then(|array| (!array.is_null(i)).then(|| array.value(i)))
+            }),
         });
     }
     Ok(())
@@ -269,7 +313,7 @@ fn parse_time_ms(field: &str) -> Option<i64> {
     .map(|time| time.and_utc().timestamp_millis())
 }
 
-fn csv_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
+fn csv_rows(bytes: &[u8], spec: &ColumnSpec) -> Result<Vec<RawRow>, DatasetIoError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| DatasetIoError::Malformed("the CSV file is not text".to_owned()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -283,14 +327,15 @@ fn csv_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
     };
     let first: Vec<String> = first.split(',').map(clean).collect();
 
-    // Column positions of time, open, high, low, close, volume.
-    let columns: [usize; 6] = if first[0].parse::<f64>().is_ok() {
-        if first.len() < 6 {
-            return Err(DatasetIoError::Malformed(
-                "a CSV without a header needs at least 6 columns".to_owned(),
-            ));
+    // Column positions of the time column and of each value slot.
+    let (time_column, value_columns): (usize, Vec<usize>) = if first[0].parse::<f64>().is_ok() {
+        let needed = spec.positions.iter().max().map_or(0, |p| p + 1);
+        if first.len() < needed {
+            return Err(DatasetIoError::Malformed(format!(
+                "a CSV without a header needs at least {needed} columns"
+            )));
         }
-        [0, 1, 2, 3, 4, 5]
+        (0, spec.positions.to_vec())
     } else {
         lines.next();
         let find = |names: &[&str]| {
@@ -301,14 +346,13 @@ fn csv_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
                     DatasetIoError::Malformed(format!("CSV header has no '{}' column", names[0]))
                 })
         };
-        [
-            find(&["date", "timestamp", "open_time", "open time", "time"])?,
-            find(&["open"])?,
-            find(&["high"])?,
-            find(&["low"])?,
-            find(&["close"])?,
-            find(&["volume"])?,
-        ]
+        let time = find(&["date", "timestamp", "open_time", "open time", "time"])?;
+        let values = spec
+            .header
+            .iter()
+            .map(|name| find(&[name]))
+            .collect::<Result<Vec<usize>, _>>()?;
+        (time, values)
     };
 
     let mut rows = Vec::new();
@@ -321,9 +365,12 @@ fn csv_rows(bytes: &[u8]) -> Result<Vec<RawRow>, DatasetIoError> {
             .map(|f| f.trim().trim_matches('"'))
             .collect();
         rows.push(RawRow {
-            time_ms: fields.get(columns[0]).and_then(|f| parse_time_ms(f)),
+            time_ms: fields.get(time_column).and_then(|f| parse_time_ms(f)),
             values: std::array::from_fn(|k| {
-                fields.get(columns[k + 1]).and_then(|f| f.parse().ok())
+                value_columns
+                    .get(k)
+                    .and_then(|&c| fields.get(c))
+                    .and_then(|f| f.parse().ok())
             }),
         });
     }

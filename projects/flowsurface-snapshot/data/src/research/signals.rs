@@ -281,7 +281,7 @@ impl SignalSet {
         self.header.lookahead.status == LookaheadStatus::Clean
     }
 
-    fn check_dataset(&self, dataset: &ResearchDataset) -> Result<(), SignalError> {
+    pub(super) fn check_dataset(&self, dataset: &ResearchDataset) -> Result<(), SignalError> {
         if dataset.timeframe != self.timeframe {
             return Err(SignalError::DatasetMismatch(format!(
                 "signals are {}, dataset is {:?}",
@@ -323,6 +323,15 @@ impl SignalSet {
                 "the export does not cover the whole test period; export it again".to_owned(),
             ));
         }
+        self.check_signal_candles(bars)
+    }
+
+    /// Every signal inside the span of `bars` must sit on one of their candles.
+    pub(super) fn check_signal_candles(&self, bars: &[ResearchBar]) -> Result<(), SignalError> {
+        let (Some(first), Some(last)) = (bars.first(), bars.last()) else {
+            return Ok(());
+        };
+        let (first, last) = (first.time.as_u64(), last.time.as_u64());
         let unmatched = self
             .signals
             .iter()
@@ -402,7 +411,7 @@ pub enum ExitModel {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct BarFlags {
+pub(super) struct BarFlags {
     enter_long: bool,
     enter_short: bool,
     exit_long: bool,
@@ -435,7 +444,7 @@ impl BarFlags {
     }
 }
 
-fn flags_per_bar(bars: &[ResearchBar], set: &SignalSet) -> Vec<BarFlags> {
+pub(super) fn flags_per_bar(bars: &[ResearchBar], set: &SignalSet) -> Vec<BarFlags> {
     let mut flags = vec![BarFlags::default(); bars.len()];
     for signal in &set.signals {
         let Ok(index) = bars.binary_search_by_key(&signal.t, |bar| bar.time.as_u64()) else {
@@ -610,25 +619,24 @@ fn make_trade(
     }
 }
 
-/// Simulate with signal candles restricted to `bars[from..]`.
+/// Simulate over `bars`, where `flags` are the signals of those same bars.
 #[allow(clippy::too_many_arguments)]
-fn simulate<F: FnMut() -> bool>(
+pub(super) fn simulate<F: FnMut() -> bool>(
     bars: &[ResearchBar],
-    from: usize,
+    flags: &[BarFlags],
     set: &SignalSet,
     costs: CostModel,
     notional: f64,
     exit_model: ExitModel,
     should_cancel: &mut F,
 ) -> Result<Vec<SimulatedTrade>, SignalError> {
-    let flags = flags_per_bar(bars, set);
     let fee = costs.fee_bps_per_side / 10_000.0;
     let rules = exit_model == ExitModel::StrategyRules;
     let mut trades = Vec::new();
     let mut position: Option<Position> = None;
 
     // Bar `index` acts on the signals of the bar before it.
-    for index in from + 1..bars.len() {
+    for index in 1..bars.len() {
         if index & 255 == 0 && should_cancel() {
             return Err(ResearchError::Cancelled.into());
         }
@@ -723,9 +731,10 @@ pub fn evaluate_signals<F: FnMut() -> bool>(
     let end = dataset.bars.partition_point(|b| b.time <= window.end);
     let bars = &dataset.bars[start..end.max(start)];
     set.check_coverage(bars)?;
+    let flags = flags_per_bar(bars, set);
     simulate(
         bars,
-        0,
+        &flags,
         set,
         costs,
         notional,
@@ -790,9 +799,10 @@ pub fn evaluate_signals_holdout<F: FnMut() -> bool>(
     let split = split_dataset_chronological(dataset, holdout, calendar)?;
     let bars = &split.active_bars[split.holdout_start_idx..];
     set.check_coverage(bars)?;
+    let flags = flags_per_bar(bars, set);
     let trades = simulate(
         bars,
-        0,
+        &flags,
         set,
         costs,
         notional,

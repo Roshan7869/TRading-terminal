@@ -6,17 +6,24 @@ a time (--jobs, default 2). A failure is recorded and the run carries on. An out
 whose fingerprint still matches the strategy, its helper files, its params and the
 candle files is skipped. Nothing here imports strategy code.
 
-Writes into --out: one .jsonl per strategy and pair, summary.json and summary.txt.
+With --grid FILE, one strategy is run for every combination of the parameter values
+in the grid file. Each combination is a variant with its own output file.
+
+Writes into --out: one .jsonl per strategy and pair, summary.json and summary.txt
+(summary-grid.json and summary-grid.txt with --grid). Each finished export prints a
+line "PROGRESS done/total text" for the terminal.
 """
 
 import argparse
+import itertools
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,6 +35,16 @@ from list_strategies import catalogue  # noqa: E402
 
 BATCH_SCHEMA = "flowsurface-signals-batch-v1"
 FOLDERS = ("top", "generated", "ssrn", "archived")
+GRID_LIMIT = 64
+MAX_GRID_BYTES = 1 << 16
+
+STOP = threading.Event()
+RUNNING = set()
+LOCK = threading.Lock()
+
+
+class GridError(Exception):
+    pass
 
 
 def folder_of(item):
@@ -83,18 +100,37 @@ def read_header(path):
 
 def run_export(cmd, timeout):
     """Run one export; returns (returncode, stderr text, timed_out)."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
+    with LOCK:
+        if STOP.is_set():
+            return None, "stopped by SIGTERM before it started", False
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        RUNNING.add(proc)
     try:
         _, err = proc.communicate(timeout=timeout)
         return proc.returncode, err or "", False
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        kill_group(proc)
         _, err = proc.communicate()
         return None, err or "", True
+    finally:
+        with LOCK:
+            RUNNING.discard(proc)
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def stop_children():
+    """Refuse to start new exports and kill the ones running."""
+    with LOCK:
+        STOP.set()
+        for proc in list(RUNNING):
+            kill_group(proc)
 
 
 def failure_reason(err):
@@ -105,13 +141,18 @@ def failure_reason(err):
     return lines[-1] if lines else "exporter exited without a message"
 
 
-def plan(item, pair, args, root, out_dir, names):
-    """Decide what to do for one strategy and pair. Returns a result dict, or a job."""
+def variant_label(variant):
+    return None if variant is None else f"v-{es.variant_key(variant)}"
+
+
+def plan(item, pair, args, root, out_dir, names, variant=None):
+    """Decide what to do for one strategy and pair. Returns a result dict, and a command if
+    the export has to run."""
     result = {"strategy": item["name"], "file": item["file"], "folder": folder_of(item),
               "archived": item["archived"], "quarantined": item["quarantined"],
               "pair": pair, "timeframe": None, "status": None, "signals": None,
               "lookahead": None, "warmup": None, "reason": None, "output": None,
-              "marks": marks_of(item, folder_of(item))}
+              "marks": marks_of(item, folder_of(item)), "variant": variant}
     if item["archived"] and not args.include_archived:
         result.update(status="skipped", reason="archived; pass --include-archived to run it")
         return result, None
@@ -129,11 +170,12 @@ def plan(item, pair, args, root, out_dir, names):
         return result, None
     result["timeframe"] = run_tf
     stem = names[item["file"]]
-    out = out_dir / f"{stem}__{slug(pair)}__{run_tf}.jsonl"
+    infix = "" if variant is None else f"__{variant_label(variant)}"
+    out = out_dir / f"{stem}{infix}__{slug(pair)}__{run_tf}.jsonl"
     result["output"] = out.name
     strategy_file = Path(root) / "user_data" / "strategies" / item["file"]
     fp = es.fingerprint(root, strategy_file, item["name"], pair, run_tf,
-                        args.timerange, args.lookahead_points)
+                        args.timerange, args.lookahead_points, variant)
     header = read_header(out) if out.is_file() else None
     if header and header.get("fingerprint") == fp and es.inputs_unchanged(root, header):
         result.update(status="skipped", reason="up to date (fingerprint unchanged)",
@@ -153,6 +195,9 @@ def plan(item, pair, args, root, out_dir, names):
         cmd.append("--include-generated")
     if item["archived"]:
         cmd.append("--include-archived")
+    for name, value in (variant or {}).items():
+        cmd += ["--set", f"{name}={json.dumps(value, allow_nan=False)}"]
+    result["_out_path"] = out
     return result, cmd
 
 
@@ -193,13 +238,69 @@ def select(items, args):
     return chosen, missing
 
 
+def reject_constant(text):
+    raise ValueError(f"{text} is not allowed")
+
+
+def load_grid(path):
+    """(strategy name, strategy file or None, list of variants) from a grid file."""
+    try:
+        if Path(path).stat().st_size > MAX_GRID_BYTES:
+            raise GridError("--grid file is larger than 64 KB")
+        data = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant)
+    except OSError as error:
+        raise GridError(f"cannot read --grid {path}: {error.strerror or error}") from error
+    except ValueError as error:
+        raise GridError(f"--grid {path} is not valid JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise GridError("--grid must hold one JSON object")
+    name = data.get("strategy")
+    if not isinstance(name, str) or not name:
+        raise GridError('--grid needs "strategy": the strategy class name')
+    strategy_file = data.get("strategy_file")
+    if strategy_file is not None and not isinstance(strategy_file, str):
+        raise GridError('"strategy_file" must be a file name')
+    params = data.get("params")
+    if not isinstance(params, dict) or not params:
+        raise GridError('"params" must name at least one parameter with a list of values')
+    for key, values in params.items():
+        if not isinstance(values, list) or not values:
+            raise GridError(f'"params.{key}" must be a non-empty list of values')
+    names = list(params)
+    variants, seen = [], set()
+    for combo in itertools.product(*(params[n] for n in names)):
+        variant = dict(zip(names, combo))
+        text = es.canonical_variant(variant)
+        if text in seen:
+            continue
+        seen.add(text)
+        variants.append(variant)
+        if len(variants) > GRID_LIMIT:
+            raise GridError(f"the grid makes more than {GRID_LIMIT} variants; "
+                            "use fewer values")
+    return name, strategy_file, variants
+
+
+def grid_item(items, name, strategy_file):
+    matches = [i for i in items
+               if i["name"] == name and (strategy_file is None or i["file"] == strategy_file)]
+    if not matches:
+        raise GridError(f"strategy {name} not found in user_data/strategies")
+    if len(matches) > 1:
+        files = ", ".join(i["file"] for i in matches)
+        raise GridError(f'{name} is defined in several files, set "strategy_file" in the grid: '
+                        f"{files}")
+    return matches[0]
+
+
 def table(results):
     head = ["Strategy", "Pair", "TF", "Signals", "Look-ahead", "Status / reason", "Marks"]
     rows = []
     for r in results:
         status = r["status"] if r["status"] != "ok" else "ok"
         text = status if not r["reason"] else f"{status}: {r['reason']}"
-        rows.append([r["strategy"], r["pair"], r["timeframe"] or "-",
+        label = r["strategy"] if r.get("variant") is None else f"{r['strategy']} [{variant_label(r['variant'])}]"
+        rows.append([label, r["pair"], r["timeframe"] or "-",
                      "-" if r["signals"] is None else str(r["signals"]),
                      r["lookahead"] or "-", text, ",".join(r["marks"])])
     widths = [max(len(str(x)) for x in col) for col in zip(head, *rows)] if rows else [len(h) for h in head]
@@ -228,14 +329,13 @@ def build_parser():
     parser.add_argument("--timeout", type=int, default=900,
                         help="seconds allowed for one strategy and pair (default 900)")
     parser.add_argument("--lookahead-points", type=int, default=25)
+    parser.add_argument("--grid", metavar="FILE",
+                        help='JSON {"strategy": ..., "params": {"name": [values]}} : run every '
+                             "combination of values (at most 64); replaces --strategies")
     return parser
 
 
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    if args.jobs < 1:
-        print("error: --jobs must be at least 1", file=sys.stderr)
-        return 2
+def run(args):
     root = Path(args.algotrading).resolve()
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -244,8 +344,22 @@ def main(argv=None):
     except FileNotFoundError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    chosen, missing = select(items, args)
     pairs = [p.strip() for p in args.pairs.split(",") if p.strip()]
+
+    if args.grid:
+        try:
+            grid_name, grid_file, variants = load_grid(args.grid)
+            item = grid_item(items, grid_name, grid_file)
+        except GridError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        chosen, missing = [item], []
+        plans = [(item, pair, variant) for variant in variants for pair in pairs]
+        summary_stem = "summary-grid"
+    else:
+        chosen, missing = select(items, args)
+        plans = [(item, pair, None) for item in chosen for pair in pairs]
+        summary_stem = "summary"
     names = output_names(chosen)
 
     results, jobs = [], []
@@ -253,25 +367,31 @@ def main(argv=None):
         results.append({"strategy": name, "file": None, "folder": None, "archived": False,
                         "quarantined": False, "pair": "-", "timeframe": None,
                         "status": "failed", "signals": None, "lookahead": None,
-                        "warmup": None, "output": None, "marks": [],
+                        "warmup": None, "output": None, "marks": [], "variant": None,
                         "reason": "not found in user_data/strategies"})
-    for item in chosen:
-        for pair in pairs:
-            result, cmd = plan(item, pair, args, root, out_dir, names)
-            results.append(result)
-            if cmd is not None:
-                jobs.append((result, cmd, out_dir / result["output"]))
+    for item, pair, variant in plans:
+        result, cmd = plan(item, pair, args, root, out_dir, names, variant)
+        out = result.pop("_out_path", None)
+        results.append(result)
+        if cmd is not None:
+            jobs.append((result, cmd, out))
 
     print(f"{len(jobs)} exports to run, {len(results) - len(jobs)} decided without running "
           f"(jobs={args.jobs}, timeout={args.timeout}s)", flush=True)
+    done = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(execute, r, cmd, out, args.timeout) for r, cmd, out in jobs]
-        for future in futures:
+        for future in as_completed(futures):
             r = future.result()
+            done += 1
+            label = f"{r['status']} {r['strategy']} {r['pair']} {r['timeframe']}"
+            if r.get("variant") is not None:
+                label += f" {variant_label(r['variant'])}"
             print(f"  {r['status']:8} {r['strategy']} {r['pair']} {r['timeframe']}"
                   f"{'' if r['reason'] is None else ': ' + r['reason']}", flush=True)
+            print(f"PROGRESS {done}/{len(jobs)} {label}", flush=True)
 
-    results.sort(key=lambda r: (r["strategy"], r["pair"]))
+    results.sort(key=lambda r: (r["strategy"], r["pair"], variant_label(r.get("variant")) or ""))
     counts = {s: sum(1 for r in results if r["status"] == s) for s in ("ok", "skipped", "failed")}
     summary = {
         "schema": BATCH_SCHEMA,
@@ -285,18 +405,41 @@ def main(argv=None):
         "folders": args.folders.split(","),
         "include_archived": args.include_archived,
         "lookahead_points": args.lookahead_points,
+        "grid": args.grid,
         "counts": counts,
-        "results": results,
+        "results": [{k: v for k, v in r.items() if not k.startswith("_")} for r in results],
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    (out_dir / f"{summary_stem}.json").write_text(json.dumps(summary, indent=1) + "\n",
+                                                  encoding="utf-8")
     text = table(results)
-    (out_dir / "summary.txt").write_text(text + "\n", encoding="utf-8")
+    (out_dir / f"{summary_stem}.txt").write_text(text + "\n", encoding="utf-8")
     print()
     print(text)
     print()
     print(f"ok {counts['ok']}, skipped {counts['skipped']}, failed {counts['failed']} "
-          f"-> {out_dir / 'summary.json'}")
+          f"-> {out_dir / (summary_stem + '.json')}")
     return 1 if counts["failed"] else 0
+
+
+def on_sigterm(signum, frame):
+    stop_children()
+    raise SystemExit(143)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.jobs < 1:
+        print("error: --jobs must be at least 1", file=sys.stderr)
+        return 2
+    try:
+        previous = signal.signal(signal.SIGTERM, on_sigterm)
+    except ValueError:  # not in the main thread
+        previous = None
+    try:
+        return run(args)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":
