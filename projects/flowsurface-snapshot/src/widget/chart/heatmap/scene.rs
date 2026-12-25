@@ -213,6 +213,8 @@ impl Scene {
 
         self.params
             .set_heatmap_y_start_bin(depth_grid.heatmap_y_start_bin(base_price, step));
+        self.params
+            .set_y_phase_steps(depth_grid.heatmap_y_phase(base_price, step));
     }
 
     /// Pulls an upload from the grid and schedules it on the scene.

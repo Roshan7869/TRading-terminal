@@ -19,7 +19,7 @@ pub struct ParamsUniform {
     bid_rgb: [f32; 4],
     /// (r, g, b, alpha for indicator layouts)
     ask_rgb: [f32; 4],
-    /// (cell_w_world, cell_h_world, steps_per_y_bin, *pad*)
+    /// (cell_w_world, cell_h_world, steps_per_y_bin, y_phase_steps)
     grid: [f32; 4],
     /// (now_bucket_rel_with_phase, volume_min_w_world, volume_gap_frac, volume_x_shift_bucket)
     origin: [f32; 4],
@@ -58,6 +58,14 @@ impl ParamsUniform {
 
     pub fn steps_per_y_bin(&self) -> i64 {
         self.grid[2].round().max(1.0) as i64
+    }
+
+    pub fn set_y_phase_steps(&mut self, y_phase_steps: i64) {
+        self.grid[3] = y_phase_steps as f32;
+    }
+
+    pub fn y_phase_steps(&self) -> i64 {
+        self.grid[3].round() as i64
     }
 
     pub fn set_origin_x(&mut self, x: f32) {

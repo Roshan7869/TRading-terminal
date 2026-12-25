@@ -262,7 +262,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y_world = w.y_center_for_bin(rel_y_bin);
+            let y_world = w.y_center_for_bin(rel_y_bin, base_price, step, y_anchor);
 
             let buy_qty = self.volume_profile_bid_acc[i];
             let sell_qty = self.volume_profile_ask_acc[i];
@@ -433,7 +433,7 @@ impl InstanceBuilder {
 
         for i in 0..len {
             let rel_y_bin = min_rel_y_bin + i as i64;
-            let y = w.y_center_for_bin(rel_y_bin);
+            let y = w.y_center_for_bin(rel_y_bin, base_price, step, y_anchor);
 
             for (is_bid, qty) in [
                 (true, self.depth_profile_bid_acc[i]),

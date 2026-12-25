@@ -452,7 +452,8 @@ impl Ladder {
 
     /// Flags that trades are missing before the batch about to be inserted.
     pub fn mark_trade_gap(&mut self, resumed: &[Trade]) {
-        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).min() {
+        // The newest trade ends the gap: a batch can also hold late trades.
+        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).max() {
             self.trades.mark_gap(resumed_at);
             self.refresh_snapshot();
         }

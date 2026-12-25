@@ -43,7 +43,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let steps_at_y = i32(floor((-world.y) / max(row_h, 1e-12)));
-    let y_bin_rel = steps_at_y / steps_per_i;
+    // Integer division truncates toward zero, so floor it by hand.
+    let y_steps = steps_at_y + i32(round(params.grid.w));
+    let y_rem = ((y_steps % steps_per_i) + steps_per_i) % steps_per_i;
+    let y_bin_rel = (y_steps - y_rem) / steps_per_i;
     let y_start_bin = i32(params.heatmap_map.y);
     let yi = y_bin_rel - y_start_bin;
     if (yi < 0 || u32(yi) >= tex_h_u) {
