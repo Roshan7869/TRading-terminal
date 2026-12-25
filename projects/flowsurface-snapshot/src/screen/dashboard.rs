@@ -1574,6 +1574,10 @@ impl Dashboard {
                 // Non-blocking by construction: flag/generation only.
                 self.research.cancel();
             }
+            Message::Research(research::Message::ManualPicked(choice)) => {
+                let trades = self.manual_trades();
+                self.research_lab.compare_manual(choice, trades);
+            }
             Message::Research(message) => {
                 return (
                     self.research_lab.update(message).map(Message::Research),

@@ -71,6 +71,16 @@ run. Each file covers one pair, so export again for every pair you want to test.
 After a run, "Show trades on chart" draws one strategy's simulated trades on any live
 candlestick chart of the same market and timeframe.
 
+### Order-flow data
+
+The Research drawer can also check whether aggressive buying or selling agreed with
+each entry. It finds `user_data/data/binance/cvd/BTCUSDT_cvd_1h.feather` by itself,
+but that file covers only 30 days, which is too short for a test. For a longer check,
+download the monthly kline files of the same market from Binance's public data site
+(https://data.binance.vision, folder `data/futures/um/monthly/klines/BTCUSDT/1h`),
+unzip them into one folder and enter that folder under "Order-flow data". They hold
+the taker buy volume of every candle.
+
 ## 5. What the look-ahead check means
 
 A strategy may only use candles that had already closed when it made a decision. The

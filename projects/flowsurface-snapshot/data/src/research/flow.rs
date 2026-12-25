@@ -66,12 +66,21 @@ impl FlowSeries {
 
 /// Which bars count as the signal for a trade. Both are read from the bars
 /// before the entry, never the entry bar itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum FlowRule {
     /// The signal candle alone: buy above sell for a long, sell above buy for a short.
     CandleDelta,
     /// The 24 hours ending with the signal candle, every bar of which must be present.
     DayDelta,
+}
+
+impl FlowRule {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CandleDelta => "signal candle",
+            Self::DayDelta => "last 24 hours",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +92,7 @@ enum Verdict {
 
 /// Result of splitting one strategy's trades by one flow rule. Means are in
 /// net basis points of the position size.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct FlowSplit {
     pub rule: FlowRule,
     pub confirmed: usize,
@@ -96,13 +105,13 @@ pub struct FlowSplit {
     pub corrected_p: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FlowRow {
     pub label: String,
     pub splits: Vec<FlowSplit>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FlowReport {
     pub source: String,
     pub market_note: String,
