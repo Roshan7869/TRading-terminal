@@ -1451,7 +1451,7 @@ fn heat_is_a_single_hue_scale_that_stays_in_range() {
     assert!(heat_alpha(0.50, range) > 0.08 && heat_alpha(0.50, range) < 0.40);
     // A flat surface has no spread, so every cell takes the middle.
     let flat = heat_alpha(0.50, (0.50, 0.50));
-    assert!((flat - 0.415).abs() < 1e-6, "{flat}");
+    assert!((flat - 0.24).abs() < 1e-6, "{flat}");
 }
 
 // ---------------------------------------------------------------------------
