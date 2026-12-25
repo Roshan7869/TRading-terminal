@@ -824,6 +824,15 @@ fn directional_side_qty(
     }
 }
 
+/// Whether `own` is strictly more than `opposite * min_ratio`. Compared in whole
+/// units, because 1.15 has no exact `f64` and 115 would beat 100 at 15%.
+pub fn exceeds_min_ratio(own: Qty, opposite: Qty, min_ratio: f64) -> bool {
+    const RATIO_SCALE: i128 = 1_000_000_000;
+    let ratio = (min_ratio * RATIO_SCALE as f64).round() as i128;
+    i128::from(own.units).saturating_mul(RATIO_SCALE)
+        > i128::from(opposite.units).saturating_mul(ratio)
+}
+
 fn qualifies_diagonal(own_qty: Qty, opposite_qty: Qty, config: &StackedImbalanceConfig) -> bool {
     if own_qty <= Qty::ZERO || own_qty < config.min_volume {
         return false;
@@ -833,12 +842,11 @@ fn qualifies_diagonal(own_qty: Qty, opposite_qty: Qty, config: &StackedImbalance
             ZeroDenominatorPolicy::Disqualify => false,
             ZeroDenominatorPolicy::QualifyIfMinVolumeMet => true,
             ZeroDenominatorPolicy::FloorDenominator(floor) => {
-                floor > Qty::ZERO
-                    && (own_qty.units as f64) > (floor.units as f64) * config.min_ratio
+                floor > Qty::ZERO && exceeds_min_ratio(own_qty, floor, config.min_ratio)
             }
         };
     }
-    (own_qty.units as f64) > (opposite_qty.units as f64) * config.min_ratio
+    exceeds_min_ratio(own_qty, opposite_qty, config.min_ratio)
 }
 
 fn flush_stacked_run(
@@ -1905,5 +1913,24 @@ mod tests {
         series.set_tick_size(coarse_step);
         let series_after = series.stacked_imbalance_zones(0, &config);
         assert_eq!(series_before, series_after);
+    }
+
+    #[test]
+    fn volume_exactly_at_the_ratio_is_not_an_imbalance() {
+        for percent in 1..=1_000usize {
+            let config = crate::chart::kline::FootprintImbalanceConfig::default()
+                .with_threshold_percent(percent)
+                .stacked_imbalance_config();
+            for unit in [1, 1_000_000, 123_456_789] {
+                let opposite = Qty::from_units(100 * unit);
+                let at = (100 + percent as i64) * unit;
+                assert!(!qualifies_diagonal(Qty::from_units(at), opposite, &config));
+                assert!(qualifies_diagonal(
+                    Qty::from_units(at + 1),
+                    opposite,
+                    &config
+                ));
+            }
+        }
     }
 }

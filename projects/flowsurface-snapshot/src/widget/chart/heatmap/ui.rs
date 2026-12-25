@@ -161,8 +161,13 @@ fn step_floor_from_world_y(world_y: f32, row_h: f32) -> i64 {
     ((-(world_y)) / row_h).floor() as i64
 }
 
-fn world_y_for_y_bin_center(y_bin: i64, steps_per_y_bin: i64, row_h: f32) -> f32 {
-    -((y_bin as f32 + 0.5) * (steps_per_y_bin.max(1) as f32) * row_h)
+fn world_y_for_y_bin_center(
+    y_bin: i64,
+    steps_per_y_bin: i64,
+    y_phase_steps: i64,
+    row_h: f32,
+) -> f32 {
+    -((y_bin as f32 + 0.5) * (steps_per_y_bin.max(1) as f32) - y_phase_steps as f32) * row_h
 }
 
 pub(super) fn wheel_zoom_factor(delta: iced_core::mouse::ScrollDelta) -> f32 {

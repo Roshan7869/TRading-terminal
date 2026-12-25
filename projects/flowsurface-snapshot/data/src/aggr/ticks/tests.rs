@@ -293,3 +293,28 @@ fn a_quote_trade_without_a_price_adds_no_base_quantity() {
     assert_eq!(bars.datapoints[0].base_volume, Qty::ZERO);
     assert!(!bars.is_bar_full(0));
 }
+
+#[test]
+fn a_late_trade_counts_in_the_bar_but_only_a_newer_one_sets_the_close() {
+    let mut bars = TickAggr::new(TickCount(10), step(), step(), SizeUnit::Base, &[]);
+    bars.insert_trades(&[trade(10, 10, 4, NativeBuy), trade(20, 12, 2, NativeBuy)]);
+    assert_eq!(bars.datapoints[0].kline.close.units, 12 * TICK);
+
+    // Older than the newest trade (time 20): counted, but the close stays.
+    bars.insert_trades(&[trade(15, 7, 3, NativeSell)]);
+    let bar = &bars.datapoints[0];
+    assert_eq!(bar.tick_count, 3);
+    assert_eq!(bar.base_volume.units, BarQty::whole(9).units());
+    assert_eq!(bar.kline.high.units, 12 * TICK);
+    assert_eq!(bar.kline.low.units, 7 * TICK);
+    assert_eq!(bar.kline.close.units, 12 * TICK);
+
+    // Same time as the newest trade: becomes the close.
+    bars.insert_trades(&[trade(20, 9, 1, NativeBuy)]);
+    assert_eq!(bars.datapoints[0].tick_count, 4);
+    assert_eq!(bars.datapoints[0].kline.close.units, 9 * TICK);
+
+    // Newer trade: becomes the close.
+    bars.insert_trades(&[trade(30, 11, 1, NativeBuy)]);
+    assert_eq!(bars.datapoints[0].kline.close.units, 11 * TICK);
+}

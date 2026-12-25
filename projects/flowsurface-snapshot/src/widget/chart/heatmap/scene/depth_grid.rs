@@ -67,6 +67,15 @@ impl GridRing {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_y_layout(steps_per_y_bin: i64, y_anchor: Price) -> Self {
+        Self {
+            steps_per_y_bin,
+            y_anchor: Some(y_anchor),
+            ..Self::new()
+        }
+    }
+
     pub fn bids_len(&self) -> usize {
         self.bid.len()
     }
@@ -395,7 +404,7 @@ impl GridRing {
         };
 
         let steps_per_y_bin = self.steps_per_y_bin.max(1);
-        delta_steps / steps_per_y_bin
+        delta_steps.div_euclid(steps_per_y_bin)
     }
 
     fn texture_y_index(half_h: i64, delta_bins: i64, tex_h: u32) -> Option<u32> {
@@ -432,6 +441,20 @@ impl GridRing {
         let delta_bins: i64 = self.price_delta_y_bins(base_price, anchor, step_units);
 
         -(half_h as f32) - (delta_bins as f32)
+    }
+
+    /// Price steps between the start of the y-bin that holds `base_price` and
+    /// `base_price` itself. Bins start at the anchor, rows at the base price,
+    /// so rows need this offset to line up with the bins.
+    pub fn heatmap_y_phase(&self, base_price: Price, step: PriceStep) -> i64 {
+        let Some(anchor) = self.y_anchor else {
+            return 0;
+        };
+        base_price
+            .saturating_sub(anchor)
+            .units
+            .div_euclid(step.units.max(1))
+            .rem_euclid(self.steps_per_y_bin.max(1))
     }
 
     pub fn upload_to_scene(&mut self) -> Option<super::HeatmapUpload> {

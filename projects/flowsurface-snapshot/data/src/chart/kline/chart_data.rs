@@ -538,9 +538,10 @@ impl KlineData {
     }
 
     /// Flags the bars affected by missing live trades; `resumed` is the batch
-    /// that arrived after the gap and has not been inserted yet.
+    /// that arrived after the gap and has not been inserted yet. Its newest
+    /// trade ends the gap, because it can also hold late trades from before it.
     pub fn mark_trade_gap(&mut self, ticker_info: &TickerInfo, resumed: &[Trade]) {
-        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).min()
+        if let Some(resumed_at) = resumed.iter().map(|trade| trade.time).max()
             && let Some(&index) = self.series_index.get(ticker_info)
         {
             self.series[index].mark_trade_gap(resumed_at);
@@ -690,5 +691,79 @@ impl KlineData {
         recurring_intervals.sort_unstable();
         recurring_intervals.dedup();
         recurring_intervals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exchange::{
+        Ticker, Volume,
+        adapter::Exchange,
+        unit::{Price, Qty},
+    };
+
+    fn ticker_info() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        )
+    }
+
+    fn trade(time: u64) -> Trade {
+        Trade::native(
+            UnixMs::new(time),
+            false,
+            Price::from_f64(100.0),
+            Qty::from_f64(1.0),
+        )
+    }
+
+    fn bar(time: u64, ticker_info: TickerInfo) -> Kline {
+        Kline::new(
+            UnixMs::new(time),
+            100.0,
+            101.0,
+            100.0,
+            100.0,
+            Volume::TotalOnly(Qty::from_f64(1.0)),
+            ticker_info.min_ticksize,
+        )
+    }
+
+    fn incomplete_bars(data: &KlineData) -> Vec<bool> {
+        let series = data.base_series().expect("base series");
+        (0..series.point_count())
+            .map(|index| {
+                series
+                    .point_at(index)
+                    .expect("bar")
+                    .bar_delta_summary()
+                    .incomplete
+            })
+            .collect()
+    }
+
+    #[test]
+    fn trade_gap_flags_bars_up_to_the_newest_resumed_trade() {
+        let info = ticker_info();
+        let basis = Basis::Time(Timeframe::M1);
+        let mut data = KlineData::new(info, TickMultiplier(1));
+        assert!(data.add_ticker(info, basis));
+        data.insert_historical_klines(
+            info,
+            &[bar(60_000, info), bar(120_000, info), bar(180_000, info)],
+            basis,
+        );
+        data.insert_live_trades(&info, &[trade(60_000), trade(61_000)], basis, &[], false);
+        assert_eq!(incomplete_bars(&data), vec![false, false, false]);
+
+        // The resumed batch holds an old late trade (bar 60_000) and a newer
+        // one (bar 180_000). The gap runs to the newer one, so later bars are
+        // flagged too, not only the old bar.
+        data.mark_trade_gap(&info, &[trade(65_000), trade(185_000)]);
+        assert_eq!(incomplete_bars(&data), vec![true, true, true]);
     }
 }

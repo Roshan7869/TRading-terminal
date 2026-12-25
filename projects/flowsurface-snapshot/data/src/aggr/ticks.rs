@@ -3,7 +3,7 @@ use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
 use crate::chart::kline::poc::NPoc;
 use exchange::unit::Qty;
 use exchange::unit::price::{Price, PriceStep};
-use exchange::{Kline, SizeUnit, Trade, Volume};
+use exchange::{Kline, SizeUnit, Trade, UnixMs, Volume};
 
 #[derive(Debug, Clone)]
 pub struct TickAccumulation {
@@ -14,6 +14,8 @@ pub struct TickAccumulation {
     /// arrive in. Volume and delta bars close on these.
     pub base_volume: Qty,
     pub base_delta: Qty,
+    /// Time of the newest trade, whose price is the close.
+    last_time: UnixMs,
     pub kline: Kline,
     pub footprint: KlineTrades,
 }
@@ -37,6 +39,7 @@ impl TickAccumulation {
             first_trade: 0,
             base_volume: Qty::ZERO,
             base_delta: Qty::ZERO,
+            last_time: trade.time,
             kline,
             footprint,
         };
@@ -60,7 +63,11 @@ impl TickAccumulation {
         self.tick_count += 1;
         self.kline.high = self.kline.high.max(trade.price);
         self.kline.low = self.kline.low.min(trade.price);
-        self.kline.close = trade.price;
+        // A late trade counts in the bar but is not its last price.
+        if trade.time >= self.last_time {
+            self.kline.close = trade.price;
+            self.last_time = trade.time;
+        }
 
         self.kline.volume = self
             .kline

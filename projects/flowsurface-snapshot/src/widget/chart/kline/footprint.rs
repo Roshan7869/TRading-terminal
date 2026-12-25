@@ -7,6 +7,7 @@ use crate::style;
 use data::chart::Basis;
 use data::chart::kline::footprint::{
     BarDeltaSummary, ClusterKind, KlineTrades, StackedImbalanceSide, StackedImbalanceZone,
+    exceeds_min_ratio,
 };
 use data::chart::kline::poc::{NPoc, PocFillAt};
 use data::chart::kline::series::KlineSeries;
@@ -270,8 +271,11 @@ fn exceeds_diagonal_threshold(
         return false;
     }
 
-    let required_qty = diagonal_qty * (100 + threshold_percent) as f64 / 100.0;
-    qty > required_qty
+    exceeds_min_ratio(
+        Qty::from_f64(qty),
+        Qty::from_f64(diagonal_qty),
+        (100 + threshold_percent) as f64 / 100.0,
+    )
 }
 
 /// Maximum number of subsequent bars a confirmed footprint zone may extend
@@ -4326,5 +4330,13 @@ mod tests {
                 "narrow pane ({plot_width}px) label must retain volume, delta, and trades count: {debug}"
             );
         }
+    }
+
+    #[test]
+    fn cell_volume_exactly_at_the_threshold_is_not_marked() {
+        assert!(!exceeds_diagonal_threshold(1.15, 1.0, 15, true));
+        assert!(exceeds_diagonal_threshold(1.16, 1.0, 15, true));
+        assert!(!exceeds_diagonal_threshold(1.16, 0.0, 15, true));
+        assert!(exceeds_diagonal_threshold(1.16, 0.0, 15, false));
     }
 }

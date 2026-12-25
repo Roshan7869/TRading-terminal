@@ -28,6 +28,7 @@ use futures::StreamExt;
 #[cfg(not(feature = "unbounded-channel"))]
 use futures::channel::mpsc::Sender;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -1035,20 +1036,33 @@ impl ReconnectBackoff {
     }
 }
 
+/// Sequence numbers of the trades buffered since the last flush.
+struct PendingSeq {
+    source: u64,
+    prev: Option<u64>,
+    /// Trades skipped since the last flush that have not arrived yet.
+    missing: u64,
+}
+
 pub(super) struct TradeBuffer {
     buffer_map: FxHashMap<Ticker, Vec<Trade>>,
     ticker_info_map: FxHashMap<Ticker, (TickerInfo, QtyNormalization)>,
-    pending_seq: FxHashMap<Ticker, (Option<u64>, Option<u64>, UpdateCoverage)>,
+    pending_seq: FxHashMap<Ticker, PendingSeq>,
     last_seq: FxHashMap<Ticker, u64>,
+    /// Skipped sequence ranges (inclusive), oldest first.
+    skipped: FxHashMap<Ticker, VecDeque<(u64, u64)>>,
 }
 
 impl TradeBuffer {
+    const MAX_SKIPPED_RANGES: usize = 64;
+
     pub(super) fn new(ticker_info_map: FxHashMap<Ticker, (TickerInfo, QtyNormalization)>) -> Self {
         Self {
             buffer_map: FxHashMap::default(),
             ticker_info_map,
             pending_seq: FxHashMap::default(),
             last_seq: FxHashMap::default(),
+            skipped: FxHashMap::default(),
         }
     }
 
@@ -1061,30 +1075,74 @@ impl TradeBuffer {
     }
 
     /// Buffers a trade. A trade whose sequence was already seen is a repeated
-    /// delivery and is dropped, so it cannot count twice in volume or delta.
+    /// delivery and is dropped, so it cannot count twice in volume or delta. A
+    /// late trade that fills a skipped sequence is kept, in time order.
     pub(super) fn push_with_seq(&mut self, ticker: Ticker, trade: Trade, seq: Option<u64>) {
-        if let (Some(seq), Some(&last)) = (seq, self.last_seq.get(&ticker))
+        let last = self.last_seq.get(&ticker).copied();
+        if let (Some(seq), Some(last)) = (seq, last)
             && seq <= last
         {
+            if self.take_skipped(ticker, seq) {
+                let trades = self.buffer_map.entry(ticker).or_default();
+                let at = trades.partition_point(|buffered| buffered.time <= trade.time);
+                trades.insert(at, trade);
+            }
             return;
         }
+
         self.buffer_map.entry(ticker).or_default().push(trade);
-        if let Some(seq) = seq {
-            let entry =
-                self.pending_seq
-                    .entry(ticker)
-                    .or_insert((None, None, UpdateCoverage::Complete));
-            if let Some(prev) = self.last_seq.get(&ticker).copied() {
-                if entry.1.is_none() {
-                    entry.1 = Some(prev);
-                }
-                if seq > prev.saturating_add(1) {
-                    entry.2 = UpdateCoverage::Gapped;
-                }
+        let Some(seq) = seq else {
+            return;
+        };
+
+        let pending = self.pending_seq.entry(ticker).or_insert(PendingSeq {
+            source: seq,
+            prev: last,
+            missing: 0,
+        });
+        pending.source = seq;
+        if let Some(last) = last
+            && seq - last > 1
+        {
+            pending.missing += seq - last - 1;
+            let skipped = self.skipped.entry(ticker).or_default();
+            // Filling the middle of a range splits it, so this can be over by some.
+            while skipped.len() >= Self::MAX_SKIPPED_RANGES {
+                skipped.pop_front();
             }
-            entry.0 = Some(seq);
-            self.last_seq.insert(ticker, seq);
+            skipped.push_back((last + 1, seq - 1));
         }
+        self.last_seq.insert(ticker, seq);
+    }
+
+    /// Removes `seq` from the skipped sequences. Returns whether it was one.
+    fn take_skipped(&mut self, ticker: Ticker, seq: u64) -> bool {
+        let Some(skipped) = self.skipped.get_mut(&ticker) else {
+            return false;
+        };
+        let Some(index) = skipped
+            .iter()
+            .position(|&(first, last)| (first..=last).contains(&seq))
+        else {
+            return false;
+        };
+        let Some((first, last)) = skipped.remove(index) else {
+            return false;
+        };
+        if seq < last {
+            skipped.insert(index, (seq + 1, last));
+        }
+        if first < seq {
+            skipped.insert(index, (first, seq - 1));
+        }
+
+        // A gap from before the last flush was already reported.
+        if let Some(pending) = self.pending_seq.get_mut(&ticker)
+            && pending.prev.is_none_or(|prev| seq > prev)
+        {
+            pending.missing = pending.missing.saturating_sub(1);
+        }
+        true
     }
 
     /// Drain all buffered trades, clearing internal buffers.
@@ -1108,10 +1166,14 @@ impl TradeBuffer {
                 .max()
                 .unwrap_or(UnixMs::ZERO);
             let bucket_update_t = UnixMs::new((max_trade_t.as_u64() / interval_ms) * interval_ms);
-            let (source_seq, prev_seq, coverage) =
-                self.pending_seq
-                    .remove(ticker)
-                    .unwrap_or((None, None, UpdateCoverage::Complete));
+            let pending = self.pending_seq.remove(ticker);
+            let source_seq = pending.as_ref().map(|pending| pending.source);
+            let prev_seq = pending.as_ref().and_then(|pending| pending.prev);
+            let coverage = if pending.is_some_and(|pending| pending.missing > 0) {
+                UpdateCoverage::Gapped
+            } else {
+                UpdateCoverage::Complete
+            };
 
             if let Some((ticker_info, _)) = self.ticker_info_map.get(ticker) {
                 let meta = UpdateMeta::new(
@@ -1141,22 +1203,144 @@ impl TradeBuffer {
 #[cfg(test)]
 mod trade_buffer_tests {
     use super::*;
-    use crate::{adapter::Exchange, unit::Price, unit::qty::Qty};
+    use crate::{
+        adapter::Exchange,
+        unit::{Price, Qty, RawQtyUnit},
+    };
+
+    fn ticker() -> Ticker {
+        Ticker::new("BTCUSDT", Exchange::BinanceLinear)
+    }
+
+    fn buffer() -> TradeBuffer {
+        let info = TickerInfo::new(ticker(), 0.1, 0.001, None);
+        let mut map = FxHashMap::default();
+        map.insert(
+            ticker(),
+            (
+                info,
+                QtyNormalization::with_raw_qty_unit(false, info, RawQtyUnit::Base),
+            ),
+        );
+        TradeBuffer::new(map)
+    }
+
+    /// Pushes trades whose time equals their sequence.
+    fn push(buffer: &mut TradeBuffer, seqs: &[u64]) {
+        for &seq in seqs {
+            let trade = Trade::native(
+                UnixMs::new(seq),
+                false,
+                Price::from_f64(100.0),
+                Qty::from_f64(1.0),
+            );
+            buffer.push_with_seq(ticker(), trade, Some(seq));
+        }
+    }
+
+    /// The flushed trade times and the metadata that came with them.
+    fn flush(buffer: &mut TradeBuffer) -> (Vec<u64>, UpdateMeta) {
+        let mut events = buffer.flush();
+        assert_eq!(events.len(), 1);
+        let Event::TradesReceived(_, _, trades, meta) = events.remove(0) else {
+            panic!("expected trades");
+        };
+        (trades.iter().map(|t| t.time.as_u64()).collect(), meta)
+    }
 
     #[test]
     fn repeated_trades_are_buffered_once() {
-        let ticker = Ticker::new("BTCUSDT", Exchange::BinanceLinear);
-        let mut buffer = TradeBuffer::new(FxHashMap::default());
-        let trade = Trade::native(
-            UnixMs::new(1),
-            false,
-            Price::from_f64(100.0),
-            Qty::from_f64(1.0),
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 6, 6, 5, 7]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [5, 6, 7]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+    }
+
+    #[test]
+    fn late_trades_before_the_flush_close_the_gap() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 9, 7, 7, 6, 8, 8]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [5, 6, 7, 8, 9]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+        assert_eq!(meta.source_sequence, Some(9));
+    }
+
+    #[test]
+    fn a_gap_that_is_only_partly_filled_stays_gapped() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 8, 7]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [5, 7, 8]);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+    }
+
+    #[test]
+    fn a_late_trade_after_the_flush_is_kept_once_and_leaves_the_chain_alone() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[6, 6]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [6]);
+        assert_eq!(meta.source_sequence, None);
+
+        push(&mut buffer, &[8]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [8]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+        assert_eq!(meta.prev_source_sequence, Some(7));
+    }
+
+    #[test]
+    fn an_old_late_trade_does_not_hide_a_new_gap() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        flush(&mut buffer);
+        push(&mut buffer, &[9, 6]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [6, 9]);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+    }
+
+    #[test]
+    fn remembered_gaps_are_bounded() {
+        let mut buffer = buffer();
+        let seqs: Vec<u64> = (0..200).map(|n| n * 2 + 1).collect();
+        push(&mut buffer, &seqs);
+        assert_eq!(
+            buffer.skipped[&ticker()].len(),
+            TradeBuffer::MAX_SKIPPED_RANGES
         );
-        for seq in [5, 6, 6, 5, 7] {
-            buffer.push_with_seq(ticker, trade, Some(seq));
-        }
-        assert_eq!(buffer.buffer_map[&ticker].len(), 3);
-        assert_eq!(buffer.pending_seq[&ticker].2, UpdateCoverage::Complete);
+        push(&mut buffer, &[2]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, seqs);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+    }
+
+    #[test]
+    fn a_split_range_counts_toward_the_bound_and_is_pruned_again() {
+        let mut buffer = buffer();
+        // One wide gap (2..=99), then 63 single-trade gaps: 64 ranges.
+        push(&mut buffer, &[1, 100]);
+        let narrow: Vec<u64> = (0..63).map(|n| 102 + n * 2).collect();
+        push(&mut buffer, &narrow);
+        assert_eq!(
+            buffer.skipped[&ticker()].len(),
+            TradeBuffer::MAX_SKIPPED_RANGES
+        );
+
+        // A late trade in the middle of the wide gap splits it into two.
+        push(&mut buffer, &[50]);
+        assert_eq!(
+            buffer.skipped[&ticker()].len(),
+            TradeBuffer::MAX_SKIPPED_RANGES + 1
+        );
+
+        // Another gap pushes the count past the bound, so the oldest are dropped.
+        push(&mut buffer, &[300]);
+        assert!(buffer.skipped[&ticker()].len() <= TradeBuffer::MAX_SKIPPED_RANGES);
     }
 }

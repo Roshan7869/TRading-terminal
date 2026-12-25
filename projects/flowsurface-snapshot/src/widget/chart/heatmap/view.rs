@@ -637,6 +637,13 @@ pub struct ViewWindow {
     pub y_bin_h_world: f32,
 }
 
+fn steps_from(price: Price, origin: Price, step: PriceStep) -> i64 {
+    price
+        .saturating_sub(origin)
+        .units
+        .div_euclid(step.units.max(1))
+}
+
 impl ViewWindow {
     pub fn compute(
         cfg: ViewConfig,
@@ -725,19 +732,6 @@ impl ViewWindow {
         })
     }
 
-    fn y_bin_for_price_against_anchor(
-        &self,
-        price: Price,
-        anchor_price: Price,
-        step_units: i64,
-        steps_per: i64,
-    ) -> i64 {
-        let delta_units = price.saturating_sub(anchor_price).units;
-
-        let dy_steps: i64 = delta_units.div_euclid(step_units);
-        dy_steps / steps_per
-    }
-
     /// Texture-aligned mapping: price -> y-bin in the same relative frame used by heatmap texture.
     pub fn y_bin_for_price_texture_aligned(
         &self,
@@ -746,28 +740,28 @@ impl ViewWindow {
         step: PriceStep,
         y_anchor: Option<Price>,
     ) -> i64 {
-        let step_units = step.units.max(1);
+        let anchor = y_anchor.unwrap_or(base_price);
         let steps_per = self.steps_per_y_bin.max(1);
+        let bin = |p: Price| steps_from(p, anchor, step).div_euclid(steps_per);
 
-        if let Some(anchor_price) = y_anchor {
-            let price_vs_anchor =
-                self.y_bin_for_price_against_anchor(price, anchor_price, step_units, steps_per);
-            let base_vs_anchor = self.y_bin_for_price_against_anchor(
-                base_price,
-                anchor_price,
-                step_units,
-                steps_per,
-            );
-
-            return price_vs_anchor.saturating_sub(base_vs_anchor);
-        }
-
-        self.y_bin_for_price_against_anchor(price, base_price, step_units, steps_per)
+        bin(price).saturating_sub(bin(base_price))
     }
 
     /// Shader-consistent y-center for a y-bin (center of the bin).
-    pub fn y_center_for_bin(&self, y_bin: i64) -> f32 {
-        -((y_bin as f32 + 0.5) * self.y_bin_h_world)
+    pub fn y_center_for_bin(
+        &self,
+        y_bin: i64,
+        base_price: Price,
+        step: PriceStep,
+        y_anchor: Option<Price>,
+    ) -> f32 {
+        let steps_per = self.steps_per_y_bin.max(1);
+        let phase = y_anchor.map_or(0, |anchor| {
+            steps_from(base_price, anchor, step).rem_euclid(steps_per)
+        });
+        let phase_bins = phase as f32 / steps_per as f32;
+
+        -((y_bin as f32 + 0.5 - phase_bins) * self.y_bin_h_world)
     }
 
     /// Texture-aligned convenience: price -> y-center in world coordinates.
@@ -779,7 +773,7 @@ impl ViewWindow {
         y_anchor: Option<Price>,
     ) -> f32 {
         let yb = self.y_bin_for_price_texture_aligned(price, base_price, step, y_anchor);
-        self.y_center_for_bin(yb)
+        self.y_center_for_bin(yb, base_price, step, y_anchor)
     }
 }
 
@@ -928,4 +922,63 @@ impl DepthNormCache {
 pub fn round_time_to_bucket(t_ms: u64, aggr_time: u64) -> u64 {
     let aggr_time = aggr_time.max(1);
     (t_ms / aggr_time) * aggr_time
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widget::chart::heatmap::scene::depth_grid::GridRing;
+
+    fn window(steps_per_y_bin: i64) -> ViewWindow {
+        ViewWindow {
+            aggr_time: 100,
+            earliest: 0,
+            latest_vis: 0,
+            lowest: Price::from_units(0),
+            highest: Price::from_units(0),
+            row_h: 1.0,
+            cam_scale: 1.0,
+            column_width_world: 1.0,
+            volume_profile_max_width: 0.0,
+            depth_profile_max_width: 0.0,
+            volume_area_max_height: 0.0,
+            volume_area_bottom_y: 0.0,
+            left_edge_world: 0.0,
+            steps_per_y_bin,
+            y_bin_h_world: steps_per_y_bin as f32,
+        }
+    }
+
+    /// Every price must be drawn inside the row of the bin that holds it.
+    #[test]
+    fn prices_land_in_their_own_row_on_both_sides_of_the_anchor() {
+        let step = PriceStep { units: 10 };
+        let price = |steps: i64| Price::from_units(1_000_000 + steps * step.units);
+        for steps_per in [1, 2, 4, 7] {
+            let w = window(steps_per);
+            for base in -9..=9 {
+                let grid = GridRing::with_y_layout(steps_per, price(0));
+                let start = grid.heatmap_y_start_bin(price(base), step) as i64;
+                let phase = grid.heatmap_y_phase(price(base), step);
+                for p in -40..=40 {
+                    let bin = w.y_bin_for_price_texture_aligned(
+                        price(p),
+                        price(base),
+                        step,
+                        Some(price(0)),
+                    );
+                    // Same arithmetic as the shader and the tooltip.
+                    let shader_bin = (p - base + phase).div_euclid(steps_per);
+                    assert_eq!(bin, shader_bin, "n={steps_per} base={base} p={p}");
+                    // The texture row depends on the price alone.
+                    let half = i64::from(grid.tex_h()) / 2;
+                    assert_eq!(shader_bin - start, half + p.div_euclid(steps_per));
+
+                    let center = -w.y_center_for_bin(bin, price(base), step, Some(price(0)));
+                    let price_y = (p - base) as f32 + 0.5;
+                    assert!((price_y - center).abs() < steps_per as f32 / 2.0);
+                }
+            }
+        }
+    }
 }
