@@ -382,6 +382,13 @@ impl DemoPipeline {
         });
         self.pending_paints.remove(&pane_id);
         self.seeded_zone_panes.remove(&pane_id);
+        self.resend_depth_snapshot();
+    }
+
+    /// Makes the next depth update a full book, for panes that start over and
+    /// can't use an incremental one.
+    pub fn resend_depth_snapshot(&mut self) {
+        self.depth_snapshot_sent = false;
     }
 
     pub fn clear_all(&mut self) {
@@ -667,7 +674,7 @@ fn resolve_stream_for_fetch(ready_streams: &[StreamKind], req: &FetchSpec) -> Op
 
 /// A demo quantity given in base units, expressed in the unit the app reads
 /// volume in: base as is, or its quote value at `price`.
-fn demo_qty(base: f64, price: f64) -> Qty {
+pub(super) fn demo_qty(base: f64, price: f64) -> Qty {
     match volume_size_unit() {
         SizeUnit::Base => Qty::from_f64(base),
         SizeUnit::Quote => Qty::from_f64(base * price),

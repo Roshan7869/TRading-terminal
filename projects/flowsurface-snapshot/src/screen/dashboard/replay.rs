@@ -58,6 +58,9 @@ struct SavedPaneSource {
     kline_layout: Option<Box<data::chart::kline::Config>>,
 }
 
+/// Longest time one tick may play. A workspace left in the background gets no
+/// ticks, and its replay must not jump over the time it was away.
+const MAX_WALL_TICK_MS: u64 = 2_000;
 /// Maximum number of local JSONL segment files accepted per import.
 pub const MAX_REPLAY_IMPORT_FILES: usize = 32;
 /// Maximum byte size accepted for a single imported JSONL segment file (64 MiB).
@@ -113,6 +116,11 @@ impl ReplaySession {
 
     pub fn source_label(&self) -> Option<&str> {
         self.source_label.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_source_label(&mut self, label: String) {
+        self.source_label = Some(label);
     }
 
     fn begin_import_request(&mut self) -> u64 {
@@ -893,13 +901,14 @@ impl Dashboard {
                 .replay
                 .ticker_info
                 .and_then(|ticker| self.paper_scanner_snapshot(ticker.instrument_id()));
+            let units = self.replay_units();
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
             let prev_had_gap = player.completeness().has_gap_or_damage();
             let prev_clock = player.clock();
             let prev_events = player.snapshot().applied_event_count;
-            let res = self.paper.step_replay(player, scanner.as_ref());
+            let res = self.paper.step_replay(player, units, scanner.as_ref());
             let player_advanced = player.clock() != prev_clock
                 || player.snapshot().applied_event_count != prev_events;
             if res.is_ok() && !prev_had_gap && player.completeness().has_gap_or_damage() {
@@ -1101,7 +1110,8 @@ impl Dashboard {
         let prev = self.replay.last_wall_tick.replace(now);
         if let Some(prev_instant) = prev {
             let elapsed_ms = u64::try_from(now.saturating_duration_since(prev_instant).as_millis())
-                .unwrap_or(u64::MAX);
+                .unwrap_or(u64::MAX)
+                .min(MAX_WALL_TICK_MS);
             if elapsed_ms > 0 {
                 self.replay_tick_wall(elapsed_ms);
             }
@@ -1430,6 +1440,7 @@ impl Dashboard {
             }
         }
 
+        self.demo.resend_depth_snapshot();
         let _ = self.refresh_streams(window::Id::unique());
     }
 
@@ -2015,6 +2026,62 @@ mod tests {
                 FeedSource::Demo
             );
         }
+    }
+
+    #[test]
+    fn replay_stays_active_while_another_drawer_is_open() {
+        let mut dash = Dashboard::orderflow();
+        dash.toggle_drawer(DrawerKind::Replay);
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+
+        dash.toggle_drawer(DrawerKind::PaperOrders);
+        assert!(dash.replay_is_active(), "practice orders need the replay");
+        dash.toggle_drawer(DrawerKind::Replay);
+        assert!(dash.replay_is_active());
+        dash.toggle_drawer(DrawerKind::Replay);
+        assert!(!dash.replay_is_active());
+    }
+
+    #[test]
+    fn replay_does_not_jump_over_time_spent_in_the_background() {
+        let mut dash = Dashboard::orderflow();
+        dash.load_demo_replay_fixture(window::Id::unique())
+            .expect("demo fixture");
+        let start = dash.replay_session().clock().unwrap();
+        dash.replay_play();
+        let t0 = Instant::now();
+        dash.tick_replay_wall_clock(t0);
+        dash.tick_replay_wall_clock(t0 + std::time::Duration::from_secs(3_600));
+        let played = dash.replay_session().clock().unwrap().as_u64() - start.as_u64();
+        assert!(played <= MAX_WALL_TICK_MS, "played {played} ms");
+    }
+
+    #[test]
+    fn demo_book_returns_after_replay() {
+        let mut dash = Dashboard::demo();
+        let main = window::Id::unique();
+        let ladder = |dash: &Dashboard| {
+            dash.panes
+                .iter()
+                .find(|(_, state)| state.content.kind() == ContentKind::Ladder)
+                .map(|(_, state)| state.depth_sync)
+                .expect("ladder")
+        };
+        let mut now = Instant::now();
+        let mut run = |dash: &mut Dashboard| {
+            for _ in 0..8 {
+                now += std::time::Duration::from_millis(300);
+                dash.step_demo(main, now);
+            }
+        };
+        run(&mut dash);
+        assert_eq!(ladder(&dash), data::snapshot::DepthSyncStatus::Synced);
+        dash.load_demo_replay_fixture(main).expect("demo fixture");
+        run(&mut dash);
+        dash.exit_replay_session();
+        run(&mut dash);
+        assert_eq!(ladder(&dash), data::snapshot::DepthSyncStatus::Synced);
     }
 
     #[test]
