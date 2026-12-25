@@ -80,12 +80,15 @@ pub struct ManualComparison {
 }
 
 /// The closed, long or short paper trades on `ticker`'s symbol and market, on any
-/// venue, sorted by open time. Open episodes, flat episodes and episodes whose
-/// net return cannot be computed are left out.
+/// venue, sorted by open time. Trades a strategy opened, open episodes, flat
+/// episodes and episodes whose net return cannot be computed are left out.
 pub fn manual_trades(episodes: &[TradeEpisode], ticker: Ticker) -> Vec<ManualTrade> {
     let mut trades: Vec<ManualTrade> = episodes
         .iter()
         .filter_map(|episode| {
+            if episode.strategy.is_some() {
+                return None;
+            }
             let close = episode.close_time?;
             let direction = match episode.side {
                 PaperPositionSide::Long => TradeDirection::Long,
@@ -434,6 +437,7 @@ mod tests {
             net_pnl_cents,
             fill_count: 2,
             setup: None,
+            strategy: None,
             ambiguity_flags: Vec::new(),
         }
     }
@@ -671,7 +675,7 @@ mod tests {
 
     #[test]
     fn manual_trades_filters_open_flat_wrong_market_and_keeps_any_venue() {
-        let episodes = vec![
+        let mut episodes = vec![
             episode(
                 instrument(Exchange::BinanceLinear, "BTCUSDT"),
                 PaperPositionSide::Long,
@@ -715,6 +719,9 @@ mod tests {
                 10,
             ),
         ];
+        let mut by_strategy = episodes[0].clone();
+        by_strategy.strategy = Some("EmaTrendFollowing".to_string());
+        episodes.push(by_strategy);
         let trades = manual_trades(&episodes, btc_linear());
         assert_eq!(trades.len(), 2);
         assert_eq!(trades[0].open, UnixMs::from_millis(500));
