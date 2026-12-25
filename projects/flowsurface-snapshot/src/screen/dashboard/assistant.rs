@@ -510,7 +510,7 @@ pub fn journal_context(
             overall.win_rate_bps as f64 / 100.0,
         ),
         format!(
-            "Net P&L after fees: {}. Expectancy per trade: {}.",
+            "Net P&L after fees and funding: {}. Expectancy per trade: {}.",
             format_dollars(overall.net_pnl),
             format_dollars(overall.expectancy_cents),
         ),
@@ -2304,6 +2304,7 @@ mod tests {
             avg_exit_price: Some(Price::from_f64(101.0)),
             gross_pnl_cents: net,
             fees_cents: 0,
+            funding_cents: 0,
             net_pnl_cents: net,
             fill_count: 2,
             setup: setup.map(str::to_owned),
@@ -2328,7 +2329,11 @@ mod tests {
                 .text
                 .contains("Closed trades: 2. Wins: 1. Losses: 1. Win rate: 50.0%.")
         );
-        assert!(context.text.contains("Net P&L after fees: $3.00."));
+        assert!(
+            context
+                .text
+                .contains("Net P&L after fees and funding: $3.00.")
+        );
         assert!(context.text.contains("Max drawdown: -$2.00."));
         assert!(context.text.contains("breakout: 1 trades"));
         assert!(context.text.contains("untagged: 1 trades"));
