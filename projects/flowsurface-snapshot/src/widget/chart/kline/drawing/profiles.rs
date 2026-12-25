@@ -215,6 +215,8 @@ impl DrawingView<'_> {
                 );
             }
 
+            // Levels often coincide, so a label too close to another is left out.
+            let mut labelled: Vec<f32> = Vec::new();
             let mut level_line = |price: Price, label: &str, color: iced::Color| {
                 let y = self.price_y(price);
                 frame.stroke(
@@ -223,6 +225,10 @@ impl DrawingView<'_> {
                         .with_color(color)
                         .with_width(line_width),
                 );
+                if labelled.iter().any(|other| (other - y).abs() < TEXT_SIZE) {
+                    return;
+                }
+                labelled.push(y);
                 fill_drawing_label(
                     frame,
                     Point::new(line_end, y),

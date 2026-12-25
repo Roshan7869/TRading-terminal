@@ -10,17 +10,17 @@ source = input.source(chart.close, "Source")
 fast = switch method {
     "Sma" => ta.sma(source, fast_period),
     "Ema" => ta.ema(source, fast_period),
-    default => ta.vwma(source, chart.volume, fast_period)
+    default => ta.vwma(source, chart.base_volume, fast_period)
 }
 medium = switch method {
     "Sma" => ta.sma(source, medium_period),
     "Ema" => ta.ema(source, medium_period),
-    default => ta.vwma(source, chart.volume, medium_period)
+    default => ta.vwma(source, chart.base_volume, medium_period)
 }
 slow = switch method {
     "Sma" => ta.sma(source, slow_period),
     "Ema" => ta.ema(source, slow_period),
-    default => ta.vwma(source, chart.volume, slow_period)
+    default => ta.vwma(source, chart.base_volume, slow_period)
 }
 plot(fast, id = "value", title = "Fast", precision = "instrument", color_slot = "fast", width = 1.1, pane = "main")
 plot(medium, id = "moving_averages.medium", title = "Medium", precision = "instrument", color_slot = "medium", pane = "main")

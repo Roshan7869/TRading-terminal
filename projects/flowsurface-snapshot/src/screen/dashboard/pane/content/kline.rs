@@ -574,6 +574,18 @@ impl KlineChart {
         Arc::clone(&self.snapshot)
     }
 
+    /// `(TPO profiles, session profiles with a distribution)`.
+    #[cfg(test)]
+    pub(crate) fn study_profile_counts(&self) -> (usize, usize) {
+        self.studies.profile_counts()
+    }
+
+    /// Whether a history or profile fetch is still waiting for its answer.
+    #[cfg(test)]
+    pub(crate) fn has_pending_fetch(&self) -> bool {
+        !self.fetch.pending_activity().is_empty()
+    }
+
     pub fn horizontal_world(&self) -> HorizontalWorld {
         self.viewport.horizontal_world
     }
@@ -1140,8 +1152,7 @@ impl KlineChart {
         self.data.configure_series_for_basis(self.basis);
         self.drawings = DrawingState::default();
         self.drawings.tools.set_basis(self.basis);
-        self.studies = StudyState::default();
-        self.studies.set_basis(self.basis);
+        self.studies.reset_runtime(self.basis);
         self.fetch = FetchCoordinator::new(&[base_ticker]);
         self.analytics_paused = false;
         self.indicator_evaluations = 0;

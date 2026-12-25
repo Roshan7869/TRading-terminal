@@ -10,7 +10,7 @@ use exchange::{
     unit::qty::Qty,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 
 /// Depth and trades come from separate streams, so a trade and the decrease it
 /// explains are paired when their exchange times are this close.
@@ -107,6 +107,7 @@ struct Pending {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WallEnd {
     Gone,
+    Outgrown,
     OutOfView,
 }
 
@@ -119,6 +120,8 @@ pub enum WallState {
     Withdrawn,
     /// The received book no longer reaches the price.
     OutOfView,
+    /// Still displays most of its size, but its neighbours grew.
+    Outgrown,
 }
 
 impl WallState {
@@ -128,6 +131,7 @@ impl WallState {
             Self::Consumed => "consumed",
             Self::Withdrawn => "withdrawn (inferred)",
             Self::OutOfView => "moved out of view",
+            Self::Outgrown => "no longer stands out",
         }
     }
 }
@@ -178,8 +182,12 @@ impl Wall {
         match self.end {
             None => WallState::Active,
             Some(WallEnd::OutOfView) => WallState::OutOfView,
+            Some(WallEnd::Outgrown) => WallState::Outgrown,
             Some(WallEnd::Gone) => {
-                if i128::from(self.removed_by_trades.units) * 2 >= i128::from(self.removed.units) {
+                if self.removed_by_trades.units > 0
+                    && i128::from(self.removed_by_trades.units) * 2
+                        >= i128::from(self.removed.units)
+                {
                     WallState::Consumed
                 } else {
                     WallState::Withdrawn
@@ -400,7 +408,8 @@ impl LiquidityTracker {
         next: &BTreeMap<Price, Qty>,
         time: UnixMs,
     ) {
-        // Beyond the deepest received level the size is unknown, not zero.
+        // Beyond the deepest received level the size is unknown, not zero. A
+        // grouped deepest level may hold only part of its ticks.
         let deepest = |book: &BTreeMap<Price, Qty>| match side {
             Side::Bid => book.keys().next().copied(),
             Side::Ask => book.keys().next_back().copied(),
@@ -409,22 +418,28 @@ impl LiquidityTracker {
             return;
         };
         let known = |price: Price| match side {
-            Side::Bid => price >= before.max(after),
-            Side::Ask => price <= before.min(after),
+            Side::Bid => price > before.max(after),
+            Side::Ask => price < before.min(after),
         };
 
+        // Both books are sorted by price: one pass over the two of them.
         let mut changes = Vec::new();
+        let mut earlier = previous.iter().peekable();
+        let gone = |price: Price, old: Qty| {
+            (old != Qty::ZERO && known(price)).then_some((price, old.units, 0))
+        };
         for (&price, &qty) in next {
-            let old = previous.get(&price).copied().unwrap_or(Qty::ZERO);
+            while let Some((&was, &old)) = earlier.next_if(|(was, _)| **was < price) {
+                changes.extend(gone(was, old));
+            }
+            let old = earlier
+                .next_if(|(was, _)| **was == price)
+                .map_or(Qty::ZERO, |(_, old)| *old);
             if old != qty && known(price) {
                 changes.push((price, old.units, qty.units));
             }
         }
-        for (&price, &old) in previous {
-            if !next.contains_key(&price) && old != Qty::ZERO && known(price) {
-                changes.push((price, old.units, 0));
-            }
-        }
+        changes.extend(earlier.filter_map(|(&price, &old)| gone(price, old)));
 
         for (price, old, new) in changes {
             if new < old {
@@ -533,11 +548,25 @@ impl LiquidityTracker {
             // A resting bid is hit by a seller, a resting ask by a buyer.
             match trade.side {
                 AggressorSide::Unknown => {
-                    let price = trade.price.round_to_side_step(true, step);
-                    let left = self.match_trade(Side::Bid, price, trade.qty.units, trade.time);
-                    let price = trade.price.round_to_side_step(false, step);
+                    let bid = trade.price.round_to_side_step(true, step);
+                    let mut left = self.match_trade(Side::Bid, bid, trade.qty.units, trade.time);
+                    let ask = trade.price.round_to_side_step(false, step);
                     if left > 0 {
-                        self.match_trade(Side::Ask, price, left, trade.time);
+                        left = self.match_trade(Side::Ask, ask, left, trade.time);
+                    }
+                    // Printed ahead of its book: keep it for the side showing
+                    // the price, so the decrease is not counted as pulled.
+                    let shown = [(Side::Bid, bid), (Side::Ask, ask)]
+                        .into_iter()
+                        .find(|(side, price)| self.books[side.idx()].contains_key(price));
+                    if left > 0
+                        && let Some((side, price)) = shown
+                    {
+                        self.pending
+                            .entry((side.idx(), price))
+                            .or_default()
+                            .trades
+                            .push_back((trade.time, left));
                     }
                 }
                 aggressor => {
@@ -710,7 +739,11 @@ impl LiquidityTracker {
             wall.peak = wall.peak.max(qty);
             // Ends at half the threshold so a wall does not flicker around it.
             if qty.units <= 0 || threshold.is_some_and(|threshold| qty.units < threshold / 2) {
-                wall.end = Some(WallEnd::Gone);
+                wall.end = Some(if qty.units > wall.peak.units / 2 {
+                    WallEnd::Outgrown
+                } else {
+                    WallEnd::Gone
+                });
                 ended.push(*price);
             }
         }
@@ -730,14 +763,24 @@ impl LiquidityTracker {
             return;
         };
         let walls = &mut self.walls[side.idx()];
-        for (&price, &qty) in &self.books[side.idx()] {
-            if walls.len() >= MAX_WALLS_PER_SIDE {
+        // Best price outwards, so the cap keeps the walls nearest the market.
+        let book = &self.books[side.idx()];
+        let mut bids = book.iter().rev();
+        let mut asks = book.iter();
+        let outwards: &mut dyn Iterator<Item = (&Price, &Qty)> = match side {
+            Side::Bid => &mut bids,
+            Side::Ask => &mut asks,
+        };
+        let mut standing = 0;
+        for (&price, &qty) in outwards {
+            if standing >= MAX_WALLS_PER_SIDE {
                 break;
             }
-            if qty.units >= threshold && !walls.contains_key(&price) {
-                walls.insert(
-                    price,
-                    Wall {
+            match walls.entry(price) {
+                Entry::Occupied(_) => standing += 1,
+                Entry::Vacant(slot) if qty.units >= threshold => {
+                    standing += 1;
+                    slot.insert(Wall {
                         price,
                         is_bid: side.is_bid(),
                         first_seen: time,
@@ -751,9 +794,16 @@ impl LiquidityTracker {
                         weighted: 0,
                         reduced: false,
                         end: None,
-                    },
-                );
+                    });
+                }
+                Entry::Vacant(_) => {}
             }
+        }
+        while walls.len() > MAX_WALLS_PER_SIDE {
+            match side {
+                Side::Bid => walls.pop_first(),
+                Side::Ask => walls.pop_last(),
+            };
         }
     }
 
@@ -1138,6 +1188,72 @@ mod tests {
         let wall = hidden.tracker.walls().next().expect("wall");
         assert_eq!(wall.state(), WallState::OutOfView);
         assert_eq!(wall.pulled(), Qty::ZERO);
+    }
+
+    #[test]
+    fn a_wall_outgrown_by_its_neighbours_was_not_consumed() {
+        let mut feed = wall_feed();
+        let grown: Vec<(f64, f64)> = (94..=100)
+            .map(|p| (f64::from(p), if p == 98 { 20.0 } else { 10.0 }))
+            .collect();
+        let asks = book(&[(101.0, 1.0)]);
+        let bids = book(&grown);
+        feed.tracker.on_book(&bids, &asks, UnixMs::new(6_100));
+        let wall = feed.tracker.walls().next().expect("wall");
+        assert_eq!(wall.state(), WallState::Outgrown);
+    }
+
+    #[test]
+    fn the_wall_cap_keeps_the_walls_nearest_the_market() {
+        let mut tracker = LiquidityTracker::default();
+        // 100 walls among 201 one-lot levels on the bid side.
+        let bids: BTreeMap<_, _> = (0..301u32)
+            .map(|i| {
+                let size = if i % 3 == 0 { 50.0 } else { 1.0 };
+                let size = if i > 150 { 1.0 } else { size };
+                (price(f64::from(1_000 - i)), qty(size))
+            })
+            .collect();
+        let asks = book(&[(1_001.0, 1.0)]);
+        for time in (0..=6_000).step_by(1_000) {
+            tracker.on_book(&bids, &asks, UnixMs::new(time));
+        }
+        // Without trimming the far end a nearer newcomer could not get in.
+        assert_eq!(tracker.walls().count(), 51);
+        let mut bids = bids;
+        for i in 0..100u32 {
+            bids.insert(price(f64::from(1_000 - i)), qty(50.0));
+        }
+        for time in (7_000..=13_000).step_by(1_000) {
+            tracker.on_book(&bids, &asks, UnixMs::new(time));
+        }
+        let standing: Vec<_> = tracker
+            .walls()
+            .filter(|wall| wall.state() == WallState::Active)
+            .map(|wall| wall.price)
+            .collect();
+        assert_eq!(standing.len(), MAX_WALLS_PER_SIDE);
+        assert!(standing.contains(&price(1_000.0)));
+        assert_eq!(standing.iter().min(), Some(&price(937.0)));
+    }
+
+    #[test]
+    fn the_deepest_level_may_be_partial_so_it_is_not_flow() {
+        let mut feed = Feed::new();
+        feed.push(1_000, &[(94.0, 5.0)]);
+        feed.push(1_100, &[(94.0, 2.0)]);
+        assert!(feed.flow(94.0).is_none());
+    }
+
+    #[test]
+    fn a_sideless_print_ahead_of_its_book_still_explains_the_decrease() {
+        let mut feed = Feed::new();
+        feed.push(1_000, &[(100.0, 10.0)]);
+        let mut trade = sell(1_090, 100.0, 6.0);
+        trade.side = AggressorSide::Unknown;
+        feed.trade(trade);
+        feed.push(1_100, &[(100.0, 4.0)]);
+        assert_eq!(feed.flow(100.0).expect("flow").pulled(), Qty::ZERO);
     }
 
     #[test]

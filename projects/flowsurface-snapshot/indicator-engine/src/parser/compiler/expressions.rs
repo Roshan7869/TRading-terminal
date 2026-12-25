@@ -451,6 +451,7 @@ impl LoweringContext {
             "chart.ohlc4" => Some((FrameField::ChartOhlc4, ValueType::Float)),
             "chart.hlcc4" => Some((FrameField::ChartHlcc4, ValueType::Float)),
             "chart.volume" => Some((FrameField::ChartVolume, ValueType::Float)),
+            "chart.base_volume" => Some((FrameField::ChartBaseVolume, ValueType::Float)),
             "chart.directional_volume_available" => {
                 Some((FrameField::ChartDirectionalVolumeAvailable, ValueType::Bool))
             }
@@ -502,7 +503,8 @@ impl LoweringContext {
                 | FrameField::ChartHlc3
                 | FrameField::ChartOhlc4
                 | FrameField::ChartHlcc4
-                | FrameField::ChartVolume => {
+                | FrameField::ChartVolume
+                | FrameField::ChartBaseVolume => {
                     self.declarations.requirements.ohlc = true;
                 }
                 FrameField::InstrumentMinTick => {}

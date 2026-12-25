@@ -32,6 +32,25 @@ const MARKER_HOVER_PX: f32 = 4.0;
 const MARKER_INFO_PADDING: f32 = 6.0;
 const MARKER_INFO_LINE_HEIGHT: f32 = 13.0;
 const MARKER_INFO_CHAR_WIDTH: f32 = 0.62;
+/// Dark backing behind marker labels, so they read over trade bubbles.
+const MARKER_LABEL_BG_ALPHA: f32 = 0.92;
+const MARKER_LABEL_PAD_PX: f32 = 3.0;
+/// Gap between a marker's row and the label drawn beside it.
+const MARKER_LABEL_GAP_PX: f32 = 4.0;
+
+/// Which side of its anchor point a marker label is drawn on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelSide {
+    /// Text ends at the anchor and extends to the left.
+    Before,
+    /// Text starts at the anchor and extends to the right.
+    After,
+}
+
+fn marker_label_width(content: &str) -> f32 {
+    content.chars().count() as f32 * style::text_size::TINY * MARKER_INFO_CHAR_WIDTH
+        + 2.0 * MARKER_LABEL_PAD_PX
+}
 
 const HIGHLIGHT_CROSSHAIR_GAP_PX: f32 = 1.0;
 const HIGHLIGHT_BORDER_WIDTH_PX: f32 = 1.0;
@@ -587,18 +606,90 @@ impl<'a> OverlayCanvas<'a> {
                 palette.danger.strong.color
             }
         };
-        let label = |frame: &mut canvas::Frame, content: String, position, color, align_y| {
+        // A label that would cover an earlier one is left out; hover still works.
+        let mut placed: Vec<Rectangle> = Vec::new();
+        let mut label = |frame: &mut canvas::Frame,
+                         content: String,
+                         position: Point,
+                         color,
+                         side: LabelSide,
+                         align_y: iced::alignment::Vertical| {
+            let size = style::text_size::TINY;
+            let width = marker_label_width(&content);
+            let top = match align_y {
+                iced::alignment::Vertical::Bottom => position.y - size,
+                iced::alignment::Vertical::Center => position.y - size * 0.5,
+                _ => position.y,
+            };
+            let left = match side {
+                LabelSide::Before => position.x - width,
+                LabelSide::After => position.x,
+            };
+            let area = Rectangle::new(Point::new(left, top), iced::Size::new(width, size));
+            if placed.iter().any(|other| other.intersects(&area)) {
+                return;
+            }
+            placed.push(area);
+            frame.fill_rectangle(
+                Point::new(left, top),
+                iced::Size::new(width, size),
+                iced::Color::BLACK.scale_alpha(MARKER_LABEL_BG_ALPHA),
+            );
+            let (text_x, align_x) = match side {
+                LabelSide::Before => (position.x - MARKER_LABEL_PAD_PX, Alignment::End),
+                LabelSide::After => (position.x + MARKER_LABEL_PAD_PX, Alignment::Start),
+            };
             frame.fill_text(canvas::Text {
                 content,
-                position,
+                position: Point::new(text_x, position.y),
                 color,
-                size: iced::Pixels(style::text_size::TINY),
+                size: iced::Pixels(size),
                 font: style::AZERET_MONO,
-                align_x: Alignment::End.into(),
+                align_x: align_x.into(),
                 align_y,
                 ..canvas::Text::default()
             });
         };
+
+        if self.show_icebergs {
+            for iceberg in self.liquidity.icebergs() {
+                let now = UnixMs::new(
+                    (self.latest_bucket.max(0) as u64).saturating_mul(self.interval_ms),
+                );
+                let Some(point) = self.marker_point(base_price, iceberg.price, now, bounds) else {
+                    continue;
+                };
+                if point.y < 0.0 || point.y > bounds.height {
+                    continue;
+                }
+                // Right of the row's marker while it fits in the plot,
+                // otherwise left of it.
+                let content = format!("Iceberg candidate {}", iceberg.score);
+                let width = marker_label_width(&content);
+                let (x, side) = if point.x + MARKER_LABEL_GAP_PX + width <= bounds.width {
+                    (point.x + MARKER_LABEL_GAP_PX, LabelSide::After)
+                } else {
+                    (
+                        (point.x - MARKER_LABEL_GAP_PX).max(width),
+                        LabelSide::Before,
+                    )
+                };
+                label(
+                    &mut frame,
+                    content,
+                    Point::new(x, point.y),
+                    side_color(iceberg.is_bid),
+                    side,
+                    Alignment::Center.into(),
+                );
+                if hover.is_some_and(|hover| {
+                    (hover.y - point.y).abs() <= row_half(iceberg.price)
+                        && (x - hover.x).abs() <= 48.0
+                }) {
+                    info = self.iceberg_info(iceberg);
+                }
+            }
+        }
 
         if self.show_walls {
             for wall in self.liquidity.walls() {
@@ -631,6 +722,7 @@ impl<'a> OverlayCanvas<'a> {
                     text,
                     Point::new(to.x.min(bounds.width), to.y),
                     color,
+                    LabelSide::Before,
                     Alignment::End.into(),
                 );
                 if hover.is_some_and(|hover| {
@@ -642,41 +734,19 @@ impl<'a> OverlayCanvas<'a> {
             }
         }
 
-        if self.show_icebergs {
-            for iceberg in self.liquidity.icebergs() {
-                let now = UnixMs::new(
-                    (self.latest_bucket.max(0) as u64).saturating_mul(self.interval_ms),
-                );
-                let Some(point) = self.marker_point(base_price, iceberg.price, now, bounds) else {
-                    continue;
-                };
-                if point.y < 0.0 || point.y > bounds.height {
-                    continue;
-                }
-                let x = point.x.clamp(0.0, bounds.width);
-                label(
-                    &mut frame,
-                    format!("Iceberg candidate {}", iceberg.score),
-                    Point::new(x, point.y),
-                    side_color(iceberg.is_bid),
-                    Alignment::Start.into(),
-                );
-                if hover.is_some_and(|hover| {
-                    (hover.y - point.y).abs() <= row_half(iceberg.price)
-                        && (x - hover.x).abs() <= 48.0
-                }) {
-                    info = self.iceberg_info(iceberg);
-                }
-            }
-        }
-
         if !info.is_empty() {
             let chars = info.iter().map(|line| line.chars().count()).max();
             let width = chars.unwrap_or(0) as f32 * style::text_size::TINY * MARKER_INFO_CHAR_WIDTH
                 + 2.0 * MARKER_INFO_PADDING;
             let height = info.len() as f32 * MARKER_INFO_LINE_HEIGHT + 2.0 * MARKER_INFO_PADDING;
+            // Away from the cursor, so it does not cover the depth tooltip.
+            let top = if hover.is_some_and(|hover| hover.y < bounds.height * 0.5) {
+                (bounds.height - height - MARKER_INFO_PADDING).max(0.0)
+            } else {
+                MARKER_INFO_PADDING
+            };
             frame.fill_rectangle(
-                Point::new(MARKER_INFO_PADDING, MARKER_INFO_PADDING),
+                Point::new(MARKER_INFO_PADDING, top),
                 iced::Size::new(width, height),
                 palette.background.weakest.color.scale_alpha(0.92),
             );
@@ -685,7 +755,7 @@ impl<'a> OverlayCanvas<'a> {
                     content: line,
                     position: Point::new(
                         2.0 * MARKER_INFO_PADDING,
-                        2.0 * MARKER_INFO_PADDING + row as f32 * MARKER_INFO_LINE_HEIGHT,
+                        top + MARKER_INFO_PADDING + row as f32 * MARKER_INFO_LINE_HEIGHT,
                     ),
                     color: palette.background.base.text,
                     size: iced::Pixels(style::text_size::TINY),

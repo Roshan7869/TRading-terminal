@@ -19,6 +19,9 @@ use data::chart::kline::{
     composition::{ChartComposition, PanelId, PanelScaleMode},
 };
 
+/// Empty columns kept right of the newest bar when a footprint fit is applied.
+const FOOTPRINT_OFFSET_UNITS: f32 = 1.0;
+
 /// Available chart width (plot + drawing sidebar) below which the drawing
 /// sidebar auto-collapses so the chart stays readable at laptop widths
 /// (e.g. 1366x768) instead of pushing the footprint gate out of reach.
@@ -224,7 +227,15 @@ impl ViewportState {
         let outcome = compute_footprint_fit(inputs);
         self.horizontal_world = match outcome {
             FootprintFitOutcome::Footprint { spacing_px } => {
-                HorizontalWorld::new(spacing_px, self.horizontal_world.offset())
+                // The default margin is counted in candle-wide columns; at
+                // footprint width it would push the newest bars off screen.
+                let offset = self.horizontal_world.offset();
+                let offset = if offset == DEFAULT_HORIZONTAL_OFFSET_UNITS {
+                    FOOTPRINT_OFFSET_UNITS
+                } else {
+                    offset
+                };
+                HorizontalWorld::new(spacing_px, offset)
             }
             FootprintFitOutcome::ClusterOverview { .. } => HorizontalWorld::new(
                 DEFAULT_HORIZONTAL_SPACING_PX,
@@ -363,4 +374,37 @@ impl PanelViewportStore {
 pub(super) fn allows_panel_range(composition: &ChartComposition, panel_id: PanelId) -> bool {
     composition.primary_panel_id() != Some(panel_id)
         || composition.panel_effective_scale_mode(panel_id) != Some(PanelScaleMode::PercentFromBase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> FootprintFitInputs {
+        FootprintFitInputs {
+            plot_width_px: 900.0,
+            plot_height_px: 400.0,
+            row_height_px: 16.0,
+            tick_size: 0.1,
+            visible_range_ticks: 20.0,
+            max_label_chars: 6,
+        }
+    }
+
+    #[test]
+    fn footprint_fit_keeps_the_newest_bars_on_screen() {
+        let mut viewport = ViewportState::default();
+        assert!(viewport.maybe_apply_initial_footprint_fit(&inputs(), true));
+        let world = viewport.horizontal_world;
+        assert!(world.spacing() > DEFAULT_HORIZONTAL_SPACING_PX);
+        assert!(world.offset() * world.spacing() < inputs().plot_width_px / 2.0);
+    }
+
+    #[test]
+    fn footprint_fit_keeps_a_panned_offset() {
+        let mut viewport = ViewportState::default();
+        viewport.mark_manual_offset(-12.0);
+        viewport.apply_explicit_footprint_fit(&inputs());
+        assert_eq!(viewport.horizontal_world.offset(), -12.0);
+    }
 }

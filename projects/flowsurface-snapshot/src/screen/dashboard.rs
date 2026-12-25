@@ -9,6 +9,7 @@ mod recording;
 pub mod replay;
 pub mod research;
 mod tape_links;
+pub mod workspace_presets;
 
 use data::replay::{ReplaySpeed, ReplayStepMode};
 
@@ -2890,7 +2891,9 @@ impl Dashboard {
     pub fn step_demo(&mut self, main_window: window::Id, now: Instant) {
         let mut max_demo_gen = 0u64;
         let mut demo_ticker = None;
-        let mut demo_timeframe = exchange::Timeframe::M5;
+        // Every kline timeframe any demo pane shows gets live bars, not only
+        // the last one seen, so multi-timeframe workspaces keep moving.
+        let mut demo_timeframes = std::collections::BTreeSet::new();
         let mut demo_depth_aggr = StreamTicksize::Client;
         let mut demo_push_freq = PushFrequency::ServerDefault;
         let mut fetch_requests = Vec::new();
@@ -2915,7 +2918,7 @@ impl Dashboard {
                             timeframe,
                         } => {
                             demo_ticker = Some(*ticker_info);
-                            demo_timeframe = *timeframe;
+                            demo_timeframes.insert(*timeframe);
                             pane_timeframe = *timeframe;
                         }
                         StreamKind::Depth {
@@ -2976,10 +2979,15 @@ impl Dashboard {
         }
 
         let ticker = demo_ticker.unwrap_or_else(demo::demo_ticker);
+        let timeframes: Vec<exchange::Timeframe> = if demo_timeframes.is_empty() {
+            vec![exchange::Timeframe::M5]
+        } else {
+            demo_timeframes.into_iter().collect()
+        };
         self.demo.generate_step(
             ticker,
             max_demo_gen,
-            demo_timeframe,
+            &timeframes,
             demo_depth_aggr,
             demo_push_freq,
             now,

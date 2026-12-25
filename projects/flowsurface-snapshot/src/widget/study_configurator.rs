@@ -536,6 +536,27 @@ fn kline_study_config_view<'a>(
     }
 }
 
+/// One entry of the "Merge sessions" picker; 1 is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TpoMergeChoice(u8);
+
+impl std::fmt::Display for TpoMergeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 <= 1 {
+            write!(f, "Off")
+        } else {
+            write!(f, "{} sessions", self.0)
+        }
+    }
+}
+
+const TPO_MERGE_OPTIONS: [TpoMergeChoice; 4] = [
+    TpoMergeChoice(1),
+    TpoMergeChoice(2),
+    TpoMergeChoice(3),
+    TpoMergeChoice(5),
+];
+
 fn tpo_study_config_view<'a>(
     study: KlineStudy,
     basis: data::chart::Basis,
@@ -547,6 +568,8 @@ fn tpo_study_config_view<'a>(
         anchor,
         letter_period,
         value_area_percent,
+        merge_sessions,
+        split_periods,
         colors,
         visible,
     } = study
@@ -566,6 +589,8 @@ fn tpo_study_config_view<'a>(
                     anchor,
                     letter_period,
                     value_area_percent,
+                    merge_sessions,
+                    split_periods,
                     colors,
                     visible,
                 }
@@ -585,6 +610,8 @@ fn tpo_study_config_view<'a>(
                     anchor,
                     letter_period: period,
                     value_area_percent,
+                    merge_sessions,
+                    split_periods,
                     colors,
                     visible,
                 }
@@ -604,6 +631,8 @@ fn tpo_study_config_view<'a>(
                     letter_period,
                     value_area_percent: (value.round() as u8)
                         .clamp(MIN_TPO_VALUE_AREA_PERCENT, MAX_TPO_VALUE_AREA_PERCENT),
+                    merge_sessions,
+                    split_periods,
                     colors,
                     visible,
                 },
@@ -611,10 +640,43 @@ fn tpo_study_config_view<'a>(
                 Some(5.0),
             );
 
+            let merge_picker = pick_list(
+                TPO_MERGE_OPTIONS,
+                Some(TpoMergeChoice(merge_sessions)),
+                move |choice: TpoMergeChoice| KlineStudy::TpoProfile {
+                    source,
+                    anchor,
+                    letter_period,
+                    value_area_percent,
+                    merge_sessions: choice.0,
+                    split_periods,
+                    colors,
+                    visible,
+                },
+            )
+            .width(Length::Fill);
+
+            let split_toggle = checkbox(split_periods)
+                .label("Split into periods")
+                .spacing(8)
+                .text_size(crate::style::text_size::SECTION)
+                .on_toggle(move |split_periods| KlineStudy::TpoProfile {
+                    source,
+                    anchor,
+                    letter_period,
+                    value_area_percent,
+                    merge_sessions,
+                    split_periods,
+                    colors,
+                    visible,
+                });
+
             column![
                 study_setting("Anchor (UTC)", anchor_picker),
                 study_setting("Bracket duration", period_picker),
                 study_setting("Value area target", value_area_target),
+                study_setting("Merge sessions", merge_picker),
+                split_toggle,
             ]
             .spacing(inspector::MODAL_SECTION_SPACING)
             .into()
@@ -650,6 +712,8 @@ fn tpo_study_config_view<'a>(
                         anchor,
                         letter_period,
                         value_area_percent,
+                        merge_sessions,
+                        split_periods,
                         colors: tpo_color_with(colors, slot, color),
                         visible,
                     }

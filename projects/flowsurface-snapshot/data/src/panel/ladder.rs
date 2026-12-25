@@ -341,15 +341,22 @@ impl GroupedDepth {
     }
 
     pub fn regroup_from_raw(&mut self, levels: &BTreeMap<Price, Qty>, side: Side, step: PriceStep) {
-        self.orders.clear();
+        // Rounding keeps the price order, so a bucket's levels are adjacent and
+        // the map can be built in one go instead of searched once per level.
+        let mut grouped: Vec<(Price, Qty)> = Vec::with_capacity(levels.len());
         for (price, qty) in levels.iter() {
             if qty.units < 0 {
                 continue;
             }
             let grouped_price = price.round_to_side_step(side.is_bid(), step);
-            let entry = self.orders.entry(grouped_price).or_default();
-            *entry = saturating_qty_add(*entry, *qty);
+            match grouped.last_mut() {
+                Some((last, total)) if *last == grouped_price => {
+                    *total = saturating_qty_add(*total, *qty);
+                }
+                _ => grouped.push((grouped_price, saturating_qty_add(Qty::ZERO, *qty))),
+            }
         }
+        self.orders = grouped.into_iter().collect();
     }
 
     /// Bring the groups touched by a delta up to date. Equivalent to

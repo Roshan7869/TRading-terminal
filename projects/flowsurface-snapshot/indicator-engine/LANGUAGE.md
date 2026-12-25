@@ -161,6 +161,7 @@ presentation-only.
 | --- | --- |
 | `chart.time`, `bar_index` | Bar timestamp in Unix milliseconds and zero-based index |
 | `chart.open`, `chart.high`, `chart.low`, `chart.close`, `chart.volume` | OHLCV |
+| `chart.base_volume` | Bar volume in the base asset (`volume` valued at the close for quote-reported feeds); `na` when the bar has no volume |
 | `chart.hl2`, `chart.hlc3`, `chart.ohlc4`, `chart.hlcc4` | Derived price averages |
 | `chart.directional_volume_available`, `chart.buy_qty`, `chart.sell_qty` | Candle directional volume |
 | `chart.trade.available`, `chart.trade.buy_qty`, `chart.trade.sell_qty` | Trade coverage and quantities |
@@ -223,7 +224,7 @@ plot(ta.sma(source, 20), id = "average")
 ```
 
 `input.source` defaults must name an OHLC/derived-price field, `chart.volume`,
-or `open_interest`. `allow_indicator` defaults to `true`; such inputs require
+`chart.base_volume`, or `open_interest`. `allow_indicator` defaults to `true`; such inputs require
 view `plot`, attachment `overlay` or `panel`, and a visible numeric plot layer.
 Use `allow_indicator = false` for a base-only input in any view.
 

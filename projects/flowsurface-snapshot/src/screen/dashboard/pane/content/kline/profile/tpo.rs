@@ -1,7 +1,8 @@
 use data::chart::kline::{
     KlineStudy, StudyDataSource, TPO_TRADE_COVERAGE_TIMEFRAME, TpoAnchor, TpoBoundaryEdits,
-    TpoCalculationError, TpoProfile, TpoProfileSettings, TpoProfileStatus, TradeTpoCache,
-    build_tpo_profile_with_source_timeframe, build_tpo_profiles_with_source_timeframe,
+    TpoCalculationError, TpoMergeCache, TpoProfile, TpoProfileSettings, TpoProfileStatus,
+    TradeTpoCache, build_tpo_profile_with_source_timeframe,
+    build_tpo_profiles_with_source_timeframe,
 };
 use exchange::unit::price::PriceStep;
 use exchange::{Kline, Timeframe, Trade, UnixMs};
@@ -15,6 +16,16 @@ struct TpoBuildKey {
     source_timeframe: Timeframe,
     settings: TpoProfileSettings,
     edits: TpoBoundaryEdits,
+}
+
+/// What the composite layer was last built for. A change here rebuilds
+/// only the composites, never the session profiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TpoDisplaySettings {
+    merge: u8,
+    anchor: TpoAnchor,
+    price_step: PriceStep,
+    value_area_percent: u8,
 }
 
 #[derive(Default, Clone)]
@@ -45,6 +56,11 @@ pub(super) struct TpoState {
     last_rebuild_source: Option<UnixMs>,
     trade_cache: Option<TradeTpoCache>,
     trade_cache_sequence_id: Option<uuid::Uuid>,
+    /// Composites over completed sessions, drawn in place of `profiles`
+    /// while "Merge sessions" is above 1.
+    merge_cache: TpoMergeCache,
+    display: Option<Vec<TpoProfile>>,
+    display_settings: Option<TpoDisplaySettings>,
 }
 
 impl TpoState {
@@ -54,7 +70,7 @@ impl TpoState {
     }
 
     pub(super) fn clear_source(&mut self) -> bool {
-        let changed = !self.profiles.is_empty() || self.error.is_some();
+        let changed = !self.profiles.is_empty() || self.error.is_some() || self.display.is_some();
         self.profiles.clear();
         self.error = None;
         self.build_key = None;
@@ -62,7 +78,48 @@ impl TpoState {
         self.last_rebuild_source = None;
         self.trade_cache = None;
         self.trade_cache_sequence_id = None;
+        self.merge_cache = TpoMergeCache::default();
+        self.display = None;
+        self.display_settings = None;
         changed
+    }
+
+    /// Record the merge settings the composites are built for. Returns true
+    /// when they changed, so the caller repaints.
+    fn sync_display(&mut self, study: Option<KlineStudy>, price_step: PriceStep) -> bool {
+        let settings = match study {
+            Some(KlineStudy::TpoProfile {
+                merge_sessions,
+                anchor,
+                value_area_percent,
+                ..
+            }) => Some(TpoDisplaySettings {
+                anchor,
+                merge: data::chart::kline::normalized_merge_sessions(merge_sessions),
+                price_step,
+                value_area_percent,
+            }),
+            _ => None,
+        };
+        if self.display_settings == settings {
+            return false;
+        }
+        self.display_settings = settings;
+        self.refresh_display();
+        true
+    }
+
+    fn refresh_display(&mut self) {
+        self.display = match self.display_settings {
+            Some(settings) if settings.merge > 1 => Some(self.merge_cache.merged(
+                &self.profiles,
+                settings.merge,
+                settings.anchor,
+                settings.price_step,
+                settings.value_area_percent,
+            )),
+            _ => None,
+        };
     }
 
     pub fn rebuild(
@@ -98,9 +155,10 @@ impl TpoState {
             settings,
             edits: self.edits.clone(),
         };
+        let display_changed = self.sync_display(study, price_step);
         self.prepare_rebuild(&key, now);
         let Some(rebuild_state) = self.take_rebuild_state() else {
-            return false;
+            return display_changed;
         };
         let result = match rebuild_state {
             TpoRebuildState::Full => self
@@ -133,7 +191,7 @@ impl TpoState {
             TpoRebuildState::Clean => unreachable!(),
         };
 
-        self.apply_result(key, result, now)
+        self.apply_result(key, result, now) || display_changed
     }
 
     pub(super) fn rebuild_trades(
@@ -168,6 +226,7 @@ impl TpoState {
             settings,
             edits: self.edits.clone(),
         };
+        let display_changed = self.sync_display(study, price_step);
         self.prepare_rebuild(&key, now);
         if self.trade_cache_sequence_id != trade_sequence_id
             || self
@@ -185,14 +244,14 @@ impl TpoState {
         if !cache_synced {
             let cache = match TradeTpoCache::new(trades, settings, self.edits.clone()) {
                 Ok(cache) => cache,
-                Err(error) => return self.apply_result(key, Err(error), now),
+                Err(error) => return self.apply_result(key, Err(error), now) || display_changed,
             };
             self.trade_cache = Some(cache);
             self.rebuild_state = TpoRebuildState::Full;
         }
 
         let Some(rebuild_state) = self.take_rebuild_state() else {
-            return false;
+            return display_changed;
         };
         let cache = self
             .trade_cache
@@ -212,7 +271,7 @@ impl TpoState {
                 }
             }
         };
-        self.apply_result(key, result, now)
+        self.apply_result(key, result, now) || display_changed
     }
 
     fn prepare_rebuild(&mut self, key: &TpoBuildKey, now: UnixMs) -> bool {
@@ -268,6 +327,9 @@ impl TpoState {
             }
         };
         self.rebuild_state = TpoRebuildState::Clean;
+        if changed {
+            self.refresh_display();
+        }
         changed
     }
 
@@ -452,8 +514,10 @@ impl TpoState {
         }
     }
 
+    /// Profiles as drawn: composites while "Merge sessions" is above 1,
+    /// otherwise the session profiles.
     pub fn profiles(&self) -> &[TpoProfile] {
-        &self.profiles
+        self.display.as_deref().unwrap_or(&self.profiles)
     }
 
     pub fn edits(&self) -> &TpoBoundaryEdits {
@@ -484,5 +548,91 @@ impl TpoState {
             }
             TpoEditCommand::Reset { start, end } => self.edits.clear_range(start, end, anchor),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::chart::kline::TpoRow;
+    use exchange::unit::price::Price;
+
+    const DAY: u64 = 86_400_000;
+
+    fn completed(start: u64, price: i64) -> TpoProfile {
+        TpoProfile {
+            start: UnixMs::new(start),
+            end: UnixMs::new(start + DAY),
+            period_count: 1,
+            rows: vec![TpoRow {
+                price: Price::from_units(price),
+                periods: vec![0],
+            }],
+            session_high: Some(Price::from_units(price)),
+            session_low: Some(Price::from_units(price)),
+            initial_balance_high: None,
+            initial_balance_low: None,
+            poc: Some(Price::from_units(price)),
+            vah: Some(Price::from_units(price)),
+            val: Some(Price::from_units(price)),
+            single_prints: Vec::new(),
+            poor_highs: Vec::new(),
+            poor_lows: Vec::new(),
+            status: TpoProfileStatus::Complete,
+        }
+    }
+
+    fn study(merge_sessions: u8) -> KlineStudy {
+        let base = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| study.is_tpo_profile())
+            .expect("default TPO study");
+        let KlineStudy::TpoProfile {
+            source,
+            anchor,
+            letter_period,
+            value_area_percent,
+            colors,
+            visible,
+            ..
+        } = base
+        else {
+            unreachable!()
+        };
+        KlineStudy::TpoProfile {
+            source,
+            anchor,
+            letter_period,
+            value_area_percent,
+            merge_sessions,
+            split_periods: false,
+            colors,
+            visible,
+        }
+    }
+
+    #[test]
+    fn merge_setting_changes_only_the_composite_layer() {
+        let step = PriceStep { units: 1 };
+        let mut state = TpoState {
+            profiles: vec![completed(0, 10), completed(DAY, 11), completed(2 * DAY, 12)],
+            ..Default::default()
+        };
+
+        state.sync_display(Some(study(1)), step);
+        assert_eq!(state.profiles().len(), 3, "merge off draws each session");
+
+        assert!(state.sync_display(Some(study(2)), step));
+        assert_eq!(state.profiles().len(), 2, "pair plus the newest session");
+        assert_eq!(state.profiles()[0].period_count, 2);
+        assert_eq!(state.profiles.len(), 3, "session profiles are untouched");
+
+        assert!(
+            !state.sync_display(Some(study(2)), step),
+            "no change, no repaint"
+        );
+        assert!(state.sync_display(None, step));
+        assert_eq!(state.profiles().len(), 3);
     }
 }

@@ -364,6 +364,7 @@ impl LoweringContext {
                 "chart.ohlc4" => Some(FrameField::ChartOhlc4),
                 "chart.hlcc4" => Some(FrameField::ChartHlcc4),
                 "chart.volume" => Some(FrameField::ChartVolume),
+                "chart.base_volume" => Some(FrameField::ChartBaseVolume),
                 "open_interest" => Some(FrameField::OpenInterest),
                 _ => None,
             },
@@ -372,7 +373,7 @@ impl LoweringContext {
         let Some(default_field) = default_field else {
             self.error(
                 default_argument.expression.span(),
-                "input.source default must be chart.open, chart.high, chart.low, chart.close, chart.hl2, chart.hlc3, chart.ohlc4, chart.hlcc4, chart.volume, or open_interest",
+                "input.source default must be chart.open, chart.high, chart.low, chart.close, chart.hl2, chart.hlc3, chart.ohlc4, chart.hlcc4, chart.volume, chart.base_volume, or open_interest",
             );
             return None;
         };
@@ -385,7 +386,8 @@ impl LoweringContext {
             | FrameField::ChartHlc3
             | FrameField::ChartOhlc4
             | FrameField::ChartHlcc4
-            | FrameField::ChartVolume => self.declarations.requirements.ohlc = true,
+            | FrameField::ChartVolume
+            | FrameField::ChartBaseVolume => self.declarations.requirements.ohlc = true,
             FrameField::OpenInterest => self.declarations.requirements.open_interest = true,
             _ => {}
         }

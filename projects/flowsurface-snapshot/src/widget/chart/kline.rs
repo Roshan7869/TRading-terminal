@@ -1944,11 +1944,12 @@ where
                     return;
                 }
 
-                if self.drawing_snapshot.is_editing_note() {
-                    return;
-                }
+                // A focused note box takes its own keys; these are the ones it
+                // lets through. Delete and Backspace never get here while typing.
+                let editing_note = self.drawing_snapshot.is_editing_note();
 
-                if cursor.is_over(layout.bounds())
+                if !editing_note
+                    && cursor.is_over(layout.bounds())
                     && let Some(event) = history_shortcut(key.as_ref(), *modifiers)
                 {
                     shell.publish(M::from(event));
@@ -1956,7 +1957,8 @@ where
                     return;
                 }
 
-                if cursor.is_over(layout.bounds())
+                if !editing_note
+                    && cursor.is_over(layout.bounds())
                     && primary_scale_inversion_shortcut(*physical_key, *modifiers)
                 {
                     shell.publish(M::from(KlineWidgetEvent::PrimaryScaleInversionRequested));
