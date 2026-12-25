@@ -115,6 +115,11 @@ impl ReplaySession {
         self.source_label.as_deref()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_source_label(&mut self, label: String) {
+        self.source_label = Some(label);
+    }
+
     fn begin_import_request(&mut self) -> u64 {
         self.import_generation = self.import_generation.wrapping_add(1).max(1);
         let request_id = self.import_generation;
@@ -893,13 +898,14 @@ impl Dashboard {
                 .replay
                 .ticker_info
                 .and_then(|ticker| self.paper_scanner_snapshot(ticker.instrument_id()));
+            let units = self.replay_units();
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
             let prev_had_gap = player.completeness().has_gap_or_damage();
             let prev_clock = player.clock();
             let prev_events = player.snapshot().applied_event_count;
-            let res = self.paper.step_replay(player, scanner.as_ref());
+            let res = self.paper.step_replay(player, units, scanner.as_ref());
             let player_advanced = player.clock() != prev_clock
                 || player.snapshot().applied_event_count != prev_events;
             if res.is_ok() && !prev_had_gap && player.completeness().has_gap_or_damage() {

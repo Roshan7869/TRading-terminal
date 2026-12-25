@@ -667,7 +667,7 @@ fn resolve_stream_for_fetch(ready_streams: &[StreamKind], req: &FetchSpec) -> Op
 
 /// A demo quantity given in base units, expressed in the unit the app reads
 /// volume in: base as is, or its quote value at `price`.
-fn demo_qty(base: f64, price: f64) -> Qty {
+pub(super) fn demo_qty(base: f64, price: f64) -> Qty {
     match volume_size_unit() {
         SizeUnit::Base => Qty::from_f64(base),
         SizeUnit::Quote => Qty::from_f64(base * price),

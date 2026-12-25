@@ -4734,9 +4734,20 @@ impl PaperEngine {
         self.apply_quote(quote, Some(bar.time), None)
     }
 
+    /// Follows a replay whose quantities are already order quantities.
     pub fn sync_from_replay_snapshot(
         &mut self,
         snapshot: &ReplayPlayerSnapshot,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        self.sync_from_replay_snapshot_with(snapshot, |qty, _| qty)
+    }
+
+    /// Like [`Self::sync_from_replay_snapshot`], for a replay that holds feed
+    /// quantities: `order_qty` turns one, at a price, into an order quantity.
+    pub fn sync_from_replay_snapshot_with(
+        &mut self,
+        snapshot: &ReplayPlayerSnapshot,
+        order_qty: impl FnOnce(Qty, Price) -> Qty,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         if snapshot.as_of < self.clock {
             return Err(PaperError::ClockRegression {
@@ -4845,9 +4856,10 @@ impl PaperEngine {
         };
 
         let bar_volume = match latest_bar {
-            Some((_, bar)) if next_bar_time.is_some() => {
-                Some(exchange::Volume::from(bar.volume).total())
-            }
+            Some((_, bar)) if next_bar_time.is_some() => Some(order_qty(
+                exchange::Volume::from(bar.volume).total(),
+                bar.close,
+            )),
             _ => None,
         };
 
@@ -10885,6 +10897,15 @@ mod tests {
         );
         assert_eq!(sub_retry.order_id, sub1.order_id);
         assert_eq!(engine.tickets().unwrap().len(), 1);
+
+        // A replay in feed quantities limits the fill by the converted bar volume.
+        let mut converted = engine.clone();
+        let quarter = Qty::from_f64(0.25);
+        let events = converted
+            .sync_from_replay_snapshot_with(&snap, |_, _| quarter)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(converted.tickets().unwrap()[0].filled_qty, quarter);
 
         // Sync snapshot once -> partial fill 0.4; sync exact same snapshot again -> suppressed!
         let ev1 = engine.sync_from_replay_snapshot(&snap).unwrap();

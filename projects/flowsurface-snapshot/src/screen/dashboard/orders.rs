@@ -587,17 +587,24 @@ impl Default for PaperSession {
 /// Turns feed quantities into order quantities. Live feeds report the value in
 /// the quote currency or the coin amount, depending on a setting, while orders
 /// are in coins, or in contracts where the instrument has a contract size.
-#[derive(Debug, Clone, Copy)]
-struct FeedUnits {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeedUnits {
     in_quote: bool,
     contract_size: f64,
 }
 
 impl FeedUnits {
+    /// Quantities that already are order quantities.
+    const ORDER: Self = Self {
+        in_quote: false,
+        contract_size: 1.0,
+    };
+
+    /// Demo sizes follow the same setting as a live feed, but are never in
+    /// contracts.
     fn new(ticker: &TickerInfo, demo: bool, unit: SizeUnit) -> Self {
         Self {
-            // Demo data is generated in order quantities.
-            in_quote: !demo && unit == SizeUnit::Quote,
+            in_quote: unit == SizeUnit::Quote,
             contract_size: ticker
                 .contract_size
                 .filter(|_| !demo)
@@ -881,6 +888,7 @@ impl PaperSession {
     pub fn sync_from_replay(
         &mut self,
         snapshot: &ReplayPlayerSnapshot,
+        units: FeedUnits,
         scanner: Option<&ScannerSnapshot>,
     ) -> Result<usize, String> {
         let Some(engine) = self.engine.as_ref() else {
@@ -891,7 +899,7 @@ impl PaperSession {
         }
         let result = self
             .engine_mut()?
-            .sync_from_replay_snapshot(snapshot)
+            .sync_from_replay_snapshot_with(snapshot, |qty, price| units.order_qty(qty, price))
             .map_err(|e| e.to_string());
         match result {
             Ok(_) => {
@@ -913,11 +921,12 @@ impl PaperSession {
     pub fn step_replay(
         &mut self,
         player: &mut ReplayPlayer,
+        units: FeedUnits,
         scanner: Option<&ScannerSnapshot>,
     ) -> Result<usize, String> {
         player.step().map_err(|e| e.to_string())?;
         let snapshot = player.snapshot();
-        self.sync_from_replay(&snapshot, scanner)
+        self.sync_from_replay(&snapshot, units, scanner)
     }
 
     /// Deliver an external fill idempotently, linking any newly applied
@@ -2966,6 +2975,20 @@ impl Dashboard {
         FeedUnits::new(ticker, demo, volume_size_unit())
     }
 
+    /// Units of the active replay. A recording holds sizes as the feed sent
+    /// them, read with the current size setting like the charts do; the demo
+    /// fixture and unlabelled streams are written in order quantities.
+    pub(super) fn replay_units(&self) -> FeedUnits {
+        let replay = self.replay_session();
+        let recorded = replay
+            .source_label()
+            .is_some_and(|label| label != super::DEMO_FIXTURE_LABEL);
+        match replay.ticker_info() {
+            Some(ticker) if recorded => FeedUnits::new(&ticker, false, volume_size_unit()),
+            _ => FeedUnits::ORDER,
+        }
+    }
+
     /// Demo prices reach only a practice account and live prices only the live
     /// one, even when a workspace mixes demo and live panes.
     fn accepts_paper_prices(&mut self) -> bool {
@@ -3014,7 +3037,11 @@ impl Dashboard {
             return;
         }
         let scanner = self.paper_scanner_snapshot(snapshot.instrument);
-        if let Err(err) = self.paper.sync_from_replay(snapshot, scanner.as_ref()) {
+        let units = self.replay_units();
+        if let Err(err) = self
+            .paper
+            .sync_from_replay(snapshot, units, scanner.as_ref())
+        {
             self.paper.set_error(err);
         }
         self.push_paper_markers_to_charts();
@@ -4068,7 +4095,7 @@ mod tests {
         // 2. Replay bar 1 with linked scanner snapshot -> 0.4 BTC partial fill @ $50,000.00 (5 bps maker = 1,000c)
         let entry_zone = zone("m54-entry-ob", ticker, 49_800.0, 50_200.0);
         let fills_step1 = session
-            .step_replay(&mut player, Some(&entry_zone))
+            .step_replay(&mut player, FeedUnits::ORDER, Some(&entry_zone))
             .expect("step replay 1");
         assert_eq!(fills_step1, 1);
 
@@ -4124,7 +4151,7 @@ mod tests {
         // 7. Advance replay to bar 2 -> cancelled remainder does NOT fill; then market sell closes
         let exit_zone = zone("m54-exit-ob", ticker, 49_500.0, 50_100.0);
         let fills_step2 = restarted
-            .step_replay(&mut player, Some(&exit_zone))
+            .step_replay(&mut player, FeedUnits::ORDER, Some(&exit_zone))
             .expect("step replay 2");
         assert_eq!(fills_step2, 0, "cancelled remainder must not fill");
 
@@ -5579,6 +5606,33 @@ mod tests {
             200.0
         );
         assert_eq!(convert(Some(0.01), false, SizeUnit::Base, 2.0), 200.0);
-        assert_eq!(convert(Some(0.01), true, SizeUnit::Quote, 2.0), 2.0);
+        // Demo sizes follow the setting and are never in contracts.
+        assert_eq!(convert(Some(0.01), true, SizeUnit::Quote, 100_000.0), 2.0);
+        assert_eq!(convert(Some(0.01), true, SizeUnit::Base, 2.0), 2.0);
+    }
+
+    #[test]
+    fn demo_sizes_reach_paper_trading_as_order_quantities() {
+        let price = Price::from_f64(64_000.0);
+        let units = FeedUnits::new(&super::super::demo::demo_ticker(), true, volume_size_unit());
+        let sent = super::super::demo::demo_qty(2.5, price.to_f64());
+        assert!((units.order_qty(sent, price).to_f64() - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_a_recording_is_read_in_feed_units() {
+        let main = crate::window::Id::unique();
+        let mut dash = Dashboard::orderflow();
+        assert_eq!(dash.replay_units(), FeedUnits::ORDER);
+        dash.load_demo_replay_fixture(main).expect("fixture");
+        assert_eq!(dash.replay_units(), FeedUnits::ORDER);
+
+        let ticker = dash.replay_session().ticker_info().expect("ticker");
+        dash.replay
+            .set_source_label("Source: 1 local JSONL file".to_owned());
+        assert_eq!(
+            dash.replay_units(),
+            FeedUnits::new(&ticker, false, volume_size_unit())
+        );
     }
 }
