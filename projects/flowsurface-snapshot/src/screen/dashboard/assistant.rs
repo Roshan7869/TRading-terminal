@@ -2309,6 +2309,7 @@ mod tests {
             fill_count: 2,
             setup: setup.map(str::to_owned),
             ambiguity_flags: Vec::new(),
+            strategy: None,
         }
     }
 

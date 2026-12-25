@@ -2318,6 +2318,25 @@ impl PaperPersistedJournal {
     }
 }
 
+/// Who an open position belongs to, judged from the client keys of the orders
+/// that filled it. Walks the ledger since the instrument was last flat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PositionOwner {
+    Flat,
+    /// Opened by a key of the strategy, and changed only by its orders or their
+    /// bracket children. `order_key` is the key of the opening order.
+    Keyed {
+        order_key: String,
+    },
+    /// Opened without a client key.
+    Other,
+    /// Opened by a key that is not this strategy's, or opened by a strategy key
+    /// and later changed by any other order. Not the strategy's to close.
+    Mixed {
+        order_key: String,
+    },
+}
+
 /// Single-ledger simulated paper trading engine.
 #[derive(Debug, Clone)]
 pub struct PaperEngine {
@@ -2826,6 +2845,12 @@ impl PaperEngine {
         self.submit_order_internal(entry, as_of, None, None, intent)
     }
 
+    /// The order id recorded under an idempotency key, if any. A rejected order
+    /// keeps its key, so a retry never submits it again.
+    pub fn client_order_id(&self, key: &str) -> Option<u64> {
+        self.client_order_keys.get(key).copied()
+    }
+
     /// Submits a client order idempotently using `client_order_key`, persisting
     /// the key in [`PaperClientOrderState`] so retries across restarts return
     /// the existing order without duplicating submissions, fills, or fees.
@@ -2834,6 +2859,77 @@ impl PaperEngine {
         client_order_key: impl Into<String>,
         request: PaperOrderRequest,
         as_of: UnixMs,
+    ) -> Result<PaperIdempotentOrderSubmission, PaperError> {
+        let expected = request.clone();
+        self.submit_idempotent(
+            client_order_key,
+            move |_, existing| same_order_request(existing, &expected),
+            move |engine| engine.submit_order(request, as_of),
+            true,
+        )
+    }
+
+    /// Idempotent form of [`PaperEngine::submit_bracket`]. A retry must repeat
+    /// the same entry request and the same protective prices.
+    pub fn submit_bracket_idempotent(
+        &mut self,
+        client_order_key: impl Into<String>,
+        entry: PaperOrderRequest,
+        stop: Option<Price>,
+        target: Option<Price>,
+        as_of: UnixMs,
+    ) -> Result<PaperIdempotentOrderSubmission, PaperError> {
+        let expected = entry.clone();
+        let bracket = Bracket { stop, target };
+        self.submit_idempotent(
+            client_order_key,
+            move |engine, existing| {
+                same_order_request(existing, &expected)
+                    && engine.cache.brackets.get(&existing.order_id) == Some(&bracket)
+            },
+            move |engine| engine.submit_bracket(entry, stop, target, as_of),
+            true,
+        )
+    }
+
+    /// Idempotent form of [`PaperEngine::close_position`], submitted as an exit:
+    /// size caps, risk locks and the kill switch never stop it. A retry after the
+    /// position closed returns the first close instead of failing with
+    /// `NoOpenPosition`. A rejected close keeps no key, so the caller may send
+    /// the close again.
+    pub fn close_position_idempotent(
+        &mut self,
+        client_order_key: impl Into<String>,
+        instrument: InstrumentId,
+        as_of: UnixMs,
+        client_tag: Option<String>,
+    ) -> Result<PaperIdempotentOrderSubmission, PaperError> {
+        let expected_tag = client_tag.clone();
+        self.submit_idempotent(
+            client_order_key,
+            move |_, existing| {
+                existing.instrument == instrument
+                    && existing.reduce_only
+                    && existing.client_tag == expected_tag
+            },
+            move |engine| {
+                let request = engine.close_request(instrument, client_tag)?;
+                engine.submit_order_internal(request, as_of, None, None, SubmitIntent::EXIT)
+            },
+            false,
+        )
+    }
+
+    /// Shared duplicate handling of the idempotent submits. A known key returns
+    /// its order after `matches` confirms the request is the same; anything else
+    /// is a conflict. A new key is recorded only once `submit` has succeeded, and
+    /// a rejected order keeps its key only when `rejected_keeps_key` is set.
+    fn submit_idempotent(
+        &mut self,
+        client_order_key: impl Into<String>,
+        matches: impl FnOnce(&Self, &PaperClientOrderRecord) -> bool,
+        submit: impl FnOnce(&mut Self) -> Result<u64, PaperError>,
+        rejected_keeps_key: bool,
     ) -> Result<PaperIdempotentOrderSubmission, PaperError> {
         let key = client_order_key.into();
         if key.trim().is_empty() {
@@ -2847,15 +2943,7 @@ impl PaperEngine {
                     "client_order_key {key:?} references missing order_id {existing_id}"
                 ))
             })?;
-            if existing.instrument != request.instrument
-                || existing.side != request.side
-                || existing.order_type != request.order_type
-                || existing.time_in_force != request.time_in_force
-                || existing.submitted_qty != request.qty
-                || existing.reduce_only != request.reduce_only
-                || existing.post_only != request.post_only
-                || existing.oco_group != request.oco_group
-            {
+            if !matches(self, existing) {
                 return Err(PaperError::LedgerIntegrity(format!(
                     "conflicting order request for duplicate client_order_key {key:?}"
                 )));
@@ -2865,8 +2953,14 @@ impl PaperEngine {
                 status: PaperIdempotentOrderStatus::DuplicateSuppressed,
             });
         }
-        let order_id = self.submit_order(request, as_of)?;
-        self.client_order_keys.insert(key, order_id);
+        let order_id = submit(self)?;
+        let rejected = self
+            .orders
+            .get(&order_id)
+            .is_some_and(|record| record.status == PaperTicketStatus::Rejected);
+        if rejected_keeps_key || !rejected {
+            self.client_order_keys.insert(key, order_id);
+        }
         Ok(PaperIdempotentOrderSubmission {
             order_id,
             status: PaperIdempotentOrderStatus::Submitted,
@@ -3862,6 +3956,16 @@ impl PaperEngine {
         as_of: UnixMs,
         client_tag: Option<String>,
     ) -> Result<u64, PaperError> {
+        let request = self.close_request(instrument, client_tag)?;
+        self.submit_order(request, as_of)
+    }
+
+    /// The reduce-only market order that closes the open position in `instrument`.
+    fn close_request(
+        &self,
+        instrument: InstrumentId,
+        client_tag: Option<String>,
+    ) -> Result<PaperOrderRequest, PaperError> {
         let pos = self
             .cache
             .positions
@@ -3881,7 +3985,21 @@ impl PaperEngine {
         if let Some(tag) = client_tag {
             req = req.with_client_tag(tag);
         }
-        self.submit_order(req, as_of)
+        Ok(req)
+    }
+
+    /// The price a market entry's size cap is checked with: the taker price on
+    /// `side` at the last quote, or the slipped price when that is higher, so a
+    /// size chosen on it never exceeds the cap. `None` without a quote.
+    pub fn market_entry_price(
+        &self,
+        instrument: InstrumentId,
+        side: PaperOrderSide,
+    ) -> Option<Price> {
+        let quote = self.market_marks.get(&instrument)?;
+        let taker = quote_taker_base_price(quote, side, self.config.spread_bps);
+        let slipped = apply_slippage(taker, side, self.config.slippage_bps, quote.price_step);
+        Some(taker.max(slipped))
     }
 
     pub fn on_market_quote(
@@ -4936,6 +5054,65 @@ impl PaperEngine {
         Ok(self.fold()?.positions)
     }
 
+    /// Owner of the open position in `instrument`. An order belongs to the
+    /// strategy when its client key starts with `strategy_key_prefix`; pass the
+    /// prefix with its trailing separator so that "A|" never matches "AB|".
+    pub fn position_key_owner(
+        &self,
+        instrument: InstrumentId,
+        owns_key: impl Fn(&str) -> bool,
+    ) -> PositionOwner {
+        let keys_by_order: BTreeMap<u64, &str> = self
+            .client_order_keys
+            .iter()
+            .map(|(key, &order_id)| (order_id, key.as_str()))
+            .collect();
+        let mut origins: BTreeMap<u64, FillOrigin> = BTreeMap::new();
+        let mut owner = PositionOwner::Flat;
+        let mut signed_units = 0i64;
+        for entry in &self.ledger.entries {
+            match &entry.kind {
+                PaperLedgerEventKind::OrderSubmitted {
+                    order_id,
+                    oco_group,
+                    ..
+                } => {
+                    let origin = match bracket_parent_order_id(oco_group.as_deref()) {
+                        Some(parent) => {
+                            origins.get(&parent).cloned().unwrap_or(FillOrigin::Unkeyed)
+                        }
+                        None => keys_by_order
+                            .get(order_id)
+                            .map_or(FillOrigin::Unkeyed, |key| {
+                                FillOrigin::from_key(key, &owns_key)
+                            }),
+                    };
+                    origins.insert(*order_id, origin);
+                }
+                PaperLedgerEventKind::OrderFilled {
+                    order_id,
+                    instrument: filled,
+                    side,
+                    fill_qty,
+                    ..
+                } if *filled == instrument => {
+                    let delta = match side {
+                        PaperOrderSide::Buy => fill_qty.units,
+                        PaperOrderSide::Sell => -fill_qty.units,
+                    };
+                    let origin = origins
+                        .get(order_id)
+                        .cloned()
+                        .unwrap_or(FillOrigin::Unkeyed);
+                    owner = next_position_owner(owner, signed_units, delta, &origin);
+                    signed_units += delta;
+                }
+                _ => {}
+            }
+        }
+        owner
+    }
+
     pub fn position(&self, instrument: InstrumentId) -> Result<Option<PaperPosition>, PaperError> {
         Ok(self
             .positions()?
@@ -5175,6 +5352,79 @@ impl SubmitIntent {
         bracket: None,
         exit: true,
     };
+}
+
+/// Who sent the order behind a fill, as far as its client key says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FillOrigin {
+    Strategy(String),
+    Foreign(String),
+    Unkeyed,
+}
+
+impl FillOrigin {
+    fn from_key(key: &str, owns_key: &dyn Fn(&str) -> bool) -> Self {
+        if owns_key(key) {
+            Self::Strategy(key.to_owned())
+        } else {
+            Self::Foreign(key.to_owned())
+        }
+    }
+}
+
+/// Parent order of a bracket child, from its `bracket-<parent>-<fill>` group.
+fn bracket_parent_order_id(group: Option<&str>) -> Option<u64> {
+    group?
+        .strip_prefix(BRACKET_GROUP_PREFIX)?
+        .split_once('-')?
+        .0
+        .parse()
+        .ok()
+}
+
+/// Owner after one fill of `delta` units (signed) on a position of `before`.
+fn next_position_owner(
+    owner: PositionOwner,
+    before: i64,
+    delta: i64,
+    origin: &FillOrigin,
+) -> PositionOwner {
+    let after = before + delta;
+    if after == 0 {
+        return PositionOwner::Flat;
+    }
+    let opens = before == 0 || (before > 0) != (after > 0);
+    if opens {
+        return match origin {
+            FillOrigin::Strategy(key) => PositionOwner::Keyed {
+                order_key: key.clone(),
+            },
+            FillOrigin::Foreign(key) => PositionOwner::Mixed {
+                order_key: key.clone(),
+            },
+            FillOrigin::Unkeyed => PositionOwner::Other,
+        };
+    }
+    match (owner, origin) {
+        (PositionOwner::Keyed { order_key }, FillOrigin::Strategy(_)) => {
+            PositionOwner::Keyed { order_key }
+        }
+        (PositionOwner::Keyed { order_key }, _) => PositionOwner::Mixed { order_key },
+        (owner, _) => owner,
+    }
+}
+
+/// Whether a stored order was made from `request`. Used to tell a retry of the
+/// same submission from a reuse of the key for something else.
+fn same_order_request(existing: &PaperClientOrderRecord, request: &PaperOrderRequest) -> bool {
+    existing.instrument == request.instrument
+        && existing.side == request.side
+        && existing.order_type == request.order_type
+        && existing.time_in_force == request.time_in_force
+        && existing.submitted_qty == request.qty
+        && existing.reduce_only == request.reduce_only
+        && existing.post_only == request.post_only
+        && existing.oco_group == request.oco_group
 }
 
 fn refuse_reserved_group(request: &PaperOrderRequest) -> Result<(), PaperError> {
@@ -11087,5 +11337,542 @@ mod tests {
         dup_ledger_journal.journal_checksum = compute_paper_journal_checksum(&dup_ledger_journal);
         let dup_ledger_json = serde_json::to_string(&dup_ledger_journal).unwrap();
         assert!(PaperEngine::from_journal_json(&dup_ledger_json).is_err());
+    }
+}
+
+#[cfg(test)]
+mod idempotent_owner_tests {
+    use super::*;
+    use exchange::{Ticker, TickerInfo, adapter::Exchange};
+
+    const PREFIX: &str = "sig1|EmaTrend|";
+
+    fn instrument() -> InstrumentId {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+        .instrument_id()
+    }
+
+    fn engine_with(config: PaperConfig) -> PaperEngine {
+        PaperEngine::new(config, UnixMs::from_millis(1_000)).expect("engine")
+    }
+
+    fn engine() -> PaperEngine {
+        engine_with(PaperConfig::new(10_000_000, 0).expect("config"))
+    }
+
+    fn quote(engine: &mut PaperEngine, price: f64, at_ms: u64) {
+        engine
+            .on_market_quote(PaperMarketQuote::last_only(
+                instrument(),
+                UnixMs::from_millis(at_ms),
+                Price::from_f64(price),
+            ))
+            .expect("quote");
+    }
+
+    fn buy(qty: f64) -> PaperOrderRequest {
+        PaperOrderRequest::market(instrument(), PaperOrderSide::Buy, Qty::from_f64(qty))
+    }
+
+    fn sell(qty: f64) -> PaperOrderRequest {
+        PaperOrderRequest::market(instrument(), PaperOrderSide::Sell, Qty::from_f64(qty))
+    }
+
+    fn restart(engine: &PaperEngine, name: &str) -> PaperEngine {
+        let dir = std::env::temp_dir().join(format!(
+            "flowsurface_idempotent_owner_{name}_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("journal.json");
+        engine.save_journal_to_path(&path).expect("save");
+        let loaded = PaperEngine::load_journal_from_path(&path).expect("load");
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    #[test]
+    fn client_order_id_reports_the_recorded_key() {
+        let mut engine = engine();
+        assert_eq!(engine.client_order_id("sig1|EmaTrend|a"), None);
+        quote(&mut engine, 100.0, 1_100);
+        let submitted = engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.1), UnixMs::from_millis(1_200))
+            .expect("submit");
+        assert_eq!(
+            engine.client_order_id("sig1|EmaTrend|a"),
+            Some(submitted.order_id)
+        );
+    }
+
+    #[test]
+    fn duplicate_bracket_is_suppressed_and_conflicting_bracket_is_refused() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        let first = engine
+            .submit_bracket_idempotent(
+                "k1",
+                buy(0.1),
+                Some(Price::from_f64(90.0)),
+                None,
+                UnixMs::from_millis(1_200),
+            )
+            .expect("first");
+        assert_eq!(first.status, PaperIdempotentOrderStatus::Submitted);
+        let orders_before = engine.ledger().entries.len();
+
+        let again = engine
+            .submit_bracket_idempotent(
+                "k1",
+                buy(0.1),
+                Some(Price::from_f64(90.0)),
+                None,
+                UnixMs::from_millis(1_300),
+            )
+            .expect("retry");
+        assert_eq!(again.order_id, first.order_id);
+        assert_eq!(
+            again.status,
+            PaperIdempotentOrderStatus::DuplicateSuppressed
+        );
+        assert_eq!(engine.ledger().entries.len(), orders_before);
+
+        let moved_stop = engine.submit_bracket_idempotent(
+            "k1",
+            buy(0.1),
+            Some(Price::from_f64(80.0)),
+            None,
+            UnixMs::from_millis(1_400),
+        );
+        assert!(matches!(moved_stop, Err(PaperError::LedgerIntegrity(_))));
+        let no_stop = engine.submit_bracket_idempotent(
+            "k1",
+            buy(0.1),
+            None,
+            Some(Price::from_f64(120.0)),
+            UnixMs::from_millis(1_400),
+        );
+        assert!(matches!(no_stop, Err(PaperError::LedgerIntegrity(_))));
+    }
+
+    #[test]
+    fn bracket_with_invalid_prices_records_no_key() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        let wrong_side = engine.submit_bracket_idempotent(
+            "k-bad",
+            buy(0.1),
+            Some(Price::from_f64(110.0)),
+            None,
+            UnixMs::from_millis(1_200),
+        );
+        assert!(matches!(wrong_side, Err(PaperError::InvalidOrder(_))));
+        assert_eq!(engine.client_order_id("k-bad"), None);
+    }
+
+    #[test]
+    fn rejected_order_keeps_its_key_and_is_never_resubmitted() {
+        let config = PaperConfig::new(1_000, 0)
+            .expect("config")
+            .with_enforce_cash_balance(true);
+        let mut engine = engine_with(config);
+        quote(&mut engine, 100.0, 1_100);
+        let rejected = engine
+            .submit_order_idempotent("k-rej", buy(1.0), UnixMs::from_millis(1_200))
+            .expect("rejected orders are recorded, not returned as errors");
+        assert_eq!(
+            engine.client_order_state().orders[&rejected.order_id].status,
+            PaperTicketStatus::Rejected
+        );
+        let orders_before = engine.ledger().entries.len();
+
+        let retry = engine
+            .submit_order_idempotent("k-rej", buy(1.0), UnixMs::from_millis(1_300))
+            .expect("retry");
+        assert_eq!(retry.order_id, rejected.order_id);
+        assert_eq!(
+            retry.status,
+            PaperIdempotentOrderStatus::DuplicateSuppressed
+        );
+        assert_eq!(engine.ledger().entries.len(), orders_before);
+    }
+
+    #[test]
+    fn close_position_idempotent_is_not_stopped_by_the_order_cap() {
+        let config = PaperConfig::new(10_000_000, 0)
+            .expect("config")
+            .with_max_order_notional_cents(Some(10_000))
+            .expect("cap");
+        let mut engine = engine_with(config);
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order(buy(1.0), UnixMs::from_millis(1_200))
+            .expect("open at the cap");
+        quote(&mut engine, 102.0, 1_300);
+        // The close is worth 10,200 cents, above the cap, and must still go through.
+        engine
+            .close_position_idempotent("close-cap", instrument(), UnixMs::from_millis(1_400), None)
+            .expect("exit");
+        assert!(
+            engine
+                .positions()
+                .expect("positions")
+                .iter()
+                .all(|p| p.side == PaperPositionSide::Flat)
+        );
+    }
+
+    #[test]
+    fn close_position_idempotent_is_not_stopped_by_the_kill_switch() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order(buy(1.0), UnixMs::from_millis(1_200))
+            .expect("open");
+        engine.engage_kill_switch(UnixMs::from_millis(1_300));
+        engine
+            .close_position_idempotent("close-kill", instrument(), UnixMs::from_millis(1_400), None)
+            .expect("exit while the kill switch is on");
+        assert!(
+            engine
+                .positions()
+                .expect("positions")
+                .iter()
+                .all(|p| p.side == PaperPositionSide::Flat)
+        );
+    }
+
+    #[test]
+    fn rejected_close_keeps_no_key_so_the_same_key_can_close_again() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order(buy(1.0), UnixMs::from_millis(1_200))
+            .expect("open");
+        // Only 0.4 can trade now, so a fill-or-kill close of 1.0 is rejected.
+        engine
+            .on_market_quote(
+                PaperMarketQuote::mid_or_mark(
+                    instrument(),
+                    UnixMs::from_millis(1_300),
+                    Price::from_f64(99.9),
+                    Price::from_f64(100.1),
+                )
+                .with_available_liquidity(Some(Qty::from_f64(0.4)), Some(Qty::from_f64(0.4))),
+            )
+            .expect("quote");
+        let rejected = engine
+            .submit_idempotent(
+                "close-1",
+                |_, _| true,
+                |e| {
+                    let request = e
+                        .close_request(instrument(), None)?
+                        .with_time_in_force(PaperTimeInForce::FillOrKill);
+                    e.submit_order_internal(
+                        request,
+                        UnixMs::from_millis(1_400),
+                        None,
+                        None,
+                        SubmitIntent::EXIT,
+                    )
+                },
+                false,
+            )
+            .expect("a rejected order is recorded");
+        assert_eq!(
+            engine.client_order_state().orders[&rejected.order_id].status,
+            PaperTicketStatus::Rejected
+        );
+        assert_eq!(engine.client_order_id("close-1"), None);
+
+        let retry = engine
+            .close_position_idempotent("close-1", instrument(), UnixMs::from_millis(1_500), None)
+            .expect("the same key closes again");
+        assert_eq!(retry.status, PaperIdempotentOrderStatus::Submitted);
+        assert_ne!(retry.order_id, rejected.order_id);
+        assert_eq!(engine.client_order_id("close-1"), Some(retry.order_id));
+    }
+
+    #[test]
+    fn market_entry_price_is_the_ask_for_buys_and_the_bid_for_sells() {
+        let mut engine = engine();
+        assert_eq!(
+            engine.market_entry_price(instrument(), PaperOrderSide::Buy),
+            None
+        );
+        engine
+            .on_market_quote(PaperMarketQuote::mid_or_mark(
+                instrument(),
+                UnixMs::from_millis(1_100),
+                Price::from_f64(99.9),
+                Price::from_f64(100.1),
+            ))
+            .expect("quote");
+        assert_eq!(
+            engine.market_entry_price(instrument(), PaperOrderSide::Buy),
+            Some(Price::from_f64(100.1))
+        );
+        assert_eq!(
+            engine.market_entry_price(instrument(), PaperOrderSide::Sell),
+            Some(Price::from_f64(99.9))
+        );
+    }
+
+    #[test]
+    fn close_position_retry_after_close_returns_the_first_close() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order(buy(0.5), UnixMs::from_millis(1_200))
+            .expect("open");
+        quote(&mut engine, 101.0, 1_300);
+        let close = engine
+            .close_position_idempotent("close-1", instrument(), UnixMs::from_millis(1_400), None)
+            .expect("close");
+        assert_eq!(close.status, PaperIdempotentOrderStatus::Submitted);
+        assert!(
+            engine
+                .positions()
+                .expect("positions")
+                .iter()
+                .all(|p| p.side == PaperPositionSide::Flat)
+        );
+
+        let retry = engine
+            .close_position_idempotent("close-1", instrument(), UnixMs::from_millis(1_500), None)
+            .expect("retry after close");
+        assert_eq!(retry.order_id, close.order_id);
+        assert_eq!(
+            retry.status,
+            PaperIdempotentOrderStatus::DuplicateSuppressed
+        );
+
+        let new_key = engine.close_position_idempotent(
+            "close-2",
+            instrument(),
+            UnixMs::from_millis(1_600),
+            None,
+        );
+        assert!(matches!(new_key, Err(PaperError::NoOpenPosition(_))));
+        assert_eq!(engine.client_order_id("close-2"), None);
+    }
+
+    #[test]
+    fn idempotent_keys_survive_journal_restart() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        let first = engine
+            .submit_order_idempotent("sig1|EmaTrend|r", buy(0.1), UnixMs::from_millis(1_200))
+            .expect("first");
+        let mut restarted = restart(&engine, "keys");
+        let again = restarted
+            .submit_order_idempotent("sig1|EmaTrend|r", buy(0.1), UnixMs::from_millis(1_300))
+            .expect("retry after restart");
+        assert_eq!(again.order_id, first.order_id);
+        assert_eq!(
+            again.status,
+            PaperIdempotentOrderStatus::DuplicateSuppressed
+        );
+    }
+
+    #[test]
+    fn owner_is_flat_until_a_fill_opens_a_position() {
+        let mut engine = engine();
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Flat
+        );
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.1), UnixMs::from_millis(1_200))
+            .expect("open");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Keyed {
+                order_key: "sig1|EmaTrend|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn keyed_adds_and_keyed_reduces_stay_keyed() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.2), UnixMs::from_millis(1_200))
+            .expect("open");
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|b", buy(0.1), UnixMs::from_millis(1_300))
+            .expect("add");
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|c", sell(0.1), UnixMs::from_millis(1_400))
+            .expect("reduce");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Keyed {
+                order_key: "sig1|EmaTrend|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn unkeyed_fill_turns_keyed_position_mixed() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.2), UnixMs::from_millis(1_200))
+            .expect("open");
+        engine
+            .submit_order(sell(0.05), UnixMs::from_millis(1_300))
+            .expect("manual");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Mixed {
+                order_key: "sig1|EmaTrend|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn unkeyed_opening_is_other_even_after_keyed_adds() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order(buy(0.2), UnixMs::from_millis(1_200))
+            .expect("manual open");
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.1), UnixMs::from_millis(1_300))
+            .expect("keyed add");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Other
+        );
+    }
+
+    #[test]
+    fn foreign_key_opening_is_mixed() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|OtherStrategy|a", buy(0.1), UnixMs::from_millis(1_200))
+            .expect("open");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Mixed {
+                order_key: "sig1|OtherStrategy|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn strategy_prefix_must_end_at_a_separator() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent(
+                "sig1|EmaTrendFollowing|a",
+                buy(0.1),
+                UnixMs::from_millis(1_200),
+            )
+            .expect("open");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with("sig1|EmaTrend|")),
+            PositionOwner::Mixed {
+                order_key: "sig1|EmaTrendFollowing|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn flip_is_a_new_opening_and_flat_resets_ownership() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.1), UnixMs::from_millis(1_200))
+            .expect("open long");
+        // Manual sell of 0.3 flips to a short opened without a key.
+        engine
+            .submit_order(sell(0.3), UnixMs::from_millis(1_300))
+            .expect("flip");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Other
+        );
+
+        engine
+            .close_position_idempotent("close-x", instrument(), UnixMs::from_millis(1_400), None)
+            .expect("close");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Flat
+        );
+
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|b", sell(0.1), UnixMs::from_millis(1_500))
+            .expect("keyed short");
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Keyed {
+                order_key: "sig1|EmaTrend|b".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn keyed_bracket_children_count_as_the_strategy() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_bracket_idempotent(
+                "sig1|EmaTrend|a",
+                buy(0.2),
+                Some(Price::from_f64(90.0)),
+                None,
+                UnixMs::from_millis(1_200),
+            )
+            .expect("bracket entry");
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|b", buy(0.1), UnixMs::from_millis(1_300))
+            .expect("keyed add");
+        // The stop of the first lot fills and leaves the second lot open.
+        quote(&mut engine, 89.0, 1_400);
+        assert_eq!(
+            engine
+                .position(instrument())
+                .expect("position")
+                .map(|p| p.abs_qty),
+            Some(Qty::from_f64(0.1))
+        );
+        assert_eq!(
+            engine.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Keyed {
+                order_key: "sig1|EmaTrend|a".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn owner_survives_journal_restart() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_100);
+        engine
+            .submit_order_idempotent("sig1|EmaTrend|a", buy(0.2), UnixMs::from_millis(1_200))
+            .expect("open");
+        engine
+            .submit_order(sell(0.05), UnixMs::from_millis(1_300))
+            .expect("manual");
+        let restarted = restart(&engine, "owner");
+        assert_eq!(
+            restarted.position_key_owner(instrument(), |key| key.starts_with(PREFIX)),
+            PositionOwner::Mixed {
+                order_key: "sig1|EmaTrend|a".to_owned()
+            }
+        );
     }
 }

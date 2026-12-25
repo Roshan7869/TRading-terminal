@@ -8,6 +8,7 @@ pub mod preset;
 mod recording;
 pub mod replay;
 pub mod research;
+mod strategy_link;
 mod tape_links;
 pub mod workspace_presets;
 
@@ -150,6 +151,7 @@ pub enum Message {
     ),
     /// Paper risk desk, bracket/size inputs and trade journal actions.
     PaperDesk(paper_desk::Message),
+    StrategyLink(strategy_link::Message),
 }
 
 /// Bottom-drawer surfaces of the workspace. Each entry is wired to the
@@ -1631,6 +1633,9 @@ impl Dashboard {
             Message::PaperDesk(message) => {
                 self.paper_desk_update(message);
             }
+            Message::StrategyLink(message) => {
+                self.strategy_link_update(message);
+            }
             Message::RequestPalette => {
                 return (Task::none(), Some(Event::RequestPalette));
             }
@@ -2232,7 +2237,7 @@ impl Dashboard {
 
         if let Some(engine) = self.paper.engine() {
             let ledger = engine.ledger();
-            let episodes = data::journal::build_episodes(ledger);
+            let episodes = data::live_signals::episodes_with_strategy(engine);
             let equity = data::journal::equity_curve(ledger, engine.config().initial_cash_cents);
             let drawdown = data::journal::max_drawdown_cents(&equity);
             let companion = engine.companion();
