@@ -12,10 +12,13 @@ use data::chart::Basis;
 use data::chart::kline::series::{KlineSeries, SeriesColor};
 use data::market_scan::ScanMetric;
 use exchange::adapter::Exchange;
-use exchange::derivatives::{LiquidatedSide, Liquidation, LiquidationEvent, PerpSnapshot};
+use exchange::derivatives::{
+    LIQUIDATION_VENUES, LiquidatedSide, Liquidation, LiquidationCoverage, LiquidationEvent,
+    PerpSnapshot,
+};
 use exchange::options::OptionQuote;
 use exchange::unit::{PriceStep, Qty};
-use exchange::{Kline, Volume};
+use exchange::{Kline, OpenInterest, Volume};
 use std::path::PathBuf;
 
 const T0: u64 = 1_800_000_000_000;
@@ -103,6 +106,16 @@ fn ids_for(out: &TickOutput, venue: Venue) -> Vec<u64> {
         .into_iter()
         .filter(|(v, _)| *v == venue)
         .map(|(_, id)| id)
+        .collect()
+}
+
+fn oi_requests(out: &TickOutput) -> Vec<(Ticker, u64)> {
+    out.requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::OpenInterest { info, id } => Some((info.ticker, *id)),
+            _ => None,
+        })
         .collect()
 }
 
@@ -282,9 +295,52 @@ fn drive_price_cross(
 }
 
 fn scan_liquidation(intel: &MarketIntel, at: u64) -> Option<f64> {
+    liquidation_usd(intel, btc(), at)
+}
+
+fn liquidation_usd(intel: &MarketIntel, ticker: Ticker, at: u64) -> Option<f64> {
     intel
         .scanner
-        .value(&btc(), ScanMetric::LiquidationUsd1h, ms(at))
+        .value(&ticker, ScanMetric::LiquidationUsd1h, ms(at))
+}
+
+/// The venues whose liquidation feed is wanted, in [`LIQUIDATION_VENUES`] order.
+fn wanted_venues(intel: &MarketIntel) -> Vec<Venue> {
+    LIQUIDATION_VENUES
+        .into_iter()
+        .filter(|venue| intel.liquidations.contains_key(venue))
+        .collect()
+}
+
+fn connected(venue: Venue, since: u64) -> Message {
+    Message::Liquidation(
+        venue,
+        LiquidationEvent::Connected {
+            since: ms(since),
+            coverage: LiquidationCoverage::All,
+        },
+    )
+}
+
+/// A two-strike chain on BTC with one expiry 30 days out. Calls and puts at
+/// 50 000 and 70 000 quote an IV of 50%, and the underlying is 60 000.
+fn btc_chain(open_interest: f64) -> Vec<OptionQuote> {
+    let expiry = ms(T0 + 30 * 86_400_000);
+    let mut quotes = Vec::new();
+    for strike in [50_000.0, 60_000.0, 70_000.0] {
+        for is_call in [true, false] {
+            quotes.push(OptionQuote {
+                instrument: format!("BTC-{strike}-{is_call}"),
+                expiry,
+                strike,
+                is_call,
+                open_interest,
+                mark_iv: Some(0.5),
+                underlying_price: Some(60_000.0),
+            });
+        }
+    }
+    quotes
 }
 
 fn price_rule_id(intel: &MarketIntel) -> u64 {
@@ -305,7 +361,7 @@ fn nothing_is_requested_without_a_drawer_or_rules() {
         assert!(out.requests.is_empty(), "unexpected work at {at}");
         assert!(out.fired.is_empty());
     }
-    assert!(!intel.liquidations_wanted);
+    assert!(wanted_venues(&intel).is_empty());
 }
 
 #[test]
@@ -598,6 +654,191 @@ fn options_are_requested_only_while_the_options_drawer_is_open() {
     );
 
     assert!(option_requests(&tick(&mut intel, T0 + 300_000, None)).is_empty());
+}
+
+#[test]
+fn binance_open_interest_is_requested_for_a_rule_with_the_drawer_closed() {
+    let scratch = Scratch::new("oi-rule");
+    let mut intel = new_intel(&scratch);
+    let bybit = Ticker::new("BTCUSDT", Exchange::BybitLinear);
+    add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::OpenInterestChange1h,
+        AlertOp::Above,
+        "5",
+    );
+    add_rule(
+        &mut intel,
+        T0,
+        bybit,
+        AlertMetric::OpenInterestChange1h,
+        AlertOp::Above,
+        "5",
+    );
+
+    let out = tick(&mut intel, T0 + 1_000, None);
+    let requested = oi_requests(&out);
+    assert_eq!(
+        requested.len(),
+        1,
+        "Binance only, Bybit is polled from snapshots"
+    );
+    assert_eq!(requested[0].0, btc());
+
+    // In flight, so not again; due 5 minutes after it started.
+    assert!(oi_requests(&tick(&mut intel, T0 + 60_000, None)).is_empty());
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker: btc(),
+            id: requested[0].1,
+            result: Ok(Vec::new()),
+        },
+        ms(T0 + 61_000),
+    );
+    assert!(oi_requests(&tick(&mut intel, T0 + 300_999, None)).is_empty());
+    assert_eq!(oi_requests(&tick(&mut intel, T0 + 301_300, None)).len(), 1);
+}
+
+#[test]
+fn at_most_four_open_interest_requests_are_in_flight() {
+    let scratch = Scratch::new("oi-cap");
+    let mut intel = new_intel(&scratch);
+    for symbol in ["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT", "EEEUSDT"] {
+        add_rule(
+            &mut intel,
+            T0,
+            Ticker::new(symbol, Exchange::BinanceLinear),
+            AlertMetric::OpenInterestChange1h,
+            AlertOp::Above,
+            "5",
+        );
+    }
+
+    let started = oi_requests(&tick(&mut intel, T0 + 1_000, None));
+    assert_eq!(started.len(), 4);
+    assert!(oi_requests(&tick(&mut intel, T0 + 2_000, None)).is_empty());
+
+    let (ticker, id) = started[0];
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker,
+            id,
+            result: Ok(Vec::new()),
+        },
+        ms(T0 + 2_500),
+    );
+    let next = oi_requests(&tick(&mut intel, T0 + 3_000, None));
+    assert_eq!(next.len(), 1);
+    assert!(started.iter().all(|(t, _)| *t != next[0].0));
+}
+
+#[test]
+fn scan_open_interest_follows_the_top_binance_tickers_and_stops_when_closed() {
+    let scratch = Scratch::new("oi-scan");
+    let mut intel = new_intel(&scratch);
+    let polled = tick(&mut intel, T0, MS_DRAWER);
+    let snaps: Vec<PerpSnapshot> = (0..31)
+        .map(|i| {
+            let mut s = snap(
+                Ticker::new(&format!("SYM{i:02}USDT"), Exchange::BinanceLinear),
+                T0 + 100,
+                10.0,
+            );
+            s.turnover_24h_usd = Some(10_000_000.0 + i as f64 * 1_000_000.0);
+            s
+        })
+        .collect();
+    answer_snapshots(&mut intel, &polled, T0 + 100, &snaps);
+    // Candidates are chosen at the end of a report, as for bars.
+    let _ = tick(&mut intel, T0 + 1_000, MS_DRAWER);
+
+    let requested = oi_requests(&tick(&mut intel, T0 + 2_000, MS_DRAWER));
+    assert_eq!(requested.len(), 4, "capped while in flight");
+    assert_eq!(intel.oi_candidates.len(), 30, "top 30 by turnover");
+    assert_eq!(
+        intel.oi_candidates[0],
+        Ticker::new("SYM30USDT", Exchange::BinanceLinear)
+    );
+
+    // Closing the scan stops the scan's tickers, but a rule would still work.
+    let _ = tick(&mut intel, T0 + 3_000, None);
+    for (ticker, id) in &requested {
+        let _ = intel.update(
+            Message::OpenInterest {
+                ticker: *ticker,
+                id: *id,
+                result: Ok(Vec::new()),
+            },
+            ms(T0 + 3_100),
+        );
+    }
+    assert!(oi_requests(&tick(&mut intel, T0 + 4_000, None)).is_empty());
+}
+
+#[test]
+fn an_open_interest_message_fires_an_alert_on_binance() {
+    let scratch = Scratch::new("oi-alert");
+    let mut intel = new_intel(&scratch);
+    let rule = add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::OpenInterestChange1h,
+        AlertOp::Above,
+        "5",
+    )
+    .expect("rule added");
+
+    // Flat open interest is the baseline, which never fires.
+    let first = oi_requests(&tick(&mut intel, T0 + 1_000, None));
+    let flat = vec![
+        OpenInterest {
+            time: ms(T0 - 60 * MINUTE),
+            value: 100.0,
+        },
+        OpenInterest {
+            time: ms(T0),
+            value: 100.0,
+        },
+    ];
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker: btc(),
+            id: first[0].1,
+            result: Ok(flat),
+        },
+        ms(T0 + 2_000),
+    );
+    assert!(tick(&mut intel, T0 + 2_500, None).fired.is_empty());
+
+    // Ten per cent more open interest than an hour earlier, five minutes later.
+    let second = oi_requests(&tick(&mut intel, T0 + 301_500, None));
+    assert_eq!(second.len(), 1);
+    let rising = vec![
+        OpenInterest {
+            time: ms(T0 - 55 * MINUTE),
+            value: 100.0,
+        },
+        OpenInterest {
+            time: ms(T0 + 5 * MINUTE),
+            value: 110.0,
+        },
+    ];
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker: btc(),
+            id: second[0].1,
+            result: Ok(rising),
+        },
+        ms(T0 + 301_600),
+    );
+
+    let fired = tick(&mut intel, T0 + 301_700, None).fired;
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].rule_id, rule);
+    assert_eq!(fired[0].ticker, btc());
 }
 
 // ---------------------------------------------------------------------------
@@ -947,42 +1188,62 @@ fn price_rule_fires_end_to_end_through_snapshots() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn liquidation_feed_is_wanted_only_for_the_scan_drawer_or_a_liquidation_rule() {
+fn liquidation_feeds_are_wanted_per_venue_by_drawer_and_rule() {
     let scratch = Scratch::new("liq-wanted");
     let mut intel = new_intel(&scratch);
 
     let _ = tick(&mut intel, T0, None);
-    assert!(!intel.liquidations_wanted);
+    assert!(wanted_venues(&intel).is_empty());
     let _ = tick(&mut intel, T0 + 1_000, Some(DrawerKind::Alerts));
-    assert!(!intel.liquidations_wanted);
-    let _ = tick(&mut intel, T0 + 2_000, MS_DRAWER);
-    assert!(intel.liquidations_wanted);
-    let _ = tick(&mut intel, T0 + 3_000, None);
-    assert!(!intel.liquidations_wanted);
+    assert!(wanted_venues(&intel).is_empty());
 
+    // The scan wants every enabled venue with a liquidation feed, not Hyperliquid.
+    let _ = tick(&mut intel, T0 + 2_000, MS_DRAWER);
+    assert_eq!(
+        wanted_venues(&intel),
+        vec![Venue::Binance, Venue::Bybit, Venue::Okex]
+    );
+
+    // Toggling Bybit leaves Binance's feed and its state alone.
+    let _ = intel.update(connected(Venue::Binance, T0 - 3_600_000), ms(T0 + 2_500));
+    let _ = intel.update(Message::ToggleVenue(Venue::Bybit), ms(T0 + 3_000));
+    let _ = tick(&mut intel, T0 + 3_000, MS_DRAWER);
+    assert_eq!(wanted_venues(&intel), vec![Venue::Binance, Venue::Okex]);
+    assert!(intel.liquidations[&Venue::Binance].connected);
+
+    let _ = intel.update(Message::ToggleVenue(Venue::Bybit), ms(T0 + 4_000));
+    let _ = tick(&mut intel, T0 + 4_000, MS_DRAWER);
+    assert_eq!(wanted_venues(&intel).len(), 3);
+    assert!(!intel.liquidations[&Venue::Bybit].connected, "fresh feed");
+
+    let _ = tick(&mut intel, T0 + 5_000, None);
+    assert!(wanted_venues(&intel).is_empty());
+
+    // A rule on a Bybit ticker wants only Bybit.
+    let bybit = Ticker::new("BTCUSDT", Exchange::BybitLinear);
     let id = add_rule(
         &mut intel,
-        T0 + 4_000,
-        btc(),
+        T0 + 6_000,
+        bybit,
         AlertMetric::LiquidationUsd1h,
         AlertOp::Above,
         "1000",
     )
     .expect("liquidation rule added");
-    let _ = tick(&mut intel, T0 + 5_000, Some(DrawerKind::Alerts));
-    assert!(intel.liquidations_wanted);
-
-    let _ = intel.update(Message::SetEnabled(id, false), ms(T0 + 6_000));
     let _ = tick(&mut intel, T0 + 7_000, Some(DrawerKind::Alerts));
-    assert!(!intel.liquidations_wanted);
+    assert_eq!(wanted_venues(&intel), vec![Venue::Bybit]);
 
-    let _ = intel.update(Message::SetEnabled(id, true), ms(T0 + 8_000));
+    let _ = intel.update(Message::SetEnabled(id, false), ms(T0 + 8_000));
     let _ = tick(&mut intel, T0 + 9_000, Some(DrawerKind::Alerts));
-    assert!(intel.liquidations_wanted);
+    assert!(wanted_venues(&intel).is_empty());
+
+    let _ = intel.update(Message::SetEnabled(id, true), ms(T0 + 10_000));
+    let _ = tick(&mut intel, T0 + 11_000, Some(DrawerKind::Alerts));
+    assert_eq!(wanted_venues(&intel), vec![Venue::Bybit]);
 
     // Demo never listens.
-    let _ = run_tick(&mut intel, T0 + 10_000, Some(DrawerKind::Alerts), true);
-    assert!(!intel.liquidations_wanted);
+    let _ = run_tick(&mut intel, T0 + 12_000, Some(DrawerKind::Alerts), true);
+    assert!(wanted_venues(&intel).is_empty());
 }
 
 #[test]
@@ -1000,10 +1261,7 @@ fn connected_sets_coverage_and_disconnected_clears_it() {
 
     assert_eq!(scan_liquidation(&intel, T0), None, "no feed, no value");
 
-    let _ = intel.update(
-        Message::Liquidation(LiquidationEvent::Connected(ms(T0 - 2 * 3_600_000))),
-        ms(T0),
-    );
+    let _ = intel.update(connected(Venue::Binance, T0 - 2 * 3_600_000), ms(T0));
     assert_eq!(
         scan_liquidation(&intel, T0),
         Some(0.0),
@@ -1018,25 +1276,182 @@ fn connected_sets_coverage_and_disconnected_clears_it() {
         notional_usd: 1_000.0,
     };
     let _ = intel.update(
-        Message::Liquidation(LiquidationEvent::Liquidations(vec![event])),
+        Message::Liquidation(Venue::Binance, LiquidationEvent::Liquidations(vec![event])),
         ms(T0 + 1_000),
     );
     assert_eq!(scan_liquidation(&intel, T0 + 1_000), Some(1_000.0));
 
     let _ = intel.update(
-        Message::Liquidation(LiquidationEvent::Disconnected("reset".to_owned())),
+        Message::Liquidation(
+            Venue::Binance,
+            LiquidationEvent::Disconnected("reset".to_owned()),
+        ),
         ms(T0 + 2_000),
     );
-    assert_eq!(intel.liquidations_error.as_deref(), Some("reset"));
+    let binance = &intel.liquidations[&Venue::Binance];
+    assert_eq!(binance.error.as_deref(), Some("reset"));
+    assert!(!binance.connected);
     assert_eq!(scan_liquidation(&intel, T0 + 2_000), None);
 
     // Connected is ignored once nothing wants the feed.
     let _ = tick(&mut intel, T0 + 3_000, None);
     let _ = intel.update(
-        Message::Liquidation(LiquidationEvent::Connected(ms(T0 - 2 * 3_600_000))),
+        connected(Venue::Binance, T0 - 2 * 3_600_000),
         ms(T0 + 3_000),
     );
     assert_eq!(scan_liquidation(&intel, T0 + 3_000), None);
+}
+
+#[test]
+fn one_venue_disconnecting_leaves_the_others_totals() {
+    let scratch = Scratch::new("liq-venues");
+    let mut intel = new_intel(&scratch);
+    let bybit = Ticker::new("BTCUSDT", Exchange::BybitLinear);
+    let polled = tick(&mut intel, T0, MS_DRAWER);
+    answer_snapshots(
+        &mut intel,
+        &polled,
+        T0 + 100,
+        &[snap(btc(), T0 + 100, 100.0), snap(bybit, T0 + 100, 100.0)],
+    );
+    let _ = intel.update(connected(Venue::Binance, T0 - 2 * 3_600_000), ms(T0));
+    let _ = intel.update(connected(Venue::Bybit, T0 - 2 * 3_600_000), ms(T0));
+
+    let event = |ticker: Ticker| Liquidation {
+        ticker,
+        time: ms(T0 - 30 * MINUTE),
+        side: LiquidatedSide::Short,
+        price: 100.0,
+        notional_usd: 1_000.0,
+    };
+    let _ = intel.update(
+        Message::Liquidation(
+            Venue::Binance,
+            LiquidationEvent::Liquidations(vec![event(btc())]),
+        ),
+        ms(T0 + 1_000),
+    );
+    let _ = intel.update(
+        Message::Liquidation(
+            Venue::Bybit,
+            LiquidationEvent::Liquidations(vec![event(bybit)]),
+        ),
+        ms(T0 + 1_000),
+    );
+    assert_eq!(liquidation_usd(&intel, btc(), T0 + 1_000), Some(1_000.0));
+    assert_eq!(liquidation_usd(&intel, bybit, T0 + 1_000), Some(1_000.0));
+
+    let _ = intel.update(
+        Message::Liquidation(
+            Venue::Bybit,
+            LiquidationEvent::Disconnected("socket closed".to_owned()),
+        ),
+        ms(T0 + 2_000),
+    );
+    assert_eq!(liquidation_usd(&intel, btc(), T0 + 2_000), Some(1_000.0));
+    assert_eq!(liquidation_usd(&intel, bybit, T0 + 2_000), None);
+    assert_eq!(
+        intel.liquidations[&Venue::Bybit].error.as_deref(),
+        Some("socket closed")
+    );
+}
+
+#[test]
+fn a_late_event_from_an_unwanted_venue_is_ignored() {
+    let scratch = Scratch::new("liq-late");
+    let mut intel = new_intel(&scratch);
+    let bybit = Ticker::new("BTCUSDT", Exchange::BybitLinear);
+    let polled = tick(&mut intel, T0, MS_DRAWER);
+    answer_snapshots(
+        &mut intel,
+        &polled,
+        T0 + 100,
+        &[snap(bybit, T0 + 100, 100.0)],
+    );
+
+    // The drawer closes, so Bybit's feed is dropped.
+    let _ = tick(&mut intel, T0 + 1_000, None);
+    assert!(!intel.liquidations.contains_key(&Venue::Bybit));
+
+    let late = Liquidation {
+        ticker: bybit,
+        time: ms(T0 + 500),
+        side: LiquidatedSide::Long,
+        price: 100.0,
+        notional_usd: 5_000.0,
+    };
+    let _ = intel.update(
+        Message::Liquidation(Venue::Bybit, LiquidationEvent::Liquidations(vec![late])),
+        ms(T0 + 1_100),
+    );
+    let _ = intel.update(connected(Venue::Bybit, T0 - 2 * 3_600_000), ms(T0 + 1_200));
+    assert!(!intel.liquidations.contains_key(&Venue::Bybit));
+
+    // Wanted again: the late event was never counted.
+    let _ = tick(&mut intel, T0 + 2_000, MS_DRAWER);
+    let _ = intel.update(connected(Venue::Bybit, T0 - 2 * 3_600_000), ms(T0 + 2_100));
+    assert_eq!(liquidation_usd(&intel, bybit, T0 + 2_100), Some(0.0));
+}
+
+#[test]
+fn scan_liquidation_note_lists_wanted_venues_and_clips_errors() {
+    let scratch = Scratch::new("liq-note");
+    let mut intel = new_intel(&scratch);
+    let _ = intel.update(Message::ToggleVenue(Venue::Hyperliquid), ms(T0));
+    assert_eq!(
+        intel.liquidation_note(),
+        None,
+        "nothing wanted, nothing said"
+    );
+
+    let _ = intel.update(Message::ToggleVenue(Venue::Hyperliquid), ms(T0 + 50));
+    let _ = tick(&mut intel, T0, MS_DRAWER);
+    let _ = intel.update(connected(Venue::Binance, T0 - 3_600_000), ms(T0 + 100));
+    let long_error = "x".repeat(300);
+    let _ = intel.update(
+        Message::Liquidation(
+            Venue::Okex,
+            LiquidationEvent::Disconnected(long_error.clone()),
+        ),
+        ms(T0 + 200),
+    );
+
+    let note = intel.liquidation_note().expect("note while wanted");
+    assert!(
+        note.contains("Binance live (largest per symbol per second)"),
+        "{note}"
+    );
+    assert!(note.contains("OKX disconnected: xxx"), "{note}");
+    assert!(note.contains("(partial feed)"), "{note}");
+    assert!(
+        note.contains("Bybit connecting (valued at bankruptcy price)"),
+        "{note}"
+    );
+    assert!(note.contains("Hyperliquid has none."), "{note}");
+    assert!(note.contains("lower bounds"), "{note}");
+    assert!(!note.contains(&long_error), "{note}");
+    assert!(note.len() < 400, "{note}");
+
+    // With no feed wanted, only Hyperliquid is said, and nothing once it is off.
+    let _ = tick(&mut intel, T0 + 300, None);
+    assert_eq!(
+        intel.liquidation_note().as_deref(),
+        Some("Liquidations: Hyperliquid has none.")
+    );
+    let _ = intel.update(Message::ToggleVenue(Venue::Hyperliquid), ms(T0 + 400));
+    assert_eq!(intel.liquidation_note(), None);
+}
+
+#[test]
+fn heat_is_a_single_hue_scale_that_stays_in_range() {
+    use view::heat_alpha;
+    let range = (0.40, 0.60);
+    assert!((heat_alpha(0.40, range) - 0.08).abs() < 1e-6);
+    assert!((heat_alpha(0.60, range) - 0.75).abs() < 1e-6);
+    assert!(heat_alpha(0.50, range) > 0.08 && heat_alpha(0.50, range) < 0.75);
+    // A flat surface has no spread, so every cell takes the middle.
+    let flat = heat_alpha(0.50, (0.50, 0.50));
+    assert!((flat - 0.415).abs() < 1e-6, "{flat}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,13 +1824,18 @@ fn form_error_for(ticker: Ticker, metric: AlertMetric) -> (MarketIntel, Option<S
 fn conditions_that_can_never_get_data_are_refused_with_the_metric_and_venue() {
     use AlertMetric::*;
     let cases = [
-        (Exchange::BinanceLinear, OpenInterestChange1h, false),
+        (Exchange::BinanceLinear, OpenInterestChange1h, true),
+        (Exchange::BinanceInverse, OpenInterestChange1h, false),
         (Exchange::BybitLinear, OpenInterestChange1h, true),
         (Exchange::OkexLinear, SpreadBps, false),
         (Exchange::HyperliquidLinear, BookImbalance, false),
         (Exchange::BybitLinear, SpreadBps, true),
         (Exchange::BinanceLinear, LiquidationUsd1h, true),
-        (Exchange::BybitLinear, LiquidationUsd1h, false),
+        (Exchange::BybitLinear, LiquidationUsd1h, true),
+        (Exchange::OkexLinear, LiquidationUsd1h, true),
+        (Exchange::HyperliquidLinear, LiquidationUsd1h, false),
+        (Exchange::BinanceSpot, LiquidationUsd1h, false),
+        (Exchange::BybitInverse, LiquidationUsd1h, false),
         (Exchange::BinanceSpot, FundingRate8h, false),
         (Exchange::BybitInverse, Premium, false),
         (Exchange::MexcLinear, FundingRate8h, false),
@@ -1804,4 +2224,119 @@ fn options_view_survives_an_extreme_chain() {
     );
     let _ = intel.update(Message::SetExpiry(None), ms(T0 + 400));
     let _ = drawer(&intel, DrawerKind::Options, None);
+}
+
+#[test]
+fn volatility_surface_follows_the_currency() {
+    let scratch = Scratch::new("surface-currency");
+    let mut intel = new_intel(&scratch);
+    let out = tick(&mut intel, T0, Some(DrawerKind::Options));
+    let request = option_requests(&out);
+
+    let _ = intel.update(
+        Message::OptionQuotes {
+            currency: Currency::Btc,
+            id: request[0].1,
+            result: Ok(btc_chain(10.0)),
+        },
+        ms(T0 + 100),
+    );
+    let surface = intel.options.surface.as_ref().expect("surface for BTC");
+    assert_eq!(surface.rows.len(), 1);
+    assert!(
+        surface.rows[0].iv[5].is_some(),
+        "the 1.00 cell is on the strikes"
+    );
+
+    // ETH has no quotes, so there is no surface.
+    let _ = intel.update(Message::SetCurrency(Currency::Eth), ms(T0 + 200));
+    assert!(intel.options.surface.is_none());
+
+    let _ = intel.update(Message::SetCurrency(Currency::Btc), ms(T0 + 300));
+    assert!(intel.options.surface.is_some());
+}
+
+#[test]
+fn volatility_view_does_not_need_gamma() {
+    let scratch = Scratch::new("surface-no-gamma");
+    let mut intel = new_intel(&scratch);
+    let out = tick(&mut intel, T0, Some(DrawerKind::Options));
+    let request = option_requests(&out);
+
+    // Zero open interest leaves no gamma legs, but the quotes still carry IV.
+    let _ = intel.update(
+        Message::OptionQuotes {
+            currency: Currency::Btc,
+            id: request[0].1,
+            result: Ok(btc_chain(0.0)),
+        },
+        ms(T0 + 100),
+    );
+    assert!(intel.options.gamma.is_none());
+    assert!(intel.options.surface.is_some());
+
+    let _ = intel.update(
+        Message::SetOptionsView(OptionsView::Volatility),
+        ms(T0 + 200),
+    );
+    assert_eq!(intel.options.view, OptionsView::Volatility);
+    let _ = drawer(&intel, DrawerKind::Options, None);
+
+    let _ = intel.update(Message::SetOptionsView(OptionsView::Gamma), ms(T0 + 300));
+    assert_eq!(intel.options.view, OptionsView::Gamma);
+    let _ = drawer(&intel, DrawerKind::Options, None);
+}
+
+#[test]
+fn scan_and_options_render_the_new_states() {
+    let scratch = Scratch::new("views-new");
+    let mut intel = new_intel(&scratch);
+
+    // Scan with Binance open interest and a liquidation feed in each state.
+    let polled = tick(&mut intel, T0, MS_DRAWER);
+    answer_snapshots(
+        &mut intel,
+        &polled,
+        T0 + 100,
+        &[snap(btc(), T0 + 100, 100.0)],
+    );
+    let _ = intel.update(connected(Venue::Binance, T0 - 3_600_000), ms(T0 + 200));
+    let _ = intel.update(
+        Message::Liquidation(Venue::Okex, LiquidationEvent::Disconnected("x".repeat(200))),
+        ms(T0 + 300),
+    );
+    let _ = tick(&mut intel, T0 + 1_000, MS_DRAWER);
+    let _ = drawer(&intel, DrawerKind::MarketScan, None);
+
+    // Volatility with a surface, then with spot but no usable surface.
+    let out = tick(&mut intel, T0 + 2_000, Some(DrawerKind::Options));
+    let request = option_requests(&out);
+    let _ = intel.update(
+        Message::OptionQuotes {
+            currency: Currency::Btc,
+            id: request[0].1,
+            result: Ok(btc_chain(10.0)),
+        },
+        ms(T0 + 2_100),
+    );
+    let _ = intel.update(
+        Message::SetOptionsView(OptionsView::Volatility),
+        ms(T0 + 2_200),
+    );
+    let _ = drawer(&intel, DrawerKind::Options, None);
+    let _ = intel.update(Message::SetCurrency(Currency::Eth), ms(T0 + 2_300));
+    let _ = drawer(&intel, DrawerKind::Options, None);
+    let _ = intel.update(Message::SetCurrency(Currency::Btc), ms(T0 + 2_400));
+    let _ = intel.update(Message::SetOptionsView(OptionsView::Gamma), ms(T0 + 2_500));
+    let _ = drawer(&intel, DrawerKind::Options, None);
+}
+
+#[test]
+fn each_liquidation_gap_names_its_limit() {
+    let hyperliquid =
+        data_gap(Exchange::HyperliquidLinear, AlertMetric::LiquidationUsd1h).expect("refused");
+    assert!(hyperliquid.contains("per user address"), "{hyperliquid}");
+
+    let spot = data_gap(Exchange::BinanceSpot, AlertMetric::LiquidationUsd1h).expect("refused");
+    assert!(spot.contains("Binance, Bybit and OKX"), "{spot}");
 }

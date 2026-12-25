@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::{sync::Arc, time::Duration};
 
 const OKX_PING_PAYLOAD: &[u8] = b"ping";
-const OKX_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text(
+pub(super) const OKX_HEARTBEAT: HeartbeatPolicy = HeartbeatPolicy::ping_after_idle_text(
     OKX_PING_PAYLOAD,
     Duration::from_secs(20),
     Duration::from_secs(20),

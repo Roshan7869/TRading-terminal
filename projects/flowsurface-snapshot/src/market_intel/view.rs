@@ -1,7 +1,7 @@
 //! Drawer views. Everything shown here is precomputed by the tick or by an
 //! update, so drawing never walks the ticker universe.
 
-use super::{Currency, MarketIntel, Message, VENUES};
+use super::{Currency, LiquidationFeed, MarketIntel, Message, OptionsView, VENUES};
 use crate::screen::dashboard::DrawerKind;
 use crate::style::{self, text_size};
 
@@ -9,17 +9,23 @@ use data::UserTimezone;
 use data::alerts::{AlertMetric, AlertOp, MetricAlertEntry, MetricAlertRule, RuleStatus};
 use data::config::timezone::TimeLabelKind;
 use data::market_scan::{ScanMetric, ScanRow};
-use data::options::DEALER_ASSUMPTION;
+use data::options::{DEALER_ASSUMPTION, SURFACE_MONEYNESS};
 use exchange::adapter::Venue;
+use exchange::derivatives::LIQUIDATION_VENUES;
 use exchange::{Ticker, Timeframe, UnixMs};
 
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, space, text, text_input,
+    Column, button, column, container, pick_list, row, scrollable, space, text, text_input,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 const DRAWER_HEIGHT: f32 = 260.0;
 const STRIKES_SHOWN: usize = 25;
+/// Heat of the volatility table: the faintest and the strongest cell.
+const HEAT_MIN: f32 = 0.08;
+const HEAT_MAX: f32 = 0.75;
+/// Longest error shown in the drawer, in characters.
+const ERROR_CHARS: usize = 60;
 
 /// Body of one of the three market intelligence drawers.
 pub fn drawer<'a>(
@@ -203,10 +209,112 @@ pub(super) fn status_text(rule: &MetricAlertRule, status: Option<RuleStatus>) ->
     }
 }
 
+/// One venue's liquidation state, in a few words. Binance and OKX totals are
+/// lower bounds, and Bybit values each liquidation at its bankruptcy price.
+fn liquidation_feed_text(venue: Venue, feed: &LiquidationFeed) -> String {
+    let note = match venue {
+        Venue::Binance => "largest per symbol per second",
+        Venue::Okex => "partial feed",
+        Venue::Bybit => "valued at bankruptcy price",
+        Venue::Hyperliquid | Venue::Mexc => "",
+    };
+    match &feed.error {
+        Some(error) if !feed.connected => {
+            format!("{venue} disconnected: {} ({note})", clip(error))
+        }
+        _ if feed.connected => format!("{venue} live ({note})"),
+        _ => format!("{venue} connecting ({note})"),
+    }
+}
+
+/// Keeps an error to one short line.
+fn clip(text: &str) -> String {
+    if text.chars().count() <= ERROR_CHARS {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(ERROR_CHARS - 3).collect();
+        format!("{head}...")
+    }
+}
+
+/// Text for an implied volatility in `[0, 1]` shown as percent, or "-".
+fn iv_text(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |iv| format!("{:.1}", iv * 100.0))
+}
+
+/// Risk reversal or butterfly in vol points with a sign, or "-".
+fn vol_points(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| format!("{:+.1}", v * 100.0))
+}
+
+/// Background alpha of an IV cell. The middle of the scale when the range has
+/// no width.
+pub(super) fn heat_alpha(iv: f64, (low, high): (f64, f64)) -> f32 {
+    let t = if high > low {
+        ((iv - low) / (high - low)).clamp(0.0, 1.0) as f32
+    } else {
+        0.5
+    };
+    HEAT_MIN + (HEAT_MAX - HEAT_MIN) * t
+}
+
+/// An IV cell with a primary-hue background, or a plain "-" for no strike.
+fn heat_cell<'a>(iv: Option<f64>, range: Option<(f64, f64)>) -> Element<'a, Message> {
+    let Some(iv) = iv else {
+        return cell("-", 2);
+    };
+    let alpha = range.map(|range| heat_alpha(iv, range));
+    container(small(iv_text(Some(iv))))
+        .width(Length::FillPortion(2))
+        .style(move |theme: &iced::Theme| {
+            let primary = theme.extended_palette().primary.base.color;
+            container::Style {
+                background: alpha.map(|a| Color { a, ..primary }.into()),
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 impl MarketIntel {
     fn demo_notice<'a>(&self) -> Option<Element<'a, Message>> {
         self.demo
             .then(|| small("Demo workspace is offline: market data is not fetched here.").into())
+    }
+
+    /// The scan's liquidation line: wanted venues only, plus Hyperliquid.
+    pub(super) fn liquidation_note(&self) -> Option<String> {
+        let feeds: Vec<String> = LIQUIDATION_VENUES
+            .into_iter()
+            .filter_map(|venue| {
+                self.liquidations
+                    .get(&venue)
+                    .map(|feed| liquidation_feed_text(venue, feed))
+            })
+            .collect();
+        let hyperliquid = self.enabled_venues.contains(&Venue::Hyperliquid);
+        if feeds.is_empty() && !hyperliquid {
+            return None;
+        }
+
+        let mut note = "Liquidations:".to_owned();
+        if !feeds.is_empty() {
+            note.push_str(&format!(
+                " {}. Totals need 1h of listening.",
+                feeds.join(", ")
+            ));
+            if self
+                .liquidations
+                .keys()
+                .any(|venue| matches!(venue, Venue::Binance | Venue::Okex))
+            {
+                note.push_str(" Binance and OKX totals are lower bounds.");
+            }
+        }
+        if hyperliquid {
+            note.push_str(" Hyperliquid has none.");
+        }
+        Some(note)
     }
 
     fn scan_view(&self) -> Element<'_, Message> {
@@ -247,13 +355,13 @@ impl MarketIntel {
             .join("  |  ");
         body = body.push(small(status));
 
-        if self.liquidations_wanted {
-            let note = "Liquidations: Binance only, at most one per symbol per second, \
-                        so totals are a lower bound";
-            body = body.push(match &self.liquidations_error {
-                Some(error) => small(format!("{note}. Feed disconnected: {error}")),
-                None => small(note),
-            });
+        if let Some(note) = self.liquidation_note() {
+            body = body.push(small(note));
+        }
+        if self.enabled_venues.contains(&Venue::Binance) {
+            body = body.push(small(
+                "OI change is in coins. Binance: top 30 by turnover, 5 minute data.",
+            ));
         }
 
         let Some(report) = self.report.as_ref() else {
@@ -482,34 +590,54 @@ impl MarketIntel {
                     .on_press(Message::SetCurrency(currency)),
             );
         }
-        let choices: Vec<ExpiryChoice> = std::iter::once(ExpiryChoice(None))
-            .chain(options.expiries.iter().map(|e| ExpiryChoice(Some(*e))))
-            .collect();
-        controls = controls
-            .push(
+        for (view, label) in [
+            (OptionsView::Gamma, "Gamma"),
+            (OptionsView::Volatility, "Volatility"),
+        ] {
+            controls = controls
+                .push(chip(label, options.view == view).on_press(Message::SetOptionsView(view)));
+        }
+        // The volatility view shows every expiry, so the expiry pick list is hidden.
+        if options.view == OptionsView::Gamma {
+            let choices: Vec<ExpiryChoice> = std::iter::once(ExpiryChoice(None))
+                .chain(options.expiries.iter().map(|e| ExpiryChoice(Some(*e))))
+                .collect();
+            controls = controls.push(
                 pick_list(choices, Some(ExpiryChoice(options.expiry)), |choice| {
                     Message::SetExpiry(choice.0)
                 })
                 .text_size(text_size::SMALL),
-            )
-            .push(small(source_text(
-                "Deribit",
-                options.schedules.get(&options.currency),
-                now,
-            )));
+            );
+        }
+        controls = controls.push(small(source_text(
+            "Deribit",
+            options.schedules.get(&options.currency),
+            now,
+        )));
 
         let mut body = column![controls].spacing(4);
         if let Some(notice) = self.demo_notice() {
             body = body.push(notice);
         }
 
+        match options.view {
+            OptionsView::Gamma => self.gamma_body(body),
+            OptionsView::Volatility => self.volatility_body(body),
+        }
+    }
+
+    fn empty_options_text(&self) -> &'static str {
+        if self.options.quotes.contains_key(&self.options.currency) {
+            "No usable quotes or spot price for this selection"
+        } else {
+            "Waiting for first update"
+        }
+    }
+
+    fn gamma_body<'a>(&'a self, mut body: Column<'a, Message>) -> Element<'a, Message> {
+        let options = &self.options;
         let (Some(report), Some((spot, spot_source))) = (&options.gamma, &options.spot) else {
-            let empty = if options.quotes.contains_key(&options.currency) {
-                "No usable quotes or spot price for this selection"
-            } else {
-                "Waiting for first update"
-            };
-            return body.push(small(empty)).into();
+            return body.push(small(self.empty_options_text())).into();
         };
 
         // With "All expiries", the nearest expiry stands for max pain and ATM IV.
@@ -611,6 +739,45 @@ impl MarketIntel {
             .spacing(12),
         )
         .into()
+    }
+
+    /// Implied volatility per expiry on the moneyness grid. Needs no gamma.
+    fn volatility_body<'a>(&'a self, mut body: Column<'a, Message>) -> Element<'a, Message> {
+        let options = &self.options;
+        let (Some(surface), Some((spot, spot_source))) = (&options.surface, &options.spot) else {
+            return body.push(small(self.empty_options_text())).into();
+        };
+
+        body = body.push(small(format!(
+            "Spot {} ({spot_source})  |  IV in %, strike as % of forward. RR = 25d call minus \
+             25d put; BF = wings minus ATM. '-' = no listed strike there; nothing is extrapolated.",
+            price_text(*spot),
+        )));
+
+        // Every column is two portions, so the table fits a 1366 px window.
+        let mut header = row![cell("Expiry", 2)].spacing(4);
+        for moneyness in SURFACE_MONEYNESS {
+            header = header.push(cell(format!("{:.0}%", moneyness * 100.0), 2));
+        }
+        header = header
+            .push(cell("ATM", 2))
+            .push(cell("RR 25d", 2))
+            .push(cell("BF 25d", 2));
+
+        let mut rows = column![].spacing(1);
+        for surface_row in &surface.rows {
+            let mut line = row![cell(date_text(surface_row.expiry), 2)].spacing(4);
+            for iv in surface_row.iv {
+                line = line.push(heat_cell(iv, surface.iv_range));
+            }
+            line = line
+                .push(cell(iv_text(surface_row.atm_iv), 2))
+                .push(cell(vol_points(surface_row.risk_reversal_25d), 2))
+                .push(cell(vol_points(surface_row.butterfly_25d), 2));
+            rows = rows.push(line);
+        }
+
+        body.push(header).push(scroll(rows)).into()
     }
 }
 

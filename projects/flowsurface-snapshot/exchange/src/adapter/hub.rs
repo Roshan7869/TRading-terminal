@@ -4,6 +4,8 @@ pub mod hyperliquid;
 pub mod mexc;
 pub mod okex;
 
+mod liquidation_feed;
+
 use super::AdapterError;
 
 use super::http::spawn_fetch_worker;

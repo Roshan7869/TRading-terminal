@@ -9,6 +9,7 @@ use super::{AdapterError, HttpHub, RequestPort};
 use std::{path::PathBuf, time::Duration};
 
 pub mod fetch;
+pub mod liquidations;
 pub mod stream;
 mod trades;
 
