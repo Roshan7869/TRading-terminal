@@ -423,6 +423,7 @@ mod tests {
             avg_exit_price: None,
             gross_pnl_cents: net_pnl_cents,
             fees_cents: 0,
+            funding_cents: 0,
             net_pnl_cents,
             fill_count: 2,
             setup: None,

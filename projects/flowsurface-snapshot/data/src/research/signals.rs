@@ -134,6 +134,69 @@ pub struct SignalHeader {
     pub lookahead: Lookahead,
     #[serde(default)]
     pub not_modelled: Vec<String>,
+    /// The Python file the strategy was read from. Absent in older exports.
+    #[serde(default)]
+    pub strategy_file: Option<String>,
+    /// The parameter values the strategy ran with.
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// Values changed from the strategy's own. Empty for a plain export.
+    #[serde(default, deserialize_with = "lenient_variant")]
+    pub variant: BTreeMap<String, serde_json::Value>,
+    /// Every tunable parameter with its type and range. A malformed table is
+    /// read as empty, so the file itself still loads.
+    #[serde(default, deserialize_with = "lenient_param_space")]
+    pub param_space: BTreeMap<String, ParamSpace>,
+}
+
+/// One tunable parameter as the exporter describes it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ParamSpace {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub low: Option<f64>,
+    #[serde(default)]
+    pub high: Option<f64>,
+    #[serde(default)]
+    pub options: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub default: serde_json::Value,
+}
+
+impl SignalHeader {
+    /// "ema_fast=7, atr_multiplier=1.5" for a variant export, `None` for a
+    /// plain one.
+    pub fn variant_label(&self) -> Option<String> {
+        if self.variant.is_empty() {
+            return None;
+        }
+        Some(
+            self.variant
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+
+fn lenient_variant<'de, D>(deserializer: D) -> Result<BTreeMap<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)?
+            .unwrap_or_default(),
+    )
+}
+
+fn lenient_param_space<'de, D>(deserializer: D) -> Result<BTreeMap<String, ParamSpace>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn yes() -> bool {
@@ -196,6 +259,22 @@ impl SignalSet {
             .ok()?;
         let market: Market = serde_json::from_slice(&line).ok()?;
         Some((market.pair, market.timeframe))
+    }
+
+    /// The header line alone, without reading the signals. `None` when the
+    /// line is unreadable or is not this schema.
+    pub fn peek_header(path: &Path) -> Option<SignalHeader> {
+        let file = open_bounded(path, MAX_FILE_BYTES).ok()?;
+        let mut line = Vec::new();
+        BufReader::new(file)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if line.len() > MAX_LINE_BYTES {
+            return None;
+        }
+        let header: SignalHeader = serde_json::from_slice(&line).ok()?;
+        (header.schema == SIGNAL_SCHEMA).then_some(header)
     }
 
     pub fn from_reader(reader: impl BufRead) -> Result<Self, SignalError> {
@@ -1468,5 +1547,92 @@ mod tests {
         assert_eq!((ours.hold_bars, ours.net_pnl), (3, 100.0));
         assert!(parse_freqtrade_backtest(&br#"{"strategy":{"Toy":{}}}"#[..]).is_err());
         assert!(load_freqtrade_backtest(Path::new("result.zip")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    fn line(extra: &str) -> String {
+        format!(
+            r#"{{"schema":"flowsurface-signals-v1","strategy":"Toy","strategy_sha256":"x","algotrading_revision":"r","pair":"BTC/USDT:USDT","timeframe":"1h","stoploss":-0.1,"lookahead":{{"status":"clean"}}{extra}}}"#
+        )
+    }
+
+    fn header(text: &str) -> Result<SignalHeader, SignalError> {
+        SignalSet::from_reader(format!("{text}\n").as_bytes()).map(|set| set.header().clone())
+    }
+
+    #[test]
+    fn an_export_from_before_the_settings_fields_still_loads() {
+        let parsed = header(&line("")).expect("old files load");
+        assert_eq!(parsed.strategy_file, None);
+        assert!(parsed.params.is_empty());
+        assert!(parsed.variant.is_empty());
+        assert!(parsed.param_space.is_empty());
+        assert_eq!(parsed.variant_label(), None);
+    }
+
+    #[test]
+    fn a_variant_is_labelled_in_order() {
+        let parsed = header(&line(
+            r#","variant":{"ema_fast":7,"atr_multiplier":1.5},"params":{"ema_fast":7}"#,
+        ))
+        .expect("loads");
+        assert_eq!(
+            parsed.variant_label().as_deref(),
+            Some("atr_multiplier=1.5, ema_fast=7")
+        );
+    }
+
+    #[test]
+    fn a_null_variant_is_a_plain_export() {
+        let parsed = header(&line(r#","variant":null"#)).expect("loads");
+        assert!(parsed.variant.is_empty());
+        assert_eq!(parsed.variant_label(), None);
+    }
+
+    #[test]
+    fn a_malformed_param_space_is_empty_and_the_file_still_loads() {
+        let parsed = header(&line(r#","param_space":"oops""#)).expect("loads");
+        assert!(parsed.param_space.is_empty());
+        let parsed = header(&line(r#","param_space":{"a":5}"#)).expect("loads");
+        assert!(parsed.param_space.is_empty());
+    }
+
+    #[test]
+    fn a_well_formed_param_space_is_read() {
+        let parsed = header(&line(
+            r#","param_space":{"ema_fast":{"type":"int","low":2,"high":50,"default":9,"space":"buy"},"mode":{"type":"categorical","options":["a","b"],"default":"a"}}"#,
+        ))
+        .expect("loads");
+        let ema = &parsed.param_space["ema_fast"];
+        assert_eq!(ema.kind, "int");
+        assert_eq!((ema.low, ema.high), (Some(2.0), Some(50.0)));
+        assert_eq!(ema.default, serde_json::json!(9));
+        assert_eq!(
+            parsed.param_space["mode"].options.as_ref().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn the_strategy_file_name_is_read_when_present() {
+        let parsed = header(&line(r#","strategy_file":"toy.py""#)).expect("loads");
+        assert_eq!(parsed.strategy_file.as_deref(), Some("toy.py"));
+    }
+
+    #[test]
+    fn peek_header_reads_only_the_first_line() {
+        let dir = std::env::temp_dir().join(format!("peek-header-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("one.jsonl");
+        std::fs::write(&path, format!("{}\nthis line is not read\n", line(""))).expect("write");
+        let parsed = SignalSet::peek_header(&path).expect("header");
+        assert_eq!(parsed.strategy, "Toy");
+        std::fs::write(dir.join("other.jsonl"), "{\"schema\":\"other\"}\n").expect("write");
+        assert!(SignalSet::peek_header(&dir.join("other.jsonl")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

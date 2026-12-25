@@ -8,6 +8,7 @@ pub mod preset;
 mod recording;
 pub mod replay;
 pub mod research;
+mod research_export;
 mod tape_links;
 pub mod workspace_presets;
 
@@ -826,6 +827,9 @@ impl Dashboard {
         // replay session, restoring the linked panes' pre-replay sources.
         if self.drawer_open == Some(DrawerKind::Replay) && next != Some(DrawerKind::Replay) {
             self.exit_replay_session();
+        }
+        if self.drawer_open == Some(DrawerKind::Research) && next != Some(DrawerKind::Research) {
+            self.research_lab.stop_export();
         }
         if next == Some(DrawerKind::Research) {
             self.research_lab.restore_folders();

@@ -6,6 +6,7 @@
 //! strict chronological holdout isolation and multiple-test significance rules.
 
 pub mod dataset_io;
+pub mod export_runner;
 pub mod flow;
 pub mod grid;
 pub mod lab;

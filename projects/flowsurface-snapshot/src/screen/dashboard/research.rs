@@ -33,6 +33,7 @@ use iced::{Element, Length, Task, Theme};
 use serde::{Deserialize, Serialize};
 
 use super::demo::FeedSource;
+use super::research_export;
 use super::{Dashboard, pane};
 use crate::style::text_size;
 
@@ -108,6 +109,7 @@ pub enum Message {
     GridModePicked(GridMode),
     GridFamilyToggled(GridFamily, bool),
     GridFieldChanged(GridField, String),
+    Export(research_export::Message),
 }
 
 /// Built-in settings, or the family lists the user typed.
@@ -487,6 +489,7 @@ pub struct ResearchLab {
     grid_text: [String; 10],
     /// Saved settings are read once per session, so unsaved edits survive.
     restored: bool,
+    export: research_export::ExportPanel,
 }
 
 /// Folders and strategy settings as remembered on disk. An older file holds
@@ -497,6 +500,7 @@ struct SavedSettings {
     folder: String,
     signals_folder: String,
     grid: GridSpec,
+    export: research_export::SavedPaths,
 }
 
 fn parse_saved(bytes: &[u8]) -> Option<SavedSettings> {
@@ -509,6 +513,7 @@ fn parse_saved(bytes: &[u8]) -> Option<SavedSettings> {
                     folder,
                     signals_folder,
                     grid: GridSpec::default(),
+                    ..SavedSettings::default()
                 })
         })
 }
@@ -517,6 +522,7 @@ impl Default for ResearchLab {
     fn default() -> Self {
         let grid = GridSpec::default();
         Self {
+            export: research_export::ExportPanel::default(),
             settings_open: false,
             grid_text: texts_for(&grid),
             grid,
@@ -869,6 +875,13 @@ impl ResearchLab {
                 family.set_enabled(&mut self.grid, on);
                 Task::none()
             }
+            Message::Export(message) => {
+                if matches!(message, research_export::Message::ExportPressed) && !cfg!(test) {
+                    self.remember_folders();
+                }
+                let context = self.export_context();
+                self.export.update(message, &context).map(Message::Export)
+            }
             Message::GridFieldChanged(field, text) => {
                 // Text that does not parse stays in the box with its error; the
                 // last valid lists stay in the grid.
@@ -900,6 +913,7 @@ impl ResearchLab {
         }
         self.grid_text = texts_for(&saved.grid);
         self.grid = saved.grid;
+        self.export.restore_paths(saved.export);
     }
 
     /// Losing this file only means typing the folders and settings again.
@@ -909,6 +923,7 @@ impl ResearchLab {
             folder: self.folder.trim().to_owned(),
             signals_folder: self.signals_folder.trim().to_owned(),
             grid: self.grid.clone(),
+            export: self.export.saved_paths(),
         };
         let written = serde_json::to_vec(&saved)
             .map_err(std::io::Error::from)
@@ -921,6 +936,20 @@ impl ResearchLab {
         if let Err(error) = written {
             log::warn!("Could not remember the research folders: {error}");
         }
+    }
+
+    /// What the Python parameter section works on: the signals folder and the
+    /// chosen dataset.
+    fn export_context(&self) -> research_export::Context {
+        research_export::Context {
+            signals_dir: self.signals_path().ok().flatten(),
+            dataset: self.selected.as_ref().map(|choice| choice.0.clone()),
+        }
+    }
+
+    /// Stops a Python export that is running. Called when the drawer closes.
+    pub fn stop_export(&mut self) {
+        self.export.stop();
     }
 
     fn find_data(&mut self) -> Task<Message> {
@@ -1245,6 +1274,10 @@ impl ResearchLab {
             .on_press_maybe(can_save.then_some(Message::SaveReport));
         let actions = row![run_button, cancel_button, save_button].spacing(8);
         let settings = self.settings_view();
+        let export = self
+            .export
+            .view(&self.export_context())
+            .map(Message::Export);
 
         let mut body = column![
             small(
@@ -1259,6 +1292,7 @@ impl ResearchLab {
             dataset_pick,
             costs,
             settings,
+            export,
             actions,
         ]
         .spacing(6)
@@ -1861,11 +1895,20 @@ mod tests {
             folder: "/data".to_owned(),
             signals_folder: String::new(),
             grid: grid.clone(),
+            export: research_export::SavedPaths::default(),
         };
         let bytes = serde_json::to_vec(&saved).unwrap();
         let loaded = parse_saved(&bytes).unwrap();
         assert_eq!(loaded.grid, grid);
         assert_eq!(loaded.folder, "/data");
+    }
+
+    #[test]
+    fn settings_saved_before_the_python_section_still_load() {
+        let old = br#"{"folder":"/data","signals_folder":"/signals","grid":{"use_default_settings":true}}"#;
+        let loaded = parse_saved(old).expect("an older settings file loads");
+        assert_eq!(loaded.folder, "/data");
+        assert_eq!(loaded.export, research_export::SavedPaths::default());
     }
 
     #[test]

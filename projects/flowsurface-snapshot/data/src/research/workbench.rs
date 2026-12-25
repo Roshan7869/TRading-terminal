@@ -886,7 +886,7 @@ fn list_signal_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<SkippedFile>), Wor
 
 /// Pair, market and timeframe must match the candles. `BTC/USDT:USDT` matches
 /// the `BTCUSDT` perpetual, `BTC/USDT` the spot pair.
-fn same_market(
+pub(super) fn same_market(
     pair: &str,
     signal_timeframe: &str,
     candles: &CandleFile,
