@@ -206,6 +206,11 @@ impl ServerClient {
 
         let response = request.send().await.map_err(|e| {
             log::warn!("Server arrow request failed: {e}");
+            if e.is_timeout() {
+                return AdapterError::FetchError(FetchError::timeout(
+                    "Server arrow request failed: timed out".into(),
+                ));
+            }
             AdapterError::FetchError(FetchError::new(
                 "server arrow request failed".to_string(),
                 "Market data source error. Check logs for details.",
@@ -236,6 +241,11 @@ impl ServerClient {
 
         let bytes = response.bytes().await.map_err(|e| {
             log::warn!("Failed to read arrow response body: {e}");
+            if e.is_timeout() {
+                return AdapterError::FetchError(FetchError::timeout(
+                    "Failed to read arrow response body: timed out".into(),
+                ));
+            }
             AdapterError::ParseError(format!("server (arrow): {e}"))
         })?;
 

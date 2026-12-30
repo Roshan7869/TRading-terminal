@@ -105,6 +105,7 @@ struct Flowsurface {
     notifications: Notifications,
     window_scale_factors: window::WindowScaleFactors,
     network: Deferred<data::Network>,
+    market_sessions: std::cell::RefCell<dashboard::MarketSessions>,
     recording: recording::RecordingControl,
     boot_recovery_error: Option<String>,
     /// Corrupt saved state without a verified backup copy: every save of
@@ -117,7 +118,7 @@ struct Flowsurface {
 #[derive(Debug, Clone)]
 enum Message {
     Sidebar(screen::sidebar::Message),
-    MarketWsEvent(exchange::Event),
+    MarketWsEvent((dashboard::MarketSession, exchange::Event)),
     Dashboard {
         /// If `None`, the active layout is used for the event.
         layout_id: Option<uuid::Uuid>,
@@ -214,6 +215,7 @@ impl Flowsurface {
             notifications: Notifications::new(),
             network_editor: NetworkEditor::new(&network),
             network,
+            market_sessions: Default::default(),
             recording,
         };
 
@@ -307,7 +309,12 @@ impl Flowsurface {
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::MarketWsEvent(event) => {
+            Message::MarketWsEvent((session, event)) => {
+                let layout = self.layout_manager.active_layout_id().map(|id| id.unique);
+                if !self.market_sessions.borrow().accepts(layout, session) {
+                    return Task::none();
+                }
+                let generation = session.generation;
                 self.recording.submit(&event);
                 let main_window_id = self.main_window.id;
                 if self.layout_manager.active_layout_id().is_none() {
@@ -319,9 +326,23 @@ impl Flowsurface {
                     exchange::Event::Connected(_streams) => {}
                     exchange::Event::Disconnected(streams, reason) => {
                         log::info!("a stream disconnected from WS: {reason:?}");
+<<<<<< recovery/main-checkout-local-20261231
                         for stream in streams.iter() {
                             dashboard.mark_live_disconnected(main_window_id, Some(stream));
                         }
+=======
+<<<<<< recovery/flowsurface-04
+                        dashboard.mark_live_disconnected(
+                            main_window_id,
+                            Some(&streams),
+                            generation,
+                        );
+=======
+                        for stream in streams.iter() {
+                            dashboard.mark_live_disconnected(main_window_id, Some(stream));
+                        }
+>>>>>> main
+>>>>>> main
                     }
                     exchange::Event::DepthReceived(stream, update_t, depth, meta) => {
                         let task = dashboard.ingest_live_depth(
@@ -1066,7 +1087,11 @@ impl Flowsurface {
 
         let exchange_streams = self
             .active_dashboard()
-            .market_subscriptions(&self.data_sources.exchange)
+            .market_subscriptions(
+                &self.data_sources.exchange,
+                self.layout_manager.active_layout_id().map(|id| id.unique),
+                &mut self.market_sessions.borrow_mut(),
+            )
             .map(Message::MarketWsEvent);
 
         let tick = iced::window::frames().map(Message::Tick);

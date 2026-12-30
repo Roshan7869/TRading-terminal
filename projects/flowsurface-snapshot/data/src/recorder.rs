@@ -1186,6 +1186,7 @@ fn placeholder(id: InstrumentId, units: TickLotUnits) -> NormalizedEvent {
     NormalizedEvent::depth_delta(
         id,
         UpdateMeta {
+            kline_confirmed: None,
             generation: 0,
             exchange_time: UnixMs::ZERO,
             arrival_time: UnixMs::ZERO,

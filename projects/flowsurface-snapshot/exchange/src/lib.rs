@@ -929,6 +929,9 @@ pub struct UpdateMeta {
     pub units: TickLotUnits,
     pub session: SessionTag,
     pub coverage: UpdateCoverage,
+    /// Whether the exchange confirms that this kline is closed, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kline_confirmed: Option<bool>,
 }
 
 impl UpdateMeta {
@@ -950,6 +953,7 @@ impl UpdateMeta {
             units: TickLotUnits::from(ticker_info),
             session: SessionTag::from_exchange_time(exchange_time),
             coverage,
+            kline_confirmed: None,
         }
     }
 

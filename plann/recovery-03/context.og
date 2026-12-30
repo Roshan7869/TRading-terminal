@@ -1,0 +1,280 @@
+::meta
+format: objectgraph-local-v1
+title: Recovery 03
+version: 1.0.0
+updated: 2026-12-30
+::end
+::index
+PIN | procedure | plan | P0 | checkpoint
+PARITY | procedure | plan | P0 | checkpoint
+FEEDS | procedure | plan | P0 | open
+CHECKS | procedure | plan | P0 | checkpoint
+INTEGRATE | procedure | plan | P0 | waiting
+LAUNCH | procedure | plan | P0 | waiting
+GUI | procedure | plan | P0 | waiting
+LEGACY | procedure | plan | P4 | open
+DOM | procedure | plan | P1 | waiting
+01 | procedure | plan | P1 | waiting
+05 | procedure | plan | P1 | waiting
+04 | procedure | plan | P1 | waiting
+06 | procedure | plan | P1 | waiting
+07 | procedure | plan | P1 | waiting
+13 | procedure | plan | P1 | waiting
+R1 | procedure | plan | P1 | waiting
+03 | procedure | plan | P2 | waiting
+14 | procedure | plan | P2 | waiting
+15 | procedure | plan | P2 | waiting
+16 | procedure | plan | P2 | waiting
+10 | procedure | plan | P2 | waiting
+02 | procedure | plan | P3 | waiting
+08 | procedure | plan | P3 | waiting
+09 | procedure | plan | P3 | waiting
+11 | procedure | plan | P3 | waiting
+12 | procedure | plan | P3 | waiting
+17 | procedure | plan | P3 | waiting
+RELEASE | procedure | plan | P4 | waiting
+STRESS | procedure | plan | P4 | waiting
+BENCH | procedure | plan | P4 | waiting
+SOAK | procedure | plan | P4 | waiting
+SHIP | procedure | plan | P4 | waiting
+::end
+::node PIN
+type: procedure
+source: queue.json
+content:
+Compare the source commit and candidate manifest, including fixtures. Record the rebuilt executable hash and toolchain.
+::end
+::node PARITY
+type: procedure
+source: queue.json
+requires: PIN
+content:
+Capture the actual chart series before painting and compare 20 closed Bybit BTCUSDT 1m bars to independent raw data. Exact timestamp, tick OHLC and normalized quantity match. Archive raw responses, both tables and zero-difference report.
+::end
+::node FEEDS
+type: procedure
+source: queue.json
+requires: PIN
+content:
+Inject timeouts, valid empty pages, overlap and reconnect. Verify bounded retry, no stale overwrite, accurate status and no duplicates. Record separate live results by venue.
+::end
+::node CHECKS
+type: procedure
+source: queue.json
+requires: PIN
+content:
+Repeat locked workspace tests, strict Clippy, alternate channel, formatting, build and Python bridge on every changed candidate. Track ignored tests under STRESS.
+::end
+::node INTEGRATE
+type: procedure
+source: queue.json
+requires: PARITY
+requires: FEEDS
+requires: CHECKS
+content:
+Require FEEDS sign-off, renewed parity and checks, then review the branch against current main. Preserve local changes, verify the integrated build and compare file hashes.
+::end
+::node LAUNCH
+type: procedure
+source: queue.json
+requires: INTEGRATE
+content:
+Resolve shell and desktop entry to the accepted build. Respect explicit overrides. Confirm launch from a fresh shell and desktop, default chart access and intentional Demo layout retention.
+::end
+::node GUI
+type: procedure
+source: queue.json
+requires: LAUNCH
+content:
+Repeat full journey on integrated executable, including saved selection after a normal close. Match exact series and preserve fixture evidence.
+::end
+::node LEGACY
+type: procedure
+source: queue.json
+requires: PIN
+content:
+Reconcile every legacy card against current source and named evidence. Resolve required gaps in their owning phase. No required blocked or pending cards at release.
+::end
+::node DOM
+type: procedure
+source: queue.json
+requires: GUI
+content:
+TradeBuffer: contiguous 5,7,6,6 yields 5,6,7 once; split at 64 ranges; no false recovery on book snapshot. Compare tape and ladder totals
+::end
+::node 01
+type: procedure
+source: queue.json
+requires: GUI
+content:
+Replay fills equal across speeds and repeated tied seeks
+::end
+::node 05
+type: procedure
+source: queue.json
+requires: GUI
+content:
+NY Auction sessions reset once across both DST boundaries
+::end
+::node 04
+type: procedure
+source: queue.json
+requires: DOM
+content:
+Adaptive big trades: no warm-up spike or future influence
+::end
+::node 06
+type: procedure
+source: queue.json
+requires: 01
+requires: 05
+requires: DOM
+requires: 04
+content:
+Heatmap behind candles: full width jump clears stale columns, gaps unknown
+::end
+::node 07
+type: procedure
+source: queue.json
+requires: 06
+content:
+Walls and iceberg candidates reset on gaps, no inferred order identity
+::end
+::node 13
+type: procedure
+source: queue.json
+requires: 04
+requires: 07
+content:
+Added/pulled rings distinguish executions from cancellations
+::end
+::node R1
+type: procedure
+source: queue.json
+requires: 13
+requires: DOM
+requires: 01
+requires: 05
+requires: 06
+requires: 04
+requires: 07
+content:
+Repeat GUI with overlays on/off; identical closed bars and aligned cursor
+::end
+::node 03
+type: procedure
+source: queue.json
+requires: R1
+content:
+Footprint hover/strip: buy 7 sell 3 yields total 10 delta 4 across zoom
+::end
+::node 14
+type: procedure
+source: queue.json
+requires: R1
+content:
+Size CVD tiers sum to classified delta; count boundaries once
+::end
+::node 15
+type: procedure
+source: queue.json
+requires: 14
+content:
+Normalize venue units and disclose missing venues
+::end
+::node 16
+type: procedure
+source: queue.json
+requires: 15
+content:
+Deduplicate liquidation marks by venue; reject wrong symbol
+::end
+::node 10
+type: procedure
+source: queue.json
+requires: 16
+requires: 03
+content:
+Finish alerts; no reconnect duplicates or replay live notifications
+::end
+::node 02
+type: procedure
+source: queue.json
+requires: 10
+requires: 05
+content:
+Fee-aware ticket sizing; symbol switch invalidates stale ticket
+::end
+::node 08
+type: procedure
+source: queue.json
+requires: 02
+content:
+Risk grade never bypasses limits; test rollover
+::end
+::node 09
+type: procedure
+source: queue.json
+requires: 08
+content:
+Paper chart orders: cancel twice without second fill
+::end
+::node 11
+type: procedure
+source: queue.json
+requires: 09
+requires: 01
+content:
+Replay partial depth exhaustion without liquidity reuse
+::end
+::node 12
+type: procedure
+source: queue.json
+requires: 11
+content:
+Proof report: same ledger on rerun, gaps invalidate proof
+::end
+::node 17
+type: procedure
+source: queue.json
+requires: 12
+requires: 07
+content:
+Shadow log prefix invariant; no submission side effects
+::end
+::node RELEASE
+type: procedure
+source: queue.json
+requires: 17
+requires: LEGACY
+content:
+Build locked release, run the full workspace and Python bridge suites, archive executable hash and environment.
+::end
+::node STRESS
+type: procedure
+source: queue.json
+requires: RELEASE
+content:
+Run all six identified ignored checks explicitly in their respective crates. Record timings, calibration and failures.
+::end
+::node BENCH
+type: procedure
+source: queue.json
+requires: STRESS
+content:
+Three paired runs and 12 thirty-minute scenarios on target hardware. Record every threshold and baseline delta.
+::end
+::node SOAK
+type: procedure
+source: queue.json
+requires: BENCH
+content:
+Eight-hour continuous soak using the same release binary. Check memory trend, latency, gaps, crash logs and ledger reconciliation.
+::end
+::node SHIP
+type: procedure
+source: queue.json
+requires: SOAK
+content:
+Archive evidence, rehearse rollback and collect both independent release reviews. Astra signs off only on the measured scope.
+::end

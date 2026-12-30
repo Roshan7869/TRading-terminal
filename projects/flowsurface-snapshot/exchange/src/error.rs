@@ -28,18 +28,35 @@ pub enum AdapterErrorKind {
 pub struct FetchError {
     detail: String,
     message: &'static str,
+    timeout: bool,
 }
 
 impl FetchError {
     /// Create a `FetchError` with an arbitrary detail and user-facing message.
     pub fn new(detail: String, message: &'static str) -> Self {
-        Self { detail, message }
+        Self {
+            detail,
+            message,
+            timeout: false,
+        }
+    }
+
+    pub fn timeout(detail: String) -> Self {
+        Self {
+            detail,
+            message: "Request timed out. Check logs for details.",
+            timeout: true,
+        }
     }
 
     fn from_reqwest_detail(error: &reqwest::Error, detail: String) -> Self {
         let message = ReqwestErrorKind::from_error(error).ui_message();
 
-        Self { detail, message }
+        Self {
+            detail,
+            message,
+            timeout: error.is_timeout(),
+        }
     }
 
     fn from_status_detail(status: reqwest::StatusCode, detail: String) -> Self {
@@ -53,7 +70,15 @@ impl FetchError {
             "Request failed. Check logs for details."
         };
 
-        Self { detail, message }
+        Self {
+            detail,
+            message,
+            timeout: false,
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.timeout
     }
 
     pub fn ui_message(&self) -> &'static str {

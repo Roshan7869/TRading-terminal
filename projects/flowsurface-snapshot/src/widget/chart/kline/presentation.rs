@@ -26,6 +26,25 @@ pub enum IndicatorBarValues {
     },
 }
 
+// Directional input controls only the overlay. A total-only candle still has a base bar.
+fn available_bar_mark(
+    mark: MarkKind,
+    input: Option<IndicatorInputSource>,
+    available: bool,
+) -> Option<bool> {
+    let signed = matches!(
+        mark,
+        MarkKind::Bar(BarMode::Histogram(HistogramMode::SignedOverlay))
+    );
+    if available {
+        Some(signed)
+    } else if signed && input == Some(IndicatorInputSource::DirectionalVolume) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn resolve_indicator_bar_values(
     mark: MarkKind,
     base_value: Option<f64>,
@@ -36,9 +55,12 @@ fn resolve_indicator_bar_values(
         mark,
         MarkKind::Bar(BarMode::Histogram(HistogramMode::SignedOverlay))
     ) {
-        return Some(IndicatorBarValues::SignedOverlay {
-            background_value: base_value,
-            signed_value: presentation_value?,
+        return Some(match presentation_value {
+            Some(signed_value) => IndicatorBarValues::SignedOverlay {
+                background_value: base_value,
+                signed_value,
+            },
+            None => IndicatorBarValues::Plain { value: base_value },
         });
     }
     Some(IndicatorBarValues::Plain { value: base_value })
@@ -978,18 +1000,18 @@ impl<'a> IndicatorView<'a> {
         if self
             .presentation
             .is_unavailable(layer.base_output.instance_id)
-            || !self.indicator_input_available_at(series, bar_index, layer.required_input)
         {
             return None;
         }
-
+        let overlay = available_bar_mark(
+            layer.mark,
+            layer.required_input,
+            self.indicator_input_available_at(series, bar_index, layer.required_input),
+        )?;
         let base = self
             .indicator_output_value_for_series_at(series, &layer.base_output, bar_index)
             .and_then(OutputValue::as_number)?;
-        let presentation = if matches!(
-            layer.mark,
-            MarkKind::Bar(BarMode::Histogram(HistogramMode::SignedOverlay))
-        ) {
+        let presentation = if overlay {
             self.indicator_output_value_for_series_at(series, &layer.presentation_output, bar_index)
                 .and_then(OutputValue::as_number)
         } else {
@@ -1007,20 +1029,20 @@ impl<'a> IndicatorView<'a> {
         if self
             .presentation
             .is_unavailable(layer.base_output.instance_id)
-            || !self.indicator_input_available_at(series, source_index, layer.required_input)
         {
             return None;
         }
-
+        let overlay = available_bar_mark(
+            layer.mark,
+            layer.required_input,
+            self.indicator_input_available_at(series, source_index, layer.required_input),
+        )?;
         let base = self.indicator_raw_numeric_output_value_for_series_at(
             series,
             &layer.base_output,
             source_index,
         )?;
-        let presentation = if matches!(
-            layer.mark,
-            MarkKind::Bar(BarMode::Histogram(HistogramMode::SignedOverlay))
-        ) {
+        let presentation = if overlay {
             self.indicator_raw_numeric_output_value_for_series_at(
                 series,
                 &layer.presentation_output,
@@ -1903,5 +1925,31 @@ impl IndicatorView<'_> {
                 self.resolved_indicator_layer_for_composition_layer(layer)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod total_volume_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn missing_directional_volume_keeps_total_bar() {
+        let mark = MarkKind::Bar(BarMode::Histogram(HistogramMode::SignedOverlay));
+        let directional = Some(IndicatorInputSource::DirectionalVolume);
+        assert_eq!(available_bar_mark(mark, directional, false), Some(false));
+        assert_eq!(available_bar_mark(mark, directional, true), Some(true));
+        assert_eq!(available_bar_mark(mark, None, false), None);
+        assert_eq!(
+            resolve_indicator_bar_values(mark, Some(12.0), None),
+            Some(IndicatorBarValues::Plain { value: 12.0 })
+        );
+        assert_eq!(
+            resolve_indicator_bar_values(mark, Some(12.0), Some(-3.0)),
+            Some(IndicatorBarValues::SignedOverlay {
+                background_value: 12.0,
+                signed_value: -3.0
+            })
+        );
+        assert_eq!(resolve_indicator_bar_values(mark, None, None), None);
     }
 }
