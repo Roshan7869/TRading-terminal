@@ -664,6 +664,9 @@ impl ViewWindow {
         let x_min = overlay.left_edge_world;
 
         let col_w_world = input.cell.width_world();
+        if !(col_w_world > 0.0 && col_w_world.is_finite()) {
+            return None;
+        }
 
         // Strict buckets (what is actually visible)
         let bucket_min_strict = (x_min / col_w_world).floor() as i64;
@@ -697,6 +700,9 @@ impl ViewWindow {
         }
 
         let row_h = input.cell.height_world();
+        if !(row_h > 0.0 && row_h.is_finite()) {
+            return None;
+        }
 
         let min_steps = (-(y_max) / row_h).floor() as i64;
         let max_steps = (-(y_min) / row_h).ceil() as i64;

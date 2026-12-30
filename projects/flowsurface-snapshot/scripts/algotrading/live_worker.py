@@ -465,17 +465,43 @@ class Journal:
             return True
         return False
 
+    TAIL_CHUNK_BYTES = 65_536
+    TAIL_MAX_BYTES = 1_048_576
+
     def read_last_t(self):
-        last = None
-        if self.path.is_file():
-            for line in self.path.read_bytes().splitlines():
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(item, dict) and item.get("type") == "candle":
-                    last = int(item["t"])
-        return last
+        if not self.path.is_file():
+            return None
+        with open(self.path, "rb") as fh:
+            pos = fh.seek(0, os.SEEK_END)
+            scanned = 0
+            carry = b""
+            while pos > 0 and scanned < self.TAIL_MAX_BYTES:
+                read_len = min(self.TAIL_CHUNK_BYTES, pos, self.TAIL_MAX_BYTES - scanned)
+                pos -= read_len
+                scanned += read_len
+                fh.seek(pos)
+                data = fh.read(read_len) + carry
+                if pos > 0:
+                    nl = data.find(b"\n")
+                    if nl == -1:
+                        carry = data
+                        continue
+                    carry = data[:nl]
+                    lines = data[nl + 1:].splitlines()
+                else:
+                    carry = b""
+                    lines = data.splitlines()
+                for line in reversed(lines):
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and item.get("type") == "candle":
+                        try:
+                            return int(item["t"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+        return None
 
     def append(self, item):
         data = (json.dumps(item, allow_nan=False) + "\n").encode("utf-8")
@@ -697,8 +723,13 @@ class Live:
         if self.version_now() != state.version:
             raise LiveError("the strategy files changed during this candle; the new version starts with the next one")
         new = [t for t in found["missing"] if t not in state.unavailable]
-        if new and not self.allow_missing:
-            raise LiveError(f"the strategy asked for {', '.join(new)}, which was not loaded")
+        if new:
+            if not self.allow_missing:
+                raise LiveError(f"the strategy asked for {', '.join(new)}, which was not loaded")
+            state.unavailable.extend(new)
+            self.journal.append(self.session_line(state))
+            print(f"warning: the strategy asked for {', '.join(new)}, which was not loaded; "
+                  "updated session missing_data", file=sys.stderr, flush=True)
         candle = {"type": "candle", "t": opened, "close_time": opened + self.step_ms,
                   "evaluated_at": int(self.source.now_ms()), "close": float(traded["close"].iloc[-1]),
                   "signals": found["signals"]}

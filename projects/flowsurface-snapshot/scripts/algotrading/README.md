@@ -4,9 +4,10 @@ These scripts run your Freqtrade strategies on your local candle data and save t
 entry and exit signals to files. The terminal can then load those files in its
 Research drawer. The exporter also checks each strategy for look-ahead bias.
 
-Your algotrading folder is `/home/roshan/Downloads/Algotrading`. The scripts live in
-`scripts/algotrading` of the flowsurface repository. Replace the paths below with
-your own if they differ.
+Set `<algotrading-dir>` to your local Freqtrade/algotrading directory (for example,
+`../../../../Algotrading` relative to this folder). The scripts live in
+`projects/flowsurface-snapshot/scripts/algotrading` of the repository. Replace the paths
+below with your own if they differ.
 
 ## 1. Set up a Python environment
 
@@ -23,9 +24,9 @@ If TA-Lib fails to install, follow the Freqtrade install guide for your system f
 ## 2. Export one strategy
 
 ```
-cd ~/Downloads/flowsurface/scripts/algotrading
+cd projects/flowsurface-snapshot/scripts/algotrading
 ~/venv-ft/bin/python export_signals.py \
-  --algotrading /home/roshan/Downloads/Algotrading \
+  --algotrading <algotrading-dir> \
   --strategy MacdRsiStrategy --pair BTC/USDT:USDT \
   --timerange 20200101- --out ~/signals/MacdRsiStrategy_BTC.jsonl
 ```
@@ -39,7 +40,7 @@ strategy's own), `--strategy-file` (when two files define the same class name),
 
 ```
 ~/venv-ft/bin/python export_batch.py \
-  --algotrading /home/roshan/Downloads/Algotrading \
+  --algotrading <algotrading-dir> \
   --out ~/signals --pairs BTC/USDT:USDT,SOL/USDT:USDT --timerange 20200101-
 ```
 
@@ -139,7 +140,7 @@ From the command line, one variant:
 
 ```
 ~/venv-ft/bin/python export_signals.py \
-  --algotrading /home/roshan/Downloads/Algotrading \
+  --algotrading <algotrading-dir> \
   --strategy EmaTrendFollowing --pair BTC/USDT:USDT --timerange 20240101- \
   --set ema_fast=7 --set atr_multiplier=2.0 --out ~/signals/EmaTrendFollowing_fast7.jsonl
 ```
@@ -158,7 +159,7 @@ then run:
 
 ```
 ~/venv-ft/bin/python export_batch.py \
-  --algotrading /home/roshan/Downloads/Algotrading \
+  --algotrading <algotrading-dir> \
   --out ~/signals --pairs BTC/USDT:USDT --timerange 20240101- --grid grid.json
 ```
 
@@ -188,7 +189,7 @@ you trust. The exporter refuses network access inside its own process, replaces 
 signal bus with neutral values, and reads only strategy files, their parameter files
 and candle data. It is not a sandbox against hostile code.
 
-## 8. Live signals
+## 9. Live signals
 
 `live_worker.py` runs one strategy on each newly closed candle and appends one JSON
 line per candle to `<out>/<Strategy>__<PAIR>__<tf>.live.jsonl`. The paper-trading
@@ -196,7 +197,7 @@ terminal reads that file. Nothing here places orders or reads API keys.
 
 ```
 ~/venv-ft/bin/python live_worker.py \
-  --algotrading /home/roshan/Downloads/Algotrading \
+  --algotrading <algotrading-dir> \
   --strategy EmaTrendFollowing --pair BTC/USDT:USDT --out ~/live
 ```
 

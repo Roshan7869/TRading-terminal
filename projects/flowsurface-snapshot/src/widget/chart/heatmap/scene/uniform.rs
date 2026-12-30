@@ -90,7 +90,11 @@ impl ParamsUniform {
             "heatmap tex width must be power-of-two because shader wraps with bitmask (& (tex_w-1))"
         );
 
-        let qty_scale_inv = 1.0 / qty_scale;
+        let qty_scale_inv = if qty_scale > 0.0 && qty_scale.is_finite() {
+            1.0 / qty_scale
+        } else {
+            0.0
+        };
         self.heatmap_tex = [
             tex_w as f32,
             tex_h as f32,

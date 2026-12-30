@@ -23,9 +23,7 @@ impl DataSources {
         let proxy = network.proxy.as_ref();
 
         let exchange_http = http_client("exchange", proxy, |builder| builder);
-        let server_http = http_client("server", proxy, |builder| {
-            builder.danger_accept_invalid_certs(true)
-        });
+        let server_http = http_client("server", proxy, |builder| builder);
         let api_http = http_client("flowsurface api", proxy, |builder| {
             builder
                 .user_agent(concat!(

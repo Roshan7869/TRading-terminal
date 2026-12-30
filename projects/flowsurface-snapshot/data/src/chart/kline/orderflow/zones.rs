@@ -55,10 +55,18 @@ pub(super) fn zones_in(bars: &[BarFlow], signals: &[OrderFlowSignal]) -> Vec<Ord
 
 fn follow(bars: &[BarFlow], signal: &OrderFlowSignal) -> Option<OrderFlowZone> {
     let bar = bars.get(signal.index)?;
-    let quarter = (bar.high.units - bar.low.units) / 4;
+    let high = i128::from(bar.high.units);
+    let low = i128::from(bar.low.units);
+    let quarter = (high - low) / 4;
     let (top, bottom) = match signal.edge {
-        BarEdge::High => (bar.high, Price::from_units(bar.high.units - quarter)),
-        BarEdge::Low => (Price::from_units(bar.low.units + quarter), bar.low),
+        BarEdge::High => (
+            bar.high,
+            Price::from_units(i64::try_from(high - quarter).ok()?),
+        ),
+        BarEdge::Low => (
+            Price::from_units(i64::try_from(low + quarter).ok()?),
+            bar.low,
+        ),
     };
     let mut zone = OrderFlowZone {
         origin: signal.index,

@@ -16,11 +16,15 @@ pub trait DataPoint {
     fn clear_trades(&mut self);
 }
 
+/// Default upper bound on retained buckets in [`TimeSeries::datapoints`].
+pub const MAX_BAR_HISTORY: usize = 50_000;
+
 #[derive(Clone)]
 pub struct TimeSeries<D: DataPoint> {
     pub datapoints: BTreeMap<UnixMs, D>,
     pub interval: Timeframe,
     pub tick_size: PriceStep,
+    max_history: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,29 @@ pub(crate) struct TradeInsertReport {
 }
 
 impl<D: DataPoint> TimeSeries<D> {
+    pub fn max_history(&self) -> usize {
+        self.max_history
+    }
+
+    /// Sets the retained bucket limit (minimum 1) and trims older buckets immediately.
+    pub fn with_max_history(mut self, max_history: usize) -> Self {
+        self.max_history = max_history.max(1);
+        self.enforce_history_cap();
+        self
+    }
+
+    fn enforce_history_cap(&mut self) -> usize {
+        let mut evicted = 0;
+        while self.datapoints.len() > self.max_history {
+            if self.datapoints.pop_first().is_some() {
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
     pub fn timerange(&self) -> (UnixMs, UnixMs) {
         let earliest = self
             .datapoints
@@ -63,11 +90,22 @@ impl<D: DataPoint> TimeSeries<D> {
     where
         D: Default,
     {
+        if !self.datapoints.contains_key(&rounded_t)
+            && self.datapoints.len() >= self.max_history
+            && self
+                .datapoints
+                .first_key_value()
+                .is_some_and(|(earliest, _)| rounded_t < *earliest)
+        {
+            return;
+        }
+
         let bucket = self.datapoints.entry(rounded_t).or_default();
 
         for trade in trades {
             bucket.add_trade(trade, step);
         }
+        self.enforce_history_cap();
     }
 
     pub fn clear_trades(&mut self) {
@@ -93,6 +131,7 @@ impl TimeSeries<KlineDataPoint> {
             datapoints: BTreeMap::new(),
             interval,
             tick_size,
+            max_history: MAX_BAR_HISTORY,
         };
 
         timeseries.insert_klines(klines);
@@ -129,9 +168,14 @@ impl TimeSeries<KlineDataPoint> {
             }
         }
 
+        let evicted = self.enforce_history_cap();
+        if evicted > 0 {
+            inserted_timestamps.retain(|timestamp| self.datapoints.contains_key(timestamp));
+        }
         inserted_timestamps.sort_unstable();
 
-        let ordered_change = if !changed_existing
+        let ordered_change = if evicted == 0
+            && !changed_existing
             && inserted_timestamps
                 .iter()
                 .all(|timestamp| previous_latest.is_none_or(|latest| *timestamp > latest))
@@ -366,17 +410,156 @@ impl TimeSeries<KlineDataPoint> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnsupportedBasisError {
+    pub basis: Basis,
+}
+
+impl std::fmt::Display for UnsupportedBasisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "heatmap time series requires a time basis, got {:?}",
+            self.basis
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedBasisError {}
+
 impl TimeSeries<HeatmapDataPoint> {
-    pub fn new(basis: Basis, tick_size: PriceStep) -> Self {
+    pub fn try_new(basis: Basis, tick_size: PriceStep) -> Result<Self, UnsupportedBasisError> {
         let timeframe = match basis {
             Basis::Time(interval) => interval,
-            Basis::Tick(_) | Basis::Bar(_) => unimplemented!(),
+            Basis::Tick(_) | Basis::Bar(_) => return Err(UnsupportedBasisError { basis }),
         };
 
-        Self {
+        Ok(Self {
             datapoints: BTreeMap::new(),
             interval: timeframe,
             tick_size,
+            max_history: MAX_BAR_HISTORY,
+        })
+    }
+
+    pub fn new(basis: Basis, tick_size: PriceStep) -> Self {
+        match Self::try_new(basis, tick_size) {
+            Ok(series) => series,
+            Err(err) => {
+                let fallback = Timeframe::MS500;
+                log::warn!("{err}; falling back to {fallback}");
+                Self {
+                    datapoints: BTreeMap::new(),
+                    interval: fallback,
+                    tick_size,
+                    max_history: MAX_BAR_HISTORY,
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggr::TickCount;
+    use exchange::Volume;
+
+    fn sample_kline(time_ms: u64, price: i64) -> Kline {
+        let p = Price { units: price * 100 };
+        Kline {
+            time: UnixMs::new(time_ms),
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            volume: Volume::empty_classified(),
+        }
+    }
+
+    #[test]
+    fn heatmap_timeseries_handles_non_time_basis_without_panicking() {
+        let basis = Basis::Tick(TickCount(10));
+        let step = PriceStep { units: 100 };
+
+        let err = TimeSeries::<HeatmapDataPoint>::try_new(basis, step)
+            .err()
+            .expect("non-time basis must return UnsupportedBasisError");
+        assert_eq!(err, UnsupportedBasisError { basis });
+
+        let fallback = TimeSeries::<HeatmapDataPoint>::new(basis, step);
+        assert_eq!(fallback.interval, Timeframe::MS500);
+        assert!(fallback.datapoints.is_empty());
+    }
+
+    #[test]
+    fn kline_timeseries_evicts_oldest_bars_when_cap_exceeded() {
+        let step = PriceStep { units: 100 };
+        let series = TimeSeries::<KlineDataPoint>::new(Timeframe::M1, step, &[]);
+        assert_eq!(series.max_history(), MAX_BAR_HISTORY);
+
+        let mut series = series.with_max_history(3);
+        let klines: Vec<Kline> = (1..=5).map(|i| sample_kline(i * 60_000, 100)).collect();
+        let report = series.insert_klines_report(&klines).expect("report");
+
+        assert_eq!(series.datapoints.len(), 3);
+        assert_eq!(report.ordered_change, OrderedChange::Rebuild);
+        assert_eq!(
+            series.datapoints.keys().copied().collect::<Vec<_>>(),
+            vec![
+                UnixMs::new(180_000),
+                UnixMs::new(240_000),
+                UnixMs::new(300_000),
+            ]
+        );
+        assert_eq!(
+            report.inserted_timestamps,
+            vec![
+                UnixMs::new(180_000),
+                UnixMs::new(240_000),
+                UnixMs::new(300_000),
+            ]
+        );
+
+        let trimmed = series.with_max_history(2);
+        assert_eq!(
+            trimmed.datapoints.keys().copied().collect::<Vec<_>>(),
+            vec![UnixMs::new(240_000), UnixMs::new(300_000)]
+        );
+    }
+
+    #[test]
+    fn heatmap_timeseries_ingest_respects_history_cap() {
+        let step = PriceStep { units: 100 };
+        let mut series = TimeSeries::<HeatmapDataPoint>::new(Basis::Time(Timeframe::MS500), step)
+            .with_max_history(3);
+
+        for ts in [1_000u64, 2_000, 3_000, 4_000, 5_000] {
+            let trade = Trade::native(
+                UnixMs::new(ts),
+                false,
+                Price { units: 10_000 },
+                Qty::from_units(10),
+            );
+            series.ingest_trades_bucket(UnixMs::new(ts), &[trade], step);
+        }
+
+        assert_eq!(
+            series.datapoints.keys().copied().collect::<Vec<_>>(),
+            vec![UnixMs::new(3_000), UnixMs::new(4_000), UnixMs::new(5_000)]
+        );
+
+        // Stale bucket older than the retained window is ignored.
+        let stale = Trade::native(
+            UnixMs::new(500),
+            false,
+            Price { units: 10_000 },
+            Qty::from_units(10),
+        );
+        series.ingest_trades_bucket(UnixMs::new(500), &[stale], step);
+        assert_eq!(
+            series.datapoints.keys().copied().collect::<Vec<_>>(),
+            vec![UnixMs::new(3_000), UnixMs::new(4_000), UnixMs::new(5_000)]
+        );
     }
 }

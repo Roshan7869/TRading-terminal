@@ -155,6 +155,9 @@ fn range_units(ticks: u32, min_tick: PriceStep) -> i64 {
     i64::from(ticks).saturating_mul(min_tick.units)
 }
 
+/// Default upper bound on retained bars in [`TickAggr::datapoints`].
+pub const MAX_BAR_HISTORY: usize = 50_000;
+
 #[derive(Debug, Clone)]
 pub struct TickAggr {
     pub datapoints: Vec<TickAccumulation>,
@@ -164,6 +167,7 @@ pub struct TickAggr {
     min_tick: PriceStep,
     /// Unit of `Trade::qty`.
     unit: SizeUnit,
+    max_history: usize,
 }
 
 impl TickAggr {
@@ -180,6 +184,7 @@ impl TickAggr {
             tick_size,
             min_tick,
             unit,
+            max_history: MAX_BAR_HISTORY,
         };
 
         if !raw_trades.is_empty() {
@@ -187,6 +192,25 @@ impl TickAggr {
         }
 
         tick_aggr
+    }
+
+    pub fn max_history(&self) -> usize {
+        self.max_history
+    }
+
+    /// Sets the retained bar limit (minimum 1) and trims older bars immediately.
+    pub fn with_max_history(mut self, max_history: usize) -> Self {
+        self.max_history = max_history.max(1);
+        self.enforce_history_cap();
+        self
+    }
+
+    fn enforce_history_cap(&mut self) -> usize {
+        let overflow = self.datapoints.len().saturating_sub(self.max_history);
+        if overflow > 0 {
+            self.datapoints.drain(0..overflow);
+        }
+        overflow
     }
 
     pub fn change_tick_size(&mut self, tick_size: PriceStep) {
@@ -228,29 +252,70 @@ impl TickAggr {
         if buffer.is_empty() {
             return None;
         }
-        let first_updated = match self.datapoints.len().checked_sub(1) {
-            Some(last) if !self.is_bar_full(last) => last,
-            _ => self.datapoints.len(),
-        };
+        let mut first_updated: Option<usize> = None;
+        let mut tail_updated: Option<usize> = None;
+        let mut historical_updated = Vec::new();
 
         for trade in buffer {
+            if let Some(last_bar_time) = self.datapoints.last().map(|bar| bar.kline.time)
+                && trade.time < last_bar_time
+            {
+                let bucket_pos = self
+                    .datapoints
+                    .partition_point(|bar| bar.kline.time <= trade.time);
+                if let Some(target_idx) = bucket_pos.checked_sub(1) {
+                    self.datapoints[target_idx].update_with_trade(trade, self.tick_size, self.unit);
+                    // Keep arrival ordinals contiguous across subsequent bars.
+                    for bar in &mut self.datapoints[target_idx + 1..] {
+                        bar.first_trade = bar.first_trade.saturating_add(1);
+                    }
+                    if !historical_updated.contains(&target_idx) {
+                        historical_updated.push(target_idx);
+                    }
+                    first_updated =
+                        Some(first_updated.map_or(target_idx, |prev| prev.min(target_idx)));
+                } else {
+                    log::debug!(
+                        "Skipping late trade at {:?} predating earliest tick bar {:?}",
+                        trade.time,
+                        last_bar_time
+                    );
+                }
+                continue;
+            }
+
             let (rule, min_tick) = (self.rule, self.min_tick);
-            if let Some(last) = self
+            let idx = if let Some(last) = self
                 .datapoints
                 .last_mut()
                 .filter(|last| last.accepts(trade, rule, min_tick))
             {
                 last.update_with_trade(trade, self.tick_size, self.unit);
+                self.datapoints.len() - 1
             } else {
                 let mut bar = TickAccumulation::new(trade, self.tick_size, self.unit);
                 bar.first_trade = self.first_trade(self.datapoints.len());
                 self.datapoints.push(bar);
+                self.datapoints.len() - 1
+            };
+            tail_updated = Some(tail_updated.map_or(idx, |prev| prev.min(idx)));
+            first_updated = Some(first_updated.map_or(idx, |prev| prev.min(idx)));
+        }
+
+        for idx in historical_updated {
+            if tail_updated.is_none_or(|tail| idx < tail)
+                && let Some(point) = self.datapoints.get_mut(idx)
+            {
+                point.calculate_poc();
             }
         }
-        for point in &mut self.datapoints[first_updated..] {
-            point.calculate_poc();
+        if let Some(tail_start) = tail_updated {
+            for point in &mut self.datapoints[tail_start..] {
+                point.calculate_poc();
+            }
         }
-        Some(first_updated)
+        let evicted = self.enforce_history_cap();
+        first_updated.map(|idx| idx.saturating_sub(evicted))
     }
 
     pub fn max_qty_idx_range(
@@ -279,3 +344,101 @@ impl TickAggr {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod late_print_tests {
+    use super::*;
+    use crate::aggr::TickCount;
+    use crate::aggr::bars::BarQty;
+    use exchange::AggressorSide::{NativeBuy, NativeSell};
+
+    fn tick_trade(time: u64, price: i64, qty: u32, side: exchange::AggressorSide) -> Trade {
+        let mut trade = Trade::native(
+            UnixMs::new(time),
+            matches!(side, NativeSell),
+            Price { units: price * 100 },
+            Qty::from_units(BarQty::whole(qty).units()),
+        );
+        trade.side = side;
+        trade
+    }
+
+    #[test]
+    fn late_prints_route_to_historical_bucket_or_skip_without_inflating_last_bar() {
+        let step = PriceStep { units: 100 };
+        let mut bars = TickAggr::new(TickCount(2), step, step, SizeUnit::Base, &[]);
+        bars.insert_trades(&[
+            tick_trade(10, 100, 1, NativeBuy),
+            tick_trade(20, 101, 2, NativeBuy),
+            tick_trade(30, 102, 3, NativeSell),
+        ]);
+        assert_eq!(bars.datapoints.len(), 2);
+        assert_eq!(bars.datapoints[0].tick_count, 2);
+        assert_eq!(bars.datapoints[1].tick_count, 1);
+        assert_eq!(bars.datapoints[1].first_trade, 2);
+
+        // Late print belonging to bar 0 (10 <= 25 < 30) routes to bar 0, not bar 1.
+        let updated = bars.insert_trades(&[tick_trade(25, 99, 4, NativeSell)]);
+        assert_eq!(updated, Some(0));
+        assert_eq!(bars.datapoints.len(), 2);
+        assert_eq!(bars.datapoints[0].tick_count, 3);
+        assert_eq!(bars.datapoints[0].kline.low.units, 99 * 100);
+        assert_eq!(
+            bars.datapoints[0].base_volume.units,
+            BarQty::whole(7).units()
+        );
+        assert_eq!(bars.datapoints[1].tick_count, 1);
+        assert_eq!(
+            bars.datapoints[1].base_volume.units,
+            BarQty::whole(3).units()
+        );
+        assert_eq!(bars.datapoints[1].first_trade, 3);
+        assert_eq!(bars.first_trade(2), 4);
+
+        // Late print predating bar 0 is skipped without inflating either bar.
+        let skipped = bars.insert_trades(&[tick_trade(5, 80, 9, NativeBuy)]);
+        assert_eq!(skipped, None);
+        assert_eq!(bars.datapoints.len(), 2);
+        assert_eq!(bars.datapoints[0].tick_count, 3);
+        assert_eq!(bars.datapoints[1].tick_count, 1);
+        assert_eq!(bars.first_trade(2), 4);
+    }
+
+    #[test]
+    fn retention_cap_evicts_oldest_tick_bars_and_preserves_newest() {
+        let step = PriceStep { units: 100 };
+        let default_bars = TickAggr::new(TickCount(2), step, step, SizeUnit::Base, &[]);
+        assert_eq!(default_bars.max_history(), MAX_BAR_HISTORY);
+
+        let mut bars = default_bars.with_max_history(3);
+        let mut first_updated = None;
+        for i in 0..10u64 {
+            first_updated =
+                bars.insert_trades(&[tick_trade((i + 1) * 10, 100 + i as i64, 1, NativeBuy)]);
+        }
+
+        assert_eq!(bars.datapoints.len(), 3);
+        assert!(first_updated.is_some_and(|idx| idx < bars.datapoints.len()));
+        assert_eq!(bars.datapoints[0].kline.time, UnixMs::new(50));
+        assert_eq!(bars.datapoints[1].kline.time, UnixMs::new(70));
+        assert_eq!(bars.datapoints[2].kline.time, UnixMs::new(90));
+        assert_eq!(bars.datapoints[0].first_trade, 4);
+        assert_eq!(bars.datapoints[1].first_trade, 6);
+        assert_eq!(bars.datapoints[2].first_trade, 8);
+        assert_eq!(bars.first_trade(3), 10);
+        assert_eq!(bars.bar_of_trade(8), 2);
+
+        // Late trade predating the retained window is skipped.
+        assert_eq!(
+            bars.insert_trades(&[tick_trade(20, 90, 5, NativeSell)]),
+            None
+        );
+        assert_eq!(bars.datapoints.len(), 3);
+
+        // Lowering the cap trims older bars immediately.
+        let trimmed = bars.with_max_history(2);
+        assert_eq!(trimmed.datapoints.len(), 2);
+        assert_eq!(trimmed.datapoints[0].kline.time, UnixMs::new(70));
+        assert_eq!(trimmed.datapoints[1].kline.time, UnixMs::new(90));
+    }
+}

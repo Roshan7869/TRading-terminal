@@ -86,7 +86,8 @@ pub enum ReqError {
 /// Lifecycle of a fetch request.
 ///
 /// * `Failed` is retried after the cooldown (transient errors may resolve).
-/// * `Completed` and `NoData` retain coverage evidence for non-profile inputs.
+/// * `Completed` and `NoData` retain coverage evidence for non-profile inputs
+///   until evicted by TTL or cap.
 /// * Profile coverage lives in `ProfileKlineSource`, so completed profile
 ///   requests are removed.
 #[derive(PartialEq, Clone, Debug)]
@@ -103,12 +104,66 @@ enum RequestStatus {
 #[derive(Default)]
 pub struct RequestHandler {
     requests: FxHashMap<Uuid, FetchRequest>,
+    next_seq: u64,
 }
 
 impl RequestHandler {
     const RETRY_AFTER_MS: u64 = 30_000;
+    const TERMINAL_TTL_MS: u64 = 30 * 60 * 1_000;
+    const MAX_TERMINAL_REQUESTS: usize = 512;
+
+    fn now_ms() -> u64 {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn prune_terminal(&mut self, now_ms: u64) {
+        self.requests.retain(|_, request| {
+            if !matches!(
+                request.status,
+                RequestStatus::Completed | RequestStatus::NoData
+            ) {
+                return true;
+            }
+            match request.completed_at_ms {
+                Some(ts) => now_ms.saturating_sub(ts) < Self::TERMINAL_TTL_MS,
+                None => true,
+            }
+        });
+
+        let mut terminal: Vec<(u64, u64, Uuid)> = self
+            .requests
+            .iter()
+            .filter_map(|(&id, request)| {
+                matches!(
+                    request.status,
+                    RequestStatus::Completed | RequestStatus::NoData
+                )
+                .then_some((
+                    request.completed_at_ms.unwrap_or(0),
+                    request.completed_seq,
+                    id,
+                ))
+            })
+            .collect();
+
+        if terminal.len() > Self::MAX_TERMINAL_REQUESTS {
+            let excess = terminal.len() - Self::MAX_TERMINAL_REQUESTS;
+            terminal.sort_unstable();
+            for (_, _, id) in terminal.into_iter().take(excess) {
+                self.requests.remove(&id);
+            }
+        }
+    }
 
     pub fn add_request(&mut self, fetch: FetchRange) -> Result<Option<Uuid>, ReqError> {
+        let now_ms = Self::now_ms();
+        self.prune_terminal(now_ms);
+
         let request = FetchRequest::new(fetch);
         let id = Uuid::new_v4();
 
@@ -126,11 +181,12 @@ impl RequestHandler {
                     return Err(ReqError::Overlaps);
                 }
                 RequestStatus::Failed(ts) if !is_history_fetch(&fetch) => {
-                    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                     if now_ms.saturating_sub(ts) > Self::RETRY_AFTER_MS {
                         if let Some(existing) = self.requests.get_mut(&existing_id) {
                             existing.status = RequestStatus::Pending;
                             existing.received_trades = 0;
+                            existing.completed_at_ms = None;
+                            existing.completed_seq = 0;
                         }
                         return Ok(Some(existing_id));
                     }
@@ -147,7 +203,6 @@ impl RequestHandler {
                 return Err(ReqError::Overlaps);
             }
 
-            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
             let mut expired_failed = Vec::new();
             for (existing_id, existing) in &self.requests {
                 let RequestStatus::Failed(failed_at) = existing.status else {
@@ -236,6 +291,8 @@ impl RequestHandler {
             return self.mark_profile_completed(id).is_some();
         }
 
+        let now_ms = Self::now_ms();
+        let seq = self.alloc_seq();
         let Some(request) = self.requests.get_mut(&id) else {
             return false;
         };
@@ -244,6 +301,9 @@ impl RequestHandler {
         }
 
         request.status = RequestStatus::Completed;
+        request.completed_at_ms = Some(now_ms);
+        request.completed_seq = seq;
+        self.prune_terminal(now_ms);
         true
     }
 
@@ -258,13 +318,15 @@ impl RequestHandler {
     }
 
     /// Mark a request as completed with no data — the source returned an
-    /// empty result.  The range will never be retried.
+    /// empty result until evicted by TTL or cap.
     pub fn mark_no_data(&mut self, id: Uuid) -> bool {
         if self.is_profile_request(id) {
             self.requests.remove(&id);
             return true;
         }
 
+        let now_ms = Self::now_ms();
+        let seq = self.alloc_seq();
         let Some(request) = self.requests.get_mut(&id) else {
             return false;
         };
@@ -272,6 +334,9 @@ impl RequestHandler {
             return false;
         }
         request.status = RequestStatus::NoData;
+        request.completed_at_ms = Some(now_ms);
+        request.completed_seq = seq;
+        self.prune_terminal(now_ms);
         true
     }
 
@@ -280,8 +345,7 @@ impl RequestHandler {
             if request.status != RequestStatus::Pending {
                 return false;
             }
-            let timestamp = chrono::Utc::now().timestamp_millis() as u64;
-            request.status = RequestStatus::Failed(timestamp);
+            request.status = RequestStatus::Failed(Self::now_ms());
             true
         } else {
             false
@@ -336,6 +400,7 @@ impl RequestHandler {
 
     pub fn reset_for_basis_change(&mut self) {
         self.requests.clear();
+        self.next_seq = 0;
     }
 }
 
@@ -344,6 +409,8 @@ struct FetchRequest {
     fetch_type: FetchRange,
     status: RequestStatus,
     received_trades: usize,
+    completed_at_ms: Option<u64>,
+    completed_seq: u64,
 }
 
 impl FetchRequest {
@@ -352,6 +419,8 @@ impl FetchRequest {
             fetch_type,
             status: RequestStatus::Pending,
             received_trades: 0,
+            completed_at_ms: None,
+            completed_seq: 0,
         }
     }
 
@@ -820,6 +889,78 @@ fn fetch_klines_paged(
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trade_range(start: u64, end: u64) -> FetchRange {
+        FetchRange::Trades(UnixMs::new(start), UnixMs::new(end))
+    }
+
+    #[test]
+    fn evicts_completed_and_no_data_entries_past_ttl_but_keeps_pending() {
+        let mut handler = RequestHandler::default();
+
+        let pending_id = handler.add_request(trade_range(0, 10)).unwrap().unwrap();
+        let completed_id = handler.add_request(trade_range(20, 30)).unwrap().unwrap();
+        let no_data_id = handler.add_request(trade_range(40, 50)).unwrap().unwrap();
+
+        assert!(handler.mark_completed(completed_id));
+        assert!(handler.mark_no_data(no_data_id));
+
+        let completed_at = handler.requests[&completed_id].completed_at_ms.unwrap();
+        let no_data_at = handler.requests[&no_data_id].completed_at_ms.unwrap();
+        let latest_at = completed_at.max(no_data_at);
+        let earliest_at = completed_at.min(no_data_at);
+
+        handler.prune_terminal(earliest_at + RequestHandler::TERMINAL_TTL_MS - 1);
+        assert_eq!(handler.requests.len(), 3);
+
+        handler.prune_terminal(latest_at + RequestHandler::TERMINAL_TTL_MS);
+        assert_eq!(handler.requests.len(), 1);
+        assert!(handler.is_pending(pending_id));
+        assert!(!handler.requests.contains_key(&completed_id));
+        assert!(!handler.requests.contains_key(&no_data_id));
+    }
+
+    #[test]
+    fn evicts_oldest_terminal_entries_when_cap_exceeded() {
+        let mut handler = RequestHandler::default();
+        let pending_id = handler
+            .add_request(trade_range(1_000_000, 1_000_010))
+            .unwrap()
+            .unwrap();
+
+        let total = RequestHandler::MAX_TERMINAL_REQUESTS + 10;
+        let mut terminal_ids = Vec::with_capacity(total);
+        for i in 0..total as u64 {
+            let start = i * 10;
+            let id = handler
+                .add_request(trade_range(start, start + 5))
+                .unwrap()
+                .unwrap();
+            if i % 2 == 0 {
+                assert!(handler.mark_completed(id));
+            } else {
+                assert!(handler.mark_no_data(id));
+            }
+            terminal_ids.push(id);
+        }
+
+        assert_eq!(
+            handler.requests.len(),
+            RequestHandler::MAX_TERMINAL_REQUESTS + 1
+        );
+        assert!(handler.is_pending(pending_id));
+        for evicted_id in &terminal_ids[..10] {
+            assert!(!handler.requests.contains_key(evicted_id));
+        }
+        for retained_id in &terminal_ids[10..] {
+            assert!(handler.requests.contains_key(retained_id));
+        }
+    }
+}
+
 fn advance_kline_page(
     cursor: UnixMs,
     end: UnixMs,
@@ -901,4 +1042,76 @@ pub fn fetch_trades_paged(
 
         Ok(had_data)
     })
+}
+
+#[cfg(test)]
+mod soak_retention_tests {
+    use super::*;
+
+    fn trade_range(start: u64, end: u64) -> FetchRange {
+        FetchRange::Trades(UnixMs::new(start), UnixMs::new(end))
+    }
+
+    #[test]
+    fn evicts_completed_and_no_data_entries_past_ttl_but_keeps_pending() {
+        let mut handler = RequestHandler::default();
+
+        let pending_id = handler.add_request(trade_range(0, 10)).unwrap().unwrap();
+        let completed_id = handler.add_request(trade_range(20, 30)).unwrap().unwrap();
+        let no_data_id = handler.add_request(trade_range(40, 50)).unwrap().unwrap();
+
+        assert!(handler.mark_completed(completed_id));
+        assert!(handler.mark_no_data(no_data_id));
+
+        let completed_at = handler.requests[&completed_id].completed_at_ms.unwrap();
+        let no_data_at = handler.requests[&no_data_id].completed_at_ms.unwrap();
+        let latest_at = completed_at.max(no_data_at);
+        let earliest_at = completed_at.min(no_data_at);
+
+        handler.prune_terminal(earliest_at + RequestHandler::TERMINAL_TTL_MS - 1);
+        assert_eq!(handler.requests.len(), 3);
+
+        handler.prune_terminal(latest_at + RequestHandler::TERMINAL_TTL_MS);
+        assert_eq!(handler.requests.len(), 1);
+        assert!(handler.is_pending(pending_id));
+        assert!(!handler.requests.contains_key(&completed_id));
+        assert!(!handler.requests.contains_key(&no_data_id));
+    }
+
+    #[test]
+    fn evicts_oldest_terminal_entries_when_cap_exceeded() {
+        let mut handler = RequestHandler::default();
+        let pending_id = handler
+            .add_request(trade_range(1_000_000, 1_000_010))
+            .unwrap()
+            .unwrap();
+
+        let total = RequestHandler::MAX_TERMINAL_REQUESTS + 10;
+        let mut terminal_ids = Vec::with_capacity(total);
+        for i in 0..total as u64 {
+            let start = i * 10;
+            let id = handler
+                .add_request(trade_range(start, start + 5))
+                .unwrap()
+                .unwrap();
+            if i % 2 == 0 {
+                assert!(handler.mark_completed(id));
+            } else {
+                assert!(handler.mark_no_data(id));
+            }
+            terminal_ids.push(id);
+        }
+
+        assert_eq!(
+            handler.requests.len(),
+            RequestHandler::MAX_TERMINAL_REQUESTS + 1
+        );
+        assert!(handler.is_pending(pending_id));
+        for evicted_id in &terminal_ids[..10] {
+            assert!(!handler.requests.contains_key(evicted_id));
+        }
+        for retained_id in &terminal_ids[10..] {
+            assert!(handler.requests.contains_key(retained_id));
+        }
+    }
 }

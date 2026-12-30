@@ -1487,7 +1487,7 @@ impl KlineSeries {
             .trade_time_range
             .map_or(resumed_at, |(_, latest)| latest.min(resumed_at));
         match self.trade_gaps.last_mut() {
-            Some(last) if from <= last.1 => {
+            Some(last) if from <= last.1 && resumed_at >= last.0 => {
                 *last = (last.0.min(from), last.1.max(resumed_at));
             }
             _ => self.trade_gaps.push((from, resumed_at)),

@@ -12,10 +12,12 @@
 
 pub use crate::journal::EpisodeExcursion;
 use crate::journal::JournalAnnotations;
-use crate::replay::{CanonicalHasher, ReplayError, ReplayPlayer, ReplayPlayerSnapshot};
+use crate::replay::{
+    CanonicalHasher, ReplayCompleteness, ReplayError, ReplayPlayer, ReplayPlayerSnapshot,
+};
 pub use crate::risk::{RiskLimits, RiskLock, RiskLockReason, RiskState, risk_based_qty};
 use exchange::{
-    InstrumentId, Kline, Trade, UnixMs,
+    InstrumentId, Kline, Trade, UnixMs, UpdateCoverage,
     unit::{Price, PriceStep, Qty},
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,13 @@ const CONTRACT_SCALE: i128 = 100_000_000; // 10^8
 const FUNDING_RATE_SCALE: i128 = 10_000_000_000; // rates are in 1e-10 units
 const BRACKET_GROUP_PREFIX: &str = "bracket-";
 const CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000_000_000; // 10^17 * 10^8
+
+/// Fixed-point sub-cent scale: `10^8` units per `1.0` quote unit (`10^6` micro-cents per cent).
+pub const SUB_CENT_SCALE: i128 = 100_000_000;
+/// Number of sub-cent (`1e-8` quote) units in one cent (`1e-2` quote).
+pub const SUB_CENT_PER_CENT: i128 = 1_000_000;
+const SUB_CENT_DIVISOR_NO_CS: i128 = 100_000_000_000; // 10^11 (Price) * 10^8 (Qty) / 10^8 (1e-8 quote)
+const SUB_CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000; // 10^17 * 10^8 / 10^8
 
 /// Typed failures for paper configuration, execution, ledger integrity, and
 /// cent-exact reconciliation.
@@ -1207,6 +1216,283 @@ pub struct PaperFeeEntry {
     pub paper_label: PaperLabel,
 }
 
+/// Exact sub-cent (`1e-8` quote unit / micro-cent) fixed-point account totals
+/// derived from [`PaperLedger`] + simulated marks without premature cent
+/// rounding or truncation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PaperSubCentSummary {
+    pub initial_cash_e8: i128,
+    pub gross_realized_pnl_e8: i128,
+    pub total_fees_e8: i128,
+    /// Net funding paid in `1e-8` quote units; negative when more was received.
+    pub total_funding_e8: i128,
+    /// Gross realized P&L less fees and funding in `1e-8` quote units.
+    pub net_realized_pnl_e8: i128,
+    pub unrealized_pnl_e8: i128,
+    pub total_net_pnl_e8: i128,
+    pub cash_balance_e8: i128,
+    pub equity_e8: i128,
+}
+
+impl PaperSubCentSummary {
+    pub fn from_ledger(
+        ledger: &PaperLedger,
+        market_marks: &BTreeMap<InstrumentId, PaperMarketQuote>,
+    ) -> Result<Self, PaperError> {
+        fold_ledger(ledger, market_marks)?
+            .summary
+            .sub_cent
+            .ok_or_else(|| {
+                PaperError::LedgerIntegrity("missing sub-cent summary from fold".to_owned())
+            })
+    }
+
+    pub fn gross_realized_pnl_f64(&self) -> f64 {
+        self.gross_realized_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn total_fees_f64(&self) -> f64 {
+        self.total_fees_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn total_funding_f64(&self) -> f64 {
+        self.total_funding_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn net_realized_pnl_f64(&self) -> f64 {
+        self.net_realized_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn unrealized_pnl_f64(&self) -> f64 {
+        self.unrealized_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn total_net_pnl_f64(&self) -> f64 {
+        self.total_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn cash_balance_f64(&self) -> f64 {
+        self.cash_balance_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn equity_f64(&self) -> f64 {
+        self.equity_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+}
+
+/// Paired comparison between the ledger's recorded fills (which may include
+/// FIFO passive/maker fills) and a conservative taker-only baseline assuming
+/// zero passive fills (worst-case half-spread + slippage sweep and taker fees
+/// on every fill). All monetary values use exact `1e-8` quote-unit fixed point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperNoPassiveFillBaseline {
+    pub paper_label: PaperLabel,
+    pub transport: PaperTransportMode,
+    pub maker_fill_count: u64,
+    pub taker_fill_count: u64,
+    pub passive_fill_share_bps: u32,
+    pub assumed_taker_fee_bps: u32,
+    pub assumed_spread_bps: u32,
+    pub assumed_slippage_bps: u32,
+    pub actual_gross_pnl_e8: i128,
+    pub actual_fees_e8: i128,
+    pub actual_funding_e8: i128,
+    pub actual_net_pnl_e8: i128,
+    pub baseline_gross_pnl_e8: i128,
+    pub baseline_fees_e8: i128,
+    pub baseline_funding_e8: i128,
+    pub baseline_net_pnl_e8: i128,
+    /// `actual_gross_pnl_e8 - baseline_gross_pnl_e8`.
+    pub gross_pnl_advantage_e8: i128,
+    /// `baseline_fees_e8 - actual_fees_e8`.
+    pub fee_savings_e8: i128,
+    /// `actual_net_pnl_e8 - baseline_net_pnl_e8`.
+    pub net_pnl_advantage_e8: i128,
+}
+
+impl PaperNoPassiveFillBaseline {
+    pub fn from_ledger(ledger: &PaperLedger, config: &PaperConfig) -> Result<Self, PaperError> {
+        Self::from_ledger_with_assumptions(
+            ledger,
+            config.taker_fee_bps,
+            config.spread_bps,
+            config.slippage_bps,
+        )
+    }
+
+    pub fn from_ledger_with_assumptions(
+        ledger: &PaperLedger,
+        taker_fee_bps: u32,
+        spread_bps: u32,
+        slippage_bps: u32,
+    ) -> Result<Self, PaperError> {
+        if taker_fee_bps > 10_000 {
+            return Err(PaperError::InvalidConfig(
+                "taker_fee_bps cannot exceed 10_000 bps (100%)".to_owned(),
+            ));
+        }
+        if spread_bps > 10_000 {
+            return Err(PaperError::InvalidConfig(
+                "spread_bps cannot exceed 10_000 bps (100%)".to_owned(),
+            ));
+        }
+        if slippage_bps > 10_000 {
+            return Err(PaperError::InvalidConfig(
+                "slippage_bps cannot exceed 10_000 bps (100%)".to_owned(),
+            ));
+        }
+        ledger.verify_integrity()?;
+
+        let mut actual_pos: BTreeMap<InstrumentId, (i64, i128)> = BTreeMap::new();
+        let mut baseline_pos: BTreeMap<InstrumentId, (i64, i128)> = BTreeMap::new();
+        let mut maker_fill_count = 0u64;
+        let mut taker_fill_count = 0u64;
+        let mut actual_gross_pnl_e8 = 0i128;
+        let mut actual_fees_e8 = 0i128;
+        let mut actual_funding_e8 = 0i128;
+        let mut baseline_gross_pnl_e8 = 0i128;
+        let mut baseline_fees_e8 = 0i128;
+        let mut baseline_funding_e8 = 0i128;
+
+        for entry in &ledger.entries {
+            match &entry.kind {
+                PaperLedgerEventKind::OrderFilled {
+                    instrument,
+                    side,
+                    liquidity,
+                    fill_qty,
+                    fill_price,
+                    fee_bps,
+                    ..
+                } => {
+                    let contract_size = instrument.contract_size.map(|cs| cs.as_f64());
+                    let actual_notional = notional_e8(*fill_price, *fill_qty, contract_size)?;
+                    let actual_fee = fee_e8_from_notional(actual_notional, *fee_bps)?;
+                    let (a_qty, a_cost) = actual_pos.entry(*instrument).or_insert((0, 0));
+                    let a_tr = apply_fill_to_position_e8(
+                        *a_qty,
+                        *a_cost,
+                        *side,
+                        *fill_qty,
+                        actual_notional,
+                    )?;
+                    *a_qty = a_tr.new_signed_qty_units;
+                    *a_cost = a_tr.new_open_cost_e8;
+                    actual_gross_pnl_e8 = actual_gross_pnl_e8
+                        .checked_add(a_tr.gross_realized_pnl_e8)
+                        .ok_or_else(|| {
+                            PaperError::InvalidOrder("baseline actual gross overflow".to_owned())
+                        })?;
+                    actual_fees_e8 = actual_fees_e8.checked_add(actual_fee).ok_or_else(|| {
+                        PaperError::InvalidOrder("baseline actual fees overflow".to_owned())
+                    })?;
+
+                    let baseline_price = match liquidity {
+                        PaperLiquidityRole::Maker => {
+                            maker_fill_count = maker_fill_count.saturating_add(1);
+                            let crossed = apply_half_spread(*fill_price, *side, spread_bps, None);
+                            let swept = apply_slippage(crossed, *side, slippage_bps, None);
+                            Price::from_units(swept.units.max(1))
+                        }
+                        PaperLiquidityRole::Taker => {
+                            taker_fill_count = taker_fill_count.saturating_add(1);
+                            *fill_price
+                        }
+                    };
+                    let base_notional = notional_e8(baseline_price, *fill_qty, contract_size)?;
+                    let base_fee = fee_e8_from_notional(base_notional, taker_fee_bps)?;
+                    let (b_qty, b_cost) = baseline_pos.entry(*instrument).or_insert((0, 0));
+                    let b_tr = apply_fill_to_position_e8(
+                        *b_qty,
+                        *b_cost,
+                        *side,
+                        *fill_qty,
+                        base_notional,
+                    )?;
+                    *b_qty = b_tr.new_signed_qty_units;
+                    *b_cost = b_tr.new_open_cost_e8;
+                    baseline_gross_pnl_e8 = baseline_gross_pnl_e8
+                        .checked_add(b_tr.gross_realized_pnl_e8)
+                        .ok_or_else(|| {
+                            PaperError::InvalidOrder("baseline gross overflow".to_owned())
+                        })?;
+                    baseline_fees_e8 = baseline_fees_e8.checked_add(base_fee).ok_or_else(|| {
+                        PaperError::InvalidOrder("baseline fees overflow".to_owned())
+                    })?;
+                }
+                PaperLedgerEventKind::FundingApplied {
+                    instrument,
+                    signed_qty_units,
+                    mark_price,
+                    rate_e10,
+                    ..
+                } => {
+                    let (_, funding) =
+                        funding_e8(*instrument, *signed_qty_units, *mark_price, *rate_e10)?;
+                    actual_funding_e8 =
+                        actual_funding_e8.checked_add(funding).ok_or_else(|| {
+                            PaperError::InvalidOrder("baseline funding overflow".to_owned())
+                        })?;
+                    baseline_funding_e8 =
+                        baseline_funding_e8.checked_add(funding).ok_or_else(|| {
+                            PaperError::InvalidOrder("baseline funding overflow".to_owned())
+                        })?;
+                }
+                _ => {}
+            }
+        }
+
+        let total_fills = maker_fill_count.saturating_add(taker_fill_count);
+        let passive_fill_share_bps = if total_fills == 0 {
+            0
+        } else {
+            ((u128::from(maker_fill_count) * 10_000) / u128::from(total_fills)) as u32
+        };
+        let actual_net_pnl_e8 = actual_gross_pnl_e8
+            .checked_sub(actual_fees_e8)
+            .and_then(|v| v.checked_sub(actual_funding_e8))
+            .ok_or_else(|| PaperError::InvalidOrder("baseline actual net overflow".to_owned()))?;
+        let baseline_net_pnl_e8 = baseline_gross_pnl_e8
+            .checked_sub(baseline_fees_e8)
+            .and_then(|v| v.checked_sub(baseline_funding_e8))
+            .ok_or_else(|| PaperError::InvalidOrder("baseline net overflow".to_owned()))?;
+
+        Ok(Self {
+            paper_label: ledger.paper_label.clone(),
+            transport: ledger.transport,
+            maker_fill_count,
+            taker_fill_count,
+            passive_fill_share_bps,
+            assumed_taker_fee_bps: taker_fee_bps,
+            assumed_spread_bps: spread_bps,
+            assumed_slippage_bps: slippage_bps,
+            actual_gross_pnl_e8,
+            actual_fees_e8,
+            actual_funding_e8,
+            actual_net_pnl_e8,
+            baseline_gross_pnl_e8,
+            baseline_fees_e8,
+            baseline_funding_e8,
+            baseline_net_pnl_e8,
+            gross_pnl_advantage_e8: actual_gross_pnl_e8.saturating_sub(baseline_gross_pnl_e8),
+            fee_savings_e8: baseline_fees_e8.saturating_sub(actual_fees_e8),
+            net_pnl_advantage_e8: actual_net_pnl_e8.saturating_sub(baseline_net_pnl_e8),
+        })
+    }
+
+    pub fn actual_net_pnl_f64(&self) -> f64 {
+        self.actual_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn baseline_net_pnl_f64(&self) -> f64 {
+        self.baseline_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+
+    pub fn net_pnl_advantage_f64(&self) -> f64 {
+        self.net_pnl_advantage_e8 as f64 / SUB_CENT_SCALE as f64
+    }
+}
+
 /// Account-level summary derived solely from [`PaperLedger`] + simulated marks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperAccountSummary {
@@ -1233,6 +1519,10 @@ pub struct PaperAccountSummary {
     pub ledger_event_count: usize,
     pub ambiguous_bar_tie_break: PaperBarTieBreak,
     pub ambiguous_bar_count: u64,
+    /// Exact `1e-8` quote-unit (sub-cent) fixed-point totals without premature
+    /// cent truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_cent: Option<PaperSubCentSummary>,
 }
 
 /// Point-in-time snapshot combining all projections derived from [`PaperLedger`].
@@ -1409,6 +1699,13 @@ impl PaperSnapshot {
             expected.summary.ledger_event_count as i128,
             self.summary.ledger_event_count as i128,
         )?;
+        if let Some(actual_sub) = self.summary.sub_cent {
+            check_eq_field(
+                "summary.sub_cent",
+                &expected.summary.sub_cent,
+                &Some(actual_sub),
+            )?;
+        }
         check_eq_field(
             "summary.ambiguous_bar_tie_break",
             &expected.summary.ambiguous_bar_tie_break,
@@ -2362,6 +2659,12 @@ pub struct PaperEngine {
     /// Queue estimates by order id. Not saved: after a restart an order goes
     /// to the back of the queue again.
     queues: BTreeMap<u64, QueueSpot>,
+    /// Whether the underlying market data feed is connected. When `false`, all
+    /// simulated fills are frozen.
+    feed_connected: bool,
+    /// Last observed feed coverage per instrument. When `UpdateCoverage::Gapped`,
+    /// all simulated fills for that instrument are frozen.
+    feed_coverage: BTreeMap<InstrumentId, UpdateCoverage>,
 }
 
 impl PaperEngine {
@@ -2376,6 +2679,8 @@ impl PaperEngine {
         Ok(Self {
             cache,
             queues: BTreeMap::new(),
+            feed_connected: true,
+            feed_coverage: BTreeMap::new(),
             companion,
             config,
             ledger,
@@ -2411,6 +2716,8 @@ impl PaperEngine {
         let engine = Self {
             cache,
             queues: BTreeMap::new(),
+            feed_connected: true,
+            feed_coverage: BTreeMap::new(),
             companion,
             config: journal.config,
             ledger: journal.ledger,
@@ -2571,6 +2878,39 @@ impl PaperEngine {
 
     pub fn suppressed_duplicate_replays(&self) -> u64 {
         self.suppressed_duplicate_replays
+    }
+
+    /// Sets whether the market data feed is connected. When disconnected
+    /// (`false`), all simulated fills are frozen until reconnected.
+    pub fn set_feed_connected(&mut self, connected: bool) {
+        self.feed_connected = connected;
+    }
+
+    /// Returns whether the market data feed is currently marked connected.
+    pub fn is_feed_connected(&self) -> bool {
+        self.feed_connected
+    }
+
+    /// Records the latest feed coverage state for `instrument`. When coverage
+    /// is [`UpdateCoverage::Gapped`], all simulated fills for that instrument
+    /// are frozen until coverage recovers.
+    pub fn set_feed_coverage(&mut self, instrument: InstrumentId, coverage: UpdateCoverage) {
+        self.feed_coverage.insert(instrument, coverage);
+    }
+
+    /// Returns the last recorded feed coverage for `instrument`, defaulting to
+    /// [`UpdateCoverage::Complete`].
+    pub fn feed_coverage(&self, instrument: &InstrumentId) -> UpdateCoverage {
+        self.feed_coverage
+            .get(instrument)
+            .copied()
+            .unwrap_or(UpdateCoverage::Complete)
+    }
+
+    /// Returns `true` when simulated fills for `instrument` are frozen due to
+    /// a disconnected feed or [`UpdateCoverage::Gapped`] coverage.
+    pub fn is_fills_frozen(&self, instrument: &InstrumentId) -> bool {
+        !self.feed_connected || self.feed_coverage(instrument) == UpdateCoverage::Gapped
     }
 
     /// Finishes a state change whose new ledger entries start at `start`: adds
@@ -3228,6 +3568,17 @@ impl PaperEngine {
         } else if effective_at > as_of {
             // Latency prevents immediate matching until `effective_at`.
             SubmitOutcome::Working
+        } else if self.is_fills_frozen(&request.instrument) {
+            // Feed is gapped or disconnected: freeze all fills.
+            match request.time_in_force {
+                PaperTimeInForce::ImmediateOrCancel => SubmitOutcome::Cancel {
+                    reason: "IOC order frozen: feed gapped or disconnected".to_owned(),
+                },
+                PaperTimeInForce::FillOrKill => SubmitOutcome::Reject {
+                    reason: "FOK order frozen: feed gapped or disconnected".to_owned(),
+                },
+                PaperTimeInForce::GoodTilCancelled => SubmitOutcome::Working,
+            }
         } else if request.post_only
             && let (PaperOrderType::Limit { limit_price }, Some(q)) = (request.order_type, quote)
             && is_post_only_crossing(request.side, limit_price, &q, self.config.spread_bps)
@@ -4009,6 +4360,18 @@ impl PaperEngine {
         self.apply_quote(quote, None, None)
     }
 
+    /// Updates feed coverage for `quote.instrument` and processes the quote.
+    /// When `coverage` is [`UpdateCoverage::Gapped`] (or the feed is
+    /// disconnected), all simulated fills are frozen.
+    pub fn on_market_quote_with_coverage(
+        &mut self,
+        quote: PaperMarketQuote,
+        coverage: UpdateCoverage,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        self.feed_coverage.insert(quote.instrument, coverage);
+        self.on_market_quote(quote)
+    }
+
     /// `bar_start` is when the range in a bar quote began, if known.
     /// `queue_fills` are quantities that trades filled in resting limit orders:
     /// then only those orders are evaluated and `quote` is the last known one.
@@ -4031,6 +4394,17 @@ impl PaperEngine {
             return Err(PaperError::InvalidOrder(
                 "market quote mark price must be positive".to_owned(),
             ));
+        }
+
+        if self.is_fills_frozen(&quote.instrument) {
+            let remark = self.cache.plan_remark(&quote)?;
+            self.market_marks.insert(quote.instrument, quote);
+            self.clock = self.clock.max(quote.as_of);
+            self.companion
+                .risk
+                .observe(&self.config.risk, quote.as_of, remark.equity_cents);
+            self.cache.apply_remark(remark);
+            return Ok(Vec::new());
         }
 
         let prior_quote = self.market_marks.get(&quote.instrument).copied();
@@ -4781,7 +5155,7 @@ impl PaperEngine {
         trades: &[Trade],
         as_of: UnixMs,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
-        if self.queues.is_empty() {
+        if self.queues.is_empty() || self.is_fills_frozen(&instrument) {
             return Ok(Vec::new());
         }
         let as_of = as_of.max(self.clock);
@@ -4814,8 +5188,11 @@ impl PaperEngine {
                     spot.ahead_units = (spot.ahead_units - trade.qty.units).max(0);
                     past
                 } else {
-                    spot.ahead_units = 0;
-                    left
+                    let own = taken.entry(limit_price).or_insert(0);
+                    let past = trade.qty.units.saturating_sub(*own).clamp(0, left);
+                    *own += past;
+                    spot.ahead_units = (spot.ahead_units - trade.qty.units).max(0);
+                    past
                 };
                 if volume > 0 {
                     *fills.entry(order.order_id).or_insert(0) += volume;
@@ -4875,6 +5252,17 @@ impl PaperEngine {
         }
 
         let instrument = snapshot.instrument;
+        match snapshot.completeness {
+            ReplayCompleteness::Gapped | ReplayCompleteness::Damaged => {
+                self.feed_coverage
+                    .insert(instrument, UpdateCoverage::Gapped);
+            }
+            ReplayCompleteness::Complete => {
+                self.feed_coverage
+                    .insert(instrument, UpdateCoverage::Complete);
+            }
+            ReplayCompleteness::NotStarted => {}
+        }
         let bid = snapshot
             .raw_bids
             .iter()
@@ -5126,6 +5514,20 @@ impl PaperEngine {
 
     pub fn summary(&self) -> Result<PaperAccountSummary, PaperError> {
         Ok(self.fold()?.summary)
+    }
+
+    /// Returns exact sub-cent (`1e-8` quote-unit) fixed-point accounting totals
+    /// derived from the ledger and current marks without premature cent truncation.
+    pub fn sub_cent_summary(&self) -> Result<PaperSubCentSummary, PaperError> {
+        PaperSubCentSummary::from_ledger(&self.ledger, &self.market_marks)
+    }
+
+    /// Computes a paired comparison between the ledger's recorded fills (which
+    /// may include FIFO passive/maker fills) and a conservative taker-only
+    /// baseline assuming zero passive fills using this engine's configured taker
+    /// fee, spread, and slippage assumptions.
+    pub fn no_passive_fill_baseline(&self) -> Result<PaperNoPassiveFillBaseline, PaperError> {
+        PaperNoPassiveFillBaseline::from_ledger(&self.ledger, &self.config)
     }
 
     pub fn snapshot(&self) -> Result<PaperSnapshot, PaperError> {
@@ -5696,10 +6098,15 @@ fn mark_position(
 struct Remark {
     /// Position index, mark, mark value, unrealized and total P&L.
     position: Option<(usize, Price, i64, i64, i64)>,
+    instrument: InstrumentId,
     unrealized_excluding_instrument: i64,
     unrealized_pnl_cents: i64,
     total_net_pnl_cents: i64,
     equity_cents: i64,
+    marked_unrealized_e8: Option<i128>,
+    unrealized_pnl_e8: i128,
+    total_net_pnl_e8: i128,
+    equity_e8: i128,
     as_of: UnixMs,
 }
 
@@ -5716,6 +6123,10 @@ struct FoldedPaperState {
     holdings: BTreeMap<InstrumentId, Vec<(UnixMs, i64)>>,
     /// Settlement time of each instrument's latest funding entry.
     last_funding: BTreeMap<InstrumentId, UnixMs>,
+    /// Exact `1e-8` quote-unit open cost per instrument for fast re-marking.
+    open_cost_e8: BTreeMap<InstrumentId, i128>,
+    /// Exact `1e-8` quote-unit unrealized P&L per instrument for fast re-marking.
+    position_unrealized_e8: BTreeMap<InstrumentId, i128>,
     tickets: Vec<PaperTicket>,
     working_orders: Vec<PaperWorkingOrder>,
     chart_markers: Vec<PaperChartMarker>,
@@ -5736,6 +6147,9 @@ impl FoldedPaperState {
         let mut position = None;
         let mut others = 0i64;
         let mut marked = 0i64;
+        let mut others_e8 = 0i128;
+        let mut marked_e8 = 0i128;
+        let mut marked_unrealized_e8 = None;
         for (index, p) in self.positions.iter().enumerate() {
             if p.instrument == quote.instrument {
                 let (value, upnl, total) = mark_position(
@@ -5748,15 +6162,33 @@ impl FoldedPaperState {
                 )?;
                 position = Some((index, quote.mark, value, upnl, total));
                 marked = upnl;
+                let cost_e8 = self
+                    .open_cost_e8
+                    .get(&p.instrument)
+                    .copied()
+                    .unwrap_or_else(|| i128::from(p.open_cost_cents) * SUB_CENT_PER_CENT);
+                let upnl_e8 =
+                    mark_position_e8(p.instrument, p.side, p.abs_qty, cost_e8, Some(quote.mark))?;
+                marked_e8 = upnl_e8;
+                marked_unrealized_e8 = Some(upnl_e8);
             } else {
                 others = others
                     .checked_add(p.unrealized_pnl_cents)
                     .ok_or_else(overflow)?;
+                let other_e8 = self
+                    .position_unrealized_e8
+                    .get(&p.instrument)
+                    .copied()
+                    .unwrap_or_else(|| i128::from(p.unrealized_pnl_cents) * SUB_CENT_PER_CENT);
+                others_e8 = others_e8.checked_add(other_e8).ok_or_else(overflow)?;
             }
         }
         let unrealized = others.checked_add(marked).ok_or_else(overflow)?;
+        let unrealized_pnl_e8 = others_e8.checked_add(marked_e8).ok_or_else(overflow)?;
+        let sub_cent = self.summary.sub_cent.unwrap_or_default();
         Ok(Remark {
             position,
+            instrument: quote.instrument,
             unrealized_excluding_instrument: others,
             unrealized_pnl_cents: unrealized,
             total_net_pnl_cents: self
@@ -5768,6 +6200,16 @@ impl FoldedPaperState {
                 .summary
                 .cash_balance_cents
                 .checked_add(unrealized)
+                .ok_or_else(overflow)?,
+            marked_unrealized_e8,
+            unrealized_pnl_e8,
+            total_net_pnl_e8: sub_cent
+                .net_realized_pnl_e8
+                .checked_add(unrealized_pnl_e8)
+                .ok_or_else(overflow)?,
+            equity_e8: sub_cent
+                .cash_balance_e8
+                .checked_add(unrealized_pnl_e8)
                 .ok_or_else(overflow)?,
             as_of: self.summary.as_of.max(quote.as_of),
         })
@@ -5782,9 +6224,18 @@ impl FoldedPaperState {
             p.unrealized_pnl_cents = upnl;
             p.total_pnl_cents = total;
         }
+        if let Some(upnl_e8) = remark.marked_unrealized_e8 {
+            self.position_unrealized_e8
+                .insert(remark.instrument, upnl_e8);
+        }
         self.summary.unrealized_pnl_cents = remark.unrealized_pnl_cents;
         self.summary.total_net_pnl_cents = remark.total_net_pnl_cents;
         self.summary.equity_cents = remark.equity_cents;
+        if let Some(sub) = self.summary.sub_cent.as_mut() {
+            sub.unrealized_pnl_e8 = remark.unrealized_pnl_e8;
+            sub.total_net_pnl_e8 = remark.total_net_pnl_e8;
+            sub.equity_e8 = remark.equity_e8;
+        }
         self.summary.as_of = remark.as_of;
     }
 }
@@ -5793,9 +6244,13 @@ struct PositionAccum {
     instrument: InstrumentId,
     signed_qty_units: i64,
     open_cost_cents: i64,
+    open_cost_e8: i128,
     gross_realized_pnl_cents: i64,
+    gross_realized_pnl_e8: i128,
     fees_paid_cents: i64,
+    fees_paid_e8: i128,
     funding_paid_cents: i64,
+    funding_paid_e8: i128,
     fill_count: u64,
     source_ledger_events: Vec<u64>,
 }
@@ -5920,6 +6375,226 @@ fn notional_cents(price: Price, qty: Qty, contract_size: Option<f64>) -> Result<
                 round_div_half_away(raw, CENT_DIVISOR_WITH_CS)
             }
         }
+    }
+}
+
+/// Half-away-from-zero fixed-point division returning `i128` without cent truncation.
+pub fn round_div_half_away_i128(num: i128, den: i128) -> Result<i128, PaperError> {
+    if den <= 0 {
+        return Err(PaperError::InvalidConfig(
+            "division denominator must be positive".to_owned(),
+        ));
+    }
+    let abs_num = num.unsigned_abs();
+    let abs_den = den as u128;
+    let quot = (abs_num + (abs_den / 2)) / abs_den;
+    if num < 0 {
+        i128::try_from(quot)
+            .ok()
+            .and_then(|v| v.checked_neg())
+            .ok_or_else(|| {
+                PaperError::InvalidOrder("monetary calculation overflowed i128".to_owned())
+            })
+    } else {
+        i128::try_from(quot).map_err(|_| {
+            PaperError::InvalidOrder("monetary calculation overflowed i128".to_owned())
+        })
+    }
+}
+
+/// Computes exact notional in sub-cent (`1e-8` quote) fixed-point units.
+pub fn notional_e8(price: Price, qty: Qty, contract_size: Option<f64>) -> Result<i128, PaperError> {
+    if price.units < 0 || qty.units < 0 {
+        return Err(PaperError::InvalidOrder(
+            "price and qty must be non-negative".to_owned(),
+        ));
+    }
+    match contract_size {
+        None => {
+            let raw = i128::from(price.units)
+                .checked_mul(i128::from(qty.units))
+                .ok_or_else(|| {
+                    PaperError::InvalidOrder("monetary calculation overflowed i128".to_owned())
+                })?;
+            round_div_half_away_i128(raw, SUB_CENT_DIVISOR_NO_CS)
+        }
+        Some(cs) => {
+            let cs_scaled = validate_contract_size(cs)?;
+            if (cs - 1.0).abs() <= f64::EPSILON {
+                let raw = i128::from(price.units)
+                    .checked_mul(i128::from(qty.units))
+                    .ok_or_else(|| {
+                        PaperError::InvalidOrder("monetary calculation overflowed i128".to_owned())
+                    })?;
+                round_div_half_away_i128(raw, SUB_CENT_DIVISOR_NO_CS)
+            } else {
+                let raw = i128::from(price.units)
+                    .checked_mul(i128::from(qty.units))
+                    .and_then(|v| v.checked_mul(cs_scaled))
+                    .ok_or_else(|| {
+                        PaperError::InvalidOrder("monetary calculation overflowed i128".to_owned())
+                    })?;
+                round_div_half_away_i128(raw, SUB_CENT_DIVISOR_WITH_CS)
+            }
+        }
+    }
+}
+
+/// Computes exact fee in sub-cent (`1e-8` quote) fixed-point units from `notional_e8` and `fee_bps`.
+pub fn fee_e8_from_notional(notional_e8: i128, fee_bps: u32) -> Result<i128, PaperError> {
+    let raw = notional_e8
+        .abs()
+        .checked_mul(i128::from(fee_bps))
+        .ok_or_else(|| PaperError::InvalidOrder("fee calculation overflowed i128".to_owned()))?;
+    round_div_half_away_i128(raw, 10_000)
+}
+
+/// Computes exact funding `(notional_e8, funding_e8)` in `1e-8` quote units.
+/// Funding is positive when the holder pays, negative when received.
+pub fn funding_e8(
+    instrument: InstrumentId,
+    signed_qty_units: i64,
+    mark_price: Price,
+    rate_e10: i64,
+) -> Result<(i128, i128), PaperError> {
+    if mark_price.units <= 0 {
+        return Err(PaperError::InvalidOrder(
+            "funding mark price must be positive".to_owned(),
+        ));
+    }
+    let contract_size = instrument.contract_size.map(|cs| cs.as_f64());
+    let qty = Qty::from_units(signed_qty_units.abs());
+    let notional = notional_e8(mark_price, qty, contract_size)?;
+    let paid = notional
+        .checked_mul(i128::from(rate_e10))
+        .and_then(|product| product.checked_mul(i128::from(signed_qty_units.signum())))
+        .ok_or_else(|| PaperError::InvalidOrder("funding overflow".to_owned()))?;
+    Ok((
+        notional,
+        round_div_half_away_i128(paid, FUNDING_RATE_SCALE)?,
+    ))
+}
+
+fn mark_position_e8(
+    instrument: InstrumentId,
+    side: PaperPositionSide,
+    abs_qty: Qty,
+    open_cost_e8: i128,
+    mark_price: Option<Price>,
+) -> Result<i128, PaperError> {
+    if side == PaperPositionSide::Flat {
+        return Ok(0);
+    }
+    let Some(mp) = mark_price else {
+        return Ok(0);
+    };
+    let contract_size = instrument.contract_size.map(|cs| cs.as_f64());
+    let mv_e8 = notional_e8(mp, abs_qty, contract_size)?;
+    Ok(match side {
+        PaperPositionSide::Long => mv_e8 - open_cost_e8,
+        PaperPositionSide::Short => open_cost_e8 - mv_e8,
+        PaperPositionSide::Flat => 0,
+    })
+}
+
+struct FillTransitionE8 {
+    gross_realized_pnl_e8: i128,
+    new_signed_qty_units: i64,
+    new_open_cost_e8: i128,
+}
+
+fn apply_fill_to_position_e8(
+    signed_qty_units: i64,
+    open_cost_e8: i128,
+    side: PaperOrderSide,
+    fill_qty: Qty,
+    notional_e8: i128,
+) -> Result<FillTransitionE8, PaperError> {
+    let fill_abs = fill_qty.units;
+    if fill_abs <= 0 {
+        return Err(PaperError::InvalidOrder(
+            "fill_qty must be positive".to_owned(),
+        ));
+    }
+    let fill_signed = side
+        .signed_multiplier()
+        .checked_mul(fill_abs)
+        .ok_or_else(|| PaperError::InvalidOrder("fill quantity overflow".to_owned()))?;
+
+    if signed_qty_units == 0 {
+        return Ok(FillTransitionE8 {
+            gross_realized_pnl_e8: 0,
+            new_signed_qty_units: fill_signed,
+            new_open_cost_e8: notional_e8,
+        });
+    }
+
+    let same_direction =
+        (signed_qty_units > 0 && fill_signed > 0) || (signed_qty_units < 0 && fill_signed < 0);
+    if same_direction {
+        let new_signed = signed_qty_units
+            .checked_add(fill_signed)
+            .ok_or_else(|| PaperError::InvalidOrder("position qty overflow".to_owned()))?;
+        let new_cost = open_cost_e8
+            .checked_add(notional_e8)
+            .ok_or_else(|| PaperError::InvalidOrder("position cost overflow".to_owned()))?;
+        return Ok(FillTransitionE8 {
+            gross_realized_pnl_e8: 0,
+            new_signed_qty_units: new_signed,
+            new_open_cost_e8: new_cost,
+        });
+    }
+
+    let open_abs = signed_qty_units.abs();
+    let new_signed = signed_qty_units + fill_signed;
+    let is_long = signed_qty_units > 0;
+
+    if fill_abs < open_abs {
+        let closed_cost = round_div_half_away_i128(
+            open_cost_e8
+                .checked_mul(i128::from(fill_abs))
+                .ok_or_else(|| PaperError::InvalidOrder("position cost overflow".to_owned()))?,
+            i128::from(open_abs),
+        )?;
+        let gross_realized = if is_long {
+            notional_e8 - closed_cost
+        } else {
+            closed_cost - notional_e8
+        };
+        Ok(FillTransitionE8 {
+            gross_realized_pnl_e8: gross_realized,
+            new_signed_qty_units: new_signed,
+            new_open_cost_e8: open_cost_e8 - closed_cost,
+        })
+    } else if fill_abs == open_abs {
+        let gross_realized = if is_long {
+            notional_e8 - open_cost_e8
+        } else {
+            open_cost_e8 - notional_e8
+        };
+        Ok(FillTransitionE8 {
+            gross_realized_pnl_e8: gross_realized,
+            new_signed_qty_units: 0,
+            new_open_cost_e8: 0,
+        })
+    } else {
+        let close_notional = round_div_half_away_i128(
+            notional_e8
+                .checked_mul(i128::from(open_abs))
+                .ok_or_else(|| PaperError::InvalidOrder("position notional overflow".to_owned()))?,
+            i128::from(fill_abs),
+        )?;
+        let open_notional = notional_e8 - close_notional;
+        let gross_realized = if is_long {
+            close_notional - open_cost_e8
+        } else {
+            open_cost_e8 - close_notional
+        };
+        Ok(FillTransitionE8 {
+            gross_realized_pnl_e8: gross_realized,
+            new_signed_qty_units: new_signed,
+            new_open_cost_e8: open_notional,
+        })
     }
 }
 
@@ -6962,12 +7637,25 @@ fn fold_ledger(
                         instrument: *instrument,
                         signed_qty_units: 0,
                         open_cost_cents: 0,
+                        open_cost_e8: 0,
                         gross_realized_pnl_cents: 0,
+                        gross_realized_pnl_e8: 0,
                         fees_paid_cents: 0,
+                        fees_paid_e8: 0,
                         funding_paid_cents: 0,
+                        funding_paid_e8: 0,
                         fill_count: 0,
                         source_ledger_events: Vec::new(),
                     });
+                let expected_notional_e8 = notional_e8(*fill_price, *fill_qty, contract_size)?;
+                let expected_fee_e8 = fee_e8_from_notional(expected_notional_e8, expected_fee_bps)?;
+                let transition_e8 = apply_fill_to_position_e8(
+                    pos.signed_qty_units,
+                    pos.open_cost_e8,
+                    *side,
+                    *fill_qty,
+                    expected_notional_e8,
+                )?;
                 let transition = apply_fill_to_position(
                     pos.signed_qty_units,
                     pos.open_cost_cents,
@@ -7050,6 +7738,7 @@ fn fold_ledger(
 
                 pos.signed_qty_units = transition.new_signed_qty_units;
                 pos.open_cost_cents = transition.new_open_cost_cents;
+                pos.open_cost_e8 = transition_e8.new_open_cost_e8;
                 holdings
                     .entry(*instrument)
                     .or_default()
@@ -7093,10 +7782,22 @@ fn fold_ledger(
                     .ok_or_else(|| {
                         PaperError::InvalidOrder("position realized pnl overflow".to_owned())
                     })?;
+                pos.gross_realized_pnl_e8 = pos
+                    .gross_realized_pnl_e8
+                    .checked_add(transition_e8.gross_realized_pnl_e8)
+                    .ok_or_else(|| {
+                        PaperError::InvalidOrder("position realized pnl e8 overflow".to_owned())
+                    })?;
                 pos.fees_paid_cents = pos
                     .fees_paid_cents
                     .checked_add(expected_fee_cents)
                     .ok_or_else(|| PaperError::InvalidOrder("position fees overflow".to_owned()))?;
+                pos.fees_paid_e8 =
+                    pos.fees_paid_e8
+                        .checked_add(expected_fee_e8)
+                        .ok_or_else(|| {
+                            PaperError::InvalidOrder("position fees e8 overflow".to_owned())
+                        })?;
                 pos.fill_count += 1;
                 pos.source_ledger_events.push(entry.index);
 
@@ -7358,10 +8059,15 @@ fn fold_ledger(
                     i128::from(funding),
                     i128::from(*funding_cents),
                 )?;
+                let (_, funding_e8_amt) = funding_e8(*instrument, held, *mark_price, *rate_e10)?;
                 pos.funding_paid_cents = pos
                     .funding_paid_cents
                     .checked_add(funding)
                     .ok_or_else(|| invalid("overflow"))?;
+                pos.funding_paid_e8 = pos
+                    .funding_paid_e8
+                    .checked_add(funding_e8_amt)
+                    .ok_or_else(|| invalid("e8 overflow"))?;
                 pos.source_ledger_events.push(entry.index);
             }
         }
@@ -7433,10 +8139,16 @@ fn fold_ledger(
     }
 
     let mut positions = Vec::with_capacity(positions_by_inst.len());
+    let mut open_cost_e8_map: BTreeMap<InstrumentId, i128> = BTreeMap::new();
+    let mut position_unrealized_e8_map: BTreeMap<InstrumentId, i128> = BTreeMap::new();
     let mut total_gross_realized_pnl_cents = 0i64;
     let mut total_fees_cents = 0i64;
     let mut total_funding_cents = 0i64;
     let mut total_unrealized_pnl_cents = 0i64;
+    let mut total_gross_realized_pnl_e8 = 0i128;
+    let mut total_fees_e8 = 0i128;
+    let mut total_funding_e8 = 0i128;
+    let mut total_unrealized_pnl_e8 = 0i128;
     let mut open_position_count = 0usize;
 
     for acc in positions_by_inst.into_values() {
@@ -7469,6 +8181,10 @@ fn fold_ledger(
             net_realized_pnl_cents,
             mark_price,
         )?;
+        let unrealized_pnl_e8 =
+            mark_position_e8(acc.instrument, side, abs_qty, acc.open_cost_e8, mark_price)?;
+        open_cost_e8_map.insert(acc.instrument, acc.open_cost_e8);
+        position_unrealized_e8_map.insert(acc.instrument, unrealized_pnl_e8);
 
         total_gross_realized_pnl_cents = total_gross_realized_pnl_cents
             .checked_add(acc.gross_realized_pnl_cents)
@@ -7484,6 +8200,22 @@ fn fold_ledger(
         total_unrealized_pnl_cents = total_unrealized_pnl_cents
             .checked_add(unrealized_pnl_cents)
             .ok_or_else(|| PaperError::InvalidOrder("total unrealized pnl overflow".to_owned()))?;
+        total_gross_realized_pnl_e8 = total_gross_realized_pnl_e8
+            .checked_add(acc.gross_realized_pnl_e8)
+            .ok_or_else(|| {
+                PaperError::InvalidOrder("total gross realized pnl e8 overflow".to_owned())
+            })?;
+        total_fees_e8 = total_fees_e8
+            .checked_add(acc.fees_paid_e8)
+            .ok_or_else(|| PaperError::InvalidOrder("total fees e8 overflow".to_owned()))?;
+        total_funding_e8 = total_funding_e8
+            .checked_add(acc.funding_paid_e8)
+            .ok_or_else(|| PaperError::InvalidOrder("total funding e8 overflow".to_owned()))?;
+        total_unrealized_pnl_e8 = total_unrealized_pnl_e8
+            .checked_add(unrealized_pnl_e8)
+            .ok_or_else(|| {
+                PaperError::InvalidOrder("total unrealized pnl e8 overflow".to_owned())
+            })?;
 
         positions.push(PaperPosition {
             instrument: acc.instrument,
@@ -7528,6 +8260,34 @@ fn fold_ledger(
         .unwrap_or(UnixMs::ZERO);
     let summary_as_of = last_ts.max(max_mark_ts);
 
+    let initial_cash_e8 = i128::from(initial_cash_cents) * SUB_CENT_PER_CENT;
+    let net_realized_pnl_e8 = total_gross_realized_pnl_e8
+        .checked_sub(total_fees_e8)
+        .and_then(|net| net.checked_sub(total_funding_e8))
+        .ok_or_else(|| {
+            PaperError::InvalidOrder("account net realized pnl e8 overflow".to_owned())
+        })?;
+    let total_net_pnl_e8 = net_realized_pnl_e8
+        .checked_add(total_unrealized_pnl_e8)
+        .ok_or_else(|| PaperError::InvalidOrder("account total net pnl e8 overflow".to_owned()))?;
+    let cash_balance_e8 = initial_cash_e8
+        .checked_add(net_realized_pnl_e8)
+        .ok_or_else(|| PaperError::InvalidOrder("cash balance e8 overflow".to_owned()))?;
+    let equity_e8 = cash_balance_e8
+        .checked_add(total_unrealized_pnl_e8)
+        .ok_or_else(|| PaperError::InvalidOrder("equity e8 overflow".to_owned()))?;
+    let sub_cent = PaperSubCentSummary {
+        initial_cash_e8,
+        gross_realized_pnl_e8: total_gross_realized_pnl_e8,
+        total_fees_e8,
+        total_funding_e8,
+        net_realized_pnl_e8,
+        unrealized_pnl_e8: total_unrealized_pnl_e8,
+        total_net_pnl_e8,
+        cash_balance_e8,
+        equity_e8,
+    };
+
     let summary = PaperAccountSummary {
         account_id: ledger.account_id.clone(),
         paper_label: ledger.paper_label.clone(),
@@ -7549,6 +8309,7 @@ fn fold_ledger(
         ledger_event_count: ledger.entries.len(),
         ambiguous_bar_tie_break: configured_tie_break,
         ambiguous_bar_count,
+        sub_cent: Some(sub_cent),
     };
 
     Ok(FoldedPaperState {
@@ -7558,6 +8319,8 @@ fn fold_ledger(
         open_episodes,
         holdings,
         last_funding,
+        open_cost_e8: open_cost_e8_map,
+        position_unrealized_e8: position_unrealized_e8_map,
         tickets,
         working_orders,
         chart_markers,
@@ -11874,5 +12637,129 @@ mod idempotent_owner_tests {
                 order_key: "sig1|EmaTrend|a".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn trade_prints_queue_and_partial_fill_arithmetic() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_000);
+        let limit_price = Price::from_f64(99.0);
+        let order_qty = Qty::from_units(3);
+        let order_id = engine
+            .submit_order(
+                PaperOrderRequest::limit(instrument(), PaperOrderSide::Buy, order_qty, limit_price),
+                UnixMs::from_millis(1_100),
+            )
+            .expect("limit order");
+        engine.queues.insert(
+            order_id,
+            QueueSpot {
+                ahead_units: 5,
+                book_time: UnixMs::from_millis(1_100),
+            },
+        );
+
+        let mk_trade = |units: i64, ms: u64| {
+            Trade::native(
+                UnixMs::from_millis(ms),
+                true,
+                limit_price,
+                Qty::from_units(units),
+            )
+        };
+
+        // Print 4: ahead goes 5 -> 1, cumulative fill = 0
+        engine
+            .on_trade_prints(
+                instrument(),
+                &[mk_trade(4, 1_200)],
+                UnixMs::from_millis(1_200),
+            )
+            .expect("print 4");
+        assert_eq!(
+            engine
+                .position(instrument())
+                .expect("pos")
+                .map_or(0, |p| p.abs_qty.units),
+            0
+        );
+
+        // Print 3 (cumulative 7): 1 ahead + 2 fill, cumulative fill = 2
+        engine
+            .on_trade_prints(
+                instrument(),
+                &[mk_trade(3, 1_300)],
+                UnixMs::from_millis(1_300),
+            )
+            .expect("print 3");
+        assert_eq!(
+            engine
+                .position(instrument())
+                .expect("pos")
+                .map_or(0, |p| p.abs_qty.units),
+            2
+        );
+
+        // Print 2 (cumulative 9): remaining 1 fills, cumulative fill = 3
+        engine
+            .on_trade_prints(
+                instrument(),
+                &[mk_trade(2, 1_400)],
+                UnixMs::from_millis(1_400),
+            )
+            .expect("print 2");
+        assert_eq!(
+            engine
+                .position(instrument())
+                .expect("pos")
+                .map_or(0, |p| p.abs_qty.units),
+            3
+        );
+    }
+
+    #[test]
+    fn trade_through_caps_fill_by_printed_quantity() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_000);
+        let limit_price = Price::from_f64(99.0);
+        let order_id = engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_units(3),
+                    limit_price,
+                ),
+                UnixMs::from_millis(1_100),
+            )
+            .expect("limit order");
+        engine.queues.insert(
+            order_id,
+            QueueSpot {
+                ahead_units: 5,
+                book_time: UnixMs::from_millis(1_100),
+            },
+        );
+
+        // Trade-through print at 98.0 with qty = 1 should fill 1, NOT 3.
+        let trade_through = Trade::native(
+            UnixMs::from_millis(1_200),
+            true,
+            Price::from_f64(98.0),
+            Qty::from_units(1),
+        );
+        engine
+            .on_trade_prints(instrument(), &[trade_through], UnixMs::from_millis(1_200))
+            .expect("trade-through");
+        assert_eq!(
+            engine
+                .position(instrument())
+                .expect("pos")
+                .map_or(0, |p| p.abs_qty.units),
+            1
+        );
+        // Residual 2 units remain resting.
+        assert_eq!(engine.cache.working_orders.len(), 1);
+        assert_eq!(engine.cache.working_orders[0].remaining_qty.units, 2);
     }
 }
