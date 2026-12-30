@@ -467,6 +467,8 @@ pub struct PaperSession {
     /// Ledger entries already checked for new fills (the ledger only grows).
     links_scanned: usize,
     last_export: Option<String>,
+    account_kind: AccountKind,
+    practice_source: Option<PriceSource>,
     live: LiveFeed,
     autosave: Autosave,
     /// Paper risk desk and journal state (see `paper_desk`).
@@ -529,6 +531,14 @@ const FUNDING_PUBLISH_DELAY_MS: u64 = 3_600_000;
 /// Without a price for this long, an instrument is treated as not streaming.
 const STALE_PRICE_MS: u64 = 60_000;
 
+/// Explicit account kind of a [`PaperSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AccountKind {
+    Live,
+    #[default]
+    Practice,
+}
+
 /// Where the prices in the workspace come from. Only live prices may touch the
 /// live account; replay and demo data trade a separate practice account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -585,6 +595,8 @@ impl Default for PaperSession {
             fill_links: Vec::new(),
             links_scanned: 0,
             last_export: None,
+            account_kind: AccountKind::default(),
+            practice_source: None,
             live: LiveFeed::default(),
             autosave: Autosave::default(),
             desk: DeskState::default(),
@@ -1200,9 +1212,24 @@ impl PaperSession {
         self.autosave.error.as_deref()
     }
 
+    fn fresh_live_account() -> Self {
+        let mut session = Self {
+            account_kind: AccountKind::Live,
+            practice_source: None,
+            ..Self::default()
+        };
+        session.live.wall_clock = true;
+        session
+    }
+
     /// Whether this is the live account, as opposed to a practice one.
     pub(super) fn is_live_account(&self) -> bool {
-        self.live.wall_clock
+        self.account_kind == AccountKind::Live
+    }
+
+    /// Whether this session is an active practice account bound to replay or demo data.
+    pub(super) fn is_practice_account(&self) -> bool {
+        self.account_kind == AccountKind::Practice && self.practice_source.is_some()
     }
 
     /// Why orders in `instrument` cannot be priced now, if they cannot. A
@@ -2477,6 +2504,8 @@ impl Dashboard {
             }
         }
         self.paper.autosave.path = Some(path);
+        self.paper.account_kind = AccountKind::Live;
+        self.paper.practice_source = None;
         self.paper.live.wall_clock = true;
         problem.map_or(Ok(loaded), Err)
     }
@@ -2515,7 +2544,7 @@ impl Dashboard {
         self.push_paper_markers_to_charts();
     }
 
-    fn paper_price_source(&self) -> PriceSource {
+    pub(super) fn paper_price_source(&self) -> PriceSource {
         if self.replay_session().is_active() {
             PriceSource::Replay
         } else if self.is_demo_active() {
@@ -2535,6 +2564,15 @@ impl Dashboard {
                     log::error!("Practice journal not saved: {err}");
                 }
                 self.paper = *live;
+                self.paper_accounts.practice_source = PriceSource::Live;
+                self.push_paper_markers_to_charts();
+            } else if self.paper.is_practice_account() {
+                if let Err(err) = self.paper.flush() {
+                    log::error!("Practice journal not saved: {err}");
+                }
+                self.paper = PaperSession::fresh_live_account();
+                self.paper_accounts.practice_source = PriceSource::Live;
+                self.paper_accounts.strategies.practice_reset();
                 self.push_paper_markers_to_charts();
             }
             return;
@@ -2543,22 +2581,34 @@ impl Dashboard {
             if let Err(err) = self.paper.flush() {
                 log::error!("Paper journal not saved: {err}");
             }
-            let practice = self.new_practice_account(self.paper.autosave.path.as_deref());
+            let practice = self.new_practice_account(self.paper.autosave.path.as_deref(), source);
             let live = std::mem::replace(&mut self.paper, practice);
             self.paper_accounts.parked_live = Some(Box::new(live));
             self.paper_accounts.practice_source = source;
             self.paper_accounts.strategies.practice_reset();
             self.push_paper_markers_to_charts();
-        } else if self.paper_accounts.parked_live.is_some()
-            && self.paper_accounts.practice_source != source
-        {
-            self.restart_practice_account();
+        } else if self.paper.practice_source != Some(source) {
+            if self.paper.practice_source.is_none() && !self.paper.is_initialized() {
+                self.paper.account_kind = AccountKind::Practice;
+                self.paper.practice_source = Some(source);
+                self.paper_accounts.practice_source = source;
+            } else {
+                self.restart_practice_account();
+            }
         }
     }
 
     /// Practice accounts keep their own file beside the live journal.
-    fn new_practice_account(&self, live_path: Option<&std::path::Path>) -> PaperSession {
-        let mut session = PaperSession::default();
+    fn new_practice_account(
+        &self,
+        live_path: Option<&std::path::Path>,
+        source: PriceSource,
+    ) -> PaperSession {
+        let mut session = PaperSession {
+            account_kind: AccountKind::Practice,
+            practice_source: Some(source),
+            ..PaperSession::default()
+        };
         session.autosave.path = live_path.map(|path| {
             path.with_file_name(format!("paper-practice-{}.json", UnixMs::now().as_u64()))
         });
@@ -2567,15 +2617,24 @@ impl Dashboard {
 
     /// Ends the practice account, keeping its file, and offers a new one.
     pub(super) fn restart_practice_account(&mut self) {
-        let Some(live) = self.paper_accounts.parked_live.as_ref() else {
+        if self.paper.is_live_account() {
             return;
-        };
-        let practice = self.new_practice_account(live.autosave.path.as_deref());
+        }
+        let source = self.paper_price_source();
+        if source == PriceSource::Live {
+            return;
+        }
+        let live_path = self
+            .paper_accounts
+            .parked_live
+            .as_ref()
+            .and_then(|live| live.autosave.path.as_deref());
+        let practice = self.new_practice_account(live_path, source);
         if let Err(err) = self.paper.flush() {
             log::error!("Practice journal not saved: {err}");
         }
         self.paper = practice;
-        self.paper_accounts.practice_source = self.paper_price_source();
+        self.paper_accounts.practice_source = source;
         self.paper_accounts.strategies.practice_reset();
         self.push_paper_markers_to_charts();
     }
@@ -2583,7 +2642,7 @@ impl Dashboard {
     /// Notices about the account itself, shown above everything else.
     pub(super) fn paper_account_notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
-        if self.paper_accounts.parked_live.is_some() {
+        if self.paper_accounts.parked_live.is_some() || self.paper.is_practice_account() {
             notices.push(
                 "PRACTICE account for replay or demo data, without funding. Your live-data account is untouched."
                     .to_owned(),
@@ -2625,6 +2684,8 @@ impl Dashboard {
     /// Tests: the paper account on live data, whose decided keys are kept in the settings file.
     #[cfg(test)]
     pub(super) fn use_live_account_for_tests(&mut self) {
+        self.paper.account_kind = AccountKind::Live;
+        self.paper.practice_source = None;
         self.paper.live.wall_clock = true;
     }
 
@@ -2649,7 +2710,15 @@ impl Dashboard {
             _ => self.replay_session().clock().unwrap_or_else(UnixMs::now),
         };
         self.paper.start_default(started_at)?;
-        self.paper.live.wall_clock = source == PriceSource::Live;
+        if source == PriceSource::Live {
+            self.paper.account_kind = AccountKind::Live;
+            self.paper.practice_source = None;
+            self.paper.live.wall_clock = true;
+        } else {
+            self.paper.account_kind = AccountKind::Practice;
+            self.paper.practice_source = Some(source);
+            self.paper.live.wall_clock = false;
+        }
         if let Some(snapshot) = self
             .replay_session()
             .player()
@@ -5435,7 +5504,7 @@ mod tests {
         resting_buy(&mut dash.paper, 63_500.0, started.as_u64());
 
         // Replay or demo on screen: a separate, empty account.
-        let practice = dash.new_practice_account(None);
+        let practice = dash.new_practice_account(None, PriceSource::Replay);
         let live = std::mem::replace(&mut dash.paper, practice);
         dash.paper_accounts.parked_live = Some(Box::new(live));
         dash.paper_accounts.practice_source = PriceSource::Replay;
@@ -5507,11 +5576,43 @@ mod tests {
         dash.submit_paper_ticket().expect("fills on the book");
     }
 
+    #[test]
+    fn practice_to_live_without_parked_live_flushes_and_resets() {
+        let dir =
+            std::env::temp_dir().join(format!("paper-practice-reset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let practice_path = dir.join("paper-practice-test.json");
+        let mut dash = Dashboard::blank();
+        dash.paper = dash.new_practice_account(None, PriceSource::Replay);
+        dash.paper.autosave.path = Some(practice_path.clone());
+        let started = UnixMs::new(1_700_000_000_000);
+        dash.paper
+            .init(PaperConfig::new(10_000_000, 5).expect("cfg"), started)
+            .expect("init");
+        resting_buy(&mut dash.paper, 63_500.0, started.as_u64());
+        assert!(dash.paper.is_practice_account());
+        assert!(!dash.paper.is_live_account());
+        assert!(dash.paper_accounts.parked_live.is_none());
+
+        dash.sync_paper_account();
+
+        assert!(practice_path.exists(), "practice journal must be flushed");
+        assert!(dash.paper.is_live_account());
+        assert!(!dash.paper.is_practice_account());
+        assert!(!dash.paper.is_initialized());
+        assert_eq!(dash.paper.practice_source, None);
+        assert!(dash.paper.autosave.path.is_none());
+        assert_eq!(dash.paper_accounts.practice_source, PriceSource::Live);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     fn live_session_long_one(ticker: TickerInfo, opened: UnixMs) -> PaperSession {
         let mut session = PaperSession::default();
         session
             .init(PaperConfig::new(10_000_000, 0).unwrap(), opened)
             .unwrap();
+        session.account_kind = AccountKind::Live;
+        session.practice_source = None;
         session.live.wall_clock = true;
         let price = Price::from_f64(50_000.0);
         let quote = PaperMarketQuote::mid_or_mark(ticker.instrument_id(), opened, price, price);

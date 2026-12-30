@@ -2,7 +2,8 @@ use crate::adapter::tap::{self, WsSessionInfo};
 use crate::adapter::{AdapterError, Event, StreamKind};
 use crate::proxy::{Proxy, ProxyStream};
 use crate::unit::qty::QtyNormalization;
-use crate::{Ticker, TickerInfo, Trade, UnixMs, UpdateCoverage, UpdateMeta};
+use crate::unit::{Price, Qty};
+use crate::{AggressorSide, Ticker, TickerInfo, Trade, UnixMs, UpdateCoverage, UpdateMeta};
 
 use bytes::Bytes;
 use fastwebsockets::{
@@ -15,7 +16,7 @@ use hyper::{
     upgrade::Upgraded,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_rustls::{
@@ -27,7 +28,9 @@ use url::Url;
 use futures::StreamExt;
 #[cfg(not(feature = "unbounded-channel"))]
 use futures::channel::mpsc::Sender;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+#[cfg(feature = "unbounded-channel")]
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::UnboundedSender;
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -42,18 +45,29 @@ const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_DRAIN_PER_TICK: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 512;
+const FRAME_CHANNEL_CAPACITY: usize = 512;
 
 pub(super) static TLS_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
     let root_store = tokio_rustls::rustls::RootCertStore::from_iter(
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
     );
 
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports the enabled rustls protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     TlsConnector::from(Arc::new(config))
 });
+
+#[test]
+fn websocket_tls_connector_initializes_without_process_provider_selection() {
+    let _ = LazyLock::force(&TLS_CONNECTOR);
+}
 
 pub(super) enum AnySender<T> {
     #[cfg(not(feature = "unbounded-channel"))]
@@ -69,11 +83,27 @@ impl<T> AnySender<T> {
             AnySender::Unbounded(tx) => tx.unbounded_send(item),
         }
     }
+
+    /// Waits for capacity when bounded so lifecycle/snapshot messages are never dropped.
+    /// Returns `false` if the receiver has been dropped.
+    async fn send_reliable(&mut self, item: T) -> bool {
+        match self {
+            #[cfg(not(feature = "unbounded-channel"))]
+            AnySender::Bounded(tx) => {
+                if std::future::poll_fn(|cx| tx.poll_ready(cx)).await.is_err() {
+                    return false;
+                }
+                tx.start_send(item).is_ok()
+            }
+            AnySender::Unbounded(tx) => tx.unbounded_send(item).is_ok(),
+        }
+    }
 }
 
 enum AnyReceiver<T> {
     #[cfg(not(feature = "unbounded-channel"))]
     Bounded(futures::channel::mpsc::Receiver<T>),
+    #[cfg(feature = "unbounded-channel")]
     Unbounded(UnboundedReceiver<T>),
 }
 
@@ -87,6 +117,7 @@ impl<T> futures::Stream for AnyReceiver<T> {
         match self.get_mut() {
             #[cfg(not(feature = "unbounded-channel"))]
             AnyReceiver::Bounded(rx) => std::pin::Pin::new(rx).poll_next(cx),
+            #[cfg(feature = "unbounded-channel")]
             AnyReceiver::Unbounded(rx) => std::pin::Pin::new(rx).poll_next(cx),
         }
     }
@@ -97,6 +128,7 @@ impl<T> AnyReceiver<T> {
         match self {
             #[cfg(not(feature = "unbounded-channel"))]
             AnyReceiver::Bounded(rx) => rx.try_recv().ok(),
+            #[cfg(feature = "unbounded-channel")]
             AnyReceiver::Unbounded(rx) => rx.try_recv().ok(),
         }
     }
@@ -217,22 +249,138 @@ pub(super) trait WsAdapter {
     ) -> impl std::future::Future<Output = Vec<Event>> + Send;
 }
 
+fn is_snapshot_event(event: &Event) -> bool {
+    match event {
+        Event::DepthReceived(_, _, _, meta)
+        | Event::TradesReceived(_, _, _, meta)
+        | Event::KlineReceived(_, _, meta) => meta.coverage == UpdateCoverage::Snapshot,
+        Event::Connected(_) | Event::Disconnected(_, _) => false,
+    }
+}
+
+fn is_must_deliver(event: &Event) -> bool {
+    matches!(event, Event::Connected(_) | Event::Disconnected(_, _)) || is_snapshot_event(event)
+}
+
+fn mark_event_gapped(event: &mut Event) {
+    match event {
+        Event::DepthReceived(_, _, _, meta)
+        | Event::TradesReceived(_, _, _, meta)
+        | Event::KlineReceived(_, _, meta) => {
+            if meta.coverage != UpdateCoverage::Snapshot {
+                meta.coverage = UpdateCoverage::Gapped;
+            }
+        }
+        Event::Connected(_) | Event::Disconnected(_, _) => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliverOutcome {
+    Delivered,
+    Dropped,
+    Closed,
+}
+
+fn event_stream(event: &Event) -> Option<StreamKind> {
+    match event {
+        Event::DepthReceived(stream, _, _, _)
+        | Event::TradesReceived(stream, _, _, _)
+        | Event::KlineReceived(stream, _, _) => Some(*stream),
+        Event::Connected(_) | Event::Disconnected(_, _) => None,
+    }
+}
+
+struct EventDelivery {
+    dropped: FxHashSet<StreamKind>,
+    allowed: FxHashSet<StreamKind>,
+    warned_unknown_stream: bool,
+}
+
+impl EventDelivery {
+    fn new(streams: &[StreamKind]) -> Self {
+        let allowed: FxHashSet<StreamKind> = streams.iter().copied().collect();
+        Self {
+            dropped: FxHashSet::default(),
+            allowed,
+            warned_unknown_stream: false,
+        }
+    }
+
+    fn record_drop(&mut self, stream: StreamKind) {
+        if !self.allowed.contains(&stream) {
+            if !self.warned_unknown_stream {
+                self.warned_unknown_stream = true;
+                log::warn!(
+                    "WebSocket event channel full; dropping event for unsubscribed stream {stream:?}"
+                );
+            }
+            return;
+        }
+        if self.dropped.insert(stream) {
+            log::warn!(
+                "WebSocket event channel full; dropping event and marking next update gapped for stream {stream:?}"
+            );
+        }
+    }
+
+    async fn deliver(&mut self, tx: &mut AnySender<Event>, mut event: Event) -> DeliverOutcome {
+        if is_must_deliver(&event) {
+            let clears_stream = is_snapshot_event(&event)
+                .then(|| event_stream(&event))
+                .flatten();
+            if !tx.send_reliable(event).await {
+                return DeliverOutcome::Closed;
+            }
+            if let Some(stream) = clears_stream {
+                self.dropped.remove(&stream);
+            }
+            return DeliverOutcome::Delivered;
+        }
+
+        let stream = event_stream(&event);
+        if stream.is_some_and(|s| self.dropped.contains(&s)) {
+            mark_event_gapped(&mut event);
+        }
+
+        match tx.send(event) {
+            Ok(()) => {
+                if let Some(stream) = stream {
+                    self.dropped.remove(&stream);
+                }
+                DeliverOutcome::Delivered
+            }
+            Err(err) if err.is_full() => {
+                if let Some(stream) = stream {
+                    self.record_drop(stream);
+                }
+                DeliverOutcome::Dropped
+            }
+            Err(_) => DeliverOutcome::Closed,
+        }
+    }
+}
+
 impl WsSession {
     pub(super) fn new(streams: Arc<[StreamKind]>) -> Self {
         Self { streams }
     }
 
     pub(super) fn run<A: WsAdapter + Send + 'static>(self, mut adapter: A) -> ChannelStream<Event> {
-        let (mut event_tx, event_rx) = channel(512);
+        let (mut event_tx, event_rx) = channel(EVENT_CHANNEL_CAPACITY);
 
         let streams = Arc::clone(&self.streams);
 
         let task = tokio::spawn(async move {
+            let mut delivery = EventDelivery::new(&streams);
+
             if streams.is_empty() {
-                let _ = event_tx.send(Event::Disconnected(
-                    streams,
-                    "Empty stream payload".to_string(),
-                ));
+                let _ = delivery
+                    .deliver(
+                        &mut event_tx,
+                        Event::Disconnected(streams, "Empty stream payload".to_string()),
+                    )
+                    .await;
                 return;
             }
 
@@ -243,7 +391,16 @@ impl WsSession {
                 let transport = match adapter.connect().await {
                     Ok(t) => t,
                     Err(reason) => {
-                        let _ = event_tx.send(Event::Disconnected(Arc::clone(&streams), reason));
+                        if delivery
+                            .deliver(
+                                &mut event_tx,
+                                Event::Disconnected(Arc::clone(&streams), reason),
+                            )
+                            .await
+                            == DeliverOutcome::Closed
+                        {
+                            return;
+                        }
                         tokio::time::sleep(backoff.delay()).await;
                         backoff.record_failure();
                         continue;
@@ -252,18 +409,30 @@ impl WsSession {
 
                 let heartbeat_policy = adapter.heartbeat_policy();
 
-                let (frame_tx, mut frame_rx) = {
-                    let (tx, rx) = futures::channel::mpsc::unbounded();
-                    (AnySender::Unbounded(tx), AnyReceiver::Unbounded(rx))
-                };
+                let (frame_tx, mut frame_rx) = channel(FRAME_CHANNEL_CAPACITY);
                 let session = WsSessionInfo::new(transport.host.as_str(), Arc::clone(&streams));
                 let io_handle =
                     tokio::spawn(transport.read_frame(session, heartbeat_policy, frame_tx));
 
+                let mut closed = false;
                 for event in adapter.on_connected().await {
-                    let _ = event_tx.send(event);
+                    if delivery.deliver(&mut event_tx, event).await == DeliverOutcome::Closed {
+                        closed = true;
+                        break;
+                    }
                 }
-                let _ = event_tx.send(Event::Connected(Arc::clone(&streams)));
+                if !closed
+                    && delivery
+                        .deliver(&mut event_tx, Event::Connected(Arc::clone(&streams)))
+                        .await
+                        == DeliverOutcome::Closed
+                {
+                    closed = true;
+                }
+                if closed {
+                    io_handle.abort();
+                    return;
+                }
 
                 let tick_interval = adapter.tick_interval();
                 let tick_sleep = tokio::time::sleep(tick_interval);
@@ -287,7 +456,10 @@ impl WsSession {
                                                     backoff.record_success();
                                                 }
                                                 for event in events {
-                                                    let _ = event_tx.send(event);
+                                                    if delivery.deliver(&mut event_tx, event).await == DeliverOutcome::Closed {
+                                                        closed = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             Err(reason) => {
@@ -296,17 +468,26 @@ impl WsSession {
                                         }
                                     }
 
-                                    if disconnect_reason.is_none() {
-                                       let mut drained = 0;
+                                    if !closed && disconnect_reason.is_none() {
+                                        let mut drained = 0;
                                         while drained < MAX_DRAIN_PER_TICK {
                                             let Some(drain) = frame_rx.try_recv() else { break };
                                             drained += 1;
                                             match drain {
                                                 Ok(payload) => {
+                                                    if payload.is_empty() {
+                                                        continue;
+                                                    }
                                                     match handle_text(&mut adapter, &payload, stream_count).await {
                                                         Ok(events) => {
                                                             for event in events {
-                                                                let _ = event_tx.send(event);
+                                                                if delivery.deliver(&mut event_tx, event).await == DeliverOutcome::Closed {
+                                                                    closed = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if closed {
+                                                                break;
                                                             }
                                                         }
                                                         Err(reason) => {
@@ -333,6 +514,9 @@ impl WsSession {
                                 }
                             }
 
+                            if closed {
+                                break None;
+                            }
                             if let Some(reason) = disconnect_reason {
                                 break Some(reason);
                             }
@@ -343,7 +527,13 @@ impl WsSession {
                                 backoff.record_success();
                             }
                             for event in events {
-                                let _ = event_tx.send(event);
+                                if delivery.deliver(&mut event_tx, event).await == DeliverOutcome::Closed {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break None;
                             }
                             tick_sleep
                                 .as_mut()
@@ -360,11 +550,26 @@ impl WsSession {
                     io_handle.abort();
                 }
 
+                if closed {
+                    return;
+                }
+
                 if let Some(reason) = disconnect_reason {
                     for event in adapter.on_disconnected(&reason).await {
-                        let _ = event_tx.send(event);
+                        if delivery.deliver(&mut event_tx, event).await == DeliverOutcome::Closed {
+                            return;
+                        }
                     }
-                    let _ = event_tx.send(Event::Disconnected(Arc::clone(&streams), reason));
+                    if delivery
+                        .deliver(
+                            &mut event_tx,
+                            Event::Disconnected(Arc::clone(&streams), reason),
+                        )
+                        .await
+                        == DeliverOutcome::Closed
+                    {
+                        return;
+                    }
                 }
 
                 tokio::time::sleep(backoff.delay()).await;
@@ -708,11 +913,13 @@ where
             let message = match outcome {
                 Ok(Ok(message)) => message,
                 Ok(Err(error)) => {
-                    let _ = frame_tx.send(Err(format!("Error reading frame: {error}")));
+                    let _ = frame_tx
+                        .send_reliable(Err(format!("Error reading frame: {error}")))
+                        .await;
                     break;
                 }
                 Err(reason) => {
-                    let _ = frame_tx.send(Err(reason.to_string()));
+                    let _ = frame_tx.send_reliable(Err(reason.to_string())).await;
                     break;
                 }
             };
@@ -723,7 +930,7 @@ where
                 OpCode::Text => {
                     tap::offer(&session, &message.payload);
                     let payload = Vec::from(&message.payload[..]);
-                    frame_tx.send(Ok(payload)).is_ok()
+                    frame_tx.send_reliable(Ok(payload)).await
                 }
                 OpCode::Ping => {
                     let payload = Vec::from(message.payload);
@@ -732,10 +939,15 @@ where
                         .await
                         .is_err()
                     {
-                        let _ = frame_tx.send(Err(HEARTBEAT_PONG_FAILED_REASON.into()));
+                        let _ = frame_tx
+                            .send_reliable(Err(HEARTBEAT_PONG_FAILED_REASON.into()))
+                            .await;
                         false
                     } else {
-                        frame_tx.send(Ok(Vec::new())).is_ok()
+                        match frame_tx.send(Ok(Vec::new())) {
+                            Ok(()) => true,
+                            Err(err) => err.is_full(),
+                        }
                     }
                 }
                 OpCode::Close => {
@@ -744,7 +956,7 @@ where
                     let _ = writer
                         .write_frame(Frame::close_raw(Payload::Owned(payload)))
                         .await;
-                    let _ = frame_tx.send(Err(close_reason));
+                    let _ = frame_tx.send_reliable(Err(close_reason)).await;
                     false
                 }
                 _ => true,
@@ -755,7 +967,7 @@ where
             }
 
             if let Err(reason) = apply_heartbeat_action(&mut heartbeat, &mut writer).await {
-                let _ = frame_tx.send(Err(reason.to_string()));
+                let _ = frame_tx.send_reliable(Err(reason.to_string())).await;
                 break;
             }
         }
@@ -1044,19 +1256,79 @@ struct PendingSeq {
     missing: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TradeFingerprint {
+    price: Price,
+    qty: Qty,
+    is_sell: bool,
+    side: AggressorSide,
+}
+
+impl From<&Trade> for TradeFingerprint {
+    fn from(trade: &Trade) -> Self {
+        Self {
+            price: trade.price,
+            qty: trade.qty,
+            is_sell: trade.is_sell,
+            side: trade.side,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecentSeqs {
+    by_seq: FxHashMap<u64, TradeFingerprint>,
+    order: VecDeque<u64>,
+}
+
+impl RecentSeqs {
+    fn record(&mut self, seq: u64, fp: TradeFingerprint, max_entries: usize) {
+        if self.by_seq.insert(seq, fp).is_some() {
+            return;
+        }
+        self.order.push_back(seq);
+        while self.order.len() > max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_seq.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, seq: u64) -> Option<TradeFingerprint> {
+        self.by_seq.get(&seq).copied()
+    }
+}
+
+fn is_seq_rollover(last: u64, seq: u64) -> bool {
+    // Half-space wrap detection handles u64 wraparound without misclassifying
+    // normal out-of-order or evicted-gap trades.
+    last > u64::MAX / 2 && seq < u64::MAX / 2
+}
+
 pub(super) struct TradeBuffer {
     buffer_map: FxHashMap<Ticker, Vec<Trade>>,
     ticker_info_map: FxHashMap<Ticker, (TickerInfo, QtyNormalization)>,
     pending_seq: FxHashMap<Ticker, PendingSeq>,
     last_seq: FxHashMap<Ticker, u64>,
-    /// Skipped sequence ranges (inclusive), oldest first.
+    /// Skipped sequence ranges (inclusive), oldest first. Used only to
+    /// recognize late trades, never to decide coverage of later batches.
     skipped: FxHashMap<Ticker, VecDeque<(u64, u64)>>,
+<<<<<< recovery/fix-trade-gap-bound-20261231
     /// Tickers with forgotten missing sequences; recovery can no longer be verified.
     forgotten_gaps: FxHashMap<Ticker, ()>,
+=======
+    /// Bounded cache of recent seen trade fingerprints for conflict detection.
+    recent_seqs: FxHashMap<Ticker, RecentSeqs>,
+    /// Tickers whose next flushed batch must carry `UpdateCoverage::Gapped`.
+    force_gapped: FxHashSet<Ticker>,
+    /// Tickers whose continuity was invalidated and must mark gapped after reconnect.
+    needs_gap_on_connect: FxHashSet<Ticker>,
+>>>>>> main
 }
 
 impl TradeBuffer {
     const MAX_SKIPPED_RANGES: usize = 64;
+    const MAX_RECENT_SEQS: usize = 256;
 
     pub(super) fn new(ticker_info_map: FxHashMap<Ticker, (TickerInfo, QtyNormalization)>) -> Self {
         Self {
@@ -1065,7 +1337,13 @@ impl TradeBuffer {
             pending_seq: FxHashMap::default(),
             last_seq: FxHashMap::default(),
             skipped: FxHashMap::default(),
+<<<<<< recovery/fix-trade-gap-bound-20261231
             forgotten_gaps: FxHashMap::default(),
+=======
+            recent_seqs: FxHashMap::default(),
+            force_gapped: FxHashSet::default(),
+            needs_gap_on_connect: FxHashSet::default(),
+>>>>>> main
         }
     }
 
@@ -1073,29 +1351,117 @@ impl TradeBuffer {
         self.ticker_info_map.get(ticker)
     }
 
+    /// Resets sequence continuity state on connection (re)establishment.
+    ///
+    /// Flushes any trades buffered before the reconnect first, clears
+    /// `last_seq`, `skipped`, and recent fingerprints, and marks the next
+    /// delivered batch as [`UpdateCoverage::Gapped`] for any ticker that
+    /// previously had sequence continuity or suffered a conflict.
+    pub(super) fn on_connected(&mut self) -> Vec<Event> {
+        let events = self.flush();
+        let had_seq: Vec<Ticker> = self.last_seq.keys().copied().collect();
+        self.last_seq.clear();
+        self.skipped.clear();
+        self.recent_seqs.clear();
+        self.pending_seq.clear();
+        for ticker in had_seq {
+            self.force_gapped.insert(ticker);
+        }
+        for ticker in self.needs_gap_on_connect.drain() {
+            self.force_gapped.insert(ticker);
+        }
+        events
+    }
+
+    fn reset_ticker_continuity(&mut self, ticker: Ticker) {
+        self.last_seq.remove(&ticker);
+        self.skipped.remove(&ticker);
+        self.recent_seqs.remove(&ticker);
+        self.pending_seq.remove(&ticker);
+        self.force_gapped.insert(ticker);
+        self.needs_gap_on_connect.insert(ticker);
+    }
+
+    fn record_recent_seq(&mut self, ticker: Ticker, seq: u64, trade: &Trade) {
+        self.recent_seqs.entry(ticker).or_default().record(
+            seq,
+            TradeFingerprint::from(trade),
+            Self::MAX_RECENT_SEQS,
+        );
+    }
+
     pub(super) fn push(&mut self, ticker: Ticker, trade: Trade) {
-        self.push_with_seq(ticker, trade, None);
+        let _ = self.push_with_seq(ticker, trade, None);
     }
 
     /// Buffers a trade. A trade whose sequence was already seen is a repeated
     /// delivery and is dropped, so it cannot count twice in volume or delta. A
-    /// late trade that fills a skipped sequence is kept, in time order.
-    pub(super) fn push_with_seq(&mut self, ticker: Ticker, trade: Trade, seq: Option<u64>) {
+    /// duplicate sequence with conflicting `(price, qty, side)` invalidates
+    /// continuity, marks the next flush [`UpdateCoverage::Gapped`], and returns
+    /// `Err` so the caller can reconnect/resnapshot. A late trade that fills a
+    /// skipped sequence is kept, in time order.
+    pub(super) fn push_with_seq(
+        &mut self,
+        ticker: Ticker,
+        trade: Trade,
+        seq: Option<u64>,
+    ) -> Result<(), String> {
         let last = self.last_seq.get(&ticker).copied();
         if let (Some(seq), Some(last)) = (seq, last)
             && seq <= last
         {
+            if is_seq_rollover(last, seq) {
+                log::warn!(
+                    "Trade sequence rollover for {ticker}: last={last}, seq={seq}; resetting continuity"
+                );
+                self.skipped.remove(&ticker);
+                self.recent_seqs.remove(&ticker);
+                self.pending_seq.remove(&ticker);
+                self.force_gapped.insert(ticker);
+                self.buffer_map.entry(ticker).or_default().push(trade);
+                self.pending_seq.insert(
+                    ticker,
+                    PendingSeq {
+                        source: seq,
+                        prev: None,
+                        missing: 0,
+                    },
+                );
+                self.last_seq.insert(ticker, seq);
+                self.record_recent_seq(ticker, seq, &trade);
+                return Ok(());
+            }
+
             if self.take_skipped(ticker, seq) {
                 let trades = self.buffer_map.entry(ticker).or_default();
                 let at = trades.partition_point(|buffered| buffered.time <= trade.time);
                 trades.insert(at, trade);
+                self.record_recent_seq(ticker, seq, &trade);
+                return Ok(());
             }
-            return;
+
+            if let Some(existing) = self
+                .recent_seqs
+                .get(&ticker)
+                .and_then(|recent| recent.get(seq))
+            {
+                let incoming = TradeFingerprint::from(&trade);
+                if existing != incoming {
+                    log::warn!(
+                        "Duplicate trade seq payload conflict for {ticker} seq={seq}: existing={existing:?}, incoming={incoming:?}; invalidating continuity"
+                    );
+                    self.reset_ticker_continuity(ticker);
+                    return Err(format!(
+                        "Duplicate trade seq payload mismatch for {ticker} (seq={seq})"
+                    ));
+                }
+            }
+            return Ok(());
         }
 
         self.buffer_map.entry(ticker).or_default().push(trade);
         let Some(seq) = seq else {
-            return;
+            return Ok(());
         };
 
         let pending = self.pending_seq.entry(ticker).or_insert(PendingSeq {
@@ -1107,14 +1473,20 @@ impl TradeBuffer {
         if let Some(last) = last
             && seq - last > 1
         {
-            pending.missing += seq - last - 1;
+            pending.missing = pending.missing.saturating_add(seq - last - 1);
             let skipped = self.skipped.entry(ticker).or_default();
             skipped.push_back((last + 1, seq - 1));
+<<<<<< recovery/fix-trade-gap-bound-20261231
             if Self::trim_skipped(skipped) {
                 self.forgotten_gaps.insert(ticker, ());
             }
+=======
+            Self::trim_skipped(skipped);
+>>>>>> main
         }
         self.last_seq.insert(ticker, seq);
+        self.record_recent_seq(ticker, seq, &trade);
+        Ok(())
     }
 
     /// Removes `seq` from the skipped sequences. Returns whether it was one.
@@ -1137,6 +1509,7 @@ impl TradeBuffer {
         if first < seq {
             skipped.insert(index, (first, seq - 1));
         }
+        Self::trim_skipped(skipped);
 
         if Self::trim_skipped(skipped) {
             self.forgotten_gaps.insert(ticker, ());
@@ -1151,9 +1524,16 @@ impl TradeBuffer {
         true
     }
 
+<<<<<< recovery/fix-trade-gap-bound-20261231
     /// Forget the smallest range first to preserve as many late trades as possible.
     fn trim_skipped(skipped: &mut VecDeque<(u64, u64)>) -> bool {
         let mut forgotten = false;
+=======
+    /// Drop the smallest skipped ranges first, preserving the greatest number
+    /// of late sequence values that can still be recognized within the bound.
+    /// The gap itself was already reported by the batch that showed it.
+    fn trim_skipped(skipped: &mut VecDeque<(u64, u64)>) {
+>>>>>> main
         while skipped.len() > Self::MAX_SKIPPED_RANGES {
             let index = skipped
                 .iter()
@@ -1162,9 +1542,13 @@ impl TradeBuffer {
                 .map(|(index, _)| index)
                 .unwrap();
             skipped.remove(index);
+<<<<<< recovery/fix-trade-gap-bound-20261231
             forgotten = true;
         }
         forgotten
+=======
+        }
+>>>>>> main
     }
 
     /// Drain all buffered trades, clearing internal buffers.
@@ -1188,9 +1572,11 @@ impl TradeBuffer {
                 .max()
                 .unwrap_or(UnixMs::ZERO);
             let bucket_update_t = UnixMs::new((max_trade_t.as_u64() / interval_ms) * interval_ms);
+            let forced_gap = self.force_gapped.remove(ticker);
             let pending = self.pending_seq.remove(ticker);
             let source_seq = pending.as_ref().map(|pending| pending.source);
             let prev_seq = pending.as_ref().and_then(|pending| pending.prev);
+<<<<<< recovery/fix-trade-gap-bound-20261231
             let coverage = if pending.is_some_and(|pending| pending.missing > 0)
                 || self
                     .skipped
@@ -1198,6 +1584,12 @@ impl TradeBuffer {
                     .is_some_and(|ranges| !ranges.is_empty())
                 || self.forgotten_gaps.contains_key(ticker)
             {
+=======
+            // Coverage describes this batch alone. A lost trade never arrives,
+            // so an old skipped range must not keep later batches gapped; the
+            // chart keeps the lasting record on the affected bars.
+            let coverage = if forced_gap || pending.is_some_and(|pending| pending.missing > 0) {
+>>>>>> main
                 UpdateCoverage::Gapped
             } else {
                 UpdateCoverage::Complete
@@ -1262,7 +1654,9 @@ mod trade_buffer_tests {
                 Price::from_f64(100.0),
                 Qty::from_f64(1.0),
             );
-            buffer.push_with_seq(ticker(), trade, Some(seq));
+            buffer
+                .push_with_seq(ticker(), trade, Some(seq))
+                .expect("expected valid trade");
         }
     }
 
@@ -1349,6 +1743,7 @@ mod trade_buffer_tests {
     }
 
     #[test]
+<<<<<< recovery/fix-trade-gap-bound-20261231
     fn repeated_interior_splits_are_bounded_and_eviction_stays_gapped() {
         let mut buffer = buffer();
         push(&mut buffer, &[1, 1000]);
@@ -1421,6 +1816,9 @@ mod trade_buffer_tests {
 
     #[test]
     fn splitting_front_at_capacity_preserves_wide_ranges() {
+=======
+    fn a_split_range_at_capacity_preserves_wide_ranges() {
+>>>>>> main
         let mut buffer = buffer();
         push(&mut buffer, &[1, 100]);
         let forward: Vec<_> = (0..63).map(|n| 102 + n * 2).collect();
@@ -1436,6 +1834,7 @@ mod trade_buffer_tests {
         assert_eq!(meta.coverage, UpdateCoverage::Gapped);
     }
 
+<<<<<< recovery/fix-trade-gap-bound-20261231
     #[test]
     fn gaps_across_flushes_remain_gapped_until_recovered() {
         let mut buffer = buffer();
@@ -1465,5 +1864,556 @@ mod trade_buffer_tests {
         assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
         push(&mut buffer, &[6]);
         assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+=======
+        // A late trade splits the wide interval. Evict a smaller interval so
+        // the bounded index retains more candidate late trades.
+        push(&mut buffer, &[50]);
+        let skipped = &buffer.skipped[&ticker()];
+        assert_eq!(skipped.len(), TradeBuffer::MAX_SKIPPED_RANGES);
+        assert!(skipped.contains(&(2, 49)));
+        assert!(skipped.contains(&(51, 99)));
+
+        push(&mut buffer, &[300]);
+        assert!(buffer.skipped[&ticker()].len() <= TradeBuffer::MAX_SKIPPED_RANGES);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+    }
+
+    #[test]
+    fn duplicate_seq_payload_conflict_invalidates_continuity() {
+        let mut buf = buffer();
+        let make_trade = |seq: u64, px: f64, qty: f64, is_sell: bool| {
+            Trade::native(
+                UnixMs::new(seq),
+                is_sell,
+                Price::from_f64(px),
+                Qty::from_f64(qty),
+            )
+        };
+
+        buf.push_with_seq(ticker(), make_trade(10, 100.0, 1.0, false), Some(10))
+            .expect("initial");
+
+        // Exact duplicate is ignored.
+        buf.push_with_seq(ticker(), make_trade(10, 100.0, 1.0, false), Some(10))
+            .expect("same duplicate");
+
+        // Price, qty, and side conflicts each invalidate continuity.
+        for conflicting in [
+            make_trade(10, 101.0, 1.0, false),
+            make_trade(10, 100.0, 2.0, false),
+            make_trade(10, 100.0, 1.0, true),
+        ] {
+            let mut b = buffer();
+            b.push_with_seq(ticker(), make_trade(10, 100.0, 1.0, false), Some(10))
+                .expect("initial");
+            assert!(b.push_with_seq(ticker(), conflicting, Some(10)).is_err());
+            assert!(!b.last_seq.contains_key(&ticker()));
+            assert!(!b.skipped.contains_key(&ticker()));
+            let (_, meta) = flush(&mut b);
+            assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+            // After reconnect, the first batch also carries Gapped.
+            assert!(b.on_connected().is_empty());
+            push(&mut b, &[1]);
+            let (_, meta) = flush(&mut b);
+            assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+        }
+    }
+
+    #[test]
+    fn a_lost_trade_marks_only_the_batch_that_shows_the_gap() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        for seq in 8..=100 {
+            push(&mut buffer, &[seq]);
+            let (_, meta) = flush(&mut buffer);
+            assert_eq!(meta.coverage, UpdateCoverage::Complete, "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn a_late_trade_after_the_gap_batch_is_delivered_once() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        flush(&mut buffer);
+
+        push(&mut buffer, &[6, 8]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [6, 8]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+
+        push(&mut buffer, &[6, 9]);
+        assert_eq!(flush(&mut buffer).0, [9]);
+    }
+
+    #[test]
+    fn an_evicted_gap_does_not_keep_later_batches_gapped() {
+        let mut buffer = buffer();
+        let forward: Vec<u64> = (0..=TradeBuffer::MAX_SKIPPED_RANGES as u64 + 1)
+            .map(|n| n * 2 + 1)
+            .collect();
+        push(&mut buffer, &forward);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[132]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+
+        // A reconnect still marks exactly one batch.
+        assert!(buffer.on_connected().is_empty());
+        push(&mut buffer, &[133]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+        push(&mut buffer, &[134]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+    }
+
+    #[test]
+    fn reconnect_backoff_is_capped_and_resets_after_success() {
+        let mut backoff = ReconnectBackoff::new();
+        for _ in 0..20 {
+            backoff.record_failure();
+            assert!(backoff.delay() <= ReconnectBackoff::MAX);
+        }
+        assert_eq!(backoff.current, ReconnectBackoff::MAX);
+        backoff.record_success();
+        assert_eq!(backoff.current, ReconnectBackoff::INITIAL);
+        let delay = backoff.delay();
+        assert!(delay >= Duration::from_millis(375));
+        assert!(delay <= Duration::from_millis(625));
+    }
+
+    #[test]
+    fn on_connected_resets_seq_state_and_marks_next_batch_gapped() {
+        let mut buffer = buffer();
+        // Cold start stays Complete.
+        assert!(buffer.on_connected().is_empty());
+        push(&mut buffer, &[10, 12]);
+        let (_, meta) = flush(&mut buffer);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+        assert!(buffer.skipped.contains_key(&ticker()));
+
+        // Reconnect resets last_seq and skipped and marks next batch Gapped.
+        assert!(buffer.on_connected().is_empty());
+        assert!(!buffer.last_seq.contains_key(&ticker()));
+        assert!(!buffer.skipped.contains_key(&ticker()));
+
+        push(&mut buffer, &[1]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [1]);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+        assert_eq!(meta.prev_source_sequence, None);
+
+        // Subsequent contiguous trade is Complete again.
+        push(&mut buffer, &[2]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [2]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+    }
+
+    #[test]
+    fn sequence_rollover_resets_state_and_marks_gapped() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[u64::MAX - 2, u64::MAX]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+        assert!(buffer.skipped.contains_key(&ticker()));
+
+        // Wraparound to 1 resets skipped/last_seq and emits Gapped.
+        push(&mut buffer, &[1]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [1]);
+        assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+        assert_eq!(meta.source_sequence, Some(1));
+        assert_eq!(meta.prev_source_sequence, None);
+        assert!(!buffer.skipped.contains_key(&ticker()));
+
+        push(&mut buffer, &[2]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [2]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+    }
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    #[test]
+    fn event_delivery_marks_next_event_gapped_and_preserves_lifecycle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let info = TickerInfo::new(ticker(), 0.1, 0.001, None);
+            let stream = StreamKind::Trades { ticker_info: info };
+            let scopes: Arc<[StreamKind]> = Arc::from(vec![stream].into_boxed_slice());
+            let trade_event = |coverage| {
+                let meta = UpdateMeta::new(
+                    1,
+                    info,
+                    UnixMs::new(1),
+                    UnixMs::new(1),
+                    None,
+                    None,
+                    coverage,
+                );
+                Event::TradesReceived(stream, UnixMs::new(1), Box::new([]), meta)
+            };
+
+            let (mut tx, mut rx) = channel(1);
+            let mut delivery = EventDelivery::new(&scopes);
+
+            // Fill capacity=1 (futures mpsc channel(1) has cap 1 + 1 sender slot = 2).
+            let mut dropped_any = false;
+            for _ in 0..8 {
+                if delivery
+                    .deliver(&mut tx, trade_event(UpdateCoverage::Complete))
+                    .await
+                    == DeliverOutcome::Dropped
+                {
+                    dropped_any = true;
+                    break;
+                }
+            }
+            assert!(dropped_any);
+            assert!(delivery.dropped.contains(&stream));
+
+            // Drain all queued complete events to free space.
+            while rx.try_recv().is_some() {}
+
+            // Next delivered data event must be marked Gapped.
+            assert_eq!(
+                delivery
+                    .deliver(&mut tx, trade_event(UpdateCoverage::Complete))
+                    .await,
+                DeliverOutcome::Delivered
+            );
+            assert!(!delivery.dropped.contains(&stream));
+            let Event::TradesReceived(_, _, _, meta) = rx.try_recv().expect("event") else {
+                panic!("expected trades event");
+            };
+            assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+
+            // Snapshot clears dropped flag and is delivered reliably.
+            delivery.dropped.insert(stream);
+            assert_eq!(
+                delivery
+                    .deliver(&mut tx, trade_event(UpdateCoverage::Snapshot))
+                    .await,
+                DeliverOutcome::Delivered
+            );
+            assert!(!delivery.dropped.contains(&stream));
+
+            // Disconnected preserves dropped flag and is delivered reliably.
+            delivery.dropped.insert(stream);
+            assert_eq!(
+                delivery
+                    .deliver(
+                        &mut tx,
+                        Event::Disconnected(Arc::clone(&scopes), "lost".to_string())
+                    )
+                    .await,
+                DeliverOutcome::Delivered
+            );
+            assert!(delivery.dropped.contains(&stream));
+
+            // Closed receiver returns Closed.
+            drop(rx);
+            assert_eq!(
+                delivery
+                    .deliver(&mut tx, trade_event(UpdateCoverage::Complete))
+                    .await,
+                DeliverOutcome::Closed
+            );
+        });
+    }
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    #[test]
+    fn event_delivery_isolation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let info_a = TickerInfo::new(ticker(), 0.1, 0.001, None);
+            let stream_a = StreamKind::Trades {
+                ticker_info: info_a,
+            };
+            let info_b = TickerInfo::new(
+                Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+                0.1,
+                0.001,
+                None,
+            );
+            let stream_b = StreamKind::Trades {
+                ticker_info: info_b,
+            };
+            let scopes: Arc<[StreamKind]> = Arc::from(vec![stream_a, stream_b].into_boxed_slice());
+
+            let trade_event = |stream, info, coverage| {
+                let meta = UpdateMeta::new(
+                    1,
+                    info,
+                    UnixMs::new(1),
+                    UnixMs::new(1),
+                    None,
+                    None,
+                    coverage,
+                );
+                Event::TradesReceived(stream, UnixMs::new(1), Box::new([]), meta)
+            };
+
+            async fn drop_until_full(
+                delivery: &mut EventDelivery,
+                tx: &mut AnySender<Event>,
+                rx: &mut AnyReceiver<Event>,
+                stream: StreamKind,
+                info: TickerInfo,
+            ) {
+                let mut dropped_any = false;
+                for _ in 0..8 {
+                    let meta = UpdateMeta::new(
+                        1,
+                        info,
+                        UnixMs::new(1),
+                        UnixMs::new(1),
+                        None,
+                        None,
+                        UpdateCoverage::Complete,
+                    );
+                    let event = Event::TradesReceived(stream, UnixMs::new(1), Box::new([]), meta);
+                    if delivery.deliver(tx, event).await == DeliverOutcome::Dropped {
+                        dropped_any = true;
+                        break;
+                    }
+                }
+                assert!(dropped_any);
+                while rx.try_recv().is_some() {}
+            }
+
+            fn recv_trade(rx: &mut AnyReceiver<Event>) -> (StreamKind, UpdateCoverage) {
+                let Event::TradesReceived(stream, _, _, meta) = rx.try_recv().expect("event")
+                else {
+                    panic!("expected trades event");
+                };
+                (stream, meta.coverage)
+            }
+
+            // 1. Drop A then B complete stays Complete, and A receives Gapped once.
+            {
+                let (mut tx, mut rx) = channel(1);
+                let mut delivery = EventDelivery::new(&scopes);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_a, info_a).await;
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_b, info_b, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_b, UpdateCoverage::Complete));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Gapped));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Complete));
+            }
+
+            // 2. Independently: drop A then snapshot B then A receives Gapped once.
+            {
+                let (mut tx, mut rx) = channel(1);
+                let mut delivery = EventDelivery::new(&scopes);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_a, info_a).await;
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_b, info_b, UpdateCoverage::Snapshot),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_b, UpdateCoverage::Snapshot));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Gapped));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Complete));
+            }
+
+            // 3. Reconnect preserves pending drop through Disconnected/Connected until gap notification.
+            {
+                let (mut tx, mut rx) = channel(1);
+                let mut delivery = EventDelivery::new(&scopes);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_a, info_a).await;
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            Event::Disconnected(Arc::clone(&scopes), "lost".to_string()),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert!(matches!(
+                    rx.try_recv().expect("disconnected"),
+                    Event::Disconnected(_, _)
+                ));
+
+                assert_eq!(
+                    delivery
+                        .deliver(&mut tx, Event::Connected(Arc::clone(&scopes)))
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert!(matches!(
+                    rx.try_recv().expect("connected"),
+                    Event::Connected(_)
+                ));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Gapped));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Complete));
+            }
+
+            // 4. Reconnect preserves pending drop through Disconnected/Connected until same-stream snapshot.
+            {
+                let (mut tx, mut rx) = channel(1);
+                let mut delivery = EventDelivery::new(&scopes);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_a, info_a).await;
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            Event::Disconnected(Arc::clone(&scopes), "lost".to_string()),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert!(matches!(
+                    rx.try_recv().expect("disconnected"),
+                    Event::Disconnected(_, _)
+                ));
+
+                assert_eq!(
+                    delivery
+                        .deliver(&mut tx, Event::Connected(Arc::clone(&scopes)))
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert!(matches!(
+                    rx.try_recv().expect("connected"),
+                    Event::Connected(_)
+                ));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Snapshot),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Snapshot));
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Complete));
+            }
+
+            // 5. Forced drop of unsubscribed stream B when only A is subscribed stores no B and warns once.
+            {
+                let (mut tx, mut rx) = channel(1);
+                let mut delivery = EventDelivery::new(&[stream_a]);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_b, info_b).await;
+
+                assert!(!delivery.dropped.contains(&stream_b));
+                assert!(!delivery.allowed.contains(&stream_b));
+                assert!(delivery.warned_unknown_stream);
+
+                drop_until_full(&mut delivery, &mut tx, &mut rx, stream_b, info_b).await;
+
+                assert!(!delivery.dropped.contains(&stream_b));
+                assert!(delivery.warned_unknown_stream);
+
+                assert_eq!(
+                    delivery
+                        .deliver(
+                            &mut tx,
+                            trade_event(stream_a, info_a, UpdateCoverage::Complete),
+                        )
+                        .await,
+                    DeliverOutcome::Delivered
+                );
+                assert_eq!(recv_trade(&mut rx), (stream_a, UpdateCoverage::Complete));
+            }
+        });
+>>>>>> main
     }
 }

@@ -175,16 +175,41 @@ pub enum DepthSnapshotUpdate {
 }
 
 impl HistoricalDepth {
-    pub fn new(min_order_qty: MinQtySize, tick_size: PriceStep, basis: Basis) -> Self {
-        Self {
+    pub fn try_new(
+        min_order_qty: MinQtySize,
+        tick_size: PriceStep,
+        basis: Basis,
+    ) -> Result<Self, super::aggr::time::UnsupportedBasisError> {
+        let aggr_time = match basis {
+            Basis::Time(interval) => interval,
+            Basis::Tick(_) | Basis::Bar(_) => {
+                return Err(super::aggr::time::UnsupportedBasisError { basis });
+            }
+        };
+
+        Ok(Self {
             price_levels: BTreeMap::new(),
-            aggr_time: match basis {
-                Basis::Time(interval) => interval,
-                Basis::Tick(_) | Basis::Bar(_) => unimplemented!(),
-            },
+            aggr_time,
             tick_size,
             min_order_qty,
             last_snapshot_time: None,
+        })
+    }
+
+    pub fn new(min_order_qty: MinQtySize, tick_size: PriceStep, basis: Basis) -> Self {
+        match Self::try_new(min_order_qty, tick_size, basis) {
+            Ok(depth) => depth,
+            Err(err) => {
+                let fallback = Timeframe::MS500;
+                log::warn!("{err}; falling back to {fallback}");
+                Self {
+                    price_levels: BTreeMap::new(),
+                    aggr_time: fallback,
+                    tick_size,
+                    min_order_qty,
+                    last_snapshot_time: None,
+                }
+            }
         }
     }
 
@@ -1004,6 +1029,22 @@ mod tests {
         ));
         assert_eq!(run.qty_sum, Qty::from_f64(6.0));
         assert_eq!(run.run_count, 1);
+    }
+
+    #[test]
+    fn historical_depth_handles_non_time_basis_without_panicking() {
+        let basis = Basis::Tick(crate::aggr::TickCount(10));
+        let step = PriceStep::from(MinTicksize::new(0));
+        let err = HistoricalDepth::try_new(MinQtySize::new(0), step, basis)
+            .expect_err("non-time basis must return UnsupportedBasisError");
+        assert_eq!(
+            err,
+            super::super::aggr::time::UnsupportedBasisError { basis }
+        );
+
+        let fallback = HistoricalDepth::new(MinQtySize::new(0), step, basis);
+        assert_eq!(fallback.aggr_time, Timeframe::MS500);
+        assert!(fallback.is_empty());
     }
 }
 

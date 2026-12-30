@@ -56,8 +56,23 @@ pub struct LiveSession {
     pub trailing_stop: bool,
     /// Parts of the strategy the worker does not model, shown to the user.
     pub not_modelled: Vec<String>,
+    /// Data series the worker could not load; non-empty blocks approval/entries.
+    pub missing_data: Vec<String>,
     pub source: String,
     pub started_at: u64,
+}
+
+impl LiveSession {
+    /// Returns a refusal reason when this session cannot be approved or enter trades.
+    pub fn entry_block_reason(&self) -> Option<RefusalReason> {
+        if !self.missing_data.is_empty() {
+            return Some(RefusalReason::MissingData);
+        }
+        if !self.minimal_roi.is_empty() || self.trailing_stop {
+            return Some(RefusalReason::UnmodelledExitRules);
+        }
+        None
+    }
 }
 
 /// One signal inside a candle line.
@@ -371,6 +386,8 @@ struct RawSession {
     #[serde(default)]
     not_modelled: Vec<String>,
     #[serde(default)]
+    missing_data: Vec<String>,
+    #[serde(default)]
     source: String,
     started_at: u64,
 }
@@ -410,6 +427,7 @@ fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
         minimal_roi: raw.minimal_roi,
         trailing_stop: raw.trailing_stop,
         not_modelled: raw.not_modelled,
+        missing_data: raw.missing_data,
         source: raw.source,
         started_at: raw.started_at,
     })
@@ -757,6 +775,8 @@ pub enum RefusalReason {
     VersionChanged,
     LookaheadBiased,
     LookaheadUnchecked,
+    MissingData,
+    UnmodelledExitRules,
     TooOld,
     InFuture,
     ExitSameCandle,
@@ -785,6 +805,12 @@ impl std::fmt::Display for RefusalReason {
             }
             Self::LookaheadUnchecked => {
                 "the look-ahead check has not run, so the signals are not trusted"
+            }
+            Self::MissingData => {
+                "the strategy is missing required data series, so entries are refused"
+            }
+            Self::UnmodelledExitRules => {
+                "the strategy uses minimal_roi or trailing_stop rules that are not modelled, so entries are refused"
             }
             Self::TooOld => "the candle is too old to act on",
             Self::InFuture => "the candle is dated in the future",
@@ -1017,6 +1043,9 @@ fn entry_problem(
         LookaheadStatus::Biased => return Some(RefusalReason::LookaheadBiased),
         LookaheadStatus::Unchecked => return Some(RefusalReason::LookaheadUnchecked),
     }
+    if let Some(reason) = session.entry_block_reason() {
+        return Some(reason);
+    }
     if ctx.live_account && session.source != LIVE_SOURCE {
         return Some(RefusalReason::NotLiveSource);
     }
@@ -1196,7 +1225,7 @@ mod tests {
 
     fn session_line(version: &str, started_at: u64) -> String {
         format!(
-            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{version}","pair":"BTC/USDT:USDT","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"clean"}},"minimal_roi":{{"0":0.35}},"trailing_stop":true,"not_modelled":["custom_exit"],"source":"binance-usdm","started_at":{started_at}}}"#
+            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{version}","pair":"BTC/USDT:USDT","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"clean"}},"minimal_roi":{{}},"trailing_stop":false,"not_modelled":["custom_exit"],"missing_data":[],"source":"binance-usdm","started_at":{started_at}}}"#
         )
     }
 
@@ -1243,8 +1272,9 @@ mod tests {
             can_short: false,
             lookahead: LookaheadStatus::Clean,
             minimal_roi: BTreeMap::new(),
-            trailing_stop: true,
+            trailing_stop: false,
             not_modelled: vec!["custom_exit".to_owned()],
+            missing_data: Vec::new(),
             source: "binance-usdm".to_owned(),
             started_at: T0,
         }
@@ -2504,5 +2534,57 @@ mod tests {
             &session
         ));
         assert!(!key_belongs_to("manual|EmaTrendFollowing", &session));
+    }
+
+    #[test]
+    fn missing_data_is_deserialized_and_refuses_entries_but_allows_exits() {
+        let dir = TempDir::new("missing-data");
+        let path = dir.file("a.live.jsonl");
+        let line = format!(
+            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{VERSION}","pair":"BTC/USDT:USDT","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"clean"}},"minimal_roi":{{}},"trailing_stop":false,"not_modelled":[],"missing_data":["ETH/USDT:USDT 1h"],"source":"binance-usdm","started_at":{T0}}}"#
+        );
+        write_lines(&path, &[line]);
+        let mut file = LiveSignalFile::new(&path);
+        poll_ok(&mut file);
+        let s = file.session().expect("session").clone();
+        assert_eq!(s.missing_data, vec!["ETH/USDT:USDT 1h".to_owned()]);
+        assert_eq!(s.entry_block_reason(), Some(RefusalReason::MissingData));
+
+        let entry = candle(T0, vec![signal(SignalSide::Long, SignalKind::Entry)]);
+        let decisions = decide(&entry, &s, Some(&approval()), &ctx(&no_keys), now_for(T0));
+        assert_eq!(refusal(&decisions), RefusalReason::MissingData);
+
+        let exit = candle(T0, vec![signal(SignalSide::Long, SignalKind::Exit)]);
+        let mut context = ctx(&no_keys);
+        context.position = keyed_owner();
+        context.position_side = Some(SignalSide::Long);
+        let decisions = decide(&exit, &s, Some(&approval()), &context, now_for(T0));
+        assert!(matches!(decisions.as_slice(), [Decision::CloseOwn { .. }]));
+    }
+
+    #[test]
+    fn unmodelled_roi_and_trailing_stop_refuse_entries_but_allow_exits() {
+        let entry = candle(T0, vec![signal(SignalSide::Long, SignalKind::Entry)]);
+        let exit = candle(T0, vec![signal(SignalSide::Long, SignalKind::Exit)]);
+
+        let mut with_roi = session();
+        with_roi.minimal_roi.insert("0".to_owned(), 0.2);
+        let mut with_trailing = session();
+        with_trailing.trailing_stop = true;
+
+        for s in [with_roi, with_trailing] {
+            assert_eq!(
+                s.entry_block_reason(),
+                Some(RefusalReason::UnmodelledExitRules)
+            );
+            let decisions = decide(&entry, &s, Some(&approval()), &ctx(&no_keys), now_for(T0));
+            assert_eq!(refusal(&decisions), RefusalReason::UnmodelledExitRules);
+
+            let mut context = ctx(&no_keys);
+            context.position = keyed_owner();
+            context.position_side = Some(SignalSide::Long);
+            let decisions = decide(&exit, &s, Some(&approval()), &context, now_for(T0));
+            assert!(matches!(decisions.as_slice(), [Decision::CloseOwn { .. }]));
+        }
     }
 }

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{str::FromStr, sync::Arc};
 
 pub use client::{AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM};
+pub use hub::bybit::fetch::parse_bybit_kline_json;
 pub use proxy::Proxy;
 
 pub fn allowed_multipliers_for_min_tick(min_ticksize: crate::unit::MinTicksize) -> &'static [u16] {
@@ -612,10 +613,27 @@ pub struct KlinePage {
 impl KlinePage {
     pub(crate) fn new(mut data: Vec<Kline>, from: UnixMs, next_from: UnixMs) -> Self {
         data.retain(|kline| kline.time >= from && kline.time < next_from);
-        data.sort_unstable_by_key(|kline| kline.time);
-        data.dedup_by_key(|kline| kline.time);
+        // Preserve duplicate timestamps so the caller can detect conflicting bars.
+        data.sort_by_key(|kline| kline.time);
         Self { data, next_from }
     }
+}
+
+#[test]
+fn kline_page_preserves_conflicting_rows_for_validation() {
+    let price = Price { units: 1 };
+    let bar = Kline {
+        time: UnixMs::new(60_000),
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        volume: crate::Volume::TotalOnly(Qty::ZERO),
+    };
+    let mut revised = bar;
+    revised.high.units += 1;
+    let page = KlinePage::new(vec![bar, revised], UnixMs::new(0), UnixMs::new(120_000));
+    assert_eq!(page.data, vec![bar, revised]);
 }
 
 fn kline_page_end(

@@ -1040,6 +1040,10 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     continue;
                 }
 
+                let is_inferred = matches!(
+                    entry.side,
+                    AggressorSide::InferredBuy | AggressorSide::InferredSell
+                );
                 let bg_color = match entry.side {
                     AggressorSide::NativeSell | AggressorSide::InferredSell => {
                         palette.danger.weak.color
@@ -1061,6 +1065,9 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                 } else {
                     darken(bg_color, (bg_color_alpha * 0.8).max(0.1))
                 };
+                if is_inferred {
+                    text_color = text_color.scale_alpha(0.85);
+                }
 
                 if is_scroll_paused
                     && y_position
@@ -1069,6 +1076,11 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     text_color = text_color.scale_alpha(0.1);
                 }
 
+                let bg_alpha = if is_inferred {
+                    (bg_color_alpha * 0.6).min(0.9)
+                } else {
+                    bg_color_alpha.min(0.9)
+                };
                 frame.fill_rectangle(
                     Point {
                         x: 0.0,
@@ -1078,7 +1090,7 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                         width: row_width,
                         height: row_height,
                     },
-                    bg_color.scale_alpha(bg_color_alpha.min(0.9)),
+                    bg_color.scale_alpha(bg_alpha),
                 );
 
                 if self.panel.marked.is_some_and(|(source, time, at)| {
@@ -1142,6 +1154,11 @@ impl canvas::Program<Message> for TimeAndSalesView<'_> {
                     );
                 }
                 let price = entry.price.to_string(ticker_info.min_ticksize);
+                let price = if is_inferred {
+                    format!("~{price}")
+                } else {
+                    price
+                };
                 let price = match entry.range {
                     Some((low, high)) => format!(
                         "{price} [{}-{}]",

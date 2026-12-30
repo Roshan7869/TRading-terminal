@@ -3,11 +3,13 @@
 
 use exchange::adapter::Exchange;
 use exchange::unit::{Price, Qty};
-use exchange::{InstrumentId, Ticker, TickerInfo, Trade, UnixMs};
+use exchange::{InstrumentId, Ticker, TickerInfo, Trade, UnixMs, UpdateCoverage};
 use flowsurface_data::journal::{build_episodes, equity_curve};
 use flowsurface_data::paper::{
     FundingCharge, PaperConfig, PaperEngine, PaperLedgerEntry, PaperLedgerEventKind,
-    PaperLiquidityRole, PaperMarketQuote, PaperOrderRequest, PaperOrderSide,
+    PaperLiquidityRole, PaperMarketQuote, PaperNoPassiveFillBaseline, PaperOrderRequest,
+    PaperOrderSide, SUB_CENT_PER_CENT, SUB_CENT_SCALE, fee_e8_from_notional, funding_e8,
+    notional_e8,
 };
 
 const T0: u64 = 1_700_000_000_000;
@@ -213,7 +215,7 @@ fn a_shrinking_level_and_a_trade_through_the_price() {
     book(&mut e, 3, 10.0);
     book(&mut e, 4, 4.0);
     assert_eq!(ahead(&e, id), Some(4.0));
-    assert_eq!(filled(&print(&mut e, 5, false, 101.1, 0.1)), 2.0);
+    assert_eq!(filled(&print(&mut e, 5, false, 101.1, 0.1)), 0.1);
 }
 
 #[test]
@@ -272,4 +274,173 @@ fn an_account_from_before_funding_existed_is_not_charged_for_the_past() {
     assert_eq!(e.funding_missing_since(&btc(), ms(0)), Some(ms(2 * HOUR)));
     let rates = [charge(HOUR, BP, 50_000.0), charge(3 * HOUR, BP, 50_000.0)];
     assert_eq!(e.apply_funding(btc(), &rates, ms(4 * HOUR)).unwrap(), 1);
+}
+
+// --- Sub-cent accounting, feed-gap freeze, and no-passive-fill baseline ---
+
+#[test]
+fn sub_cent_accounting_preserves_exact_gross_fees_and_net_without_cent_truncation() {
+    // 0.1% == 10 bps
+    let cfg = PaperConfig::new(100_000, 10).unwrap(); // $1,000.00
+    let mut e = PaperEngine::new(cfg, ms(0)).unwrap();
+
+    // buy 2 @ 100 (notional 200.0, fee 0.200)
+    quote(&mut e, 1, 100.0, 100.0);
+    market(&mut e, 2, PaperOrderSide::Buy, 2.0);
+    // sell 1 @ 103 (notional 103.0, fee 0.103 — cent rounding would lose 0.003)
+    quote(&mut e, 3, 103.0, 103.0);
+    market(&mut e, 4, PaperOrderSide::Sell, 1.0);
+    // sell 1 @ 99 (notional 99.0, fee 0.099 — cent rounding would add 0.001)
+    quote(&mut e, 5, 99.0, 99.0);
+    market(&mut e, 6, PaperOrderSide::Sell, 1.0);
+
+    // Direct helper precision checks
+    let n_buy = notional_e8(Price::from_f64(100.0), Qty::from_f64(2.0), None).unwrap();
+    let n_sell_1 = notional_e8(Price::from_f64(103.0), Qty::from_f64(1.0), None).unwrap();
+    let n_sell_2 = notional_e8(Price::from_f64(99.0), Qty::from_f64(1.0), None).unwrap();
+    assert_eq!(fee_e8_from_notional(n_buy, 10).unwrap(), 20_000_000); // 0.200
+    assert_eq!(fee_e8_from_notional(n_sell_1, 10).unwrap(), 10_300_000); // 0.103
+    assert_eq!(fee_e8_from_notional(n_sell_2, 10).unwrap(), 9_900_000); // 0.099
+
+    let sub = e.sub_cent_summary().unwrap();
+    assert_eq!(sub.gross_realized_pnl_e8, 2 * SUB_CENT_SCALE); // 2.0
+    assert_eq!(sub.total_fees_e8, 40_200_000); // 0.402
+    assert_eq!(sub.total_funding_e8, 0);
+    assert_eq!(sub.net_realized_pnl_e8, 159_800_000); // 1.598
+    assert_eq!(
+        sub.gross_realized_pnl_e8 - sub.total_fees_e8 - sub.total_funding_e8,
+        sub.net_realized_pnl_e8
+    );
+    assert_eq!(
+        sub.cash_balance_e8,
+        100_000 * SUB_CENT_PER_CENT + 159_800_000
+    );
+    assert_eq!(sub.equity_e8, sub.cash_balance_e8);
+    assert!((sub.gross_realized_pnl_f64() - 2.0).abs() < 1e-12);
+    assert!((sub.total_fees_f64() - 0.402).abs() < 1e-12);
+    assert!((sub.net_realized_pnl_f64() - 1.598).abs() < 1e-12);
+
+    // Summary cache matches full ledger fold and cent reconciliation passes.
+    let summary = e.summary().unwrap();
+    assert_eq!(summary.sub_cent, Some(sub));
+    assert_eq!(e.live_summary(), &summary);
+    // Contrast with cent-rounded accounting (0.20 + 0.10 + 0.10 = 0.40 vs exact 0.402)
+    assert_eq!(summary.total_fees_cents, 40);
+    assert_eq!(summary.net_realized_pnl_cents, 160);
+    e.reconcile().unwrap();
+
+    // Small funding settlement also preserves sub-cent precision.
+    let (_, small_fund) = funding_e8(
+        btc(),
+        Qty::from_f64(1.0).units,
+        Price::from_f64(103.0),
+        1_000_000, // 1 bp
+    )
+    .unwrap();
+    assert_eq!(small_fund, 1_030_000); // 0.0103 quote units (1.03 cents)
+}
+
+#[test]
+fn fills_freeze_when_feed_is_gapped_or_disconnected() {
+    let mut e = engine();
+    quote(&mut e, 1, 100.0, 101.0);
+    let buy_id = limit(&mut e, 2, PaperOrderSide::Buy, 1.0, 100.0);
+    book(&mut e, 3, 0.0);
+
+    // Gapped quote crossing the limit must NOT fill.
+    let gapped_quote =
+        PaperMarketQuote::mid_or_mark(btc(), ms(4), Price::from_f64(98.0), Price::from_f64(99.0));
+    let entries = e
+        .on_market_quote_with_coverage(gapped_quote, UpdateCoverage::Gapped)
+        .unwrap();
+    assert!(entries.is_empty());
+    assert!(e.is_fills_frozen(&btc()));
+    assert_eq!(e.live_working_orders().len(), 1);
+    assert_eq!(e.live_working_orders()[0].order_id, buy_id);
+
+    // Trade prints while gapped must NOT fill or advance queue.
+    assert!(print(&mut e, 5, true, 99.0, 10.0).is_empty());
+    assert_eq!(ahead(&e, buy_id), Some(0.0));
+
+    // Market order submitted while gapped must NOT fill.
+    market(&mut e, 6, PaperOrderSide::Buy, 1.0);
+    assert!(e.position(btc()).unwrap().is_none());
+
+    // Recover coverage, then disconnect: fills stay frozen while disconnected.
+    e.set_feed_coverage(btc(), UpdateCoverage::Complete);
+    e.set_feed_connected(false);
+    assert!(e.is_fills_frozen(&btc()));
+    let crossing =
+        PaperMarketQuote::mid_or_mark(btc(), ms(7), Price::from_f64(98.0), Price::from_f64(99.0));
+    assert!(e.on_market_quote(crossing).unwrap().is_empty());
+    assert!(print(&mut e, 8, true, 99.0, 10.0).is_empty());
+    assert!(e.position(btc()).unwrap().is_none());
+
+    // Reconnect: normal crossing quote now fills the resting order.
+    e.set_feed_connected(true);
+    assert!(!e.is_fills_frozen(&btc()));
+    let recovered =
+        PaperMarketQuote::mid_or_mark(btc(), ms(9), Price::from_f64(98.0), Price::from_f64(99.0));
+    let fill_entries = e.on_market_quote(recovered).unwrap();
+    assert_eq!(filled(&fill_entries), 1.0);
+    assert!(e.live_working_orders().is_empty());
+    e.reconcile().unwrap();
+}
+
+#[test]
+fn no_passive_fill_baseline_compares_fifo_maker_fills_against_taker_only_sweep() {
+    let cfg = PaperConfig::new(100_000, 10)
+        .unwrap()
+        .with_fees(2, 10)
+        .unwrap()
+        .with_spread_bps(10)
+        .unwrap()
+        .with_slippage_bps(5)
+        .unwrap();
+    let mut e = PaperEngine::new(cfg, ms(0)).unwrap();
+
+    // Passive buy fill at 100.0 (maker, 2 bps)
+    quote(&mut e, 1, 100.0, 101.0);
+    limit(&mut e, 2, PaperOrderSide::Buy, 1.0, 100.0);
+    book(&mut e, 3, 0.0);
+    assert_eq!(filled(&print(&mut e, 4, true, 100.0, 1.0)), 1.0);
+
+    // Passive sell fill at 105.0 (maker, 2 bps)
+    quote(&mut e, 5, 104.0, 105.0);
+    limit(&mut e, 6, PaperOrderSide::Sell, 1.0, 105.0);
+    book(&mut e, 7, 0.0);
+    assert_eq!(filled(&print(&mut e, 8, false, 105.0, 1.0)), 1.0);
+
+    let sub = e.sub_cent_summary().unwrap();
+    let baseline = e.no_passive_fill_baseline().unwrap();
+    assert_eq!(baseline.maker_fill_count, 2);
+    assert_eq!(baseline.taker_fill_count, 0);
+    assert_eq!(baseline.passive_fill_share_bps, 10_000);
+    assert_eq!(baseline.actual_gross_pnl_e8, 5 * SUB_CENT_SCALE);
+    assert_eq!(baseline.actual_fees_e8, 4_100_000); // (100 + 105) * 2 bps = 0.041
+    assert_eq!(baseline.actual_net_pnl_e8, sub.net_realized_pnl_e8);
+    assert!(baseline.baseline_fees_e8 > baseline.actual_fees_e8);
+    assert!(baseline.baseline_gross_pnl_e8 < baseline.actual_gross_pnl_e8);
+    assert!(baseline.baseline_net_pnl_e8 < baseline.actual_net_pnl_e8);
+    assert_eq!(
+        baseline.fee_savings_e8,
+        baseline.baseline_fees_e8 - baseline.actual_fees_e8
+    );
+    assert_eq!(
+        baseline.gross_pnl_advantage_e8,
+        baseline.actual_gross_pnl_e8 - baseline.baseline_gross_pnl_e8
+    );
+    assert_eq!(
+        baseline.net_pnl_advantage_e8,
+        baseline.actual_net_pnl_e8 - baseline.baseline_net_pnl_e8
+    );
+
+    // Fee-only baseline (0 spread, 0 slippage, 10 bps taker fee) matches exact 5x fee delta.
+    let fee_only =
+        PaperNoPassiveFillBaseline::from_ledger_with_assumptions(e.ledger(), 10, 0, 0).unwrap();
+    assert_eq!(fee_only.baseline_gross_pnl_e8, 5 * SUB_CENT_SCALE);
+    assert_eq!(fee_only.baseline_fees_e8, 20_500_000); // (100 + 105) * 10 bps = 0.205
+    assert_eq!(fee_only.fee_savings_e8, 16_400_000); // 0.205 - 0.041 = 0.164
+    assert_eq!(fee_only.net_pnl_advantage_e8, 16_400_000);
+    e.reconcile().unwrap();
 }
