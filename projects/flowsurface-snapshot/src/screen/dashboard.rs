@@ -2904,6 +2904,20 @@ impl Dashboard {
         meta: UpdateMeta,
         main_window: window::Id,
     ) -> Task<Message> {
+        self.ingest_live_trades_with_status(stream, buffer, update_t, meta, main_window)
+            .1
+    }
+
+    /// Also reports whether a pane accepted the batch, so the trade sound
+    /// plays only for batches on screen.
+    pub fn ingest_live_trades_with_status(
+        &mut self,
+        stream: &StreamKind,
+        buffer: &[Trade],
+        update_t: UnixMs,
+        meta: UpdateMeta,
+        main_window: window::Id,
+    ) -> (bool, Task<Message>) {
         let mut found_match = false;
         let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
@@ -2938,9 +2952,9 @@ impl Dashboard {
         }
 
         if found_match || dispatch_source.is_some() {
-            Task::none()
+            (accepted, Task::none())
         } else {
-            self.refresh_streams(main_window)
+            (accepted, self.refresh_streams(main_window))
         }
     }
 
@@ -5409,6 +5423,83 @@ mod tests {
             Qty::from_f64(10.0)
         );
         assert!(!other_after.trade_bins.contains_key(&p101));
+    }
+
+    #[test]
+    fn trade_batches_report_whether_a_pane_accepted_them() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let binance = binance_btc();
+        let bybit = bybit_btc();
+        let eth = TickerInfo::new(
+            Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        );
+
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            pane,
+            binance,
+            ContentKind::TimeAndSales,
+        );
+        let gen0 = pane_generation(&dash, main, pane);
+        select_pane(&mut dash, &ds, main, pane, bybit, ContentKind::TimeAndSales);
+        let gen1 = pane_generation(&dash, main, pane);
+        assert!(gen1 > gen0);
+        let stream = pane_stream(
+            &dash,
+            main,
+            pane,
+            |s| matches!(s, StreamKind::Trades { ticker_info } if *ticker_info == bybit),
+        );
+        let trades = [native_trade(100.0, false)];
+
+        // A batch from the previous generation is rejected and reports so.
+        let (accepted, _) = dash.ingest_live_trades_with_status(
+            &stream,
+            &trades,
+            UnixMs::now(),
+            meta(gen0, bybit, Some(1), None, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(!accepted);
+
+        // The current generation is accepted.
+        let (accepted, _) = dash.ingest_live_trades_with_status(
+            &stream,
+            &trades,
+            UnixMs::now(),
+            meta(gen1, bybit, Some(1), None, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(accepted);
+
+        // An empty batch does not panic. The pane still takes it in order, so
+        // `accepted` is not asserted here.
+        let _ = dash.ingest_live_trades_with_status(
+            &stream,
+            &[],
+            UnixMs::now(),
+            meta(gen1, bybit, Some(2), Some(1), UpdateCoverage::Complete),
+            main,
+        );
+
+        // A stream no pane shows is not accepted.
+        let unshown = StreamKind::Trades { ticker_info: eth };
+        let (accepted, _) = dash.ingest_live_trades_with_status(
+            &unshown,
+            &trades,
+            UnixMs::now(),
+            meta(gen1, eth, Some(1), None, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(!accepted);
     }
 
     #[test]

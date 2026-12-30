@@ -187,19 +187,19 @@ impl RecurringProfileProjection {
     fn add_trade(&mut self, trade: &Trade) -> UnixMs {
         let start = trade.time.floor_to(self.interval);
         let price = trade.price.round_to_step(self.tick_size);
-        let (buy_qty, sell_qty) = match trade.side {
+        let (buy_qty, sell_qty, unknown_qty) = match trade.side {
             exchange::AggressorSide::NativeBuy | exchange::AggressorSide::InferredBuy => {
-                (trade.qty, Qty::ZERO)
+                (trade.qty, Qty::ZERO, Qty::ZERO)
             }
             exchange::AggressorSide::NativeSell | exchange::AggressorSide::InferredSell => {
-                (Qty::ZERO, trade.qty)
+                (Qty::ZERO, trade.qty, Qty::ZERO)
             }
-            exchange::AggressorSide::Unknown => (Qty::ZERO, Qty::ZERO),
+            exchange::AggressorSide::Unknown => (Qty::ZERO, Qty::ZERO, trade.qty),
         };
         self.profiles
             .entry(start)
             .or_insert_with(|| ProfileAccumulator::new(self.tick_size))
-            .add_volume(price, buy_qty, sell_qty);
+            .add_volume_with_unknown(price, buy_qty, sell_qty, unknown_qty);
         start
     }
 
@@ -258,6 +258,7 @@ impl RecurringProfileProjection {
 struct VisibleTradeProfileRow {
     buy_qty: Qty,
     sell_qty: Qty,
+    unknown_qty: Qty,
     footprint_rows: usize,
 }
 
@@ -281,20 +282,28 @@ impl VisibleTradeProfileCache {
         }
     }
 
-    fn adjust_volume(&mut self, price: Price, buy: Qty, sell: Qty, footprint_rows: isize) {
-        if buy.is_zero() && sell.is_zero() && footprint_rows == 0 {
+    fn adjust_volume(
+        &mut self,
+        price: Price,
+        buy: Qty,
+        sell: Qty,
+        unknown: Qty,
+        footprint_rows: isize,
+    ) {
+        if buy.is_zero() && sell.is_zero() && unknown.is_zero() && footprint_rows == 0 {
             return;
         }
         let row = self.rows.entry(price).or_default();
         row.buy_qty += buy;
         row.sell_qty += sell;
+        row.unknown_qty += unknown;
         // Count footprint entries so zero-volume rows retain full-rebuild semantics.
         row.footprint_rows = row
             .footprint_rows
             .checked_add_signed(footprint_rows)
             .expect("visible profile footprint count underflowed");
         if row.footprint_rows == 0 {
-            assert!(row.buy_qty.is_zero() && row.sell_qty.is_zero());
+            assert!(row.buy_qty.is_zero() && row.sell_qty.is_zero() && row.unknown_qty.is_zero());
             self.rows.remove(&price);
         }
         self.snapshot = None;
@@ -302,12 +311,22 @@ impl VisibleTradeProfileCache {
 
     fn apply_footprint(&mut self, footprint: &KlineTrades, direction: isize) {
         for (&price, group) in &footprint.trades {
-            let (buy, sell) = if direction > 0 {
-                (group.buy_qty, group.sell_qty)
+            let (buy, sell, unknown) = if direction > 0 {
+                (group.buy_qty, group.sell_qty, group.unknown_qty)
             } else {
-                (Qty::ZERO - group.buy_qty, Qty::ZERO - group.sell_qty)
+                (
+                    Qty::ZERO - group.buy_qty,
+                    Qty::ZERO - group.sell_qty,
+                    Qty::ZERO - group.unknown_qty,
+                )
             };
-            self.adjust_volume(price.floor_to_step(self.price_step), buy, sell, direction);
+            self.adjust_volume(
+                price.floor_to_step(self.price_step),
+                buy,
+                sell,
+                unknown,
+                direction,
+            );
         }
     }
 
@@ -383,18 +402,20 @@ impl VisibleTradeProfileCache {
                 let price = trade.price.round_to_step(series.tick_size);
                 let new_row =
                     !point.footprint.trades.contains_key(&price) && new_rows.insert((time, price));
-                let (buy, sell) =
-                    match trade.side {
-                        exchange::AggressorSide::NativeBuy
-                        | exchange::AggressorSide::InferredBuy => (trade.qty, Qty::ZERO),
-                        exchange::AggressorSide::NativeSell
-                        | exchange::AggressorSide::InferredSell => (Qty::ZERO, trade.qty),
-                        exchange::AggressorSide::Unknown => (Qty::ZERO, Qty::ZERO),
-                    };
+                let (buy, sell, unknown) = match trade.side {
+                    exchange::AggressorSide::NativeBuy | exchange::AggressorSide::InferredBuy => {
+                        (trade.qty, Qty::ZERO, Qty::ZERO)
+                    }
+                    exchange::AggressorSide::NativeSell | exchange::AggressorSide::InferredSell => {
+                        (Qty::ZERO, trade.qty, Qty::ZERO)
+                    }
+                    exchange::AggressorSide::Unknown => (Qty::ZERO, Qty::ZERO, trade.qty),
+                };
                 self.adjust_volume(
                     price.floor_to_step(self.price_step),
                     buy,
                     sell,
+                    unknown,
                     isize::from(new_row),
                 );
             }
@@ -420,7 +441,7 @@ impl VisibleTradeProfileCache {
                 ..ProfileDistribution::default()
             };
             for (&price, row) in &self.rows {
-                let volume = row.buy_qty + row.sell_qty;
+                let volume = row.buy_qty + row.sell_qty + row.unknown_qty;
                 distribution.max_qty = distribution.max_qty.max(volume);
                 if distribution.poc.is_none_or(|poc| {
                     volume > poc.volume || (volume == poc.volume && price > poc.price)
@@ -435,6 +456,7 @@ impl VisibleTradeProfileCache {
                     price,
                     positive_qty: row.buy_qty,
                     negative_qty: row.sell_qty,
+                    unknown_qty: row.unknown_qty,
                 });
             }
             self.snapshot = Some(Arc::new(distribution));
@@ -535,6 +557,10 @@ pub struct KlineSeries {
     line_width: u8,
     stroke_style: LineStrokeStyle,
     raw_trades: Vec<Trade>,
+    /// Arrival ordinal of `raw_trades[0]`. Tick bars number trades by ordinal.
+    raw_base: usize,
+    /// Time basis: the first retained bucket time that raw trades were trimmed to.
+    raw_floor: Option<UnixMs>,
     raw_trade_runs: Vec<Range<usize>>,
     trade_sequence_id: uuid::Uuid,
     open_interest: Option<OpenInterestSeries>,
@@ -672,6 +698,8 @@ impl KlineSeries {
             stroke_style: LineStrokeStyle::Solid,
             trade_gaps: Vec::new(),
             raw_trades: Vec::new(),
+            raw_base: 0,
+            raw_floor: None,
             raw_trade_runs: Vec::new(),
             trade_sequence_id: uuid::Uuid::new_v4(),
             open_interest: None,
@@ -895,13 +923,18 @@ impl KlineSeries {
             &raw_trades,
             reported_qty_unit(self.ticker_info),
         );
+        let previous_base = std::mem::take(&mut self.raw_base);
+        self.raw_floor = None;
         if !preserve_raw_trades {
             self.trade_gaps.clear();
             self.raw_trades.clear();
             self.raw_trade_runs.clear();
             self.trade_sequence_id = uuid::Uuid::new_v4();
             self.reset_big_trades_cache();
+        } else if previous_base != 0 {
+            self.refold_big_trades_cache();
         }
+        self.trim_raw_to_retained_bars();
         self.time_index.clear();
         self.clear_profile_caches();
         self.trade_time_range = calculate_trade_time_range(&self.raw_trades);
@@ -1286,6 +1319,7 @@ impl KlineSeries {
                 IndicatorUpdateScope::Full
             }
         };
+        self.trim_raw_to_retained_time();
 
         Some(KlineUpdate {
             scope,
@@ -1392,6 +1426,7 @@ impl KlineSeries {
             }
             _ => self.update_footprint_pocs(previous_len..self.point_count()),
         }
+        self.trim_raw_to_retained_time();
 
         Some(KlineUpdate {
             scope,
@@ -1414,12 +1449,24 @@ impl KlineSeries {
         self.append_raw_trades(trades);
         self.fold_big_trades_cache();
         self.recurring_profile_caches.clear();
-        let PlotData::TickBased(tick_aggr) = &mut self.data else {
+        let (first_updated, previous_trades, evicted) = {
+            let PlotData::TickBased(tick_aggr) = &mut self.data else {
+                unreachable!("tick basis checked above");
+            };
+            let previous_bars = tick_aggr.datapoints.len();
+            let previous_trades = tick_aggr.first_trade(previous_bars);
+            let insert = tick_aggr.insert_trades(trades);
+            let first_updated = insert.first_updated.unwrap_or(previous_bars);
+            (first_updated, previous_trades, insert.evicted)
+        };
+        if evicted > 0 {
+            self.vwap_moments.drop_front(evicted);
+            self.rebuild_footprint_pocs();
+            self.trim_raw_to_retained_bars();
+        }
+        let PlotData::TickBased(tick_aggr) = &self.data else {
             unreachable!("tick basis checked above");
         };
-        let previous_bars = tick_aggr.datapoints.len();
-        let previous_trades = tick_aggr.first_trade(previous_bars);
-        let first_updated = tick_aggr.insert_trades(trades).unwrap_or(previous_bars);
         self.vwap_moments.push_bars(
             tick_aggr,
             first_updated,
@@ -1429,6 +1476,10 @@ impl KlineSeries {
         );
         self.update_footprint_pocs(first_updated..self.point_count());
         self.apply_trade_gaps();
+        if evicted > 0 {
+            // Every bar index moved.
+            return IndicatorUpdateScope::Full;
+        }
         IndicatorUpdateScope::From(first_updated)
     }
 
@@ -1469,6 +1520,7 @@ impl KlineSeries {
         }
         self.update_recurring_profile_caches(trades);
         self.apply_trade_gaps();
+        self.trim_raw_to_retained_time();
         IndicatorUpdateScope::From(
             report
                 .map(|report| self.first_bar_at_or_after(report.earliest_updated))
@@ -1754,6 +1806,71 @@ impl KlineSeries {
         if matches!(self.data, PlotData::TickBased(_)) {
             return;
         }
+        self.extend_raw_trade_runs(start);
+    }
+
+    /// Drops raw trades older than the first retained bar (tick basis), so
+    /// `raw_trades` and the ordinals of the bars stay in step.
+    fn trim_raw_to_retained_bars(&mut self) {
+        let PlotData::TickBased(bars) = &self.data else {
+            return;
+        };
+        let keep = bars.retained_first_trade();
+        let drop = keep
+            .saturating_sub(self.raw_base)
+            .min(self.raw_trades.len());
+        if drop == 0 {
+            return;
+        }
+        self.raw_trades.drain(..drop);
+        self.raw_base += drop;
+        if let Some(cache) = self.big_trades_cache.as_mut() {
+            cache.drop_before(self.raw_base, drop);
+        }
+    }
+
+    /// Time basis: once the series is at its bar limit, drops raw trades older
+    /// than the first retained bucket. Earlier trades may be loaded ahead of
+    /// their candles, so the trim waits for the limit.
+    fn trim_raw_to_retained_time(&mut self) {
+        let PlotData::TimeBased(series) = &self.data else {
+            return;
+        };
+        if series.datapoints.len() < series.max_history() {
+            return;
+        }
+        let Some(first) = series.first_time() else {
+            return;
+        };
+        // Each trim walks every raw trade, so it runs once per 10 percent of the
+        // bars, as for tick bars.
+        let margin = series
+            .interval
+            .to_milliseconds()
+            .saturating_mul(series.max_history() as u64 / 10);
+        if self.raw_trades.is_empty()
+            || self
+                .raw_floor
+                .is_some_and(|floor| first <= floor.saturating_add(margin))
+        {
+            return;
+        }
+        let before = self.raw_trades.len();
+        self.raw_trades.retain(|trade| trade.time >= first);
+        let dropped = before - self.raw_trades.len();
+        self.raw_floor = Some(first);
+        if dropped == 0 {
+            return;
+        }
+        self.raw_base += dropped;
+        self.raw_trade_runs.clear();
+        self.extend_raw_trade_runs(0);
+        if let Some(cache) = self.big_trades_cache.as_mut() {
+            cache.drop_before_time(first, dropped);
+        }
+    }
+
+    fn extend_raw_trade_runs(&mut self, start: usize) {
         for index in start..self.raw_trades.len() {
             if let Some(run) = self.raw_trade_runs.last_mut()
                 && self.raw_trades[index].time >= self.raw_trades[index - 1].time
@@ -1824,6 +1941,7 @@ impl KlineSeries {
             threshold,
             cluster,
             &self.raw_trades,
+            self.raw_base,
             &self.ticker_info,
             self.basis(),
         ));
@@ -1873,12 +1991,13 @@ impl KlineSeries {
         let basis = self.basis();
         let Self {
             raw_trades,
+            raw_base,
             ticker_info,
             big_trades_cache,
             ..
         } = self;
         if let Some(cache) = big_trades_cache {
-            cache.fold(raw_trades, ticker_info, basis);
+            cache.fold(raw_trades, *raw_base, ticker_info, basis);
         }
     }
 
@@ -1888,9 +2007,31 @@ impl KlineSeries {
         }
     }
 
-    /// Retained trades in arrival order; appending history preserves existing indices.
+    /// Rebuilds the big-trade entries from every raw trade, with ordinals from 0.
+    fn refold_big_trades_cache(&mut self) {
+        let basis = self.basis();
+        let Self {
+            raw_trades,
+            ticker_info,
+            big_trades_cache,
+            ..
+        } = self;
+        if let Some(cache) = big_trades_cache {
+            cache.clear();
+            cache.fold(raw_trades, 0, ticker_info, basis);
+        }
+    }
+
+    /// Retained trades in arrival order. Position `i` has ordinal
+    /// `raw_trade_base() + i`.
     pub fn raw_trades(&self) -> &[Trade] {
         &self.raw_trades
+    }
+
+    /// Number of trades trimmed so far. On trade-built bars this is the arrival
+    /// ordinal of `raw_trades()[0]`.
+    pub fn raw_trade_base(&self) -> usize {
+        self.raw_base
     }
 
     pub fn suggest_trade_fetch_range(
@@ -2176,6 +2317,13 @@ impl VwapMomentsCache {
         }
     }
 
+    /// Drops the moments of the `n` oldest bars, matching bars evicted from the front.
+    fn drop_front(&mut self, n: usize) {
+        if let Self::Tick(moments) = self {
+            moments.drain(..n.min(moments.len()));
+        }
+    }
+
     /// Folds `trades`, whose first has arrival ordinal `start`, into the bars
     /// the aggregator put them in.
     fn push_bars(
@@ -2189,6 +2337,9 @@ impl VwapMomentsCache {
         let Self::Tick(moments) = self else {
             return;
         };
+        debug_assert!((0..bars.datapoints.len()).all(|i| {
+            bars.first_trade(i + 1) == bars.first_trade(i) + bars.datapoints[i].tick_count
+        }));
         moments.resize_with(bars.datapoints.len(), BarVwapMoments::default);
         for (index, bar) in moments.iter_mut().enumerate().skip(first_bar) {
             let from = bars.first_trade(index).saturating_sub(start);
@@ -2458,6 +2609,266 @@ impl KlineWindows<'_> {
 mod tests {
     use super::*;
     use exchange::{Ticker, Volume, adapter::Exchange, unit::MinTicksize};
+
+    /// Tick series of 5-trade bars whose history is capped at `cap` bars.
+    fn capped_tick_series(cap: usize) -> KlineSeries {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        );
+        let mut series = KlineSeries::new_with_basis(
+            ticker_info,
+            SeriesColor::default(),
+            Basis::Tick(crate::aggr::TickCount(5)),
+            ticker_info.tick_step(),
+        );
+        let unit = reported_qty_unit(ticker_info);
+        series.data = PlotData::TickBased(
+            TickAggr::new(
+                crate::aggr::TickCount(5),
+                ticker_info.tick_step(),
+                ticker_info.tick_step(),
+                unit,
+                &[],
+            )
+            .with_max_history(cap),
+        );
+        series.vwap_moments = VwapMomentsCache::for_data(&series.data, &[], unit);
+        series
+    }
+
+    fn capped_tape(count: u64) -> Vec<Trade> {
+        (0..count)
+            .map(|i| {
+                Trade::native(
+                    UnixMs::new(1_000 + i),
+                    i % 3 == 0,
+                    Price::from_f64(100.0 + (i % 7) as f64),
+                    Qty::from_f64(1.0 + (i % 4) as f64),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dropped_tick_bars_rebuild_indicators_and_the_trade_tpo() {
+        use crate::chart::kline::{TpoBoundaryEdits, TpoProfileSettings, TradeTpoCache};
+
+        let mut series = capped_tick_series(3);
+        let tape = capped_tape(60);
+        assert_eq!(
+            series.insert_tick_trades(&tape[..15]),
+            IndicatorUpdateScope::From(0)
+        );
+        let settings = TpoProfileSettings {
+            anchor: crate::chart::kline::TpoAnchor::default(),
+            letter_period: Timeframe::M30,
+            price_step: series.tick_size(),
+            value_area_percent: 70,
+        };
+        let mut tpo = TradeTpoCache::new(
+            series.raw_trades(),
+            series.raw_trade_base(),
+            settings,
+            TpoBoundaryEdits::default(),
+        )
+        .unwrap();
+        assert!(tpo.sync(series.raw_trades(), series.raw_trade_base()));
+
+        assert_eq!(
+            series.insert_tick_trades(&tape[15..20]),
+            IndicatorUpdateScope::Full
+        );
+        assert_eq!(series.raw_trades().len(), 15);
+        assert!(!tpo.sync(series.raw_trades(), series.raw_trade_base()));
+    }
+
+    #[test]
+    fn capped_tick_series_keeps_moments_and_raw_trades_on_their_bars() {
+        let mut series = capped_tick_series(3);
+        let tape = capped_tape(5_000);
+        for (batch, chunk) in tape.chunks(37).enumerate() {
+            series.insert_tick_trades(chunk);
+            let fed = tape.len().min((batch + 1) * 37);
+            let PlotData::TickBased(bars) = &series.data else {
+                panic!("trade-built series");
+            };
+            assert!(bars.datapoints.len() <= 3);
+            assert_eq!(series.raw_trade_base() + series.raw_trades().len(), fed);
+            let VwapMomentsCache::Tick(moments) = &series.vwap_moments else {
+                panic!("trade-built series");
+            };
+            assert_eq!(moments.len(), bars.datapoints.len(), "batch {batch}");
+            for (index, bar) in bars.datapoints.iter().enumerate() {
+                let first = bars.first_trade(index);
+                let own = &tape[first..first + bar.tick_count];
+                let base = |trade: &Trade| match reported_qty_unit(series.ticker_info) {
+                    SizeUnit::Base => trade.qty.to_f64(),
+                    SizeUnit::Quote => trade.qty.to_f64() / trade.price.to_f64(),
+                };
+                let w: f64 = own.iter().map(base).sum();
+                let s1: f64 = own
+                    .iter()
+                    .map(|trade| trade.price.to_f64() * base(trade))
+                    .sum();
+                assert!(
+                    (moments[index].w - w).abs() < 1e-6,
+                    "batch {batch} bar {index}"
+                );
+                assert!(
+                    (moments[index].s1 - s1).abs() < 1e-6 * s1.max(1.0),
+                    "batch {batch} bar {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_tick_runs_keep_raw_trades_bounded_by_the_retained_bars() {
+        let mut series = capped_tick_series(100);
+        let tape = capped_tape(20_000);
+        for chunk in tape.chunks(1_000) {
+            series.insert_tick_trades(chunk);
+        }
+        let PlotData::TickBased(bars) = &series.data else {
+            panic!("trade-built series");
+        };
+        assert!(bars.datapoints.len() <= 110);
+        assert!(series.raw_trades().len() <= 110 * 5);
+        assert_eq!(
+            series.raw_trade_base() + series.raw_trades().len(),
+            tape.len()
+        );
+        assert_eq!(series.raw_trade_base(), bars.first_trade(0));
+    }
+
+    #[test]
+    fn a_big_trade_stays_on_its_own_bar_after_older_bars_are_dropped() {
+        let mut series = capped_tick_series(100);
+        // Notional is 10 or 1000 (base) and 10 or 1 (quote): the threshold of 5 splits both.
+        series.configure_big_trades(Some((5, ClusterSettings::defaults())));
+        let tape: Vec<Trade> = (0..1_300u64)
+            .map(|i| {
+                let qty = if i % 10 == 0 { 10.0 } else { 1.0 };
+                Trade::native(
+                    UnixMs::new(1_000 + i),
+                    false,
+                    Price::from_f64(100.0),
+                    Qty::from_f64(qty),
+                )
+            })
+            .collect();
+        for chunk in tape.chunks(50) {
+            series.insert_tick_trades(chunk);
+        }
+        assert!(series.raw_trade_base() > 0);
+        let PlotData::TickBased(bars) = &series.data else {
+            panic!("trade-built series");
+        };
+        let entries = series.big_trades_in_index_range(0, usize::MAX);
+        assert!(entries.iter().any(|entry| entry.index == 1_000));
+        for entry in entries {
+            let bar = series.trade_bar_of_trade(entry.index);
+            let first = bars.first_trade(bar);
+            assert!(first <= entry.index && entry.index < first + bars.datapoints[bar].tick_count);
+        }
+    }
+
+    #[test]
+    fn preserved_raw_trades_rebase_to_ordinal_zero_on_a_new_tick_basis() {
+        let mut series = capped_tick_series(3);
+        series.configure_big_trades(Some((3, ClusterSettings::defaults())));
+        let tape = capped_tape(400);
+        for chunk in tape.chunks(37) {
+            series.insert_tick_trades(chunk);
+        }
+        assert!(series.raw_trade_base() > 0);
+
+        series.set_aggregation_basis(Basis::Tick(crate::aggr::TickCount(2)), true);
+        assert_eq!(series.raw_trade_base(), 0);
+        let tick_size = series.tick_size();
+        let PlotData::TickBased(bars) = &series.data else {
+            panic!("trade-built series");
+        };
+        let rebuilt = TickAggr::new(
+            crate::aggr::TickCount(2),
+            tick_size,
+            series.ticker_info.tick_step(),
+            reported_qty_unit(series.ticker_info),
+            series.raw_trades(),
+        );
+        assert_eq!(bars.datapoints.len(), rebuilt.datapoints.len());
+        for (index, (a, b)) in bars.datapoints.iter().zip(&rebuilt.datapoints).enumerate() {
+            assert_eq!(a.tick_count, b.tick_count, "bar {index}");
+            assert_eq!(a.first_trade, b.first_trade, "bar {index}");
+        }
+        for entry in series.big_trades_in_index_range(0, usize::MAX) {
+            let bar = series.trade_bar_of_trade(entry.index);
+            assert!(bars.first_trade(bar) <= entry.index);
+        }
+    }
+
+    #[test]
+    fn time_basis_raw_trades_are_trimmed_to_the_first_retained_bucket() {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        );
+        let tick_size = ticker_info.tick_step();
+        let basis = Basis::Time(Timeframe::M1);
+        let mut series =
+            KlineSeries::new_with_basis(ticker_info, SeriesColor::default(), basis, tick_size);
+        series.data = PlotData::TimeBased(
+            TimeSeries::<KlineDataPoint>::new(Timeframe::M1, tick_size, &[]).with_max_history(3),
+        );
+        let price = Price::from_f64(100.0);
+        let klines: Vec<Kline> = (0..10u64)
+            .map(|minute| Kline {
+                time: UnixMs::new(minute * 60_000),
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: Volume::empty_classified(),
+            })
+            .collect();
+        series.insert_klines(&klines, basis);
+
+        let trades: Vec<Trade> = (0..120u64)
+            .map(|i| {
+                Trade::native(
+                    UnixMs::new(i * 5_000),
+                    i % 2 == 0,
+                    price,
+                    Qty::from_f64(1.0),
+                )
+            })
+            .collect();
+        series.insert_time_trades(&trades);
+
+        let first_bucket = UnixMs::new(7 * 60_000);
+        assert_eq!(
+            series.trade_time_range(),
+            Some((UnixMs::new(0), UnixMs::new(595_000)))
+        );
+        assert!(
+            series
+                .raw_trades()
+                .iter()
+                .all(|trade| trade.time >= first_bucket)
+        );
+        assert_eq!(
+            series.raw_trades().len(),
+            trades
+                .iter()
+                .filter(|trade| trade.time >= first_bucket)
+                .count()
+        );
+    }
 
     #[test]
     fn trade_bar_series_keeps_per_bar_moments_across_live_batches_and_rebasing() {
@@ -3890,5 +4301,56 @@ mod tests {
         assert!((f_s2_t1.session_vwap.expect("s2 mean") - 101.0).abs() < 1e-12);
         assert!((f_s2_t1.session_vwap_upper.expect("s2 upper") - 102.0).abs() < 1e-12);
         assert!((f_s2_t1.session_vwap_lower.expect("s2 lower") - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recurring_profile_keeps_unknown_side_trades_as_volume() {
+        let mut projection = RecurringProfileProjection::new(
+            Timeframe::M1,
+            PriceStep {
+                units: Price::from_f64(1.0).units,
+            },
+        );
+        let trade = Trade {
+            time: UnixMs::new(60_000),
+            is_sell: false,
+            price: Price::from_f64(100.0),
+            qty: Qty::from_f64(7.0),
+            side: exchange::AggressorSide::Unknown,
+        };
+        let start = projection.add_trade(&trade);
+        let distribution = projection.profiles[&start].distribution();
+        let level = distribution.levels[0];
+
+        assert_eq!(level.unknown_qty, Qty::from_f64(7.0));
+        assert_eq!(level.total_qty(), Qty::from_f64(7.0));
+        assert_eq!(distribution.max_qty, Qty::from_f64(7.0));
+    }
+
+    #[test]
+    fn visible_profile_footprint_removal_also_removes_unknown_volume() {
+        let price = Price::from_f64(100.0);
+        let mut footprint = KlineTrades::default();
+        footprint.trades.insert(
+            price,
+            crate::chart::kline::footprint::GroupedTrades {
+                unknown_qty: Qty::from_f64(7.0),
+                ..Default::default()
+            },
+        );
+        let mut cache = VisibleTradeProfileCache::new(
+            UnixMs::new(0),
+            UnixMs::new(1_000),
+            PriceStep {
+                units: Price::from_f64(1.0).units,
+            },
+        );
+
+        cache.apply_footprint(&footprint, 1);
+        let added = cache.distribution().expect("unknown volume is visible");
+        assert_eq!(added.levels[0].unknown_qty, Qty::from_f64(7.0));
+
+        cache.apply_footprint(&footprint, -1);
+        assert!(cache.distribution().is_none());
     }
 }

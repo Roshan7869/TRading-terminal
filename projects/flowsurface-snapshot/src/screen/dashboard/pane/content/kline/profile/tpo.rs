@@ -198,6 +198,7 @@ impl TpoState {
         &mut self,
         study: Option<KlineStudy>,
         trades: &[Trade],
+        trade_base: usize,
         trade_sequence_id: Option<uuid::Uuid>,
         price_step: PriceStep,
         now: UnixMs,
@@ -240,9 +241,9 @@ impl TpoState {
         let cache_synced = self
             .trade_cache
             .as_mut()
-            .is_some_and(|cache| cache.sync(trades));
+            .is_some_and(|cache| cache.sync(trades, trade_base));
         if !cache_synced {
-            let cache = match TradeTpoCache::new(trades, settings, self.edits.clone()) {
+            let cache = match TradeTpoCache::new(trades, trade_base, settings, self.edits.clone()) {
                 Ok(cache) => cache,
                 Err(error) => return self.apply_result(key, Err(error), now) || display_changed,
             };

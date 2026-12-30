@@ -136,6 +136,7 @@ impl StudyState {
             StudyDataSource::Trades => {
                 let series = data.base_series();
                 let trades = series.map(|series| series.raw_trades()).unwrap_or_default();
+                let trade_base = series.map_or(0, |series| series.raw_trade_base());
                 let trade_sequence_id = series.map(|series| series.trade_sequence_id());
 
                 let profile_status = move |_: UnixMs, end: UnixMs| {
@@ -149,6 +150,7 @@ impl StudyState {
                 self.profiles.rebuild_tpo_from_trades(
                     Some(study),
                     trades,
+                    trade_base,
                     trade_sequence_id,
                     price_step,
                     now,

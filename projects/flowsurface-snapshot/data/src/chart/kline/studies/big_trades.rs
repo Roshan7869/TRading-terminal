@@ -247,6 +247,7 @@ impl BigTradesCache {
         threshold: u64,
         cluster: ClusterSettings,
         trades: &[Trade],
+        raw_base: usize,
         ticker_info: &TickerInfo,
         basis: Basis,
     ) -> Self {
@@ -259,7 +260,7 @@ impl BigTradesCache {
             rate: TradeRate::default(),
             newest: UnixMs::new(0),
         };
-        cache.fold(trades, ticker_info, basis);
+        cache.fold(trades, raw_base, ticker_info, basis);
         cache
     }
 
@@ -280,20 +281,51 @@ impl BigTradesCache {
         &self.entries[start..end]
     }
 
-    pub(crate) fn fold(&mut self, trades: &[Trade], ticker_info: &TickerInfo, basis: Basis) {
+    /// Folds the trades not yet seen. `raw_base` is the arrival ordinal of `trades[0]`.
+    pub(crate) fn fold(
+        &mut self,
+        trades: &[Trade],
+        raw_base: usize,
+        ticker_info: &TickerInfo,
+        basis: Basis,
+    ) {
         let start = self.consumed.min(trades.len());
         if self.cluster.enabled {
-            self.fold_clusters(trades, start, ticker_info, basis);
+            self.fold_clusters(trades, start, raw_base, ticker_info, basis);
         } else {
-            self.fold_single(trades, start, ticker_info, basis);
+            self.fold_single(trades, start, raw_base, ticker_info, basis);
         }
         self.consumed = trades.len();
+    }
+
+    /// Drops the first `dropped` raw trades, which are no longer retained.
+    /// Entries before `new_base` go; an open cluster that started before it is closed.
+    pub(crate) fn drop_before(&mut self, new_base: usize, dropped: usize) {
+        self.entries.retain(|entry| entry.index >= new_base);
+        self.consumed = self.consumed.saturating_sub(dropped);
+        for slot in &mut self.open {
+            if slot.is_some_and(|open| open.entry.index < new_base) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Time-basis counterpart of [`Self::drop_before`], keyed by trade time.
+    pub(crate) fn drop_before_time(&mut self, first: UnixMs, dropped: usize) {
+        self.entries.retain(|entry| entry.time >= first);
+        self.consumed = self.consumed.saturating_sub(dropped);
+        for slot in &mut self.open {
+            if slot.is_some_and(|open| open.entry.time < first) {
+                *slot = None;
+            }
+        }
     }
 
     fn fold_single(
         &mut self,
         trades: &[Trade],
         start: usize,
+        raw_base: usize,
         ticker_info: &TickerInfo,
         basis: Basis,
     ) {
@@ -309,7 +341,7 @@ impl BigTradesCache {
                     let notional =
                         market_type.qty_in_quote_value(trade.qty, trade.price, size_in_quote_ccy);
                     (notional >= threshold).then_some(BigTradeEntry {
-                        index: start + offset,
+                        index: raw_base + start + offset,
                         time: trade.time,
                         last_time: trade.time,
                         price: trade.price,
@@ -335,6 +367,7 @@ impl BigTradesCache {
         &mut self,
         trades: &[Trade],
         start: usize,
+        raw_base: usize,
         ticker_info: &TickerInfo,
         basis: Basis,
     ) {
@@ -353,11 +386,11 @@ impl BigTradesCache {
             let mut order: Vec<usize> = (0..trades.len()).collect();
             order.sort_by_key(|&index| trades[index].time);
             for index in order {
-                self.cluster_trade(index, &trades[index], ticker_info, basis);
+                self.cluster_trade(raw_base + index, &trades[index], ticker_info, basis);
             }
         } else {
             for (index, trade) in trades.iter().enumerate().skip(start) {
-                self.cluster_trade(index, trade, ticker_info, basis);
+                self.cluster_trade(raw_base + index, trade, ticker_info, basis);
             }
         }
     }
@@ -504,7 +537,7 @@ mod tests {
     const BASIS: Basis = Basis::Time(Timeframe::M1);
 
     fn build(threshold: u64, trades: &[Trade]) -> BigTradesCache {
-        BigTradesCache::new(threshold, settings(true), trades, &info(), BASIS)
+        BigTradesCache::new(threshold, settings(true), trades, 0, &info(), BASIS)
     }
 
     fn summary(cache: &BigTradesCache) -> Vec<(u64, u32, Qty, bool)> {
@@ -532,7 +565,7 @@ mod tests {
         assert_eq!(entry.last_time, UnixMs::new(1_200));
 
         // Off keeps per-trade filtering.
-        let off = BigTradesCache::new(250, settings(false), &trades, &info(), BASIS);
+        let off = BigTradesCache::new(250, settings(false), &trades, 0, &info(), BASIS);
         assert_eq!(off.entries.len(), 1);
         assert_eq!(off.entries[0].qty, Qty::from_f64(301.2));
     }
@@ -584,7 +617,7 @@ mod tests {
         let whole = build(300, &trades);
         let mut pieces = build(300, &[]);
         for end in (1..=trades.len()).step_by(7).chain([trades.len()]) {
-            pieces.fold(&trades[..end], &info(), BASIS);
+            pieces.fold(&trades[..end], 0, &info(), BASIS);
         }
         assert_eq!(summary(&whole), summary(&pieces));
         assert!(!whole.entries.is_empty());
@@ -597,7 +630,7 @@ mod tests {
         arrival.extend_from_slice(&trades[..300]);
 
         let mut backfilled = build(300, &arrival[..300]);
-        backfilled.fold(&arrival, &info(), BASIS);
+        backfilled.fold(&arrival, 0, &info(), BASIS);
         assert_eq!(summary(&backfilled), summary(&build(300, &trades)));
     }
 
@@ -610,7 +643,7 @@ mod tests {
             trade(1_002, BUY, 100.0, 500.0),
         ];
         let basis = Basis::Tick(data_tick());
-        let cache = BigTradesCache::new(500, settings(true), &trades, &info(), basis);
+        let cache = BigTradesCache::new(500, settings(true), &trades, 0, &info(), basis);
         let indices: Vec<_> = cache.entries.iter().map(|e| e.index).collect();
         assert_eq!(indices, vec![0, 1]);
     }

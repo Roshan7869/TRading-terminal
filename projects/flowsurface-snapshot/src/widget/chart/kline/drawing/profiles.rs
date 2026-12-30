@@ -206,13 +206,34 @@ impl DrawingView<'_> {
                 }
                 let inside =
                     area.is_some_and(|area| level.price >= area.val && level.price <= area.vah);
+                let alpha = if inside { 0.4 } else { 0.18 };
                 let length = width * (level.total_qty().to_f64() / max_qty) as f32;
                 let rows = pixels.snapped_y_span(y - height * 0.5, y + height * 0.5);
-                frame.fill_rectangle(
-                    Point::new(left, rows.start),
-                    Size::new(length, (rows.size - min_height).max(min_height)),
-                    color.scale_alpha(if inside { 0.4 } else { 0.18 }),
+                let fill_height = (rows.size - min_height).max(min_height);
+                let ratio = pixels.ratio();
+                let [classified_px, unknown_px] = footprint::split_pixels(
+                    (length * ratio).round() as i64,
+                    [level.classified_qty().units, level.unknown_qty.units],
                 );
+                let mut x = left;
+                for (px, fill) in [
+                    (classified_px, color.scale_alpha(alpha)),
+                    (
+                        unknown_px,
+                        palette.background.strong.text.scale_alpha(alpha),
+                    ),
+                ] {
+                    if px <= 0 {
+                        continue;
+                    }
+                    let segment = px as f32 / ratio;
+                    frame.fill_rectangle(
+                        Point::new(x, rows.start),
+                        Size::new(segment, fill_height),
+                        fill,
+                    );
+                    x += segment;
+                }
             }
 
             // Levels often coincide, so a label too close to another is left out.

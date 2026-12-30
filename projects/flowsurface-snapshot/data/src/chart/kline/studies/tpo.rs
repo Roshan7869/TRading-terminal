@@ -471,6 +471,8 @@ pub struct TradeTpoCache {
     letter_period: Timeframe,
     edits: TpoBoundaryEdits,
     trade_count: usize,
+    /// Trades trimmed from the source when it was last read.
+    trade_base: usize,
     profiles: BTreeMap<UnixMs, TradeTpoProfileCache>,
 }
 
@@ -493,6 +495,7 @@ struct TradeTpoPeriodCache {
 impl TradeTpoCache {
     pub fn new(
         trades: &[Trade],
+        trade_base: usize,
         settings: TpoProfileSettings,
         edits: TpoBoundaryEdits,
     ) -> Result<Self, TpoCalculationError> {
@@ -502,16 +505,19 @@ impl TradeTpoCache {
             letter_period: settings.letter_period,
             edits,
             trade_count: 0,
+            trade_base,
             profiles: BTreeMap::new(),
         };
-        if !cache.sync(trades) {
+        if !cache.sync(trades, trade_base) {
             unreachable!("trade cache ranges cover all source trades");
         }
         Ok(cache)
     }
 
-    pub fn sync(&mut self, trades: &[Trade]) -> bool {
-        if trades.len() < self.trade_count {
+    /// Adds the trades that arrived since the last call. False when the source
+    /// was trimmed or replaced, so the cache must be rebuilt.
+    pub fn sync(&mut self, trades: &[Trade], trade_base: usize) -> bool {
+        if trade_base != self.trade_base || trades.len() < self.trade_count {
             return false;
         }
         let new_trades = &trades[self.trade_count..];

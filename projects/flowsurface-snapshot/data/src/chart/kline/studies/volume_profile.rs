@@ -275,10 +275,15 @@ pub struct ProfileLevel {
     pub price: Price,
     pub positive_qty: Qty,
     pub negative_qty: Qty,
+    pub unknown_qty: Qty,
 }
 
 impl ProfileLevel {
     pub fn total_qty(self) -> Qty {
+        self.positive_qty + self.negative_qty + self.unknown_qty
+    }
+
+    pub fn classified_qty(self) -> Qty {
         self.positive_qty + self.negative_qty
     }
 
@@ -298,45 +303,28 @@ impl ProfileLevel {
 #[derive(Debug, Clone, Default)]
 pub struct ProfileDistribution {
     pub levels: Vec<ProfileLevel>,
-    pub unknown_by_price: BTreeMap<Price, Qty>,
     pub max_qty: Qty,
     pub poc: Option<PointOfControl>,
     pub price_step: PriceStep,
 }
 
 impl ProfileDistribution {
-    pub fn unknown_qty_at(&self, price: Price) -> Qty {
-        self.unknown_by_price
-            .get(&price)
-            .copied()
-            .unwrap_or(Qty::ZERO)
-    }
-
-    pub fn level_total_qty(&self, level: ProfileLevel) -> Qty {
-        level.total_qty() + self.unknown_qty_at(level.price)
-    }
-
     pub fn total_unknown_qty(&self) -> Qty {
         saturating_qty_from_i128(
-            self.unknown_by_price
-                .values()
-                .map(|qty| i128::from(qty.units))
+            self.levels
+                .iter()
+                .map(|level| i128::from(level.unknown_qty.units))
                 .sum(),
         )
     }
 
     pub fn total_volume(&self) -> Qty {
-        let classified: i128 = self
-            .levels
-            .iter()
-            .map(|level| i128::from(level.total_qty().units))
-            .sum();
-        let unknown: i128 = self
-            .unknown_by_price
-            .values()
-            .map(|qty| i128::from(qty.units))
-            .sum();
-        saturating_qty_from_i128(classified + unknown)
+        saturating_qty_from_i128(
+            self.levels
+                .iter()
+                .map(|level| i128::from(level.total_qty().units))
+                .sum(),
+        )
     }
 
     pub fn total_buy_qty(&self) -> Qty {
@@ -380,10 +368,10 @@ impl ProfileDistribution {
             .levels
             .iter()
             .enumerate()
-            .filter(|(_, level)| self.level_total_qty(**level) > Qty::ZERO)
+            .filter(|(_, level)| level.total_qty() > Qty::ZERO)
             .max_by(|(left_idx, left), (right_idx, right)| {
-                self.level_total_qty(**left)
-                    .cmp(&self.level_total_qty(**right))
+                left.total_qty()
+                    .cmp(&right.total_qty())
                     .then_with(|| left.price.cmp(&right.price))
                     .then_with(|| left_idx.cmp(right_idx))
             })
@@ -392,7 +380,7 @@ impl ProfileDistribution {
         let total_units: i128 = self
             .levels
             .iter()
-            .map(|level| i128::from(self.level_total_qty(*level).units))
+            .map(|level| i128::from(level.total_qty().units))
             .sum();
         if total_units <= 0 {
             return None;
@@ -401,13 +389,12 @@ impl ProfileDistribution {
         let target_units = (total_units * i128::from(percent) + 99) / 100;
         let mut low = poc_index;
         let mut high = poc_index;
-        let mut covered_units = i128::from(self.level_total_qty(self.levels[poc_index]).units);
+        let mut covered_units = i128::from(self.levels[poc_index].total_qty().units);
 
         while covered_units < target_units {
-            let lower =
-                (low > 0).then(|| i128::from(self.level_total_qty(self.levels[low - 1]).units));
+            let lower = (low > 0).then(|| i128::from(self.levels[low - 1].total_qty().units));
             let upper = (high + 1 < self.levels.len())
-                .then(|| i128::from(self.level_total_qty(self.levels[high + 1]).units));
+                .then(|| i128::from(self.levels[high + 1].total_qty().units));
             match (lower, upper) {
                 (None, None) => break,
                 (Some(lower_vol), None) => {
@@ -451,7 +438,6 @@ impl ProfileDistribution {
 
     pub fn delta_profile(&self) -> DeltaProfile {
         let mut levels = Vec::with_capacity(self.levels.len());
-        let mut seen_unknown = BTreeSet::new();
         let mut total_buy: i128 = 0;
         let mut total_sell: i128 = 0;
         let mut total_unknown: i128 = 0;
@@ -463,10 +449,7 @@ impl ProfileDistribution {
         for &level in &self.levels {
             let buy_qty = level.positive_qty;
             let sell_qty = level.negative_qty;
-            let unknown_qty = self.unknown_qty_at(level.price);
-            if !unknown_qty.is_zero() {
-                seen_unknown.insert(level.price);
-            }
+            let unknown_qty = level.unknown_qty;
             let delta_qty = level.delta_qty();
             let abs_delta = level.abs_delta_qty();
 
@@ -508,22 +491,6 @@ impl ProfileDistribution {
             });
         }
 
-        if seen_unknown.len() < self.unknown_by_price.len() {
-            for (&price, &unknown_qty) in &self.unknown_by_price {
-                if !seen_unknown.contains(&price) && !unknown_qty.is_zero() {
-                    total_unknown += i128::from(unknown_qty.units);
-                    levels.push(DeltaProfileLevel {
-                        price,
-                        buy_qty: Qty::ZERO,
-                        sell_qty: Qty::ZERO,
-                        unknown_qty,
-                        delta_qty: Qty::ZERO,
-                    });
-                }
-            }
-            levels.sort_by_key(|level| level.price);
-        }
-
         DeltaProfile {
             levels,
             total_buy_qty: saturating_qty_from_i128(total_buy),
@@ -544,8 +511,7 @@ fn saturating_qty_from_i128(units: i128) -> Qty {
 
 #[derive(Clone)]
 pub(crate) struct ProfileAccumulator {
-    levels: BTreeMap<Price, (Qty, Qty)>,
-    unknown_levels: BTreeMap<Price, Qty>,
+    levels: BTreeMap<Price, (Qty, Qty, Qty)>,
     max_qty: Qty,
     poc: Option<PointOfControl>,
     price_step: PriceStep,
@@ -555,7 +521,6 @@ impl ProfileAccumulator {
     pub(crate) fn new(price_step: PriceStep) -> Self {
         Self {
             levels: BTreeMap::new(),
-            unknown_levels: BTreeMap::new(),
             max_qty: Qty::ZERO,
             poc: None,
             price_step,
@@ -573,22 +538,15 @@ impl ProfileAccumulator {
         negative_qty: Qty,
         unknown_qty: Qty,
     ) {
-        let level = self.levels.entry(price).or_insert((Qty::ZERO, Qty::ZERO));
+        let level = self
+            .levels
+            .entry(price)
+            .or_insert((Qty::ZERO, Qty::ZERO, Qty::ZERO));
         level.0 += positive_qty;
         level.1 += negative_qty;
+        level.2 += unknown_qty;
 
-        let unknown_total = if !unknown_qty.is_zero() {
-            let entry = self.unknown_levels.entry(price).or_insert(Qty::ZERO);
-            *entry += unknown_qty;
-            *entry
-        } else {
-            self.unknown_levels
-                .get(&price)
-                .copied()
-                .unwrap_or(Qty::ZERO)
-        };
-
-        let total_qty = level.0 + level.1 + unknown_total;
+        let total_qty = level.0 + level.1 + level.2;
         self.max_qty = self.max_qty.max(total_qty);
         if self.poc.is_none_or(|current| {
             total_qty > current.volume || (total_qty == current.volume && price > current.price)
@@ -610,13 +568,15 @@ impl ProfileAccumulator {
             levels: self
                 .levels
                 .iter()
-                .map(|(&price, &(positive_qty, negative_qty))| ProfileLevel {
-                    price,
-                    positive_qty,
-                    negative_qty,
-                })
+                .map(
+                    |(&price, &(positive_qty, negative_qty, unknown_qty))| ProfileLevel {
+                        price,
+                        positive_qty,
+                        negative_qty,
+                        unknown_qty,
+                    },
+                )
                 .collect(),
-            unknown_by_price: self.unknown_levels.clone(),
             max_qty: self.max_qty,
             poc: self.poc,
             price_step: self.price_step,
@@ -631,15 +591,17 @@ impl ProfileAccumulator {
         let levels = self
             .levels
             .into_iter()
-            .map(|(price, (positive_qty, negative_qty))| ProfileLevel {
-                price,
-                positive_qty,
-                negative_qty,
-            })
+            .map(
+                |(price, (positive_qty, negative_qty, unknown_qty))| ProfileLevel {
+                    price,
+                    positive_qty,
+                    negative_qty,
+                    unknown_qty,
+                },
+            )
             .collect();
         Some(ProfileDistribution {
             levels,
-            unknown_by_price: self.unknown_levels,
             max_qty: self.max_qty,
             poc: self.poc,
             price_step: self.price_step,
@@ -981,16 +943,15 @@ impl ScopedVolumeProfile {
             distribution
                 .levels
                 .iter()
-                .filter(|level| distribution.level_total_qty(**level) > Qty::ZERO)
+                .filter(|level| level.total_qty() > Qty::ZERO)
                 .max_by(|left, right| {
-                    distribution
-                        .level_total_qty(**left)
-                        .cmp(&distribution.level_total_qty(**right))
+                    left.total_qty()
+                        .cmp(&right.total_qty())
                         .then_with(|| left.price.cmp(&right.price))
                 })
                 .map(|level| PointOfControl {
                     price: level.price,
-                    volume: distribution.level_total_qty(*level),
+                    volume: level.total_qty(),
                     status: NPoc::None,
                 })
         });
@@ -2074,5 +2035,96 @@ mod tests {
         assert_eq!(delta.levels[0].delta_qty, Qty::from_f64(7.0));
         assert_eq!(delta.levels[1].unknown_qty, Qty::from_f64(8.0));
         assert_eq!(delta.levels[1].delta_qty, Qty::ZERO);
+    }
+
+    fn one_price_step() -> PriceStep {
+        PriceStep {
+            units: Price::from_f64(1.0).units,
+        }
+    }
+
+    #[test]
+    fn total_only_bars_produce_drawable_levels_with_poc() {
+        let bars: Vec<Kline> = (0..4)
+            .map(|index| {
+                let price = Price::from_f64(100.0 + index as f64);
+                Kline {
+                    time: utc_ms(2026, 1, 5, index as u32, 0),
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: Volume::TotalOnly(Qty::from_f64(100.0)),
+                }
+            })
+            .collect();
+
+        let dist = kline_volume_profile(
+            &bars,
+            utc_ms(2026, 1, 5, 0, 0),
+            utc_ms(2026, 1, 6, 0, 0),
+            one_price_step(),
+        )
+        .expect("total-only bars produce a distribution");
+        assert_eq!(dist.levels.len(), 4);
+        assert!(
+            dist.levels
+                .iter()
+                .all(|level| level.total_qty() > Qty::ZERO)
+        );
+        assert!(
+            dist.levels
+                .iter()
+                .all(|level| level.classified_qty() == Qty::ZERO)
+        );
+        assert_eq!(dist.max_qty, Qty::from_f64(100.0));
+        assert_eq!(dist.total_volume(), Qty::from_f64(400.0));
+        // Equal volumes: the higher price wins the POC tie.
+        assert_eq!(dist.poc.map(|poc| poc.price), Some(Price::from_f64(103.0)));
+    }
+
+    #[test]
+    fn mixed_level_counts_unknown_in_total_and_poc_but_not_classified() {
+        let mut accumulator = ProfileAccumulator::new(one_price_step());
+        let level_a = Price::from_f64(100.0);
+        let level_b = Price::from_f64(101.0);
+        accumulator.add_volume_with_unknown(
+            level_a,
+            Qty::from_f64(10.0),
+            Qty::ZERO,
+            Qty::from_f64(30.0),
+        );
+        accumulator.add_volume(level_b, Qty::from_f64(5.0), Qty::from_f64(5.0));
+        let dist = accumulator.finish().expect("levels exist");
+
+        let a = dist.levels[0];
+        assert_eq!(a.total_qty(), Qty::from_f64(40.0));
+        assert_eq!(a.classified_qty(), Qty::from_f64(10.0));
+        assert_eq!(dist.max_qty, Qty::from_f64(40.0));
+        assert_eq!(dist.poc.map(|poc| poc.price), Some(level_a));
+        assert_eq!(dist.poc.map(|poc| poc.volume), Some(Qty::from_f64(40.0)));
+    }
+
+    #[test]
+    fn unknown_only_level_is_listed_in_delta_profile_without_sides() {
+        let mut accumulator = ProfileAccumulator::new(one_price_step());
+        accumulator.add_volume(Price::from_f64(100.0), Qty::from_f64(5.0), Qty::ZERO);
+        accumulator.add_volume_with_unknown(
+            Price::from_f64(101.0),
+            Qty::ZERO,
+            Qty::ZERO,
+            Qty::from_f64(7.0),
+        );
+        let dist = accumulator.finish().expect("levels exist");
+        let delta = dist.delta_profile();
+
+        assert_eq!(delta.levels.len(), 2);
+        let unknown_only = delta.levels[1];
+        assert_eq!(unknown_only.price, Price::from_f64(101.0));
+        assert_eq!(unknown_only.unknown_qty, Qty::from_f64(7.0));
+        assert_eq!(unknown_only.buy_qty, Qty::ZERO);
+        assert_eq!(unknown_only.sell_qty, Qty::ZERO);
+        assert_eq!(delta.total_unknown_qty, Qty::from_f64(7.0));
+        assert!(dist.value_area(70).is_some());
     }
 }

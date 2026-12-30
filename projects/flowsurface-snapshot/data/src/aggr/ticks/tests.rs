@@ -318,3 +318,322 @@ fn a_late_trade_counts_in_the_bar_but_only_a_newer_one_sets_the_close() {
     bars.insert_trades(&[trade(30, 11, 1, NativeBuy)]);
     assert_eq!(bars.datapoints[0].kline.close.units, 11 * TICK);
 }
+
+/// Seeded LCG, so the random tests repeat.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % bound
+    }
+}
+
+/// Trades with about 5 percent older than the newest one.
+fn random_trades(count: usize, seed: u64) -> Vec<Trade> {
+    let mut rng = Lcg(seed);
+    let mut newest = 1_000u64;
+    (0..count)
+        .map(|_| {
+            let time = if rng.next(100) < 5 {
+                newest.saturating_sub(1 + rng.next(50))
+            } else {
+                newest += rng.next(3);
+                newest
+            };
+            let side = [NativeBuy, NativeSell, Unknown][rng.next(3) as usize];
+            trade(
+                time,
+                100 + rng.next(20) as i64,
+                1 + rng.next(5) as u32,
+                side,
+            )
+        })
+        .collect()
+}
+
+fn all_rules() -> [BarRule; 4] {
+    [
+        TickCount(7).into(),
+        volume(13).into(),
+        delta(6).into(),
+        range(8).into(),
+    ]
+}
+
+fn direct_vwap(trades: &[Trade]) -> f64 {
+    let (pq, q) = trades.iter().fold((0.0, 0.0), |(pq, q), trade| {
+        (
+            pq + trade.price.units as f64 * trade.qty.units as f64,
+            q + trade.qty.units as f64,
+        )
+    });
+    pq / q
+}
+
+fn footprint_vwap(bar: &TickAccumulation) -> f64 {
+    let (pq, q) = bar
+        .footprint
+        .trades
+        .iter()
+        .fold((0.0, 0.0), |(pq, q), (price, row)| {
+            let qty = row.total_qty().units as f64;
+            (pq + price.units as f64 * qty, q + qty)
+        });
+    pq / q
+}
+
+#[test]
+fn batch_order_is_arrival_order_even_with_a_late_trade() {
+    let mut bars = TickAggr::new(TickCount(2), step(), step(), SizeUnit::Base, &[]);
+    let input = [
+        trade(10, 10, 1, NativeBuy),
+        trade(20, 12, 2, NativeBuy),
+        trade(30, 13, 3, NativeSell),
+        trade(25, 11, 4, NativeBuy),
+        trade(40, 14, 5, NativeSell),
+    ];
+    bars.insert_trades(&input[..2]);
+    bars.insert_trades(&input[2..3]);
+    bars.insert_trades(&input[3..]);
+    assert_eq!(counts(&bars), [2, 2, 1]);
+    for (index, bar) in bars.datapoints.iter().enumerate() {
+        let own = &input[bars.first_trade(index)..bars.first_trade(index) + bar.tick_count];
+        assert!(
+            (footprint_vwap(bar) - direct_vwap(own)).abs() < 1e-9,
+            "bar {index}"
+        );
+    }
+    assert!((footprint_vwap(&bars.datapoints[1]) - direct_vwap(&input[2..4])).abs() < 1e-9);
+}
+
+#[test]
+fn a_late_trade_opens_a_bar_with_the_newest_time() {
+    let mut bars = TickAggr::new(TickCount(1), step(), step(), SizeUnit::Base, &[]);
+    bars.insert_trades(&[trade(30, 10, 1, NativeBuy)]);
+    bars.insert_trades(&[trade(25, 11, 1, NativeBuy)]);
+    assert_eq!(bars.datapoints.len(), 2);
+    assert_eq!(bars.datapoints[1].kline.time, UnixMs::new(30));
+    assert_eq!(bars.datapoints[1].first_trade, 1);
+    assert_eq!(bars.datapoints[1].kline.open.units, 11 * TICK);
+}
+
+#[test]
+fn a_trade_ordinal_points_at_the_bar_it_was_routed_to() {
+    let mut bars = TickAggr::new(TickCount(2), step(), step(), SizeUnit::Base, &[]);
+    bars.insert_trades(&[trade(10, 10, 1, NativeBuy), trade(20, 12, 2, NativeBuy)]);
+    bars.insert_trades(&[trade(30, 13, 3, NativeSell)]);
+    bars.insert_trades(&[trade(25, 11, 4, NativeBuy), trade(40, 14, 5, NativeSell)]);
+    assert_eq!(bars.bar_of_trade(2), 1);
+    assert_eq!(bars.bar_of_trade(3), 1);
+    assert_eq!(bars.bar_of_trade(4), 2);
+}
+
+#[test]
+fn every_batch_keeps_ordinals_contiguous_and_counts_every_trade() {
+    let trades = random_trades(2_000, 7);
+    for rule in all_rules() {
+        let mut bars = TickAggr::new(rule, step(), step(), SizeUnit::Base, &[]);
+        let mut rng = Lcg(11);
+        let mut rest = &trades[..];
+        let mut seen = 0;
+        while !rest.is_empty() {
+            let take = (1 + rng.next(50) as usize).min(rest.len());
+            bars.insert_trades(&rest[..take]);
+            seen += take;
+            rest = &rest[take..];
+            let counted: usize = bars.datapoints.iter().map(|bar| bar.tick_count).sum();
+            assert_eq!(counted, seen, "{rule:?}");
+            for index in 0..bars.datapoints.len() {
+                assert_eq!(
+                    bars.first_trade(index + 1),
+                    bars.first_trade(index) + bars.datapoints[index].tick_count,
+                    "{rule:?} bar {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_inserts_in_random_batches_equal_one_rebuild() {
+    let trades = random_trades(2_000, 3);
+    for rule in all_rules() {
+        let rebuilt = TickAggr::new(rule, step(), step(), SizeUnit::Base, &trades);
+        let mut live = TickAggr::new(rule, step(), step(), SizeUnit::Base, &[]);
+        let mut rng = Lcg(5);
+        let mut rest = &trades[..];
+        while !rest.is_empty() {
+            let take = (1 + rng.next(50) as usize).min(rest.len());
+            live.insert_trades(&rest[..take]);
+            rest = &rest[take..];
+        }
+        assert_eq!(live.datapoints.len(), rebuilt.datapoints.len(), "{rule:?}");
+        for (index, (a, b)) in live.datapoints.iter().zip(&rebuilt.datapoints).enumerate() {
+            assert_eq!(a.tick_count, b.tick_count, "{rule:?} bar {index}");
+            assert_eq!(a.first_trade, b.first_trade, "{rule:?} bar {index}");
+            assert_eq!(a.kline.time, b.kline.time, "{rule:?} bar {index}");
+            assert_eq!(a.kline.open, b.kline.open, "{rule:?} bar {index}");
+            assert_eq!(a.kline.high, b.kline.high, "{rule:?} bar {index}");
+            assert_eq!(a.kline.low, b.kline.low, "{rule:?} bar {index}");
+            assert_eq!(a.kline.close, b.kline.close, "{rule:?} bar {index}");
+            assert_eq!(a.base_volume, b.base_volume, "{rule:?} bar {index}");
+            assert_eq!(a.base_delta, b.base_delta, "{rule:?} bar {index}");
+        }
+    }
+}
+
+#[test]
+fn bar_vwap_from_the_footprint_equals_the_direct_sum() {
+    let trades = random_trades(2_000, 9);
+    for rule in all_rules() {
+        let mut bars = TickAggr::new(rule, step(), step(), SizeUnit::Base, &[]);
+        for chunk in trades.chunks(37) {
+            bars.insert_trades(chunk);
+        }
+        for (index, bar) in bars.datapoints.iter().enumerate() {
+            let first = bars.first_trade(index);
+            let own = &trades[first..first + bar.tick_count];
+            let (fp, direct) = (footprint_vwap(bar), direct_vwap(own));
+            assert!(
+                (fp - direct).abs() <= 1e-9 * direct.abs(),
+                "{rule:?} bar {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_batch_changes_nothing() {
+    let mut bars = TickAggr::new(TickCount(3), step(), step(), SizeUnit::Base, &[]);
+    bars.insert_trades(&[trade(1, 10, 1, NativeBuy)]);
+    let before = counts(&bars);
+    let insert = bars.insert_trades(&[]);
+    assert_eq!(
+        insert,
+        TickInsert {
+            first_updated: None,
+            evicted: 0
+        }
+    );
+    assert_eq!(counts(&bars), before);
+}
+
+#[test]
+fn a_range_bar_gets_a_late_print_as_its_own_bar_with_the_newest_time() {
+    let mut bars = TickAggr::new(range(2), step(), step(), SizeUnit::Base, &[]);
+    bars.insert_trades(&[
+        trade(10, 100, 1, NativeBuy),
+        trade(20, 101, 1, NativeBuy),
+        trade(30, 98, 1, NativeSell),
+    ]);
+    assert_eq!(counts(&bars), [2, 1]);
+    assert_eq!(bars.datapoints[1].kline.time, UnixMs::new(30));
+    assert_eq!(bars.datapoints[1].first_trade, 2);
+}
+
+#[test]
+fn retention_cap_evicts_oldest_tick_bars_and_routes_late_trades_to_the_newest() {
+    let default_bars = TickAggr::new(TickCount(2), step(), step(), SizeUnit::Base, &[]);
+    assert_eq!(default_bars.max_history(), MAX_BAR_HISTORY);
+
+    let mut bars = default_bars.with_max_history(3);
+    let mut evicted = 0;
+    for i in 0..10u64 {
+        let insert = bars.insert_trades(&[trade((i + 1) * 10, 100 + i as i64, 1, NativeBuy)]);
+        evicted += insert.evicted;
+    }
+    assert_eq!(evicted, 2);
+    assert_eq!(bars.datapoints.len(), 3);
+    assert_eq!(bars.datapoints[0].kline.time, UnixMs::new(50));
+    assert_eq!(bars.datapoints[1].kline.time, UnixMs::new(70));
+    assert_eq!(bars.datapoints[2].kline.time, UnixMs::new(90));
+    assert_eq!(bars.datapoints[0].first_trade, 4);
+    assert_eq!(bars.datapoints[1].first_trade, 6);
+    assert_eq!(bars.datapoints[2].first_trade, 8);
+    assert_eq!(bars.first_trade(3), 10);
+    assert_eq!(bars.bar_of_trade(8), 2);
+
+    // The newest bar is full, so this late trade opens a bar. Its time stays
+    // at the newest bar's (90), and the oldest bar is evicted.
+    let insert = bars.insert_trades(&[trade(20, 90, 5, NativeSell)]);
+    assert_eq!(insert.evicted, 1);
+    assert_eq!(insert.first_updated, Some(2));
+    assert_eq!(bars.datapoints.len(), 3);
+    assert_eq!(bars.datapoints[2].kline.time, UnixMs::new(90));
+    assert_eq!(bars.datapoints[2].first_trade, 10);
+    assert_eq!(bars.datapoints[2].tick_count, 1);
+
+    // Lowering the cap trims older bars immediately.
+    let trimmed = bars.with_max_history(2);
+    assert_eq!(trimmed.datapoints.len(), 2);
+    assert_eq!(trimmed.datapoints[0].first_trade, 8);
+    assert_eq!(trimmed.datapoints[1].first_trade, 10);
+}
+
+#[test]
+fn cap_drops_the_oldest_bars_and_each_kept_bar_keeps_its_own_trade() {
+    let mut bars =
+        TickAggr::new(TickCount(1), step(), step(), SizeUnit::Base, &[]).with_max_history(3);
+    let mut evicted = 0;
+    for i in 0..5u64 {
+        let insert = bars.insert_trades(&[trade(10 * (i + 1), 100, 1, NativeBuy)]);
+        evicted += insert.evicted;
+        assert!(bars.datapoints.len() <= 3);
+    }
+    assert_eq!(evicted, 2);
+    let firsts: Vec<usize> = bars.datapoints.iter().map(|bar| bar.first_trade).collect();
+    assert_eq!(firsts, [2, 3, 4]);
+    for bar in &bars.datapoints {
+        assert_eq!(bar.kline.close.units, 100 * TICK);
+        assert_eq!(bar.tick_count, 1);
+    }
+}
+
+#[test]
+fn eviction_starts_only_above_the_limit_plus_a_margin() {
+    let mut bars =
+        TickAggr::new(TickCount(1), step(), step(), SizeUnit::Base, &[]).with_max_history(50_000);
+    let batch: Vec<Trade> = (0..55_000u64)
+        .map(|t| trade(t + 1, 100, 1, NativeBuy))
+        .collect();
+    assert_eq!(bars.insert_trades(&batch).evicted, 0);
+    assert_eq!(bars.datapoints.len(), 55_000);
+
+    let insert = bars.insert_trades(&[trade(55_001, 100, 1, NativeBuy)]);
+    assert_eq!(insert.evicted, 5_001);
+    assert_eq!(bars.datapoints.len(), 50_000);
+    assert_eq!(bars.first_trade(0), 5_001);
+}
+
+#[test]
+fn one_batch_can_evict_more_bars_than_it_started_with() {
+    let batch = |from: u64| -> Vec<Trade> {
+        (from..from + 20)
+            .map(|t| trade(t, 100, 1, NativeBuy))
+            .collect()
+    };
+    let mut empty =
+        TickAggr::new(TickCount(1), step(), step(), SizeUnit::Base, &[]).with_max_history(3);
+    empty.insert_trades(&batch(1));
+    let firsts: Vec<usize> = empty.datapoints.iter().map(|bar| bar.first_trade).collect();
+    assert_eq!(firsts, [17, 18, 19]);
+
+    let mut seeded =
+        TickAggr::new(TickCount(1), step(), step(), SizeUnit::Base, &[]).with_max_history(3);
+    seeded.insert_trades(&[trade(1, 100, 1, NativeBuy), trade(2, 100, 1, NativeBuy)]);
+    seeded.insert_trades(&batch(100));
+    let firsts: Vec<usize> = seeded
+        .datapoints
+        .iter()
+        .map(|bar| bar.first_trade)
+        .collect();
+    assert_eq!(firsts, [19, 20, 21]);
+    for bar in &seeded.datapoints {
+        assert_eq!(bar.tick_count, 1);
+        assert_eq!(bar.base_volume.units, BarQty::whole(1).units());
+    }
+}

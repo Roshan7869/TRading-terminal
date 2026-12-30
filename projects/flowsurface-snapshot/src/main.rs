@@ -343,7 +343,7 @@ impl Flowsurface {
                         return self.map_dashboard_task(task, None);
                     }
                     exchange::Event::TradesReceived(stream, update_t, buffer, meta) => {
-                        let task = dashboard.ingest_live_trades(
+                        let (accepted, task) = dashboard.ingest_live_trades_with_status(
                             &stream,
                             &buffer,
                             update_t,
@@ -351,7 +351,9 @@ impl Flowsurface {
                             main_window_id,
                         );
 
-                        if let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer) {
+                        if accepted
+                            && let Some(msg) = self.audio_stream.try_play_sound(&stream, &buffer)
+                        {
                             self.notifications.push(Toast::error(msg));
                         }
 
