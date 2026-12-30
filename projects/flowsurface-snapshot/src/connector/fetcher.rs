@@ -926,6 +926,7 @@ fn fetch_klines_paged(
     })
 }
 
+<<<<<< recovery/flowsurface-04
 const MAX_RECOVERY_KLINES: u64 = 2048;
 
 fn validate_recovery_range(
@@ -1008,10 +1009,13 @@ pub(crate) async fn recover_closed_klines(
     finish_recovered_klines(from, end, timeframe, seen)
 }
 
+=======
+>>>>>> main
 #[cfg(test)]
 mod tests {
     use super::*;
 
+<<<<<< recovery/flowsurface-04
     fn candle(ms: u64) -> Kline {
         use exchange::unit::{Price, Qty};
         let price = Price { units: 1 };
@@ -1307,11 +1311,14 @@ mod tests {
         assert_eq!(attempts.get(), 2);
     }
 
+=======
+>>>>>> main
     fn trade_range(start: u64, end: u64) -> FetchRange {
         FetchRange::Trades(UnixMs::new(start), UnixMs::new(end))
     }
 
     #[test]
+<<<<<< recovery/flowsurface-04
     fn terminal_request_status_cannot_be_replaced_by_a_late_result() {
         let mut handler = RequestHandler::default();
         let failed = handler.add_request(trade_range(0, 10)).unwrap().unwrap();
@@ -1334,6 +1341,8 @@ mod tests {
     }
 
     #[test]
+=======
+>>>>>> main
     fn evicts_completed_and_no_data_entries_past_ttl_but_keeps_pending() {
         let mut handler = RequestHandler::default();
 
@@ -1397,6 +1406,7 @@ mod tests {
     }
 }
 
+<<<<<< recovery/flowsurface-04
 fn kline_page_request_from(start: UnixMs, cursor: UnixMs, timeframe: Timeframe) -> UnixMs {
     cursor.offset_by_timeframe(timeframe, -1).max(start)
 }
@@ -1433,6 +1443,8 @@ fn prepare_kline_page(
     Ok((next, data))
 }
 
+=======
+>>>>>> main
 fn advance_kline_page(
     cursor: UnixMs,
     end: UnixMs,

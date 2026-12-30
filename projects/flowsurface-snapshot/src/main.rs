@@ -326,11 +326,17 @@ impl Flowsurface {
                     exchange::Event::Connected(_streams) => {}
                     exchange::Event::Disconnected(streams, reason) => {
                         log::info!("a stream disconnected from WS: {reason:?}");
+<<<<<< recovery/flowsurface-04
                         dashboard.mark_live_disconnected(
                             main_window_id,
                             Some(&streams),
                             generation,
                         );
+=======
+                        for stream in streams.iter() {
+                            dashboard.mark_live_disconnected(main_window_id, Some(stream));
+                        }
+>>>>>> main
                     }
                     exchange::Event::DepthReceived(stream, update_t, depth, meta) => {
                         let task = dashboard.ingest_live_depth(

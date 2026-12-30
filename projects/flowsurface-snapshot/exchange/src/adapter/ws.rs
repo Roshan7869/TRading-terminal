@@ -282,6 +282,7 @@ enum DeliverOutcome {
     Closed,
 }
 
+<<<<<< recovery/flowsurface-04
 fn event_stream(event: &Event) -> Option<StreamKind> {
     match event {
         Event::DepthReceived(stream, _, _, _)
@@ -334,17 +335,39 @@ impl EventDelivery {
             }
             if let Some(stream) = clears_stream {
                 self.dropped.remove(&stream);
+=======
+#[derive(Default)]
+struct EventDelivery {
+    dropped: bool,
+}
+
+impl EventDelivery {
+    async fn deliver(&mut self, tx: &mut AnySender<Event>, mut event: Event) -> DeliverOutcome {
+        if is_must_deliver(&event) {
+            let clears_drop =
+                is_snapshot_event(&event) || matches!(event, Event::Disconnected(_, _));
+            if !tx.send_reliable(event).await {
+                return DeliverOutcome::Closed;
+            }
+            if clears_drop {
+                self.dropped = false;
+>>>>>> main
             }
             return DeliverOutcome::Delivered;
         }
 
+<<<<<< recovery/flowsurface-04
         let stream = event_stream(&event);
         if stream.is_some_and(|s| self.dropped.contains(&s)) {
+=======
+        if self.dropped {
+>>>>>> main
             mark_event_gapped(&mut event);
         }
 
         match tx.send(event) {
             Ok(()) => {
+<<<<<< recovery/flowsurface-04
                 if let Some(stream) = stream {
                     self.dropped.remove(&stream);
                 }
@@ -354,6 +377,18 @@ impl EventDelivery {
                 if let Some(stream) = stream {
                     self.record_drop(stream);
                 }
+=======
+                self.dropped = false;
+                DeliverOutcome::Delivered
+            }
+            Err(err) if err.is_full() => {
+                if !self.dropped {
+                    log::warn!(
+                        "WebSocket event channel full; dropping event and marking next update gapped"
+                    );
+                }
+                self.dropped = true;
+>>>>>> main
                 DeliverOutcome::Dropped
             }
             Err(_) => DeliverOutcome::Closed,
@@ -372,7 +407,11 @@ impl WsSession {
         let streams = Arc::clone(&self.streams);
 
         let task = tokio::spawn(async move {
+<<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&streams);
+=======
+            let mut delivery = EventDelivery::default();
+>>>>>> main
 
             if streams.is_empty() {
                 let _ = delivery
@@ -1756,6 +1795,7 @@ mod trade_buffer_tests {
     }
 
     #[test]
+<<<<<< recovery/flowsurface-04
     fn reconnect_backoff_is_capped_and_resets_after_success() {
         let mut backoff = ReconnectBackoff::new();
         for _ in 0..20 {
@@ -1771,6 +1811,8 @@ mod trade_buffer_tests {
     }
 
     #[test]
+=======
+>>>>>> main
     fn on_connected_resets_seq_state_and_marks_next_batch_gapped() {
         let mut buffer = buffer();
         // Cold start stays Complete.
@@ -1844,7 +1886,11 @@ mod trade_buffer_tests {
             };
 
             let (mut tx, mut rx) = channel(1);
+<<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&scopes);
+=======
+            let mut delivery = EventDelivery::default();
+>>>>>> main
 
             // Fill capacity=1 (futures mpsc channel(1) has cap 1 + 1 sender slot = 2).
             let mut dropped_any = false;
@@ -1859,7 +1905,11 @@ mod trade_buffer_tests {
                 }
             }
             assert!(dropped_any);
+<<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
+=======
+            assert!(delivery.dropped);
+>>>>>> main
 
             // Drain all queued complete events to free space.
             while rx.try_recv().is_some() {}
@@ -1871,24 +1921,39 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
+=======
+            assert!(!delivery.dropped);
+>>>>>> main
             let Event::TradesReceived(_, _, _, meta) = rx.try_recv().expect("event") else {
                 panic!("expected trades event");
             };
             assert_eq!(meta.coverage, UpdateCoverage::Gapped);
 
             // Snapshot clears dropped flag and is delivered reliably.
+<<<<<< recovery/flowsurface-04
             delivery.dropped.insert(stream);
+=======
+            delivery.dropped = true;
+>>>>>> main
             assert_eq!(
                 delivery
                     .deliver(&mut tx, trade_event(UpdateCoverage::Snapshot))
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
 
             // Disconnected preserves dropped flag and is delivered reliably.
             delivery.dropped.insert(stream);
+=======
+            assert!(!delivery.dropped);
+
+            // Disconnected clears dropped flag and is delivered reliably.
+            delivery.dropped = true;
+>>>>>> main
             assert_eq!(
                 delivery
                     .deliver(
@@ -1898,7 +1963,11 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
+=======
+            assert!(!delivery.dropped);
+>>>>>> main
 
             // Closed receiver returns Closed.
             drop(rx);
@@ -1910,6 +1979,7 @@ mod trade_buffer_tests {
             );
         });
     }
+<<<<<< recovery/flowsurface-04
 
     #[cfg(not(feature = "unbounded-channel"))]
     #[test]
@@ -2203,4 +2273,6 @@ mod trade_buffer_tests {
             }
         });
     }
+=======
+>>>>>> main
 }
