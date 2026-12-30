@@ -8942,6 +8942,50 @@ mod tests {
     }
 
     #[test]
+    fn studies_resume_on_the_first_contiguous_batch_after_a_lost_trade() {
+        for kind in [ContentKind::TimeAndSales, ContentKind::CandlestickChart] {
+            let mut dash = Dashboard::blank();
+            let ds = data_sources();
+            let main = window::Id::unique();
+            let pane = pane_ids(&dash)[0];
+            let binance = binance_btc();
+            select_pane(&mut dash, &ds, main, pane, binance, kind);
+            let gen0 = pane_generation(&dash, main, pane);
+            let mut feed = |price: f64, seq: u64, prev: Option<u64>, coverage| {
+                feed_trades(
+                    &mut dash,
+                    main,
+                    pane,
+                    binance,
+                    &[native_trade(price, false)],
+                    meta(gen0, binance, Some(seq), prev, coverage),
+                );
+                ui(&dash, main, pane)
+            };
+
+            feed(100.0, 100, None, UpdateCoverage::Complete);
+            // Trade 101 is lost, so the batch with 102 reports the gap.
+            let snap = feed(101.0, 102, Some(100), UpdateCoverage::Gapped);
+            assert!(
+                matches!(
+                    snap.analytics_status,
+                    data::snapshot::AnalyticsStatus::PausedOnGap { .. }
+                ),
+                "{kind:?}"
+            );
+
+            // Trade 101 never arrives; the feed goes on without a new gap.
+            let snap = feed(102.0, 103, Some(102), UpdateCoverage::Complete);
+            assert_eq!(
+                snap.analytics_status,
+                data::snapshot::AnalyticsStatus::Active,
+                "{kind:?}"
+            );
+            assert_eq!(snap.rejected_count, 1, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn ladder_trade_gap_does_not_force_depth_resync() {
         let mut dash = Dashboard::blank();
         let ds = data_sources();

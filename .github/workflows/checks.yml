@@ -147,20 +147,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
         run: python3 -m pip install --upgrade pip && python3 -m pip install -r scripts/algotrading/requirements-dev.txt
 
       - name: Run algotrading Python tests
         run: python3 -m pytest -rs scripts/algotrading/tests
-=======
->>>>>> main
-        run: python3 -m pip install --upgrade pip pytest numpy pandas
-
-      - name: Run algotrading Python tests
-        run: python3 -m pytest scripts/algotrading/tests
-<<<<<< recovery/main-checkout-local-20261231
-=======
->>>>>> main
->>>>>> main

@@ -282,9 +282,6 @@ enum DeliverOutcome {
     Closed,
 }
 
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
 fn event_stream(event: &Event) -> Option<StreamKind> {
     match event {
         Event::DepthReceived(stream, _, _, _)
@@ -337,49 +334,17 @@ impl EventDelivery {
             }
             if let Some(stream) = clears_stream {
                 self.dropped.remove(&stream);
-=======
->>>>>> main
-#[derive(Default)]
-struct EventDelivery {
-    dropped: bool,
-}
-
-impl EventDelivery {
-    async fn deliver(&mut self, tx: &mut AnySender<Event>, mut event: Event) -> DeliverOutcome {
-        if is_must_deliver(&event) {
-            let clears_drop =
-                is_snapshot_event(&event) || matches!(event, Event::Disconnected(_, _));
-            if !tx.send_reliable(event).await {
-                return DeliverOutcome::Closed;
-            }
-            if clears_drop {
-                self.dropped = false;
-<<<<<< recovery/main-checkout-local-20261231
-=======
->>>>>> main
->>>>>> main
             }
             return DeliverOutcome::Delivered;
         }
 
-<<<<<< recovery/main-checkout-local-20261231
-        if self.dropped {
-=======
-<<<<<< recovery/flowsurface-04
         let stream = event_stream(&event);
         if stream.is_some_and(|s| self.dropped.contains(&s)) {
-=======
-        if self.dropped {
->>>>>> main
->>>>>> main
             mark_event_gapped(&mut event);
         }
 
         match tx.send(event) {
             Ok(()) => {
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
                 if let Some(stream) = stream {
                     self.dropped.remove(&stream);
                 }
@@ -389,22 +354,6 @@ impl EventDelivery {
                 if let Some(stream) = stream {
                     self.record_drop(stream);
                 }
-=======
->>>>>> main
-                self.dropped = false;
-                DeliverOutcome::Delivered
-            }
-            Err(err) if err.is_full() => {
-                if !self.dropped {
-                    log::warn!(
-                        "WebSocket event channel full; dropping event and marking next update gapped"
-                    );
-                }
-                self.dropped = true;
-<<<<<< recovery/main-checkout-local-20261231
-=======
->>>>>> main
->>>>>> main
                 DeliverOutcome::Dropped
             }
             Err(_) => DeliverOutcome::Closed,
@@ -423,15 +372,7 @@ impl WsSession {
         let streams = Arc::clone(&self.streams);
 
         let task = tokio::spawn(async move {
-<<<<<< recovery/main-checkout-local-20261231
-            let mut delivery = EventDelivery::default();
-=======
-<<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&streams);
-=======
-            let mut delivery = EventDelivery::default();
->>>>>> main
->>>>>> main
 
             if streams.is_empty() {
                 let _ = delivery
@@ -1369,7 +1310,8 @@ pub(super) struct TradeBuffer {
     ticker_info_map: FxHashMap<Ticker, (TickerInfo, QtyNormalization)>,
     pending_seq: FxHashMap<Ticker, PendingSeq>,
     last_seq: FxHashMap<Ticker, u64>,
-    /// Skipped sequence ranges (inclusive), oldest first.
+    /// Skipped sequence ranges (inclusive), oldest first. Used only to
+    /// recognize late trades, never to decide coverage of later batches.
     skipped: FxHashMap<Ticker, VecDeque<(u64, u64)>>,
     /// Bounded cache of recent seen trade fingerprints for conflict detection.
     recent_seqs: FxHashMap<Ticker, RecentSeqs>,
@@ -1524,10 +1466,8 @@ impl TradeBuffer {
         {
             pending.missing = pending.missing.saturating_add(seq - last - 1);
             let skipped = self.skipped.entry(ticker).or_default();
-            while skipped.len() >= Self::MAX_SKIPPED_RANGES {
-                skipped.pop_front();
-            }
             skipped.push_back((last + 1, seq - 1));
+            Self::trim_skipped(skipped);
         }
         self.last_seq.insert(ticker, seq);
         self.record_recent_seq(ticker, seq, &trade);
@@ -1554,10 +1494,7 @@ impl TradeBuffer {
         if first < seq {
             skipped.insert(index, (first, seq - 1));
         }
-        // Enforce the bound immediately after a split can add a range.
-        while skipped.len() > Self::MAX_SKIPPED_RANGES {
-            skipped.pop_front();
-        }
+        Self::trim_skipped(skipped);
 
         // A gap from before the last flush was already reported.
         if let Some(pending) = self.pending_seq.get_mut(&ticker)
@@ -1566,6 +1503,21 @@ impl TradeBuffer {
             pending.missing = pending.missing.saturating_sub(1);
         }
         true
+    }
+
+    /// Drop the smallest skipped ranges first, preserving the greatest number
+    /// of late sequence values that can still be recognized within the bound.
+    /// The gap itself was already reported by the batch that showed it.
+    fn trim_skipped(skipped: &mut VecDeque<(u64, u64)>) {
+        while skipped.len() > Self::MAX_SKIPPED_RANGES {
+            let index = skipped
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(first, last))| last - first)
+                .map(|(index, _)| index)
+                .unwrap();
+            skipped.remove(index);
+        }
     }
 
     /// Drain all buffered trades, clearing internal buffers.
@@ -1593,6 +1545,9 @@ impl TradeBuffer {
             let pending = self.pending_seq.remove(ticker);
             let source_seq = pending.as_ref().map(|pending| pending.source);
             let prev_seq = pending.as_ref().and_then(|pending| pending.prev);
+            // Coverage describes this batch alone. A lost trade never arrives,
+            // so an old skipped range must not keep later batches gapped; the
+            // chart keeps the lasting record on the affected bars.
             let coverage = if forced_gap || pending.is_some_and(|pending| pending.missing > 0) {
                 UpdateCoverage::Gapped
             } else {
@@ -1747,7 +1702,7 @@ mod trade_buffer_tests {
     }
 
     #[test]
-    fn a_split_range_counts_toward_the_bound_and_is_pruned_immediately() {
+    fn a_split_range_at_capacity_preserves_wide_ranges() {
         let mut buffer = buffer();
         // One wide gap (2..=99), then 63 single-trade gaps: 64 ranges.
         push(&mut buffer, &[1, 100]);
@@ -1758,19 +1713,17 @@ mod trade_buffer_tests {
             TradeBuffer::MAX_SKIPPED_RANGES
         );
 
-        // A late trade in the middle of the wide gap splits it into two;
-        // the bound must be enforced immediately after the split.
+        // A late trade splits the wide interval. Evict a smaller interval so
+        // the bounded index retains more candidate late trades.
         push(&mut buffer, &[50]);
-        assert_eq!(
-            buffer.skipped[&ticker()].len(),
-            TradeBuffer::MAX_SKIPPED_RANGES
-        );
-        // The oldest split half (2..=49) was evicted.
-        assert_eq!(buffer.skipped[&ticker()].front().copied(), Some((51, 99)));
+        let skipped = &buffer.skipped[&ticker()];
+        assert_eq!(skipped.len(), TradeBuffer::MAX_SKIPPED_RANGES);
+        assert!(skipped.contains(&(2, 49)));
+        assert!(skipped.contains(&(51, 99)));
 
-        // Another gap keeps the count within the bound.
         push(&mut buffer, &[300]);
         assert!(buffer.skipped[&ticker()].len() <= TradeBuffer::MAX_SKIPPED_RANGES);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
     }
 
     #[test]
@@ -1815,9 +1768,54 @@ mod trade_buffer_tests {
     }
 
     #[test]
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
+    fn a_lost_trade_marks_only_the_batch_that_shows_the_gap() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        for seq in 8..=100 {
+            push(&mut buffer, &[seq]);
+            let (_, meta) = flush(&mut buffer);
+            assert_eq!(meta.coverage, UpdateCoverage::Complete, "seq {seq}");
+        }
+    }
+
+    #[test]
+    fn a_late_trade_after_the_gap_batch_is_delivered_once() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        flush(&mut buffer);
+
+        push(&mut buffer, &[6, 8]);
+        let (trades, meta) = flush(&mut buffer);
+        assert_eq!(trades, [6, 8]);
+        assert_eq!(meta.coverage, UpdateCoverage::Complete);
+
+        push(&mut buffer, &[6, 9]);
+        assert_eq!(flush(&mut buffer).0, [9]);
+    }
+
+    #[test]
+    fn an_evicted_gap_does_not_keep_later_batches_gapped() {
+        let mut buffer = buffer();
+        let forward: Vec<u64> = (0..=TradeBuffer::MAX_SKIPPED_RANGES as u64 + 1)
+            .map(|n| n * 2 + 1)
+            .collect();
+        push(&mut buffer, &forward);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[132]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+
+        // A reconnect still marks exactly one batch.
+        assert!(buffer.on_connected().is_empty());
+        push(&mut buffer, &[133]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+        push(&mut buffer, &[134]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+    }
+
+    #[test]
     fn reconnect_backoff_is_capped_and_resets_after_success() {
         let mut backoff = ReconnectBackoff::new();
         for _ in 0..20 {
@@ -1833,9 +1831,6 @@ mod trade_buffer_tests {
     }
 
     #[test]
-=======
->>>>>> main
->>>>>> main
     fn on_connected_resets_seq_state_and_marks_next_batch_gapped() {
         let mut buffer = buffer();
         // Cold start stays Complete.
@@ -1909,15 +1904,7 @@ mod trade_buffer_tests {
             };
 
             let (mut tx, mut rx) = channel(1);
-<<<<<< recovery/main-checkout-local-20261231
-            let mut delivery = EventDelivery::default();
-=======
-<<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&scopes);
-=======
-            let mut delivery = EventDelivery::default();
->>>>>> main
->>>>>> main
 
             // Fill capacity=1 (futures mpsc channel(1) has cap 1 + 1 sender slot = 2).
             let mut dropped_any = false;
@@ -1932,15 +1919,7 @@ mod trade_buffer_tests {
                 }
             }
             assert!(dropped_any);
-<<<<<< recovery/main-checkout-local-20261231
-            assert!(delivery.dropped);
-=======
-<<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
-=======
-            assert!(delivery.dropped);
->>>>>> main
->>>>>> main
 
             // Drain all queued complete events to free space.
             while rx.try_recv().is_some() {}
@@ -1952,53 +1931,24 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
-<<<<<< recovery/main-checkout-local-20261231
-            assert!(!delivery.dropped);
-=======
-<<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
-=======
-            assert!(!delivery.dropped);
->>>>>> main
->>>>>> main
             let Event::TradesReceived(_, _, _, meta) = rx.try_recv().expect("event") else {
                 panic!("expected trades event");
             };
             assert_eq!(meta.coverage, UpdateCoverage::Gapped);
 
             // Snapshot clears dropped flag and is delivered reliably.
-<<<<<< recovery/main-checkout-local-20261231
-            delivery.dropped = true;
-=======
-<<<<<< recovery/flowsurface-04
             delivery.dropped.insert(stream);
-=======
-            delivery.dropped = true;
->>>>>> main
->>>>>> main
             assert_eq!(
                 delivery
                     .deliver(&mut tx, trade_event(UpdateCoverage::Snapshot))
                     .await,
                 DeliverOutcome::Delivered
             );
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
 
             // Disconnected preserves dropped flag and is delivered reliably.
             delivery.dropped.insert(stream);
-=======
->>>>>> main
-            assert!(!delivery.dropped);
-
-            // Disconnected clears dropped flag and is delivered reliably.
-            delivery.dropped = true;
-<<<<<< recovery/main-checkout-local-20261231
-=======
->>>>>> main
->>>>>> main
             assert_eq!(
                 delivery
                     .deliver(
@@ -2008,15 +1958,7 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
-<<<<<< recovery/main-checkout-local-20261231
-            assert!(!delivery.dropped);
-=======
-<<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
-=======
-            assert!(!delivery.dropped);
->>>>>> main
->>>>>> main
 
             // Closed receiver returns Closed.
             drop(rx);
@@ -2028,9 +1970,6 @@ mod trade_buffer_tests {
             );
         });
     }
-<<<<<< recovery/main-checkout-local-20261231
-=======
-<<<<<< recovery/flowsurface-04
 
     #[cfg(not(feature = "unbounded-channel"))]
     #[test]
@@ -2324,7 +2263,4 @@ mod trade_buffer_tests {
             }
         });
     }
-=======
->>>>>> main
->>>>>> main
 }
