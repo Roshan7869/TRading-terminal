@@ -521,6 +521,23 @@ impl Content {
         }
     }
 
+    /// Pauses depth and trade studies separately: a trade gap says nothing
+    /// about the book, and a fresh book does not bring lost trades back.
+    /// Content without a book pauses as a whole when either is set.
+    pub fn set_pause(&mut self, depth: bool, trades: bool) {
+        match self {
+            Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {
+                chart.set_analytics_paused(depth);
+                chart.set_trade_studies_paused(trades);
+            }
+            Self::Ladder(Some(panel)) => {
+                panel.set_analytics_paused(depth);
+                panel.set_trade_studies_paused(trades);
+            }
+            _ => self.set_analytics_paused(depth || trades),
+        }
+    }
+
     pub fn resync_depth_snapshot(&mut self, depth: &Depth, update_t: UnixMs) {
         match self {
             Self::ShaderHeatmap(HeatmapContent::Active(chart)) => {

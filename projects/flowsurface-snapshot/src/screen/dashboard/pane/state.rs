@@ -14,7 +14,7 @@ use super::content::{
 use crate::{
     connector::{
         client::DataSources,
-        fetcher::{self, FetchSpec},
+        fetcher::{self, FetchSpec, RecoveryError},
         stream::ResolvedStream,
     },
     modal::{
@@ -70,7 +70,7 @@ use iced::{
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum Effect {
@@ -141,14 +141,36 @@ pub enum Event {
     MiniTickersListInteraction(modal::pane::mini_tickers_list::Message),
 }
 
-// REST rows remain private until a later exchange event confirms the live boundary.
+/// Longest hole that is loaded back. Older candles of a longer hole are
+/// skipped with a notice.
+const MAX_REPAIR_KLINES: u64 = 50 * fetcher::RECOVERY_CHUNK_KLINES;
+
+/// Newest candles kept per paused study stream. More than any scanner series
+/// holds; auxiliary profiles request what is missing by themselves.
+const MAX_PENDING_STUDY_BARS: usize = 4_096;
+
+/// Answers with candles left out before they are taken as final: the exchange
+/// may simply have none for an interval without trades.
+const MAX_INCOMPLETE_REPAIRS: u32 = 3;
+
+const REPAIR_RETRY: Duration = Duration::from_secs(15);
+const MAX_REPAIR_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// A request with no answer after this long is asked again.
+const REPAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Closed candles missing from one stream. Live candles keep flowing while
+/// `next..end` is loaded chunk by chunk.
 struct CandleRepair {
-    from: UnixMs,
+    /// First candle still to load. Starts at the last candle seen before the
+    /// hole, because its final values may be missing too.
+    next: UnixMs,
+    /// The live candle that ended the hole; not loaded.
     end: UnixMs,
-    generation: u64,
-    latest: UnixMs,
-    request: Option<uuid::Uuid>,
-    ready: Option<Vec<Kline>>,
+    request: Option<(uuid::Uuid, UnixMs)>,
+    attempts: u32,
+    /// How many answers for this chunk had candles left out.
+    incomplete: u32,
     retry_at: Instant,
 }
 
@@ -382,11 +404,8 @@ impl State {
     }
 
     pub fn mark_live_disconnected(&mut self, stream: Option<&StreamKind>) {
-        if let Some(lost) = stream {
-            self.candle_repairs.remove(lost);
-        } else {
-            self.candle_repairs.clear();
-        }
+        // A running repair stays: it asks for closed candles, which a new
+        // disconnect does not change.
         if let Some(stream) = stream
             && !self.disconnected_streams.contains(stream)
         {
@@ -407,7 +426,6 @@ impl State {
                     .is_none_or(|mut streams| streams.any(|current| current == blocked))
         });
         if self.disconnected_streams.is_empty()
-            && self.unreconciled_klines.is_empty()
             && matches!(self.feed_source, FeedSource::Live { connected: false })
         {
             self.feed_source = FeedSource::Live { connected: true };
@@ -485,15 +503,49 @@ impl State {
     fn pause_analytics_on_gap(&mut self, reason: impl Into<String>, needs_depth_resync: bool) {
         let reason = reason.into();
         self.analytics_status = AnalyticsStatus::PausedOnGap { reason };
-        self.content.set_analytics_paused(true);
-        if needs_depth_resync
-            && matches!(
-                self.content.kind(),
-                ContentKind::Ladder | ContentKind::ShaderHeatmap
-            )
-        {
+        if needs_depth_resync && self.is_depth_backed() {
             self.depth_sync = DepthSyncStatus::ResyncingFromSnapshot;
         }
+        self.sync_content_pause();
+    }
+
+    fn is_depth_backed(&self) -> bool {
+        matches!(
+            self.content.kind(),
+            ContentKind::Ladder | ContentKind::ShaderHeatmap
+        )
+    }
+
+    /// Hands the open pause causes to the content. Panes with a book pause
+    /// depth and trade studies separately.
+    fn sync_content_pause(&mut self) {
+        let paused = self.analytics_status.is_paused();
+        if self.is_depth_backed() {
+            self.content.set_pause(
+                paused && self.depth_sync != DepthSyncStatus::Synced,
+                paused && !self.unresolved_trades.is_empty(),
+            );
+        } else {
+            self.content.set_pause(paused, paused);
+        }
+    }
+
+    /// Lifts the pause once every cause is repaired; no single repair may
+    /// lift it for the others. Returns whether studies run.
+    fn resume_if_repaired(&mut self) -> bool {
+        if !self.unresolved_trades.is_empty()
+            || !self.unreconciled_klines.is_empty()
+            || (self.is_depth_backed() && self.depth_sync != DepthSyncStatus::Synced)
+        {
+            self.sync_content_pause();
+            return false;
+        }
+        if self.analytics_status.is_paused() {
+            self.analytics_status = AnalyticsStatus::Active;
+            self.sync_content_pause();
+            self.flush_study_bars();
+        }
+        true
     }
 
     fn record_rejection(&mut self, kind: RejectionKind, reason: String, meta: &UpdateMeta) {
@@ -575,8 +627,10 @@ impl State {
         if meta.coverage == UpdateCoverage::Snapshot {
             self.content.resync_depth_snapshot(depth, update_t);
             self.depth_sync = DepthSyncStatus::Synced;
-            if self.unreconciled_klines.is_empty() {
-                self.analytics_status = AnalyticsStatus::Active;
+            if !self.resume_if_repaired() {
+                self.analytics_status = AnalyticsStatus::PausedOnGap {
+                    reason: "trades missing; waiting for the next complete batch".to_string(),
+                };
             }
             self.last_depth_sequence = meta.source_sequence;
             self.mark_live_connected_on_ingest(stream);
@@ -677,15 +731,9 @@ impl State {
 
         let inst_id = stream.ticker_info().instrument_id();
         let last_seq = self.last_trade_sequences.get(&inst_id).copied();
-        let depth_backed = matches!(
-            self.content.kind(),
-            ContentKind::Ladder | ContentKind::ShaderHeatmap
-        );
-
         // A snapshot resynchronizes the sequence chain outright (as for
         // depth): it is accepted regardless of the previous sequence and,
-        // on non-depth panes, clears a gap pause. Depth-backed panes resume
-        // only via a depth snapshot, handled in `ingest_live_depth`.
+        // on panes without an unsynced book, clears a gap pause.
         if meta.coverage == UpdateCoverage::Snapshot {
             self.unresolved_trades.retain(|pending| pending != stream);
             // Lag/coverage are observed before the payload is ingested.
@@ -695,15 +743,7 @@ impl State {
                 self.last_trade_sequence = Some(seq);
                 self.last_trade_sequences.insert(inst_id, seq);
             }
-            if self.analytics_status.is_paused()
-                && self.unresolved_trades.is_empty()
-                && !depth_backed
-                && self.unreconciled_klines.is_empty()
-            {
-                self.analytics_status = AnalyticsStatus::Active;
-                self.content.set_analytics_paused(false);
-                self.flush_study_bars();
-            }
+            self.resume_if_repaired();
             self.mark_live_connected_on_ingest(stream);
             self.stamp_accepted_meta(&meta);
             self.request_paint();
@@ -767,21 +807,20 @@ impl State {
             );
             self.content.mark_trade_gap(stream, buffer);
         } else if self.analytics_status.is_paused()
-            && (!depth_backed || self.depth_sync == DepthSyncStatus::Synced)
-            && last_seq.is_some_and(|last| {
-                meta.prev_source_sequence == Some(last)
-                    || meta.source_sequence == Some(last.saturating_add(1))
-            })
-        {
-            // Contiguous resumption after a gap lifts the pause. Ladder/heatmap
-            // panes resume only while their depth is synced, since a depth
-            // gap (or a missing depth snapshot) keeps them waiting.
-            self.unresolved_trades.retain(|pending| pending != stream);
-            if self.unresolved_trades.is_empty() && self.unreconciled_klines.is_empty() {
-                self.analytics_status = AnalyticsStatus::Active;
-                self.content.set_analytics_paused(false);
-                self.flush_study_bars();
+            && match last_seq {
+                Some(last) => {
+                    meta.prev_source_sequence == Some(last)
+                        || meta.source_sequence == Some(last.saturating_add(1))
+                }
+                // Venues without trade numbers report a loss only through
+                // coverage, so a complete batch is all there is to wait for.
+                None => meta.source_sequence.is_none(),
             }
+        {
+            // The first batch after the gap ends the trade pause. Ladder and
+            // heatmap panes also wait for their depth to be synced.
+            self.unresolved_trades.retain(|pending| pending != stream);
+            self.resume_if_repaired();
         }
 
         // Lag/coverage are observed before the payload is ingested.
@@ -806,10 +845,8 @@ impl State {
         }
     }
 
-    fn apply_candle(&mut self, stream: &StreamKind, bar: &Kline) -> bool {
-        // Main series can accept raw bars with evaluation disabled. Scanners and
-        // auxiliary timeframes cannot, so coalesce their updates until resumption.
-        let defer = self.analytics_status.is_paused()
+    fn defers_candles(&self, stream: &StreamKind) -> bool {
+        self.analytics_status.is_paused()
             && match (&self.content, stream) {
                 (Content::Scanner(Some(_)), _) => true,
                 (
@@ -819,21 +856,21 @@ impl State {
                     StreamKind::Kline { timeframe, .. },
                 ) => chart.basis() != Basis::Time(*timeframe),
                 _ => false,
-            };
-        if defer {
-            let rows = self.pending_study_bars.entry(*stream).or_default();
-            if rows.len() >= 4096 && !rows.contains_key(&bar.time) {
-                if !self.unreconciled_klines.contains(stream) {
-                    self.unreconciled_klines.push(*stream);
-                }
-                self.mark_live_disconnected(Some(stream));
-                return false;
             }
+    }
+
+    fn apply_candle(&mut self, stream: &StreamKind, bar: &Kline) {
+        // Main series can accept raw bars with evaluation disabled. Scanners and
+        // auxiliary timeframes cannot, so coalesce their updates until resumption.
+        if self.defers_candles(stream) {
+            let rows = self.pending_study_bars.entry(*stream).or_default();
             rows.insert(bar.time, *bar);
+            if rows.len() > MAX_PENDING_STUDY_BARS {
+                rows.pop_first();
+            }
         } else {
             self.content.ingest_live_kline(stream, bar);
         }
-        true
     }
 
     pub(crate) fn pending_candle_repair(
@@ -843,118 +880,134 @@ impl State {
         if !self.feed_source.uses_live_transport() {
             return None;
         }
-        let (stream, repair) = self.candle_repairs.iter_mut().find(|(_, r)| {
-            r.request.is_none() && r.ready.is_none() && r.retry_at <= now && r.from < r.end
-        })?;
+        let (stream, repair) = self
+            .candle_repairs
+            .iter_mut()
+            .find(|(_, repair)| repair.retry_at <= now && repair.next < repair.end)?;
+        let StreamKind::Kline { timeframe, .. } = stream else {
+            return None;
+        };
+        let chunk = timeframe
+            .to_milliseconds()
+            .saturating_mul(fetcher::RECOVERY_CHUNK_KLINES);
+        let end = repair.next.saturating_add(chunk).min(repair.end);
         let id = uuid::Uuid::new_v4();
-        repair.request = Some(id);
-        Some((*stream, id, repair.from, repair.end))
+        repair.request = Some((id, end));
+        repair.retry_at = now + REPAIR_REQUEST_TIMEOUT;
+        Some((*stream, id, repair.next, end))
     }
 
     pub(crate) fn finish_candle_repair(
         &mut self,
         stream: StreamKind,
         id: uuid::Uuid,
-        result: Result<Vec<Kline>, String>,
+        result: Result<Vec<Kline>, RecoveryError>,
     ) {
-        let Some(r) = self.candle_repairs.get_mut(&stream) else {
+        let Some(repair) = self.candle_repairs.get_mut(&stream) else {
             return;
         };
-        if r.request != Some(id) || r.generation < self.subscription_generation {
+        let Some((_, chunk_end)) = repair.request.take_if(|(request, _)| *request == id) else {
             return;
+        };
+        if matches!(result, Err(RecoveryError::Incomplete(_))) {
+            repair.incomplete += 1;
         }
-        r.request = None;
-        let StreamKind::Kline { timeframe, .. } = stream else {
-            return;
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(RecoveryError::Incomplete(rows)) if repair.incomplete >= MAX_INCOMPLETE_REPAIRS => {
+                self.notifications.push(Toast::warn(
+                    "The exchange has no data for some missed candles; the chart keeps the hole"
+                        .to_string(),
+                ));
+                rows
+            }
+            Err(error) => {
+                repair.attempts = repair.attempts.saturating_add(1);
+                repair.retry_at = Instant::now() + repair_backoff(repair.attempts);
+                if repair.attempts == 3 {
+                    let reason = match error {
+                        RecoveryError::Invalid(reason) | RecoveryError::Failed(reason) => reason,
+                        RecoveryError::Incomplete(_) => "candles are still missing".to_string(),
+                    };
+                    self.notifications.push(Toast::warn(format!(
+                        "Missed candles could not be loaded yet, still trying: {reason}"
+                    )));
+                }
+                return;
+            }
         };
-        let step = timeframe.to_milliseconds();
-        let span = r.end.as_u64().saturating_sub(r.from.as_u64());
-        // Recheck coverage at publication, including synthetic/test responses.
-        r.ready = result.ok().filter(|rows| {
-            step > 0
-                && !rows.is_empty()
-                && span == step.saturating_mul(rows.len() as u64)
-                && rows
-                    .iter()
-                    .enumerate()
-                    .all(|(i, k)| k.time == r.from.saturating_add(step.saturating_mul(i as u64)))
-        });
-        r.retry_at = Instant::now() + std::time::Duration::from_secs(15);
+        repair.next = chunk_end;
+        repair.attempts = 0;
+        repair.incomplete = 0;
+        repair.retry_at = Instant::now();
+        let finished = repair.next >= repair.end;
+
+        self.apply_repaired_candles(&stream, &rows);
+        if finished {
+            self.candle_repairs.remove(&stream);
+            self.unreconciled_klines
+                .retain(|pending| *pending != stream);
+            self.resume_if_repaired();
+        }
+        self.request_paint();
+        self.refresh_ui_snapshot();
     }
 
-    fn reconcile_candle(&mut self, stream: &StreamKind, bar: &Kline, meta: UpdateMeta) -> bool {
-        let StreamKind::Kline {
+    /// Adds closed candles behind the live one. Studies are paused, so the
+    /// chart rebuilds them once on resume and not once per candle.
+    fn apply_repaired_candles(&mut self, stream: &StreamKind, rows: &[Kline]) {
+        if self.defers_candles(stream) {
+            for bar in rows {
+                self.apply_candle(stream, bar);
+            }
+        } else if let StreamKind::Kline {
             ticker_info,
             timeframe,
         } = stream
-        else {
-            return false;
-        };
-        let step = timeframe.to_milliseconds();
-        if !matches!(
-            ticker_info.exchange(),
-            exchange::adapter::Exchange::BybitLinear
-                | exchange::adapter::Exchange::BybitSpot
-                | exchange::adapter::Exchange::BybitInverse
-        ) || step == 0
-            || !bar.time.as_u64().is_multiple_of(step)
-            || meta.kline_confirmed != Some(false)
-            || meta.exchange_time < bar.time
-            || meta.exchange_time >= bar.time.saturating_add(step)
-            || !matches!(
-                meta.coverage,
-                UpdateCoverage::Gapped | UpdateCoverage::Complete
-            )
         {
-            return false;
+            self.content.insert_historical_klines(
+                [*ticker_info],
+                None,
+                *timeframe,
+                *ticker_info,
+                rows,
+                false,
+                !rows.is_empty(),
+            );
         }
-        let Some(&(from, stamp)) = self.candle_anchors.get(stream) else {
-            return false;
-        };
-        if bar.time <= from || meta.exchange_time <= stamp {
-            return false;
-        }
-        if let Some(r) = self.candle_repairs.get_mut(stream) {
-            if meta.generation < r.generation || meta.exchange_time <= r.latest || bar.time < r.end
-            {
-                return false;
-            }
-            if r.generation == meta.generation
-                && r.end == bar.time
-                && meta.coverage == UpdateCoverage::Complete
-            {
-                r.latest = meta.exchange_time;
-                let Some(rows) = r.ready.take() else {
-                    return false;
-                };
-                for row in rows {
-                    if !self.apply_candle(stream, &row) {
-                        return false;
-                    }
-                }
-                self.candle_repairs.remove(stream);
-                self.unreconciled_klines.retain(|pending| pending != stream);
-                if self.unreconciled_klines.is_empty() && self.unresolved_trades.is_empty() {
-                    self.analytics_status = AnalyticsStatus::Active;
-                    self.content.set_analytics_paused(false);
-                    self.flush_study_bars();
-                }
-                return true;
-            }
-        }
-        self.candle_repairs.insert(
-            *stream,
-            CandleRepair {
-                from,
-                end: bar.time,
-                generation: meta.generation,
-                latest: meta.exchange_time,
+    }
+
+    /// Records the candles missing between the last one seen and `bar`.
+    /// A second hole before the first is loaded extends it.
+    fn note_candle_hole(&mut self, stream: &StreamKind, last: UnixMs, bar: UnixMs, step: u64) {
+        let longest = step.saturating_mul(MAX_REPAIR_KLINES);
+        let now = Instant::now();
+        let repair = self
+            .candle_repairs
+            .entry(*stream)
+            .or_insert_with(|| CandleRepair {
+                next: last,
+                end: bar,
                 request: None,
-                ready: None,
-                retry_at: Instant::now(),
-            },
-        );
-        false
+                attempts: 0,
+                incomplete: 0,
+                retry_at: now,
+            });
+        repair.end = repair.end.max(bar);
+        if repair.end.as_u64() - repair.next.as_u64() > longest {
+            repair.next = repair.end.saturating_sub(longest);
+            // The answer to the running request no longer fits.
+            repair.request = None;
+            repair.retry_at = now;
+            self.notifications.push(Toast::warn(
+                "Too many candles were missed to load them all; reopen the chart for the older ones"
+                    .to_string(),
+            ));
+        }
+        if !self.unreconciled_klines.contains(stream) {
+            self.unreconciled_klines.push(*stream);
+        }
+        self.pause_analytics_on_gap("kline gap unresolved; loading the missed candles", false);
     }
 
     pub fn ingest_live_kline(
@@ -972,36 +1025,38 @@ impl State {
         let inst_id = stream.ticker_info().instrument_id();
         let last_seq = self.last_kline_sequences.get(&inst_id).copied();
 
-        if meta.kline_confirmed.is_some()
-            && meta.coverage == UpdateCoverage::Complete
-            && self
-                .candle_anchors
-                .get(stream)
-                .is_some_and(|(time, stamp)| kline.time < *time || meta.exchange_time < *stamp)
-        {
+        // Sequence-less candles carry their own state: a later update of the
+        // same candle replaces the earlier one, so only whole candles can be
+        // missing. Demo and replay feeds may jump, and have nothing to load.
+        let anchor = self.candle_anchors.get(stream).copied();
+        let step = match stream {
+            StreamKind::Kline { timeframe, .. } => timeframe.to_milliseconds(),
+            _ => 0,
+        };
+        let repairable = meta.source_sequence.is_none()
+            && meta.coverage != UpdateCoverage::Snapshot
+            && step > 0
+            && self.feed_source.uses_live_transport();
+        if repairable && !kline.time.as_u64().is_multiple_of(step) {
+            // No chart has a place for it, and it proves nothing missing.
             return false;
         }
-        // A socket can reconnect without a delivery-layer gap marker.
         let mut meta = meta;
-        if meta.coverage == UpdateCoverage::Complete
-            && meta.kline_confirmed.is_some()
-            && !self.unreconciled_klines.contains(stream)
-            && let StreamKind::Kline { timeframe, .. } = stream
-            && let Some(&(last, _)) = self.candle_anchors.get(stream)
-            && (kline.time > last.saturating_add(timeframe.to_milliseconds())
-                || (self.disconnected_streams.contains(stream) && kline.time > last))
-        {
-            meta.coverage = UpdateCoverage::Gapped;
+        if repairable && let Some((last, stamp)) = anchor {
+            if kline.time < last || (meta.kline_confirmed.is_some() && meta.exchange_time < stamp) {
+                return false;
+            }
+            let hole = kline.time > last
+                && (meta.coverage == UpdateCoverage::Gapped
+                    || kline.time > last.saturating_add(step)
+                    || self.disconnected_streams.contains(stream));
+            if hole {
+                self.note_candle_hole(stream, last, kline.time, step);
+            }
         }
-        // Any loss supersedes the pending request, even on a confirmed or malformed boundary.
-        if meta.coverage == UpdateCoverage::Gapped
-            || self.candle_repairs.get(stream).is_some_and(|r| {
-                meta.generation != r.generation
-                    || kline.time > r.end
-                    || (kline.time == r.end && meta.kline_confirmed == Some(true))
-            })
-        {
-            self.candle_repairs.remove(stream);
+        if repairable && meta.coverage == UpdateCoverage::Gapped {
+            // Either recorded above or made good by this very candle.
+            meta.coverage = UpdateCoverage::Complete;
         }
         // Snapshot publishers supply a separate recovery contract.
         if meta.coverage == UpdateCoverage::Snapshot {
@@ -1011,37 +1066,17 @@ impl State {
             self.unreconciled_klines.retain(|pending| pending != stream);
             // Lag/coverage are observed before the payload is ingested.
             self.content.observe_update_meta(stream, &meta);
-            if !self.apply_candle(stream, kline) {
-                return false;
-            }
+            self.apply_candle(stream, kline);
             if let Some(seq) = meta.source_sequence {
                 self.last_kline_sequence = Some(seq);
                 self.last_kline_sequences.insert(inst_id, seq);
             }
-            if self.analytics_status.is_paused()
-                && self.unreconciled_klines.is_empty()
-                && self.unresolved_trades.is_empty()
-            {
-                self.analytics_status = AnalyticsStatus::Active;
-                self.content.set_analytics_paused(false);
-                self.flush_study_bars();
-            }
+            self.resume_if_repaired();
             self.mark_live_connected_on_ingest(stream);
             self.stamp_accepted_meta(&meta);
             self.request_paint();
             self.refresh_ui_snapshot();
             return true;
-        }
-
-        if self.unreconciled_klines.contains(stream) && !self.reconcile_candle(stream, kline, meta)
-        {
-            self.record_rejection(
-                RejectionKind::CoverageGap,
-                "kline gap unresolved; reload chart history or await a verified snapshot"
-                    .to_string(),
-                &meta,
-            );
-            return false;
         }
 
         if let (Some(seq), Some(last)) = (meta.source_sequence, last_seq)
@@ -1070,12 +1105,8 @@ impl State {
             } else {
                 RejectionKind::SequenceGap
             };
-            if meta.source_sequence.is_none() {
-                self.mark_live_disconnected(Some(stream));
-                if !self.unreconciled_klines.contains(stream) {
-                    self.unreconciled_klines.push(*stream);
-                    self.reconcile_candle(stream, kline, meta);
-                }
+            if meta.source_sequence.is_none() && !self.unreconciled_klines.contains(stream) {
+                self.unreconciled_klines.push(*stream);
             }
             self.pause_analytics_on_gap(
                 if meta.source_sequence.is_none() {
@@ -1114,16 +1145,12 @@ impl State {
                     || meta.source_sequence == Some(last.saturating_add(1))
             });
         if resumed {
-            self.analytics_status = AnalyticsStatus::Active;
-            self.content.set_analytics_paused(false);
-            self.flush_study_bars();
+            self.resume_if_repaired();
         }
 
         // Lag/coverage are observed before the payload is ingested.
         self.content.observe_update_meta(stream, &meta);
-        if !self.apply_candle(stream, kline) {
-            return false;
-        }
+        self.apply_candle(stream, kline);
         self.candle_anchors
             .insert(*stream, (kline.time, meta.exchange_time));
         if let Some(seq) = meta.source_sequence {
@@ -1255,18 +1282,15 @@ impl State {
             .retain(|stream, _| desired.contains(stream));
         self.unresolved_trades
             .retain(|stream| desired.contains(stream));
-        if self.unresolved_trades.is_empty()
-            && self.unreconciled_klines.is_empty()
-            && matches!(&self.analytics_status, AnalyticsStatus::PausedOnGap { reason } if reason.starts_with("kline gap unresolved"))
-        {
-            self.analytics_status = AnalyticsStatus::Active;
-            self.content.set_analytics_paused(false);
-        }
+        let kline_pause = matches!(&self.analytics_status, AnalyticsStatus::PausedOnGap { reason } if reason.starts_with("kline gap unresolved"));
         self.candle_anchors
             .retain(|stream, _| desired.contains(stream));
         self.candle_repairs
             .retain(|stream, _| desired.contains(stream));
         *streams = desired;
+        if kline_pause {
+            self.resume_if_repaired();
+        }
         if !self.analytics_status.is_paused() {
             self.flush_study_bars();
         }
@@ -3451,6 +3475,12 @@ pub(crate) fn title_bar_shows_modifiers(tier: TitleBarTier) -> bool {
     tier != TitleBarTier::Narrow
 }
 
+fn repair_backoff(attempts: u32) -> Duration {
+    REPAIR_RETRY
+        .saturating_mul(1 << attempts.saturating_sub(1).min(10))
+        .min(MAX_REPAIR_RETRY)
+}
+
 fn ticksize_modifier<'a>(
     id: pane_grid::Pane,
     price_step: PriceStep,
@@ -3512,7 +3542,7 @@ mod tests {
     };
 
     #[test]
-    fn bybit_recovery_publishes_verified_chart_rows_only_on_fresh_open() {
+    fn repaired_candles_fill_the_chart_behind_the_live_one() {
         let ticker = bybit_btc();
         let mut state = State::new();
         let streams = state.set_content_and_streams(vec![ticker], ContentKind::CandlestickChart);
@@ -3541,8 +3571,7 @@ mod tests {
         };
         let anchor_meta = meta(from + 1, UpdateCoverage::Complete);
         let gap_meta = meta(from + 2 * step + 1, UpdateCoverage::Gapped);
-        let stale_meta = meta(from + 2 * step + 1, UpdateCoverage::Complete);
-        let fresh_meta = meta(from + 2 * step + 2, UpdateCoverage::Complete);
+        let live_meta = meta(from + 2 * step + 2, UpdateCoverage::Complete);
         let rows = |s: &State| match &s.content {
             Content::Kline {
                 chart: Some(chart), ..
@@ -3562,24 +3591,22 @@ mod tests {
             _ => panic!("expected initialized candlestick chart"),
         };
         assert!(state.ingest_live_kline(&stream, &test_kline(100.0, from), anchor_meta, 0));
-        let before = rows(&state);
+        let first = test_kline(990.0, from + 2 * step);
         let open = test_kline(999.0, from + 2 * step);
-        assert!(!state.ingest_live_kline(&stream, &open, gap_meta, 0));
+        assert!(state.ingest_live_kline(&stream, &first, gap_meta, 0));
+        assert!(state.ingest_live_kline(&stream, &open, live_meta, 0));
+        assert_eq!(
+            rows(&state).last().map(|row| (row.0, row.4)),
+            Some((open.time, open.close)),
+            "the live candle must be drawn before the repair is done"
+        );
         let (requested_stream, id, start, end) =
             state.pending_candle_repair(Instant::now()).unwrap();
         assert_eq!(requested_stream, stream);
         assert_eq!(start, UnixMs::from_millis(from));
         assert_eq!(end, UnixMs::from_millis(from + 2 * step));
-        let closed = vec![test_kline(110.0, from), test_kline(220.0, from + step)];
-        state.finish_candle_repair(stream, id, Ok(closed.clone()));
-        assert_eq!(rows(&state), before, "REST completion must remain buffered");
-        assert!(!state.ingest_live_kline(&stream, &open, stale_meta, 0));
-        assert_eq!(
-            rows(&state),
-            before,
-            "replayed boundary event must not publish repairs"
-        );
-        assert!(state.ingest_live_kline(&stream, &open, fresh_meta, 0));
+        let closed = [test_kline(110.0, from), test_kline(220.0, from + step)];
+        state.finish_candle_repair(stream, id, Ok(closed.to_vec()));
         let expected = closed
             .iter()
             .chain(std::iter::once(&open))
@@ -3627,7 +3654,7 @@ mod tests {
         assert!(send(&mut state, 60_000, 60_010, UpdateCoverage::Complete));
         assert!(send(&mut state, 60_000, 60_020, UpdateCoverage::Complete));
         assert_eq!(state.pending_study_bars[&stream].len(), 1);
-        assert!(!send(&mut state, 180_000, 180_010, UpdateCoverage::Gapped));
+        assert!(send(&mut state, 180_000, 180_010, UpdateCoverage::Gapped));
         let (_, id, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
         state.finish_candle_repair(
             stream,
@@ -3685,21 +3712,22 @@ mod tests {
             };
             assert!(send(&mut state, 60_000, 60_010));
             state.mark_live_disconnected(Some(&stream));
-            assert!(!send(&mut state, 120_000, 120_010));
+            assert!(send(&mut state, 120_000, 120_010));
             let (_, old, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
             state.mark_live_disconnected(Some(&stream));
+            // The next candle after a second outage extends the same hole.
+            assert!(send(&mut state, 180_000, 180_010));
             state.finish_candle_repair(stream, old, Ok(vec![test_kline(100.0, 60_000)]));
-            assert!(!send(&mut state, 120_000, 120_020));
-            let (_, new, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
+            assert!(state.analytics_status.is_paused());
+            let (_, new, from, end) = state.pending_candle_repair(Instant::now()).unwrap();
             assert_ne!(old, new);
-            state.finish_candle_repair(stream, new, Ok(vec![test_kline(100.0, 60_000)]));
-            assert!(send(&mut state, 120_000, 120_030));
+            assert_eq!((from.as_u64(), end.as_u64()), (120_000, 180_000));
+            state.finish_candle_repair(stream, new, Ok(vec![test_kline(100.0, 120_000)]));
+            assert!(!state.analytics_status.is_paused());
         }
     }
 
-    #[test]
-    fn bybit_repair_requires_current_complete_history_and_newer_open_event() {
-        let ticker = bybit_btc();
+    fn live_candle_state(ticker: TickerInfo) -> (State, StreamKind) {
         let stream = StreamKind::Kline {
             ticker_info: ticker,
             timeframe: Timeframe::M1,
@@ -3707,106 +3735,234 @@ mod tests {
         let mut state = State::new();
         state.streams = ResolvedStream::Ready(vec![stream]);
         state.feed_source = FeedSource::Live { connected: true };
-        let send = |state: &mut State, time, stamp, coverage, confirmed| {
-            let mut meta = UpdateMeta::new(
-                1,
-                ticker,
-                UnixMs::new(stamp),
-                UnixMs::new(stamp),
-                None,
-                None,
-                coverage,
-            );
-            meta.kline_confirmed = confirmed;
-            state.ingest_live_kline(&stream, &test_kline(100.0, time), meta, 0)
-        };
-        let complete = UpdateCoverage::Complete;
-        let gap = UpdateCoverage::Gapped;
-        let open = Some(false);
-        assert!(send(&mut state, 60_000, 60_010, complete, open));
-        assert!(!send(&mut state, 180_000, 180_010, gap, open));
-        let now = Instant::now();
-        let (_, id, start, end) = state.pending_candle_repair(now).unwrap();
-        assert_eq!((start.as_u64(), end.as_u64()), (60_000, 180_000));
-        assert!(state.pending_candle_repair(now).is_none());
-        let rows = vec![test_kline(101.0, 60_000), test_kline(102.0, 120_000)];
-        state.finish_candle_repair(stream, uuid::Uuid::new_v4(), Ok(rows.clone()));
-        assert!(!send(&mut state, 180_000, 180_020, complete, open));
-        state.finish_candle_repair(stream, id, Ok(vec![rows[0]]));
-        assert!(!send(&mut state, 180_000, 180_030, complete, open));
-        assert!(state.analytics_status.is_paused());
-        let later = now + std::time::Duration::from_secs(30);
-        let (_, retry, _, _) = state.pending_candle_repair(later).unwrap();
-        state.finish_candle_repair(stream, retry, Err("timeout".into()));
-        assert!(state.analytics_status.is_paused());
-        let (_, retry2, _, _) = state.pending_candle_repair(later).unwrap();
-        state.finish_candle_repair(stream, retry2, Ok(rows.clone()));
-        assert!(!send(&mut state, 180_000, 180_031, gap, Some(true)));
-        assert!(!send(&mut state, 180_000, 180_032, complete, open));
-        let (_, new_id, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
-        assert_ne!(new_id, retry2);
-        state.finish_candle_repair(stream, new_id, Ok(rows));
-        assert!(!send(&mut state, 180_000, 180_030, complete, open));
-        assert!(!send(&mut state, 180_000, 180_040, complete, None));
-        assert!(send(&mut state, 180_000, 180_050, complete, open));
-        assert!(!state.analytics_status.is_paused());
-        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
-        assert!(!send(&mut state, 120_000, 120_010, complete, open));
+        (state, stream)
+    }
+
+    fn send_candle(
+        state: &mut State,
+        stream: &StreamKind,
+        minute: u64,
+        coverage: UpdateCoverage,
+    ) -> bool {
+        let time = UnixMs::new(minute * 60_000);
+        let meta = UpdateMeta::new(1, stream.ticker_info(), time, time, None, None, coverage);
+        state.ingest_live_kline(stream, &test_kline(100.0, time.as_u64()), meta, 0)
+    }
+
+    fn candles(from: UnixMs, end: UnixMs) -> Vec<Kline> {
+        (from.as_u64()..end.as_u64())
+            .step_by(60_000)
+            .map(|time| test_kline(100.0, time))
+            .collect()
     }
 
     #[test]
-    fn sequence_less_kline_gap_stays_paused_until_snapshot() {
-        let ticker = bybit_btc();
+    fn live_candles_continue_on_every_venue_while_a_hole_is_loaded() {
+        for ticker in [binance_btc(), bybit_btc()] {
+            let (mut state, stream) = live_candle_state(ticker);
+            assert!(send_candle(
+                &mut state,
+                &stream,
+                1,
+                UpdateCoverage::Complete
+            ));
+            assert!(send_candle(&mut state, &stream, 4, UpdateCoverage::Gapped));
+            assert!(state.analytics_status.is_paused());
+            assert!(send_candle(
+                &mut state,
+                &stream,
+                4,
+                UpdateCoverage::Complete
+            ));
+            assert!(send_candle(
+                &mut state,
+                &stream,
+                5,
+                UpdateCoverage::Complete
+            ));
+            assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+
+            let now = Instant::now();
+            let (_, id, from, end) = state.pending_candle_repair(now).unwrap();
+            assert_eq!((from.as_u64(), end.as_u64()), (60_000, 240_000));
+            assert!(state.pending_candle_repair(now).is_none());
+            state.finish_candle_repair(stream, uuid::Uuid::new_v4(), Ok(candles(from, end)));
+            assert!(state.analytics_status.is_paused());
+            state.finish_candle_repair(stream, id, Ok(candles(from, end)));
+            assert!(!state.analytics_status.is_paused());
+            assert!(
+                state
+                    .pending_candle_repair(now + MAX_REPAIR_RETRY)
+                    .is_none()
+            );
+            assert!(!send_candle(
+                &mut state,
+                &stream,
+                3,
+                UpdateCoverage::Complete
+            ));
+        }
+    }
+
+    #[test]
+    fn a_gap_inside_one_candle_loses_nothing() {
+        let (mut state, stream) = live_candle_state(binance_btc());
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            1,
+            UpdateCoverage::Complete
+        ));
+        state.mark_live_disconnected(Some(&stream));
+        assert!(send_candle(&mut state, &stream, 1, UpdateCoverage::Gapped));
+        assert!(!state.analytics_status.is_paused());
+        assert!(state.pending_candle_repair(Instant::now()).is_none());
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+    }
+
+    #[test]
+    fn long_holes_load_in_chunks_and_are_limited() {
+        let chunk = fetcher::RECOVERY_CHUNK_KLINES;
+        let (mut state, stream) = live_candle_state(binance_btc());
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            1,
+            UpdateCoverage::Complete
+        ));
+        let last = 1 + 2 * chunk + 500;
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            last,
+            UpdateCoverage::Complete
+        ));
+        let mut sizes = Vec::new();
+        while let Some((_, id, from, end)) = state.pending_candle_repair(Instant::now()) {
+            assert!(state.analytics_status.is_paused());
+            let rows = candles(from, end);
+            sizes.push(rows.len() as u64);
+            state.finish_candle_repair(stream, id, Ok(rows));
+        }
+        assert_eq!(sizes, vec![chunk, chunk, 500]);
+        assert!(!state.analytics_status.is_paused());
+
+        let far = last + MAX_REPAIR_KLINES + 10;
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            far,
+            UpdateCoverage::Complete
+        ));
+        let (_, _, from, _) = state.pending_candle_repair(Instant::now()).unwrap();
+        assert_eq!(from.as_u64(), (far - MAX_REPAIR_KLINES) * 60_000);
+    }
+
+    #[test]
+    fn failed_repairs_back_off_and_missing_candles_are_accepted_in_the_end() {
+        let (mut state, stream) = live_candle_state(binance_btc());
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            1,
+            UpdateCoverage::Complete
+        ));
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            4,
+            UpdateCoverage::Complete
+        ));
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            let (_, id, _, _) = state.pending_candle_repair(now).unwrap();
+            let failed = Err(RecoveryError::Failed("timeout".to_string()));
+            state.finish_candle_repair(stream, id, failed);
+            assert!(state.pending_candle_repair(Instant::now()).is_none());
+            now = Instant::now() + 2 * MAX_REPAIR_RETRY;
+        }
+        assert!(state.analytics_status.is_paused());
+        for attempt in 1..=MAX_INCOMPLETE_REPAIRS {
+            assert!(state.analytics_status.is_paused(), "answer {attempt}");
+            let (_, id, from, _) = state.pending_candle_repair(now).unwrap();
+            let rows = vec![test_kline(100.0, from.as_u64())];
+            state.finish_candle_repair(stream, id, Err(RecoveryError::Incomplete(rows)));
+            now = Instant::now() + 2 * MAX_REPAIR_RETRY;
+        }
+        assert!(!state.analytics_status.is_paused());
+        assert_eq!(repair_backoff(1), REPAIR_RETRY);
+        assert_eq!(repair_backoff(2), REPAIR_RETRY * 2);
+        assert_eq!(repair_backoff(u32::MAX), MAX_REPAIR_RETRY);
+    }
+
+    #[test]
+    fn an_unanswered_repair_is_asked_again() {
+        let (mut state, stream) = live_candle_state(binance_btc());
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            1,
+            UpdateCoverage::Complete
+        ));
+        assert!(send_candle(
+            &mut state,
+            &stream,
+            3,
+            UpdateCoverage::Complete
+        ));
+        let now = Instant::now();
+        let (_, lost, from, end) = state.pending_candle_repair(now).unwrap();
+        let (_, id, _, _) = state
+            .pending_candle_repair(now + REPAIR_REQUEST_TIMEOUT)
+            .unwrap();
+        state.finish_candle_repair(stream, lost, Ok(candles(from, end)));
+        assert!(state.analytics_status.is_paused());
+        state.finish_candle_repair(stream, id, Ok(candles(from, end)));
+        assert!(!state.analytics_status.is_paused());
+    }
+
+    #[test]
+    fn paused_scanner_keeps_the_newest_candles_without_a_reload_loop() {
+        let ticker = binance_btc();
+        let mut state = State::new();
+        state.set_content_and_streams(vec![ticker], ContentKind::Scanner);
         let stream = StreamKind::Kline {
             ticker_info: ticker,
-            timeframe: Timeframe::M5,
+            timeframe: Timeframe::M1,
         };
-        let mut state = State::new();
         state.streams = ResolvedStream::Ready(vec![stream]);
         state.feed_source = FeedSource::Live { connected: true };
-        let meta = |time, coverage| {
-            UpdateMeta::new(
-                0,
-                ticker,
-                UnixMs::from_millis(time),
-                UnixMs::from_millis(time),
-                None,
-                None,
-                coverage,
-            )
-        };
-        assert!(state.ingest_live_kline(
+        assert!(send_candle(
+            &mut state,
             &stream,
-            &test_kline(100.0, 1000),
-            meta(1000, UpdateCoverage::Complete),
-            0
+            1,
+            UpdateCoverage::Complete
         ));
-        assert!(!state.ingest_live_kline(
+        assert!(send_candle(
+            &mut state,
             &stream,
-            &test_kline(101.0, 2000),
-            meta(2000, UpdateCoverage::Gapped),
-            0
+            3,
+            UpdateCoverage::Complete
         ));
-        assert!(state.analytics_status.is_paused());
-        assert_eq!(state.feed_source(), FeedSource::Live { connected: false });
-        assert!(!state.ingest_live_kline(
-            &stream,
-            &test_kline(102.0, 3000),
-            meta(3000, UpdateCoverage::Complete),
-            0
-        ));
-        assert_eq!(state.last_exchange_time, Some(UnixMs::from_millis(1000)));
-        assert!(state.analytics_status.is_paused());
-        assert!(!state.satisfies_public_feed_acceptance());
-        assert!(state.ingest_live_kline(
-            &stream,
-            &test_kline(103.0, 4000),
-            meta(4000, UpdateCoverage::Snapshot),
-            0
-        ));
-        assert!(!state.analytics_status.is_paused());
+        let last = MAX_PENDING_STUDY_BARS as u64 + 100;
+        for minute in 4..=last {
+            assert!(send_candle(
+                &mut state,
+                &stream,
+                minute,
+                UpdateCoverage::Complete
+            ));
+        }
+        let rows = &state.pending_study_bars[&stream];
+        assert_eq!(rows.len(), MAX_PENDING_STUDY_BARS);
+        assert_eq!(rows.last_key_value().unwrap().0.as_u64(), last * 60_000);
+        assert_eq!(state.candle_repairs.len(), 1);
         assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
-        assert_eq!(state.last_exchange_time, Some(UnixMs::from_millis(4000)));
+
+        let (_, id, from, end) = state.pending_candle_repair(Instant::now()).unwrap();
+        state.finish_candle_repair(stream, id, Ok(candles(from, end)));
+        assert!(!state.analytics_status.is_paused());
+        assert!(state.pending_study_bars.is_empty());
     }
 
     #[test]

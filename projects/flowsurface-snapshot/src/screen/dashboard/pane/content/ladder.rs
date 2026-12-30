@@ -322,6 +322,8 @@ pub struct Ladder {
     pending_tick_size: Option<PriceStep>,
     raw_price_spread: Option<Price>,
     analytics_paused: bool,
+    /// Trades are missing: the book goes on, trade-based studies wait.
+    trade_studies_paused: bool,
     depth_synced: bool,
     demo_retention: bool,
     snapshot: Arc<LadderSnapshot>,
@@ -355,6 +357,7 @@ impl Ladder {
             liquidity_summary: None,
             raw_price_spread: None,
             pending_tick_size: None,
+            trade_studies_paused: false,
             analytics_paused: false,
             depth_synced: false,
             demo_retention: false,
@@ -387,7 +390,7 @@ impl Ladder {
             trade_bins: self.filtered_trade_side_breakdowns(),
             raw_spread: self.raw_price_spread,
             last_exchange_time: self.last_exchange_ts_ms,
-            analytics_paused: self.analytics_paused,
+            analytics_paused: self.analytics_paused || self.trade_studies_paused,
             depth_synced: self.depth_synced,
             book_change_status: self.book_changes.status(),
             bid_book_changes: self.book_changes.bid_changes().clone(),
@@ -426,6 +429,15 @@ impl Ladder {
         }
     }
 
+    pub fn set_trade_studies_paused(&mut self, paused: bool) {
+        if self.trade_studies_paused != paused {
+            self.trade_studies_paused = paused;
+            self.liquidity.reset();
+            self.refresh_snapshot();
+            self.invalidate(Some(Instant::now()));
+        }
+    }
+
     pub fn resync_depth_snapshot(&mut self, depth: &Depth, update_t: UnixMs) {
         self.orderbook = [GroupedDepth::new(), GroupedDepth::new()];
         self.depth_synced = true;
@@ -445,6 +457,7 @@ impl Ladder {
         self.scroll_px = 0.0;
         self.pinned_bid = None;
         self.analytics_paused = false;
+        self.trade_studies_paused = false;
         self.depth_synced = false;
         self.refresh_snapshot();
         self.invalidate(Some(Instant::now()));
@@ -461,7 +474,7 @@ impl Ladder {
 
     pub fn insert_trades(&mut self, buffer: &[Trade]) {
         self.trades.insert_trades(buffer, self.step);
-        if Self::tracks_liquidity(&self.config) {
+        if Self::tracks_liquidity(&self.config) && !self.trade_studies_paused {
             self.liquidity.on_trades(buffer, self.step);
         }
         self.refresh_snapshot();
@@ -540,7 +553,7 @@ impl Ladder {
         } else if is_snapshot {
             self.liquidity.reset();
         }
-        if Self::tracks_liquidity(&self.config) {
+        if Self::tracks_liquidity(&self.config) && !self.trade_studies_paused {
             self.liquidity.on_book(bids, asks, update_t);
         }
         self.liquidity_summary = self
