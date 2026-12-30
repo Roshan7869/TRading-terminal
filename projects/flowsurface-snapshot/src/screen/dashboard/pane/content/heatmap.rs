@@ -114,6 +114,8 @@ pub struct HeatmapShader {
     replay: BackgroundJob<HeatmapReplay, HistoricalDepth, DepthReplayResult>,
     replay_requested: Option<HeatmapReplay>,
     analytics_paused: bool,
+    /// Trades are missing: depth studies go on, trade-based ones wait.
+    trade_studies_paused: bool,
     liquidity: LiquidityTracker,
     liquidity_book: [GroupedDepth; 2],
     last_depth_level_count: usize,
@@ -146,6 +148,7 @@ impl HeatmapShader {
             depth_distance_input,
             replay: BackgroundJob::default(),
             replay_requested: None,
+            trade_studies_paused: false,
             analytics_paused: false,
             last_depth_level_count: 0,
             snapshot: Arc::new(HeatmapSnapshot {
@@ -195,7 +198,7 @@ impl HeatmapShader {
             latest_depth_time: self.depth_history.latest_time(),
             trade_bucket_count: self.trades.datapoints.len(),
             depth_level_count: self.last_depth_level_count,
-            analytics_paused: self.analytics_paused,
+            analytics_paused: self.analytics_paused || self.trade_studies_paused,
         });
     }
 
@@ -211,6 +214,15 @@ impl HeatmapShader {
             if paused {
                 self.replay.cancel();
             }
+            self.refresh_snapshot();
+            self.canvas_invalidation.mark_all();
+        }
+    }
+
+    pub fn set_trade_studies_paused(&mut self, paused: bool) {
+        if self.trade_studies_paused != paused {
+            self.trade_studies_paused = paused;
+            self.liquidity.reset();
             self.refresh_snapshot();
             self.canvas_invalidation.mark_all();
         }
@@ -235,6 +247,7 @@ impl HeatmapShader {
         self.replay.cancel();
         self.replay_requested = None;
         self.analytics_paused = false;
+        self.trade_studies_paused = false;
         self.indicators.interrupt_order_flow();
         self.liquidity.clear();
         self.last_depth_level_count = 0;
@@ -658,7 +671,7 @@ impl HeatmapShader {
 
         self.trades
             .ingest_trades_bucket(rounded_t, buffer, self.step);
-        if self.tracks_liquidity() && !self.analytics_paused {
+        if self.tracks_liquidity() && !self.analytics_paused && !self.trade_studies_paused {
             self.liquidity.on_trades(buffer, self.step);
         }
 
@@ -673,7 +686,7 @@ impl HeatmapShader {
     }
 
     fn track_liquidity(&mut self, depth: &Depth, update_t: UnixMs) {
-        if !self.tracks_liquidity() {
+        if !self.tracks_liquidity() || self.trade_studies_paused {
             return;
         }
         let [bids, asks] = &mut self.liquidity_book;

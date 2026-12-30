@@ -926,14 +926,31 @@ fn fetch_klines_paged(
     })
 }
 
-const MAX_RECOVERY_KLINES: u64 = 2048;
+/// Most candles one recovery request may cover. Longer holes are repaired
+/// chunk by chunk, oldest first.
+pub(crate) const RECOVERY_CHUNK_KLINES: u64 = 1_000;
+
+/// How far the exchange clock may run ahead of the local one before a candle
+/// that the exchange has closed still counts as open here.
+const RECOVERY_CLOCK_TOLERANCE_MS: u64 = 2_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecoveryError {
+    /// The request itself is wrong; asking again cannot help.
+    Invalid(String),
+    /// Network, exchange or paging failure; worth another try.
+    Failed(String),
+    /// The exchange answered but left candles out. Holds what it returned,
+    /// because some venues publish no candle for an interval without trades.
+    Incomplete(Vec<Kline>),
+}
 
 fn validate_recovery_range(
     from: UnixMs,
     end: UnixMs,
     timeframe: Timeframe,
     now: UnixMs,
-) -> Result<(), String> {
+) -> Result<(), RecoveryError> {
     let interval = timeframe.to_milliseconds();
     let start = from.as_u64();
     let finish = end.as_u64();
@@ -942,13 +959,20 @@ fn validate_recovery_range(
         || !start.is_multiple_of(interval)
         || !finish.is_multiple_of(interval)
     {
-        return Err("Invalid or unaligned kline recovery range".to_string());
+        return Err(RecoveryError::Invalid(
+            "Invalid or unaligned kline recovery range".to_string(),
+        ));
     }
-    if finish > now.as_u64() {
-        return Err("Kline recovery range includes an open candle".to_string());
+    if (finish - start) / interval > RECOVERY_CHUNK_KLINES {
+        return Err(RecoveryError::Invalid(format!(
+            "Kline recovery range exceeds {RECOVERY_CHUNK_KLINES} candles"
+        )));
     }
-    if (finish - start) / interval > MAX_RECOVERY_KLINES {
-        return Err("Kline recovery range exceeds 2048 candles".to_string());
+    if finish > now.as_u64().saturating_add(RECOVERY_CLOCK_TOLERANCE_MS) {
+        // The range closes with time, so this is worth another try.
+        return Err(RecoveryError::Failed(
+            "Kline recovery range includes an open candle".to_string(),
+        ));
     }
     Ok(())
 }
@@ -958,40 +982,44 @@ fn finish_recovered_klines(
     end: UnixMs,
     timeframe: Timeframe,
     seen: FxHashMap<UnixMs, (Kline, bool)>,
-) -> Result<Vec<Kline>, String> {
+) -> Result<Vec<Kline>, RecoveryError> {
     let interval = timeframe.to_milliseconds();
     let mut rows: Vec<_> = seen.into_values().map(|(kline, _)| kline).collect();
     rows.sort_by_key(|kline| kline.time);
-    let expected = ((end.as_u64() - from.as_u64()) / interval) as usize;
-    if rows.len() != expected
-        || rows
-            .iter()
-            .enumerate()
-            .any(|(i, kline)| kline.time.as_u64() != from.as_u64() + i as u64 * interval)
-    {
-        return Err(
-            "Kline recovery returned missing, unaligned, or out-of-range candles".to_string(),
-        );
+    if rows.iter().any(|kline| {
+        kline.time < from || kline.time >= end || !kline.time.as_u64().is_multiple_of(interval)
+    }) {
+        return Err(RecoveryError::Failed(
+            "Kline recovery returned unaligned or out-of-range candles".to_string(),
+        ));
+    }
+    // Rows are unique, aligned and in range, so the count proves coverage.
+    if rows.len() as u64 != (end.as_u64() - from.as_u64()) / interval {
+        return Err(RecoveryError::Incomplete(rows));
     }
     Ok(rows)
 }
 
-/// Fetch a complete bounded range without publishing intermediate pages.
+/// Fetch a bounded range without publishing intermediate pages.
 pub(crate) async fn recover_closed_klines(
     handles: AdapterHandles,
     stream: StreamKind,
     from: UnixMs,
     end: UnixMs,
-) -> Result<Vec<Kline>, String> {
+) -> Result<Vec<Kline>, RecoveryError> {
     let StreamKind::Kline {
         ticker_info,
         timeframe,
     } = stream
     else {
-        return Err("Kline recovery requires a kline stream".to_string());
+        return Err(RecoveryError::Invalid(
+            "Kline recovery requires a kline stream".to_string(),
+        ));
     };
     let now = UnixMs::now();
     validate_recovery_range(from, end, timeframe, now)?;
+    // Everything before `end` is closed, even when the local clock is behind.
+    let now = now.max(end);
     let mut cursor = from;
     let mut seen = FxHashMap::default();
     while cursor < end {
@@ -1000,9 +1028,9 @@ pub(crate) async fn recover_closed_klines(
             handles.fetch_klines_page(ticker_info, timeframe, request_from, end)
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RecoveryError::Failed(error.to_string()))?;
         let (next, _) = prepare_kline_page(cursor, end, page, &mut seen, timeframe, now)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| RecoveryError::Failed(error.to_string()))?;
         cursor = next;
     }
     finish_recovered_klines(from, end, timeframe, seen)
@@ -1027,26 +1055,29 @@ mod tests {
 
     #[test]
     fn recovery_range_checks_alignment_closure_and_cap() {
-        let now = UnixMs::new(200_000_000);
-        assert!(
-            validate_recovery_range(UnixMs::new(0), UnixMs::new(120_000), Timeframe::M1, now)
-                .is_ok()
-        );
-        for (start, end) in [(1, 120_000), (0, 120_001), (0, 0), (0, 2049 * 60_000)] {
-            assert!(
-                validate_recovery_range(UnixMs::new(start), UnixMs::new(end), Timeframe::M1, now)
-                    .is_err()
-            );
-        }
-        assert!(
+        let check = |start: u64, end: u64, now: u64| {
             validate_recovery_range(
-                UnixMs::new(0),
-                UnixMs::new(120_000),
+                UnixMs::new(start),
+                UnixMs::new(end),
                 Timeframe::M1,
-                UnixMs::new(119_999)
+                UnixMs::new(now),
             )
-            .is_err()
-        );
+        };
+        let now = 200_000_000;
+        assert!(check(0, 120_000, now).is_ok());
+        assert!(check(0, 1_000 * 60_000, now).is_ok());
+        for (start, end) in [(1, 120_000), (0, 120_001), (0, 0), (0, 1_001 * 60_000)] {
+            assert!(matches!(
+                check(start, end, now),
+                Err(RecoveryError::Invalid(_))
+            ));
+        }
+        // A slightly slow local clock is fine; a really open candle is retried.
+        assert!(check(0, 120_000, 118_000).is_ok());
+        assert!(matches!(
+            check(0, 120_000, 117_999),
+            Err(RecoveryError::Failed(_))
+        ));
     }
 
     #[test]
@@ -1066,13 +1097,16 @@ mod tests {
             rows.iter().map(|row| row.time.as_u64()).collect::<Vec<_>>(),
             vec![0, 60_000, 120_000]
         );
-        for times in [
-            &[0, 120_000][..],
-            &[0, 60_001, 120_000][..],
-            &[0, 60_000, 180_000][..],
-        ] {
-            assert!(finish_recovered_klines(from, end, Timeframe::M1, make_seen(times)).is_err());
+        for times in [&[0, 60_001, 120_000][..], &[0, 60_000, 180_000][..]] {
+            assert!(matches!(
+                finish_recovered_klines(from, end, Timeframe::M1, make_seen(times)),
+                Err(RecoveryError::Failed(_))
+            ));
         }
+        assert_eq!(
+            finish_recovered_klines(from, end, Timeframe::M1, make_seen(&[120_000, 0])),
+            Err(RecoveryError::Incomplete(vec![candle(0), candle(120_000)]))
+        );
     }
 
     #[test]

@@ -74,11 +74,11 @@ const DEMO_FIXTURE_LABEL: &str = "Source: Demo fixture";
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Answer to one candle repair, for every (pane, request) that asked.
     CandleRepair(
-        uuid::Uuid,
+        Vec<(uuid::Uuid, uuid::Uuid)>,
         StreamKind,
-        uuid::Uuid,
-        Result<Vec<Kline>, String>,
+        Result<Vec<Kline>, crate::connector::fetcher::RecoveryError>,
     ),
     Pane(window::Id, pane::Message),
     SavePopoutSpecs(HashMap<window::Id, WindowSpec>),
@@ -1236,9 +1236,11 @@ impl Dashboard {
         chart_resources: &SharedChartResources,
     ) -> (Task<Message>, Option<Event>) {
         match message {
-            Message::CandleRepair(pane, stream, request, result) => {
-                if let Some(state) = self.get_mut_pane_state_by_uuid(main_window.id, pane) {
-                    state.finish_candle_repair(stream, request, result);
+            Message::CandleRepair(waiting, stream, result) => {
+                for (pane, request) in waiting {
+                    if let Some(state) = self.get_mut_pane_state_by_uuid(main_window.id, pane) {
+                        state.finish_candle_repair(stream, request, result.clone());
+                    }
                 }
                 return (Task::none(), None);
             }
@@ -3289,6 +3291,7 @@ impl Dashboard {
         main_window: window::Id,
     ) -> Task<Message> {
         let mut tasks = vec![];
+        let mut repairs = rustc_hash::FxHashMap::<_, Vec<_>>::default();
         let mut demo_fetches = vec![];
         let demo_anchor_ms = self.demo.anchor_ms();
         let dashboard_generation = self.subscription_generation;
@@ -3299,16 +3302,11 @@ impl Dashboard {
                               pane_id: pane_grid::Pane,
                               state: &mut pane::State| {
             if let Some((stream, request, from, end)) = state.pending_candle_repair(now) {
-                let pane = state.unique_id();
-                tasks.push(Task::perform(
-                    crate::connector::fetcher::recover_closed_klines(
-                        data_sources.exchange.clone(),
-                        stream,
-                        from,
-                        end,
-                    ),
-                    move |result| Message::CandleRepair(pane, stream, request, result),
-                ));
+                // Panes that share a stream lose the same candles; ask once.
+                repairs
+                    .entry((stream, from, end))
+                    .or_default()
+                    .push((state.unique_id(), request));
             }
             let (action, indicator_task) = state.tick(now, pane_id);
             match action {
@@ -3401,6 +3399,17 @@ impl Dashboard {
         }
         if self.is_demo_active() && self.demo.is_step_due(now) {
             self.step_demo(main_window, now);
+        }
+        for ((stream, from, end), waiting) in repairs {
+            tasks.push(Task::perform(
+                crate::connector::fetcher::recover_closed_klines(
+                    data_sources.exchange.clone(),
+                    stream,
+                    from,
+                    end,
+                ),
+                move |result| Message::CandleRepair(waiting.clone(), stream, result),
+            ));
         }
         self.tick_replay_wall_clock(now);
         self.autosave_paper_journal(now);
@@ -8982,6 +8991,74 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(snap.rejected_count, 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn studies_resume_without_trade_numbers_on_the_next_complete_batch() {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let bybit = bybit_btc();
+        select_pane(&mut dash, &ds, main, pane, bybit, ContentKind::TimeAndSales);
+        let gen0 = pane_generation(&dash, main, pane);
+        let mut feed = |coverage| {
+            feed_trades(
+                &mut dash,
+                main,
+                pane,
+                bybit,
+                &[native_trade(100.0, false)],
+                meta(gen0, bybit, None, None, coverage),
+            );
+            ui(&dash, main, pane).analytics_status.is_paused()
+        };
+        assert!(!feed(UpdateCoverage::Complete));
+        assert!(feed(UpdateCoverage::Gapped));
+        assert!(!feed(UpdateCoverage::Complete));
+    }
+
+    #[test]
+    fn a_book_snapshot_does_not_hide_missing_trades() {
+        for kind in [ContentKind::Ladder, ContentKind::ShaderHeatmap] {
+            let mut dash = Dashboard::blank();
+            let ds = data_sources();
+            let main = window::Id::unique();
+            let pane = pane_ids(&dash)[0];
+            let binance = binance_btc();
+            select_pane(&mut dash, &ds, main, pane, binance, kind);
+            let gen0 = pane_generation(&dash, main, pane);
+            let snapshot = |dash: &mut Dashboard, seq| {
+                feed_depth(
+                    dash,
+                    main,
+                    pane,
+                    binance,
+                    &depth(99.0, 101.0),
+                    meta(gen0, binance, Some(seq), None, UpdateCoverage::Snapshot),
+                );
+            };
+            let trade = |dash: &mut Dashboard, seq, prev, coverage| {
+                feed_trades(
+                    dash,
+                    main,
+                    pane,
+                    binance,
+                    &[native_trade(100.0, false)],
+                    meta(gen0, binance, Some(seq), prev, coverage),
+                );
+            };
+            snapshot(&mut dash, 10);
+            trade(&mut dash, 100, None, UpdateCoverage::Complete);
+            assert!(!ui(&dash, main, pane).analytics_status.is_paused());
+            trade(&mut dash, 102, Some(100), UpdateCoverage::Gapped);
+            snapshot(&mut dash, 20);
+            let snap = ui(&dash, main, pane);
+            assert!(snap.analytics_status.is_paused(), "{kind:?}");
+            trade(&mut dash, 103, Some(102), UpdateCoverage::Complete);
+            let snap = ui(&dash, main, pane);
+            assert!(!snap.analytics_status.is_paused(), "{kind:?}");
         }
     }
 
