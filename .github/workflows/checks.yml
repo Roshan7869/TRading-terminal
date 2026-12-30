@@ -147,7 +147,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: python3 -m pip install --upgrade pip pytest numpy pandas
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -r scripts/algotrading/requirements-dev.txt
 
       - name: Run algotrading Python tests
-        run: python3 -m pytest scripts/algotrading/tests
+        run: python3 -m pytest -rs scripts/algotrading/tests

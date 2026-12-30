@@ -21,6 +21,18 @@ python3 -m venv ~/venv-ft
 
 If TA-Lib fails to install, follow the Freqtrade install guide for your system first.
 
+## Run the tests
+
+From the project directory, install the test dependencies and run the tests:
+
+```
+pip install -r scripts/algotrading/requirements-dev.txt
+python3 -m pytest -rs scripts/algotrading/tests
+```
+
+Eleven tests need Freqtrade and are skipped without it. The `-rs` option prints
+the reason for each skip. Tests with Freqtrade can be run manually.
+
 ## 2. Export one strategy
 
 ```
