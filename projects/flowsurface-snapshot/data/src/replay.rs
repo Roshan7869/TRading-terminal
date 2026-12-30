@@ -1668,6 +1668,7 @@ impl ReplayStream {
             &trades,
             &bars,
             &gap_markers,
+            None,
         );
 
         Ok(ReplaySnapshot {
@@ -2568,6 +2569,7 @@ fn compute_snapshot_checksum(
     trades: &[Trade],
     bars: &[ReplayBar],
     gap_markers: &[GapMarker],
+    open_gap: Option<UnixMs>,
 ) -> u64 {
     let mut h = CanonicalHasher::new();
     h.write_str("flowsurface-replay-snapshot-v1");
@@ -2628,6 +2630,12 @@ fn compute_snapshot_checksum(
     h.write_u64(gap_markers.len() as u64);
     for marker in gap_markers {
         h.write_gap_marker(marker);
+    }
+
+    // Only when open, so checksums without an open gap stay as they were.
+    if let Some(end) = open_gap {
+        h.write_str("open_gap");
+        h.write_u64(end.as_u64());
     }
 
     h.finish_u64()
@@ -2966,6 +2974,9 @@ pub struct ReplayPlayerSnapshot {
     pub scanner_stale_row_count: u64,
     pub scanner_alert_count: u64,
     pub gap_markers: Vec<GapMarker>,
+    /// End time of the gap that still freezes fills; `None` once usable data has returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_gap: Option<UnixMs>,
     pub ledger_checksum: u64,
     pub snapshot_checksum: u64,
 }
@@ -2999,6 +3010,7 @@ impl ReplayPlayerSnapshot {
             &self.trades,
             &self.confirmed_bars,
             &self.gap_markers,
+            self.open_gap,
         );
         ReplaySnapshot {
             schema_version: self.schema_version,
@@ -3193,6 +3205,8 @@ struct ReplayReducers {
     confirmed_klines_by_tf: BTreeMap<Timeframe, Vec<Kline>>,
     scanner: HardenedScanner,
     active_gaps: Vec<GapMarker>,
+    /// Gap end time while fills stay frozen; cleared when usable data returns.
+    open_gap: Option<UnixMs>,
     ledger: ReplayLedger,
 }
 
@@ -3248,6 +3262,7 @@ impl ReplayReducers {
             confirmed_klines_by_tf: BTreeMap::new(),
             scanner,
             active_gaps: Vec::new(),
+            open_gap: None,
             ledger: ReplayLedger::new(),
         })
     }
@@ -3367,6 +3382,16 @@ impl ReplayReducers {
                 reason: DepthDisabledReason::DepthGap { marker },
             };
         }
+        self.open_gap = Some(resumed_at);
+    }
+
+    /// Clears the open gap once data strictly later than its end arrives.
+    fn clear_open_gap_before(&mut self, availability_time: UnixMs) {
+        if let Some(end) = self.open_gap
+            && availability_time > end
+        {
+            self.open_gap = None;
+        }
     }
 
     fn apply_entry(&mut self, entry: &TimelineEntry) -> Result<bool, ReplayError> {
@@ -3453,6 +3478,7 @@ impl ReplayReducers {
                         last_update_sequence: rec.sequence,
                         synced: true,
                     };
+                    self.open_gap = None;
                 }
                 self.ledger.push(
                     rec.segment_id,
@@ -3529,6 +3555,9 @@ impl ReplayReducers {
                 );
             }
             NormalizedEventPayload::Trade { trade } => {
+                if !self.history_kind.supports_depth() {
+                    self.clear_open_gap_before(ev.availability_time);
+                }
                 self.trades.push(*trade);
                 let trade_slice = std::slice::from_ref(trade);
                 self.ladder_trades
@@ -3584,6 +3613,9 @@ impl ReplayReducers {
                         ReplayLedgerEventKind::BarForming
                     }
                     BarStatus::Completed => {
+                        if !self.history_kind.supports_depth() {
+                            self.clear_open_gap_before(ev.availability_time);
+                        }
                         if let Some(series) = self.chart_series.get_mut(timeframe) {
                             series.insert_klines(
                                 std::slice::from_ref(&exchange_kline),
@@ -3776,6 +3808,7 @@ impl ReplayReducers {
             scanner_stale_row_count,
             scanner_alert_count,
             &self.active_gaps,
+            self.open_gap,
             ledger_checksum,
         );
 
@@ -3806,6 +3839,7 @@ impl ReplayReducers {
             scanner_stale_row_count,
             scanner_alert_count,
             gap_markers: self.active_gaps.clone(),
+            open_gap: self.open_gap,
             ledger_checksum,
             snapshot_checksum,
         }
@@ -4333,6 +4367,16 @@ impl ReplayPlayer {
         &self.stream_damage_gaps
     }
 
+    /// End time of the gap that still freezes fills, if any.
+    pub fn open_gap(&self) -> Option<UnixMs> {
+        self.reducers.open_gap
+    }
+
+    /// Number of gap events seen so far, including stream damage.
+    pub fn gap_event_count(&self) -> usize {
+        self.reducers.active_gaps.len() + self.stream_damage_gaps.len()
+    }
+
     pub fn worker_generation(&self) -> u64 {
         self.worker_generation
     }
@@ -4840,6 +4884,7 @@ fn compute_player_snapshot_checksum(
     scanner_stale_row_count: u64,
     scanner_alert_count: u64,
     gap_markers: &[GapMarker],
+    open_gap: Option<UnixMs>,
     ledger_checksum: u64,
 ) -> u64 {
     let mut h = CanonicalHasher::new();
@@ -4974,6 +5019,11 @@ fn compute_player_snapshot_checksum(
     h.write_u64(gap_markers.len() as u64);
     for marker in gap_markers {
         h.write_gap_marker(marker);
+    }
+    // Only when open, so checksums without an open gap stay as they were.
+    if let Some(end) = open_gap {
+        h.write_str("open_gap");
+        h.write_u64(end.as_u64());
     }
     h.write_u64(ledger_checksum);
 
@@ -5988,6 +6038,100 @@ mod tests {
         ReplayPlayerConfig::new(ticker)
             .with_timeframe(Timeframe::M1)
             .with_scanner_config(ob_test_config())
+    }
+
+    /// The snapshot checksum depends on `open_gap` only while a gap is open.
+    #[test]
+    fn open_gap_changes_snapshot_checksum_only_while_open() {
+        let ticker = test_ticker();
+        let instrument = ticker.instrument_id();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::FullDepthAndTrades,
+        ))
+        .expect("recorder");
+        let meta = |ms: u64, seq: u64| {
+            test_meta(
+                ticker,
+                UnixMs::from_millis(ms),
+                UnixMs::from_millis(ms),
+                Some(seq),
+                None,
+                UpdateCoverage::Complete,
+            )
+        };
+        let depth = make_depth(&[(99.0, 2.0)], &[(101.0, 1.5)]);
+        rec.record(NormalizedEvent::depth_snapshot(
+            instrument,
+            meta(1_000, 1),
+            &depth,
+            Some(UnixMs::from_millis(1_000)),
+        ))
+        .expect("depth");
+        let marker = GapMarker {
+            segment_id: 1,
+            instrument,
+            from_sequence: None,
+            to_sequence: None,
+            from_availability_time: Some(UnixMs::from_millis(1_100)),
+            to_availability_time: Some(UnixMs::from_millis(1_100)),
+            reason: GapReason::UpstreamCoverageGap,
+        };
+        rec.record(NormalizedEvent::gap(
+            marker,
+            ticker.tick_lot_units(),
+            UnixMs::from_millis(1_100),
+            UnixMs::from_millis(1_100),
+        ))
+        .expect("gap");
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+        let mut player = ReplayPlayer::new(stream, player_config(ticker)).expect("player");
+        player.step().expect("depth step");
+        player.step().expect("gap step");
+
+        let s = player.snapshot();
+        assert_eq!(s.open_gap, Some(UnixMs::from_millis(1_100)));
+        let checksum = |open_gap: Option<UnixMs>| {
+            compute_player_snapshot_checksum(
+                s.schema_version,
+                s.instrument,
+                s.as_of,
+                s.history_kind,
+                s.completeness,
+                s.applied_event_count,
+                s.last_sequence,
+                s.last_exchange_time,
+                s.last_availability_time,
+                &s.depth_reconstruction,
+                &s.raw_bids,
+                &s.raw_asks,
+                &s.grouped_bids,
+                &s.grouped_asks,
+                s.book_change_status,
+                &s.bid_book_changes,
+                &s.ask_book_changes,
+                s.ladder_trade_count,
+                &s.ladder_trade_bins,
+                &s.trades,
+                &s.chart_series,
+                &s.confirmed_bars,
+                &s.scanner_rankings,
+                s.scanner_stale_row_count,
+                s.scanner_alert_count,
+                &s.gap_markers,
+                open_gap,
+                s.ledger_checksum,
+            )
+        };
+        assert_eq!(checksum(s.open_gap), s.snapshot_checksum);
+        assert_ne!(checksum(None), s.snapshot_checksum);
+
+        // Serialized form without an open gap has no open_gap key.
+        let mut closed = s.clone();
+        closed.open_gap = None;
+        let json = serde_json::to_string(&closed).expect("json");
+        assert!(!json.contains("open_gap"));
     }
 
     fn make_kline_bar(

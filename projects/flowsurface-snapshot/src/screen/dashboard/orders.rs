@@ -42,7 +42,7 @@ use iced::{
 };
 use paper_desk::{DeskState, RenderedRows, RowsKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Order type chosen on the paper ticket form.
@@ -513,6 +513,8 @@ struct LiveFeed {
     /// Receive time of the last book quote given to the engine.
     last_book_quote: BTreeMap<InstrumentId, UnixMs>,
     funding: BTreeMap<InstrumentId, FundingCheck>,
+    /// Instruments the engine has frozen for a broken feed (see `sync_paper_feed`).
+    gapped: BTreeSet<InstrumentId>,
 }
 
 /// Progress of looking up published funding for one instrument.
@@ -642,6 +644,22 @@ impl FeedUnits {
             Qty::ZERO
         }
     }
+}
+
+/// The instrument whose fills a live stream gates. Kline streams gate nothing.
+fn gated_instrument(stream: &exchange::adapter::StreamKind) -> Option<InstrumentId> {
+    match stream {
+        exchange::adapter::StreamKind::Trades { ticker_info }
+        | exchange::adapter::StreamKind::Depth { ticker_info, .. } => {
+            Some(ticker_info.instrument_id())
+        }
+        exchange::adapter::StreamKind::Kline { .. } => None,
+    }
+}
+
+/// Ticket note shown while fills for the ticket's instrument are paused.
+fn feed_gap_label(feed_down: bool) -> Option<&'static str> {
+    feed_down.then_some("FEED GAP, fills paused")
 }
 
 /// Whether settled funding can be looked up for `instrument`.
@@ -2566,6 +2584,7 @@ impl Dashboard {
                 self.paper = *live;
                 self.paper_accounts.practice_source = PriceSource::Live;
                 self.push_paper_markers_to_charts();
+                self.sync_paper_feed();
             } else if self.paper.is_practice_account() {
                 if let Err(err) = self.paper.flush() {
                     log::error!("Practice journal not saved: {err}");
@@ -2574,6 +2593,7 @@ impl Dashboard {
                 self.paper_accounts.practice_source = PriceSource::Live;
                 self.paper_accounts.strategies.practice_reset();
                 self.push_paper_markers_to_charts();
+                self.sync_paper_feed();
             }
             return;
         }
@@ -3085,10 +3105,55 @@ impl Dashboard {
         }
     }
 
+    /// Whether a broken live stream of `instrument` pauses its fills.
+    pub(super) fn paper_feed_is_down(&self, instrument: InstrumentId) -> bool {
+        self.paper_price_source() == PriceSource::Live
+            && self
+                .paper_feed_down
+                .iter()
+                .any(|stream| gated_instrument(stream) == Some(instrument))
+    }
+
+    /// Tells the live account's engine which instruments have a broken feed.
+    /// Cheap when no feed is down and none was frozen.
+    pub(super) fn sync_paper_feed(&mut self) {
+        if self.paper_feed_down.is_empty() && self.paper.live.gapped.is_empty() {
+            return;
+        }
+        if !self.paper.is_initialized()
+            || !self.paper.is_live_account()
+            || self.paper_price_source() != PriceSource::Live
+        {
+            return;
+        }
+        let at = self.paper_action_time();
+        let mut instruments = self.paper.live.gapped.clone();
+        instruments.extend(self.paper_feed_down.iter().filter_map(gated_instrument));
+        for instrument in instruments {
+            let down = self
+                .paper_feed_down
+                .iter()
+                .any(|stream| gated_instrument(stream) == Some(instrument));
+            let Ok(engine) = self.paper.engine_mut() else {
+                return;
+            };
+            if engine.is_fills_frozen(&instrument) != down {
+                engine.set_feed_gapped(instrument, down, at);
+            }
+            if down {
+                self.paper.live.gapped.insert(instrument);
+            } else {
+                self.paper.live.gapped.remove(&instrument);
+            }
+        }
+    }
+
     /// Demo prices reach only a practice account and live prices only the live
     /// one, even when a workspace mixes demo and live panes.
     fn accepts_paper_prices(&mut self) -> bool {
         self.sync_paper_account();
+        // An account opened during an outage learns of it here.
+        self.sync_paper_feed();
         let demo_data = self.active_dispatch_source == Some(super::demo::FeedSource::Demo);
         match self.paper_price_source() {
             PriceSource::Replay => false,
@@ -3147,6 +3212,7 @@ impl Dashboard {
     /// the current scanner snapshot for its instrument and, while
     /// replay is active, the live replay stream position as its provenance.
     pub(super) fn submit_paper_ticket(&mut self) -> Result<u64, String> {
+        self.sync_paper_feed();
         let ticker = self
             .paper_ticket_instrument()
             .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
@@ -3157,6 +3223,11 @@ impl Dashboard {
             );
         }
         self.paper.set_ticket_ticker(Some(ticker));
+        if self.paper.kind() == TicketOrderKind::Market
+            && self.paper_feed_is_down(ticker.instrument_id())
+        {
+            return Err("price feed is down; try again when it is back".to_owned());
+        }
         let replay_active = self.replay_session().is_active();
         let live_snapshot = if replay_active {
             self.replay_session()
@@ -3598,6 +3669,12 @@ impl Dashboard {
                     .size(style::text_size::SMALL)
                     .width(Length::Fixed(110.0)),
             );
+        }
+        let feed_down = self
+            .paper_ticket_instrument()
+            .is_some_and(|ticker| self.paper_feed_is_down(ticker.instrument_id()));
+        if let Some(label) = feed_gap_label(feed_down) {
+            form = form.push(text(label).size(style::text_size::SMALL));
         }
         form = form.push(
             button(text("Submit PAPER order").size(style::text_size::SMALL))
@@ -5751,6 +5828,12 @@ mod tests {
         let units = FeedUnits::new(&super::super::demo::demo_ticker(), true, volume_size_unit());
         let sent = super::super::demo::demo_qty(2.5, price.to_f64());
         assert!((units.order_qty(sent, price).to_f64() - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn feed_gap_label_shows_only_while_fills_are_paused() {
+        assert_eq!(feed_gap_label(true), Some("FEED GAP, fills paused"));
+        assert_eq!(feed_gap_label(false), None);
     }
 
     #[test]

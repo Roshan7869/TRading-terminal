@@ -861,12 +861,17 @@ impl Dashboard {
             );
             return;
         }
-        let has_gap = self.replay.completeness().has_gap_or_damage();
+        // Gaps pause the tick when entered, so only damaged streams refuse play.
+        let has_damage = self
+            .replay
+            .player
+            .as_ref()
+            .is_some_and(|p| p.has_stream_damage());
         let active_failure = self.replay.active_failure.clone();
         let Some(player) = self.replay.player.as_mut() else {
             return;
         };
-        if has_gap {
+        if has_damage {
             player.pause();
             self.replay.error = active_failure
                 .or_else(|| Some("Playback stopped at replay gap/damage".to_string()));
@@ -905,13 +910,13 @@ impl Dashboard {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
-            let prev_had_gap = player.completeness().has_gap_or_damage();
+            let prev_gaps = player.gap_event_count();
             let prev_clock = player.clock();
             let prev_events = player.snapshot().applied_event_count;
             let res = self.paper.step_replay(player, units, scanner.as_ref());
             let player_advanced = player.clock() != prev_clock
                 || player.snapshot().applied_event_count != prev_events;
-            if res.is_ok() && !prev_had_gap && player.completeness().has_gap_or_damage() {
+            if res.is_ok() && player.gap_event_count() > prev_gaps {
                 player.pause();
             }
             match res {
@@ -934,9 +939,9 @@ impl Dashboard {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
-            let prev_had_gap = player.completeness().has_gap_or_damage();
+            let prev_gaps = player.gap_event_count();
             let res = player.step();
-            if res.is_ok() && !prev_had_gap && player.completeness().has_gap_or_damage() {
+            if res.is_ok() && player.gap_event_count() > prev_gaps {
                 player.pause();
             }
             res
@@ -993,10 +998,9 @@ impl Dashboard {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
+            let prev_gaps = player.gap_event_count();
             let res = seek(player);
-            if res.is_ok()
-                && (player.completeness().has_gap_or_damage() || player.has_stream_damage())
-            {
+            if res.is_ok() && (player.gap_event_count() > prev_gaps || player.has_stream_damage()) {
                 player.pause();
             }
             res
@@ -1050,11 +1054,10 @@ impl Dashboard {
                 return;
             }
             let prev_state = player.state();
-            let prev_had_gap = player.completeness().has_gap_or_damage();
+            let prev_gaps = player.gap_event_count();
             match player.tick(wall_elapsed_ms) {
                 Ok(applied) => {
-                    let now_has_gap = player.completeness().has_gap_or_damage();
-                    let entered_gap = !prev_had_gap && now_has_gap;
+                    let entered_gap = player.gap_event_count() > prev_gaps;
                     if entered_gap {
                         // Never continue silently past a gap: halt transport and surface failure.
                         player.pause();
@@ -2155,6 +2158,122 @@ mod tests {
         );
     }
 
+    /// Trades with two gaps between them, at t0+1100 and t0+3100.
+    fn two_gap_stream(ticker: TickerInfo, t0: u64) -> ReplayStream {
+        use data::replay::{GapMarker, GapReason};
+        let instrument = ticker.instrument_id();
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        let trade = |rec: &mut ReplayRecorder, t: u64, seq: u64| {
+            rec.record(NormalizedEvent::trade(
+                instrument,
+                meta(ticker, t0 + t, seq, None, UpdateCoverage::Complete),
+                Trade::native(
+                    UnixMs::from_millis(t0 + t),
+                    false,
+                    Price::from_f64(64_000.0),
+                    Qty::from_f64(1.0),
+                ),
+                Some(UnixMs::from_millis(t0 + t)),
+            ))
+            .expect("trade");
+        };
+        let gap = |rec: &mut ReplayRecorder, t: u64| {
+            let marker = GapMarker {
+                segment_id: 1,
+                instrument,
+                from_sequence: None,
+                to_sequence: None,
+                from_availability_time: Some(UnixMs::from_millis(t0 + t)),
+                to_availability_time: Some(UnixMs::from_millis(t0 + t)),
+                reason: GapReason::UpstreamCoverageGap,
+            };
+            rec.record(NormalizedEvent::gap(
+                marker,
+                units,
+                UnixMs::from_millis(t0 + t),
+                UnixMs::from_millis(t0 + t),
+            ))
+            .expect("gap");
+        };
+        trade(&mut rec, 1_000, 1);
+        gap(&mut rec, 1_100);
+        trade(&mut rec, 1_500, 2);
+        trade(&mut rec, 2_000, 3);
+        gap(&mut rec, 3_100);
+        trade(&mut rec, 3_500, 4);
+        ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream")
+    }
+
+    #[test]
+    fn replay_pauses_once_per_gap_across_two_gaps() {
+        let mut dash = Dashboard::orderflow();
+        let main = window::Id::unique();
+        let ticker = test_ticker();
+        let t0 = 1_700_000_040_000u64;
+        dash.load_replay_stream(
+            main,
+            two_gap_stream(ticker, t0),
+            ReplayPlayerConfig::new(ticker).with_timeframe(Timeframe::M1),
+        )
+        .expect("load");
+
+        dash.replay_play();
+        dash.replay_tick_wall(500);
+        assert_eq!(dash.replay.player.as_ref().unwrap().gap_event_count(), 1);
+        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Paused));
+
+        dash.replay_play();
+        dash.replay_tick_wall(3_000);
+        assert_eq!(dash.replay.player.as_ref().unwrap().gap_event_count(), 2);
+        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Paused));
+    }
+
+    #[test]
+    fn replay_tick_without_gap_never_pauses() {
+        let mut dash = Dashboard::orderflow();
+        let main = window::Id::unique();
+        let ticker = test_ticker();
+        let t0 = 1_700_000_040_000u64;
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            ticker.instrument_id(),
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        for (seq, t) in [(1u64, 1_000u64), (2, 1_500), (3, 2_000), (4, 9_000)] {
+            rec.record(NormalizedEvent::trade(
+                ticker.instrument_id(),
+                meta(ticker, t0 + t, seq, None, UpdateCoverage::Complete),
+                Trade::native(
+                    UnixMs::from_millis(t0 + t),
+                    false,
+                    Price::from_f64(64_000.0),
+                    Qty::from_f64(1.0),
+                ),
+                Some(UnixMs::from_millis(t0 + t)),
+            ))
+            .expect("trade");
+        }
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+        dash.load_replay_stream(
+            main,
+            stream,
+            ReplayPlayerConfig::new(ticker).with_timeframe(Timeframe::M1),
+        )
+        .expect("load");
+
+        dash.replay_play();
+        dash.replay_tick_wall(2_000);
+        assert_eq!(dash.replay.player.as_ref().unwrap().gap_event_count(), 0);
+        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Playing));
+    }
+
     #[test]
     fn replay_truncated_fixture_shows_gap_state_and_never_presents_complete() {
         let mut dash = Dashboard::orderflow();
@@ -2512,12 +2631,14 @@ mod tests {
             assert!(snap.analytics_status.is_paused());
         }
 
-        // Cannot resume silent playback past the gap.
-        let paused_clock = dash.replay_session().clock().unwrap();
+        // Play resumes past the gap; it already paused once and has no second gap here.
         dash.replay_play();
+        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Playing));
         dash.replay_tick_wall(20_000);
-        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Paused));
-        assert_eq!(dash.replay_session().clock(), Some(paused_clock));
+        assert_eq!(
+            dash.replay_session().state(),
+            Some(PlaybackState::Completed)
+        );
 
         // Seeking before the gap restores Complete and unpauses analytics.
         dash.replay_seek(UnixMs::from_millis(t0 + 5_000));
@@ -3017,13 +3138,14 @@ mod tests {
             assert!(snap.analytics_status.is_paused());
         }
 
-        // Cannot resume past gap.
-        let stopped_clock = dash.replay_session().clock();
+        // Play resumes past the gap; it already paused once and has no second gap here.
         let _ = dash.update(Message::ReplayPlay, &win, &ds, &resources);
-        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Paused));
-        assert!(dash.replay_session().error.is_some());
+        assert_eq!(dash.replay_session().state(), Some(PlaybackState::Playing));
         let _ = dash.update(Message::ReplayTick(20_000), &win, &ds, &resources);
-        assert_eq!(dash.replay_session().clock(), stopped_clock);
+        assert_eq!(
+            dash.replay_session().state(),
+            Some(PlaybackState::Completed)
+        );
 
         // Exiting restores Paper source.
         let _ = dash.update(Message::ReplayExit, &win, &ds, &resources);
