@@ -31,7 +31,7 @@ pub(super) struct PixelRows {
     top: f32,
     height: f32,
     pub(super) bucket_height: f32,
-    quantities: Vec<(Qty, Qty)>,
+    quantities: Vec<(Qty, Qty, Qty)>,
     touched: Vec<usize>,
 }
 
@@ -47,12 +47,12 @@ impl PixelRows {
             top: top_physical as f32 / pixel_ratio - origin_y,
             height: bucket_count as f32 / pixel_ratio,
             bucket_height,
-            quantities: vec![(Qty::ZERO, Qty::ZERO); bucket_count],
+            quantities: vec![(Qty::ZERO, Qty::ZERO, Qty::ZERO); bucket_count],
             touched: Vec::new(),
         }
     }
 
-    pub(super) fn add(&mut self, y: f32, buy: Qty, sell: Qty) {
+    pub(super) fn add(&mut self, y: f32, buy: Qty, sell: Qty, unknown: Qty) {
         let offset = y - self.top;
         let half_bucket = self.bucket_height * 0.5;
         if !offset.is_finite()
@@ -67,10 +67,11 @@ impl PixelRows {
             .clamp(0.0, self.quantities.len().saturating_sub(1) as f32)
             as usize;
         if let Some(row) = self.quantities.get_mut(index) {
-            let was_empty = row.0.is_zero() && row.1.is_zero();
+            let was_empty = row.0.is_zero() && row.1.is_zero() && row.2.is_zero();
             row.0 += buy;
             row.1 += sell;
-            if was_empty && (!row.0.is_zero() || !row.1.is_zero()) {
+            row.2 += unknown;
+            if was_empty && !(row.0.is_zero() && row.1.is_zero() && row.2.is_zero()) {
                 self.touched.push(index);
             }
         }
@@ -78,8 +79,8 @@ impl PixelRows {
 
     fn is_empty(&self) -> bool {
         self.touched.iter().all(|&index| {
-            let (buy, sell) = self.quantities[index];
-            buy.is_zero() && sell.is_zero()
+            let (buy, sell, unknown) = self.quantities[index];
+            buy.is_zero() && sell.is_zero() && unknown.is_zero()
         })
     }
 
@@ -87,10 +88,10 @@ impl PixelRows {
         self.touched
             .iter()
             .map(|&index| {
-                let (buy, sell) = self.quantities[index];
+                let (buy, sell, unknown) = self.quantities[index];
                 match kind {
                     ClusterKind::BidAsk | ClusterKind::Table => buy.max(sell),
-                    ClusterKind::VolumeProfile => buy + sell,
+                    ClusterKind::VolumeProfile => buy + sell + unknown,
                     ClusterKind::DeltaProfile => buy.abs_diff(sell),
                 }
             })
@@ -98,18 +99,53 @@ impl PixelRows {
             .unwrap_or_default()
     }
 
-    pub(super) fn rows(&self) -> impl Iterator<Item = (f32, Qty, Qty)> + '_ {
+    pub(super) fn rows(&self) -> impl Iterator<Item = (f32, Qty, Qty, Qty)> + '_ {
         let mut touched = self.touched.clone();
         touched.sort_unstable();
         touched.into_iter().filter_map(|index| {
-            let (buy, sell) = self.quantities[index];
-            (!buy.is_zero() || !sell.is_zero()).then_some((
+            let (buy, sell, unknown) = self.quantities[index];
+            (!buy.is_zero() || !sell.is_zero() || !unknown.is_zero()).then_some((
                 self.top + (index as f32 + 0.5) * self.bucket_height,
                 buy,
                 sell,
+                unknown,
             ))
         })
     }
+}
+
+/// Splits `width_px` device pixels across `parts` by weight, largest remainder first.
+/// Ties go to the earlier part.
+pub(crate) fn split_pixels<const N: usize>(width_px: i64, parts: [i64; N]) -> [i64; N] {
+    let weights = parts.map(|part| i128::from(part.max(0)));
+    let total: i128 = weights.iter().sum();
+    let mut out = [0_i64; N];
+    if width_px <= 0 || total <= 0 {
+        return out;
+    }
+    let width = i128::from(width_px);
+    let mut remainders = [0_i128; N];
+    for index in 0..N {
+        let scaled = width * weights[index];
+        out[index] = (scaled / total) as i64;
+        remainders[index] = scaled % total;
+    }
+    let mut rest = width_px - out.iter().sum::<i64>();
+    while rest > 0 {
+        let mut best = 0;
+        for index in 1..N {
+            if remainders[index] > remainders[best] {
+                best = index;
+            }
+        }
+        if remainders[best] < 0 {
+            break;
+        }
+        remainders[best] = -1;
+        out[best] += 1;
+        rest -= 1;
+    }
+    out
 }
 
 pub(super) fn row_height(
@@ -795,7 +831,7 @@ fn footprint_text_content_lengths(
             },
         ],
         ClusterKind::VolumeProfile => {
-            let total_qty = sell_qty + buy_qty;
+            let total_qty = sell_qty + buy_qty + unknown_qty;
             if total_qty > 0.0 {
                 [formatted_length(total_qty), 0]
             } else {
@@ -921,6 +957,7 @@ fn draw_footprint_cluster_row(
             min_row_height,
             sell_qty,
             buy_qty,
+            unknown_qty,
             max_cluster_qty,
             text_mode,
             palette,
@@ -991,13 +1028,14 @@ fn draw_footprint_volume_profile_row(
     min_row_height: f32,
     sell_qty: f64,
     buy_qty: f64,
+    unknown_qty: f64,
     max_cluster_qty: f64,
     text_mode: FootprintTextMode,
     palette: &Extended,
 ) {
     let row_height = row_height.max(min_row_height);
     let cell_height = (row_height - min_row_height).max(min_row_height);
-    let total_qty = sell_qty + buy_qty;
+    let total_qty = sell_qty + buy_qty + unknown_qty;
     if total_qty <= 0.0 || max_cluster_qty <= 0.0 {
         return;
     }
@@ -1007,25 +1045,26 @@ fn draw_footprint_volume_profile_row(
         .max(min_row_height)
         .min(layout.profile_cluster.width);
     let sell_width = total_width * (sell_qty / total_qty) as f32;
+    let buy_width = total_width * (buy_qty / total_qty) as f32;
     let text_size = text_mode.size();
     let bar_alpha = text_mode.bar_alpha();
 
-    if sell_width > 0.0 {
-        frame.fill_rectangle(
-            Point::new(layout.profile_cluster.left, y - cell_height * 0.5),
-            Size::new(sell_width, cell_height),
-            palette.danger.base.color.scale_alpha(bar_alpha),
-        );
-    }
-    if total_width - sell_width > 0.0 {
-        frame.fill_rectangle(
-            Point::new(
-                layout.profile_cluster.left + sell_width,
-                y - cell_height * 0.5,
-            ),
-            Size::new(total_width - sell_width, cell_height),
-            palette.success.base.color.scale_alpha(bar_alpha),
-        );
+    let unknown_width = total_width - sell_width - buy_width;
+    let segments = [
+        (sell_width, palette.danger.base.color),
+        (buy_width, palette.success.base.color),
+        (unknown_width, palette.background.strong.text),
+    ];
+    let mut left = layout.profile_cluster.left;
+    for (width, color) in segments {
+        if width > 0.0 {
+            frame.fill_rectangle(
+                Point::new(left, y - cell_height * 0.5),
+                Size::new(width, cell_height),
+                color.scale_alpha(bar_alpha),
+            );
+        }
+        left += width.max(0.0);
     }
 
     draw_footprint_row_text(
@@ -2324,7 +2363,7 @@ impl FootprintRenderer<'_> {
                 let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
                 for (price, group) in &point.footprint.trades {
                     let y = scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
-                    rows.add(y, group.buy_qty, group.sell_qty);
+                    rows.add(y, group.buy_qty, group.sell_qty, group.unknown_qty);
                 }
                 if !rows.is_empty() {
                     pixel_rows.insert(index, rows);
@@ -2490,7 +2529,7 @@ impl FootprintRenderer<'_> {
                             max_cluster_qty,
                             rows.max_qty(self.footprint.cluster_kind),
                         );
-                        for (y, buy, sell) in rows.rows() {
+                        for (y, buy, sell, unknown) in rows.rows() {
                             draw_footprint_cluster_row(
                                 frame,
                                 self.footprint.cluster_kind,
@@ -2500,10 +2539,7 @@ impl FootprintRenderer<'_> {
                                 min_row_height,
                                 sell.to_f64(),
                                 buy.to_f64(),
-                                // Coalesced rows are only touched by sided
-                                // volume and render with hidden text, so a
-                                // delta is always available here.
-                                0.0,
+                                unknown.to_f64(),
                                 scale,
                                 FootprintTextMode::Hidden,
                                 palette,
@@ -4361,5 +4397,41 @@ mod tests {
             15,
             false
         ));
+    }
+
+    #[test]
+    fn split_pixels_gives_remainder_to_largest_fraction_then_earliest_part() {
+        assert_eq!(split_pixels(10, [3, 3, 3]), [4, 3, 3]);
+        assert_eq!(split_pixels(10, [1, 1, 0]), [5, 5, 0]);
+        assert_eq!(split_pixels(7, [0, 0, 5]), [0, 0, 7]);
+        assert_eq!(split_pixels(0, [1, 1, 1]), [0, 0, 0]);
+        assert_eq!(split_pixels(9, [0, 0, 0]), [0, 0, 0]);
+        let parts = split_pixels(37, [5, 11, 2]);
+        assert_eq!(parts.iter().sum::<i64>(), 37);
+    }
+
+    #[test]
+    fn volume_profile_row_max_counts_unknown_but_other_kinds_do_not() {
+        let pixels = PixelGeometry::new(crate::window::PixelRatio::default(), Point::ORIGIN);
+        let mut rows = PixelRows::new(
+            Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0)),
+            pixels,
+        );
+        let y = rows.top + rows.bucket_height * 0.5;
+        rows.add(
+            y,
+            Qty::from_f64(2.0),
+            Qty::from_f64(3.0),
+            Qty::from_f64(5.0),
+        );
+
+        assert_eq!(
+            rows.max_qty(ClusterKind::VolumeProfile),
+            Qty::from_f64(10.0)
+        );
+        assert_eq!(rows.max_qty(ClusterKind::BidAsk), Qty::from_f64(3.0));
+        let emitted: Vec<_> = rows.rows().collect();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].3, Qty::from_f64(5.0));
     }
 }

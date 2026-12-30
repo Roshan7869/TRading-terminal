@@ -49,6 +49,10 @@ impl<D: DataPoint> TimeSeries<D> {
         self.max_history
     }
 
+    pub(crate) fn first_time(&self) -> Option<UnixMs> {
+        self.datapoints.first_key_value().map(|(time, _)| *time)
+    }
+
     /// Sets the retained bucket limit (minimum 1) and trims older buckets immediately.
     pub fn with_max_history(mut self, max_history: usize) -> Self {
         self.max_history = max_history.max(1);

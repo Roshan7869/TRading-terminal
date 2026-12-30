@@ -398,7 +398,8 @@ impl MarketScanner {
     /// Ingests open interest points in coins for one ticker, for venues without
     /// bulk open interest. Points are sorted and de-duplicated (the later entry
     /// wins). Non-finite or non-positive values and points after `as_of` are
-    /// ignored. The newest point is
+    /// ignored; this strict cutoff is for replay and tests, and live callers
+    /// clamp times to the local clock first. The newest point is
     /// compared with the point 50 to 70 min before it, nearest to 60 min, ties
     /// going to the older point. Only the reduced change is kept, and only if
     /// the newest point is not older than the stored one.
@@ -464,7 +465,9 @@ impl MarketScanner {
 
     /// Ingests one liquidation as of `as_of`. Events with `liq.time > as_of`
     /// are ignored alongside non-finite or negative notionals so future events
-    /// cannot advance the pruning window or evict historical records.
+    /// cannot advance the pruning window or evict historical records. This
+    /// strict cutoff is for replay and tests; live callers clamp times to the
+    /// local clock first.
     pub fn ingest_liquidation_as_of(&mut self, liq: Liquidation, as_of: UnixMs) {
         self.ingest_liquidation_inner(liq, Some(as_of));
     }

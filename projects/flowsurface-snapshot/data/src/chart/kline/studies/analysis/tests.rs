@@ -26,6 +26,7 @@ fn profile(volumes: &[i64]) -> ProfileDistribution {
                 price: price(100 + index as i64),
                 positive_qty: qty(volume),
                 negative_qty: Qty::ZERO,
+                unknown_qty: Qty::ZERO,
             })
             .collect(),
         price_step: step(),

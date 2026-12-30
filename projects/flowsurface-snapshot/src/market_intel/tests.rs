@@ -841,6 +841,69 @@ fn an_open_interest_message_fires_an_alert_on_binance() {
     assert_eq!(fired[0].ticker, btc());
 }
 
+#[test]
+fn open_interest_200_ms_ahead_of_a_slow_clock_keeps_its_newest_point() {
+    let scratch = Scratch::new("oi-clock");
+    let mut intel = new_intel(&scratch);
+    let rule = add_rule(
+        &mut intel,
+        T0,
+        btc(),
+        AlertMetric::OpenInterestChange1h,
+        AlertOp::Above,
+        "5",
+    )
+    .expect("rule added");
+
+    // A flat round sets the baseline, as in the alert test above.
+    let first = oi_requests(&tick(&mut intel, T0 + 1_000, None));
+    let flat = vec![
+        OpenInterest {
+            time: ms(T0 - 60 * MINUTE),
+            value: 100.0,
+        },
+        OpenInterest {
+            time: ms(T0),
+            value: 100.0,
+        },
+    ];
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker: btc(),
+            id: first[0].1,
+            result: Ok(flat),
+        },
+        ms(T0 + 2_000),
+    );
+    assert!(tick(&mut intel, T0 + 2_500, None).fired.is_empty());
+
+    // The newest point is 200 ms ahead of a clock that reads T0 + 301 600.
+    let second = oi_requests(&tick(&mut intel, T0 + 301_500, None));
+    let rising = vec![
+        OpenInterest {
+            time: ms(T0 - 55 * MINUTE),
+            value: 100.0,
+        },
+        OpenInterest {
+            time: ms(T0 + 301_800),
+            value: 110.0,
+        },
+    ];
+    let _ = intel.update(
+        Message::OpenInterest {
+            ticker: btc(),
+            id: second[0].1,
+            result: Ok(rising),
+        },
+        ms(T0 + 301_600),
+    );
+
+    assert_eq!(intel.clock[&Venue::Binance].max_ahead_ms, 200);
+    let fired = tick(&mut intel, T0 + 301_700, None).fired;
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].rule_id, rule);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Alert feeding
 // ---------------------------------------------------------------------------
@@ -1391,6 +1454,136 @@ fn a_late_event_from_an_unwanted_venue_is_ignored() {
     let _ = tick(&mut intel, T0 + 2_000, MS_DRAWER);
     let _ = intel.update(connected(Venue::Bybit, T0 - 2 * 3_600_000), ms(T0 + 2_100));
     assert_eq!(liquidation_usd(&intel, bybit, T0 + 2_100), Some(0.0));
+}
+
+fn btc_liquidation(time: u64, notional_usd: f64) -> Liquidation {
+    Liquidation {
+        ticker: btc(),
+        time: ms(time),
+        side: LiquidatedSide::Long,
+        price: 100.0,
+        notional_usd,
+    }
+}
+
+/// A BTC liquidation feed that is connected and has a BTC row, so the scan
+/// reads 0 until an event is counted.
+fn covered_btc_feed(intel: &mut MarketIntel) {
+    let polled = tick(intel, T0, MS_DRAWER);
+    answer_snapshots(intel, &polled, T0 + 100, &[snap(btc(), T0 + 100, 100.0)]);
+    let _ = intel.update(connected(Venue::Binance, T0 - 2 * 3_600_000), ms(T0));
+}
+
+/// Ten BTC liquidations of 100, 200 ... 1000 USD, all at `time`.
+fn ten_liquidations(time: u64) -> (Vec<Liquidation>, f64) {
+    let events: Vec<Liquidation> = (1..=10)
+        .map(|i| btc_liquidation(time, 100.0 * f64::from(i)))
+        .collect();
+    let total = events.iter().map(|event| event.notional_usd).sum();
+    (events, total)
+}
+
+#[test]
+fn live_liquidations_200_ms_ahead_of_a_slow_clock_are_kept() {
+    let scratch = Scratch::new("liq-clock-200");
+    let mut intel = new_intel(&scratch);
+    covered_btc_feed(&mut intel);
+
+    let (events, total) = ten_liquidations(T0 + 200);
+    let _ = intel.update(
+        Message::Liquidation(Venue::Binance, LiquidationEvent::Liquidations(events)),
+        ms(T0),
+    );
+    assert_eq!(scan_liquidation(&intel, T0), Some(total));
+    assert_eq!(intel.clock[&Venue::Binance].max_ahead_ms, 200);
+}
+
+#[test]
+fn live_liquidations_4_min_ahead_of_a_slow_clock_are_kept() {
+    let scratch = Scratch::new("liq-clock-4min");
+    let mut intel = new_intel(&scratch);
+    covered_btc_feed(&mut intel);
+
+    let (events, total) = ten_liquidations(T0 + 4 * MINUTE);
+    let _ = intel.update(
+        Message::Liquidation(Venue::Binance, LiquidationEvent::Liquidations(events)),
+        ms(T0),
+    );
+    assert_eq!(scan_liquidation(&intel, T0), Some(total));
+}
+
+#[test]
+fn live_liquidations_10_min_ahead_are_dropped_and_counted() {
+    let scratch = Scratch::new("liq-clock-10min");
+    let mut intel = new_intel(&scratch);
+    covered_btc_feed(&mut intel);
+
+    let (events, _) = ten_liquidations(T0 + 10 * MINUTE);
+    let _ = intel.update(
+        Message::Liquidation(Venue::Binance, LiquidationEvent::Liquidations(events)),
+        ms(T0),
+    );
+    assert_eq!(scan_liquidation(&intel, T0), Some(0.0));
+    assert_eq!(intel.clock[&Venue::Binance].dropped, 10);
+}
+
+#[test]
+fn clamped_liquidations_keep_the_one_hour_window_of_their_newest_event() {
+    let scratch = Scratch::new("liq-clock-window");
+    let mut intel = new_intel(&scratch);
+    covered_btc_feed(&mut intel);
+
+    let events = vec![
+        btc_liquidation(T0 + 100, 1_000.0),
+        btc_liquidation(T0 - 30 * MINUTE, 2_000.0),
+        btc_liquidation(T0 - 70 * MINUTE, 4_000.0),
+    ];
+    let _ = intel.update(
+        Message::Liquidation(Venue::Binance, LiquidationEvent::Liquidations(events)),
+        ms(T0),
+    );
+    // The clamped event is the newest; the one 70 min back is outside its hour.
+    assert_eq!(scan_liquidation(&intel, T0), Some(3_000.0));
+}
+
+#[test]
+fn replay_liquidation_1_ms_ahead_is_still_dropped() {
+    let scratch = Scratch::new("liq-replay-strict");
+    let mut intel = new_intel(&scratch);
+    covered_btc_feed(&mut intel);
+
+    intel
+        .scanner
+        .ingest_liquidation_as_of(btc_liquidation(T0 + 1, 1_000.0), ms(T0));
+    assert_eq!(scan_liquidation(&intel, T0), Some(0.0));
+}
+
+#[test]
+fn the_footer_notes_a_slow_clock_only_above_one_second() {
+    let scratch = Scratch::new("clock-note");
+    let mut intel = new_intel(&scratch);
+    assert_eq!(intel.clock_note(), None);
+
+    intel.clock.insert(
+        Venue::Binance,
+        ClockAhead {
+            max_ahead_ms: 800,
+            ..Default::default()
+        },
+    );
+    assert_eq!(intel.clock_note(), None);
+
+    intel.clock.insert(
+        Venue::Binance,
+        ClockAhead {
+            max_ahead_ms: 4_000,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        intel.clock_note().as_deref(),
+        Some("PC clock is about 4 s slow")
+    );
 }
 
 #[test]

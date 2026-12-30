@@ -283,6 +283,19 @@ pub struct LiquidationFeed {
     pub error: Option<String>,
 }
 
+/// Live events up to this far ahead of the local clock are kept, dated to now.
+const MAX_CLOCK_AHEAD_MS: u64 = 5 * 60 * 1_000;
+/// The footer notes a slow PC clock only above this lag.
+const CLOCK_NOTICE_MS: u64 = 1_000;
+
+/// How far one venue's live timestamps ran ahead of the local clock.
+#[derive(Debug, Default)]
+pub struct ClockAhead {
+    pub max_ahead_ms: u64,
+    pub dropped: u64,
+    pub warned: bool,
+}
+
 pub struct MarketIntel {
     scanner: MarketScanner,
     alerts: MetricAlertEngine,
@@ -310,6 +323,8 @@ pub struct MarketIntel {
     demo: bool,
     /// Venues whose liquidation feed is wanted. A venue is wanted iff it has an entry.
     liquidations: HashMap<Venue, LiquidationFeed>,
+    /// Kept after a feed is dropped, so the largest lag is not lost.
+    clock: HashMap<Venue, ClockAhead>,
     now: UnixMs,
     next_tick: u64,
     next_feed: u64,
@@ -362,6 +377,7 @@ impl MarketIntel {
             drawer: None,
             demo: false,
             liquidations: HashMap::new(),
+            clock: HashMap::new(),
             now: UnixMs::ZERO,
             next_tick: 0,
             next_feed: 0,
@@ -842,6 +858,41 @@ impl MarketIntel {
         self.options.surface = data::options::vol_surface(quotes, spot, now);
     }
 
+    /// The time to ingest a live event at, or `None` when it is too far ahead
+    /// of the local clock. A time just ahead is dated to now.
+    fn clamp_to_clock(&mut self, venue: Venue, time: UnixMs, now: UnixMs) -> Option<UnixMs> {
+        if time <= now {
+            return Some(time);
+        }
+        let ahead = time.as_u64() - now.as_u64();
+        let clock = self.clock.entry(venue).or_default();
+        if ahead > MAX_CLOCK_AHEAD_MS {
+            clock.dropped += 1;
+            if !clock.warned {
+                clock.warned = true;
+                log::warn!("dropping events 5 min ahead of the local clock on {venue}");
+            }
+            return None;
+        }
+        clock.max_ahead_ms = clock.max_ahead_ms.max(ahead);
+        Some(now)
+    }
+
+    fn clamp_points(
+        &mut self,
+        venue: Venue,
+        points: &[OpenInterest],
+        now: UnixMs,
+    ) -> Vec<OpenInterest> {
+        points
+            .iter()
+            .filter_map(|point| {
+                let time = self.clamp_to_clock(venue, point.time, now)?;
+                Some(OpenInterest { time, ..*point })
+            })
+            .collect()
+    }
+
     pub fn update(&mut self, message: Message, now: UnixMs) -> Option<Action> {
         self.now = now;
         let now_ms = now.as_u64();
@@ -912,6 +963,7 @@ impl MarketIntel {
                     return None;
                 }
                 if let Ok(points) = result {
+                    let points = self.clamp_points(ticker.exchange.venue(), &points, now);
                     self.scanner.ingest_open_interest(ticker, &points, now);
                     self.report_at = None;
                     self.next_feed = 0;
@@ -934,8 +986,11 @@ impl MarketIntel {
                         self.scanner.set_liquidation_feed(venue, None);
                     }
                     LiquidationEvent::Liquidations(events) => {
-                        for event in events {
-                            self.scanner.ingest_liquidation_as_of(event, now);
+                        for mut event in events {
+                            if let Some(time) = self.clamp_to_clock(venue, event.time, now) {
+                                event.time = time;
+                                self.scanner.ingest_liquidation_as_of(event, now);
+                            }
                         }
                     }
                 }

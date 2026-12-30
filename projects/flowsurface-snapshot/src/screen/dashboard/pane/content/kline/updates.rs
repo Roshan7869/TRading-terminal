@@ -183,6 +183,9 @@ impl DataUpdate<'_> {
                 ) else {
                     return DataUpdateEffect::Unchanged;
                 };
+                // Dropping old trade-built bars moves every index.
+                let bars_moved =
+                    !basis.is_time() && update.rebuild_scope.is_some_and(|scope| scope.is_full());
                 if !analytics_paused {
                     if update.rebuild_scope.is_some() || update.closed_trade_correction {
                         let scope = update.rebuild_scope.unwrap_or(IndicatorUpdateScope::Full);
@@ -205,7 +208,11 @@ impl DataUpdate<'_> {
                         trade_data_enabled,
                     );
                 }
-                DataUpdateEffect::LiveChanged
+                if bars_moved {
+                    DataUpdateEffect::HistoricalChanged
+                } else {
+                    DataUpdateEffect::LiveChanged
+                }
             }
             DataUpdate::HistoricalTrades {
                 ticker_info,

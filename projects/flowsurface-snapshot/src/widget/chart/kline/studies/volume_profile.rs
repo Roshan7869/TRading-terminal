@@ -173,7 +173,7 @@ impl<'a> VolumeProfileObject<'a> {
     ) {
         let tick_size = distribution.price_step;
         let max_qty = distribution.max_qty.to_f64();
-        if max_qty <= 0.0 {
+        if max_qty <= 0.0 || !max_qty.is_finite() {
             return;
         }
 
@@ -196,6 +196,7 @@ impl<'a> VolumeProfileObject<'a> {
             generated_accents,
         )
         .scale_alpha(bar_alpha);
+        let unknown_color = palette.background.strong.text.scale_alpha(bar_alpha);
 
         let plot = *scene.primary_plot();
         let body_left = if grow_right {
@@ -219,6 +220,7 @@ impl<'a> VolumeProfileObject<'a> {
                             ),
                             level.positive_qty,
                             level.negative_qty,
+                            level.unknown_qty,
                         );
                     }
                     rows
@@ -231,58 +233,68 @@ impl<'a> VolumeProfileObject<'a> {
                     max_qty
                 }
             });
-            let mut draw_row = |y: f32, row_height: f32, positive: Qty, negative: Qty| {
-                let row_height = row_height.max(min_row_height);
-                let row_top = y - row_height * 0.5;
-                let row_bottom = row_top + row_height;
-                if row_bottom < scene.primary_plot().y
-                    || row_top > scene.primary_plot().y + scene.primary_plot().height
-                {
-                    return;
-                }
-                let total_qty = (positive + negative).to_f64();
-                if total_qty <= 0.0 {
-                    return;
-                }
+            let mut draw_row =
+                |y: f32, row_height: f32, positive: Qty, negative: Qty, unknown: Qty| {
+                    let row_height = row_height.max(min_row_height);
+                    let row_top = y - row_height * 0.5;
+                    let row_bottom = row_top + row_height;
+                    if row_bottom < scene.primary_plot().y
+                        || row_top > scene.primary_plot().y + scene.primary_plot().height
+                    {
+                        return;
+                    }
+                    let total_qty = (positive + negative + unknown).to_f64();
+                    if total_qty <= 0.0 {
+                        return;
+                    }
 
-                let total_width = profile_width * (total_qty / max_qty).clamp(0.0, 1.0) as f32;
-                if total_width <= 0.0 {
-                    return;
-                }
+                    let total_width = profile_width * (total_qty / max_qty).clamp(0.0, 1.0) as f32;
+                    if total_width <= 0.0 {
+                        return;
+                    }
 
-                let row_span = pixels.snapped_y_span(
-                    row_top,
-                    row_top + (row_height - min_row_height).max(min_row_height),
-                );
+                    let row_span = pixels.snapped_y_span(
+                        row_top,
+                        row_top + (row_height - min_row_height).max(min_row_height),
+                    );
 
-                let left = if grow_right {
-                    profile_edge
-                } else {
-                    profile_edge - total_width
+                    let left = if grow_right {
+                        profile_edge
+                    } else {
+                        profile_edge - total_width
+                    };
+                    let left_span = pixels.snapped_x_span(left, left + total_width);
+                    let ratio = pixels.ratio();
+                    let width_px = (left_span.size * ratio).round() as i64;
+                    if width_px <= 0 {
+                        return;
+                    }
+                    let [sell_px, buy_px, unknown_px] = footprint::split_pixels(
+                        width_px,
+                        [negative.units, positive.units, unknown.units],
+                    );
+
+                    let mut x = left_span.start;
+                    for (px, color) in [
+                        (sell_px, sell_color),
+                        (buy_px, buy_color),
+                        (unknown_px, unknown_color),
+                    ] {
+                        if px <= 0 {
+                            continue;
+                        }
+                        let width = px as f32 / ratio;
+                        frame.fill_rectangle(
+                            Point::new(x, row_span.start),
+                            Size::new(width, row_span.size),
+                            color,
+                        );
+                        x += width;
+                    }
                 };
-                let left_span = pixels.snapped_x_span(left, left + total_width);
-                let negative_width =
-                    left_span.size * (negative.to_f64() / total_qty).clamp(0.0, 1.0) as f32;
-                let positive_width = left_span.size - negative_width;
-
-                if negative_width > 0.0 {
-                    frame.fill_rectangle(
-                        Point::new(left_span.start, row_span.start),
-                        Size::new(negative_width, row_span.size),
-                        sell_color,
-                    );
-                }
-                if positive_width > 0.0 {
-                    frame.fill_rectangle(
-                        Point::new(left_span.start + negative_width, row_span.start),
-                        Size::new(positive_width, row_span.size),
-                        buy_color,
-                    );
-                }
-            };
             if let Some(rows) = rows {
-                for (y, positive, negative) in rows.rows() {
-                    draw_row(y, rows.bucket_height, positive, negative);
+                for (y, positive, negative, unknown) in rows.rows() {
+                    draw_row(y, rows.bucket_height, positive, negative, unknown);
                 }
             } else {
                 for level in &distribution.levels {
@@ -293,6 +305,7 @@ impl<'a> VolumeProfileObject<'a> {
                         footprint::row_height(scene, level.price, tick_size, anchor),
                         level.positive_qty,
                         level.negative_qty,
+                        level.unknown_qty,
                     );
                 }
             }

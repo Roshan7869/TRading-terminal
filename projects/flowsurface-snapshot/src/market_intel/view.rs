@@ -1,7 +1,9 @@
 //! Drawer views. Everything shown here is precomputed by the tick or by an
 //! update, so drawing never walks the ticker universe.
 
-use super::{Currency, LiquidationFeed, MarketIntel, Message, OptionsView, VENUES};
+use super::{
+    CLOCK_NOTICE_MS, Currency, LiquidationFeed, MarketIntel, Message, OptionsView, VENUES,
+};
 use crate::screen::dashboard::DrawerKind;
 use crate::style::{self, text_size};
 
@@ -283,6 +285,12 @@ impl MarketIntel {
             .then(|| small("Demo workspace is offline: market data is not fetched here.").into())
     }
 
+    /// The largest live-clock lag seen, kept until restart.
+    pub(super) fn clock_note(&self) -> Option<String> {
+        let lag = self.clock.values().map(|clock| clock.max_ahead_ms).max()?;
+        (lag > CLOCK_NOTICE_MS).then(|| format!("PC clock is about {} s slow", lag / 1_000))
+    }
+
     /// The scan's liquidation line: wanted venues only, plus Hyperliquid.
     pub(super) fn liquidation_note(&self) -> Option<String> {
         let feeds: Vec<String> = LIQUIDATION_VENUES
@@ -357,6 +365,9 @@ impl MarketIntel {
         body = body.push(small(status));
 
         if let Some(note) = self.liquidation_note() {
+            body = body.push(small(note));
+        }
+        if let Some(note) = self.clock_note() {
             body = body.push(small(note));
         }
 
