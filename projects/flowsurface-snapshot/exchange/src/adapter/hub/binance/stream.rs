@@ -383,7 +383,7 @@ impl WsAdapter for TradeAdapter {
     }
 
     async fn on_connected(&mut self) -> Vec<Event> {
-        self.buffer.flush()
+        self.buffer.on_connected()
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
@@ -400,7 +400,7 @@ impl WsAdapter for TradeAdapter {
                     qty_norm.normalize_qty(de_trade.qty, de_trade.price),
                 );
 
-                self.buffer.push_with_seq(ticker, trade, de_trade.agg_id);
+                self.buffer.push_with_seq(ticker, trade, de_trade.agg_id)?;
             } else {
                 log::error!("Ticker info not found for ticker: {ticker}");
                 return Err("Received trade for unknown ticker".to_string());
@@ -983,5 +983,68 @@ mod depth_sync_tests {
         assert_eq!(run(&[diff(101, 110, 50)]), "r");
         assert_eq!(run(&[diff(101, 110, 100)]), "a");
         assert_eq!(run(&[diff(90, 100, 80)]), "a");
+    }
+
+    #[test]
+    fn trade_adapter_resets_seq_on_reconnect_and_errors_on_conflict() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let ticker = Ticker::new("BTCUSDT", Exchange::BinanceLinear);
+            let info = TickerInfo::new(ticker, 0.1, 0.001, None);
+            let norm = QtyNormalization::with_raw_qty_unit(
+                false,
+                info,
+                raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+            );
+            let mut map = HashMap::new();
+            map.insert(ticker, (info, norm));
+            let mut adapter = TradeAdapter {
+                market: MarketKind::LinearPerps,
+                buffer: TradeBuffer::new(map.into_iter().collect()),
+                stream: "btcusdt@aggTrade".to_string(),
+                proxy_cfg: None,
+            };
+
+            let trade_json = |agg_id: u64, price: &str| {
+                format!(
+                    r#"{{"stream":"btcusdt@aggTrade","data":{{"a":{agg_id},"T":1000,"p":"{price}","q":"1.0","m":false}}}}"#
+                )
+            };
+
+            assert!(adapter.on_connected().await.is_empty());
+            adapter
+                .on_text(trade_json(100, "50000.0").as_bytes())
+                .await
+                .expect("first trade");
+            let events = adapter.on_tick().await;
+            assert_eq!(events.len(), 1);
+            let Event::TradesReceived(_, _, _, meta) = &events[0] else {
+                panic!("expected trades");
+            };
+            assert_eq!(meta.coverage, UpdateCoverage::Complete);
+
+            // Reconnect clears last_seq and marks next batch Gapped.
+            assert!(adapter.on_connected().await.is_empty());
+            adapter
+                .on_text(trade_json(1, "50000.0").as_bytes())
+                .await
+                .expect("trade after reconnect");
+            let events = adapter.on_tick().await;
+            assert_eq!(events.len(), 1);
+            let Event::TradesReceived(_, _, trades, meta) = &events[0] else {
+                panic!("expected trades");
+            };
+            assert_eq!(trades.len(), 1);
+            assert_eq!(meta.coverage, UpdateCoverage::Gapped);
+
+            // Duplicate seq with conflicting price errors to trigger resync.
+            let err = adapter
+                .on_text(trade_json(1, "50100.0").as_bytes())
+                .await
+                .expect_err("conflict must return Err");
+            assert!(err.contains("mismatch"), "unexpected error: {err}");
+        });
     }
 }

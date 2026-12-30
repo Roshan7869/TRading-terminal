@@ -65,6 +65,8 @@ pub struct SonicKline {
     pub volume: f64,
     #[serde(rename = "interval")]
     pub interval: String,
+    #[serde(default)]
+    pub confirm: Option<bool>,
 }
 
 enum StreamData {
@@ -649,6 +651,14 @@ impl WsAdapter for KlineAdapter {
         if let Ok(StreamData::Kline(ticker, de_kline_vec)) =
             feed_de(payload, None, self.market_type)
         {
+            // Bybit `ts` is the envelope generation time, distinct from candle start
+            // and the per-candle timestamp of the last matched trade.
+            #[derive(Deserialize)]
+            struct KlineEnvelope {
+                ts: u64,
+            }
+            let envelope: KlineEnvelope = sonic_rs::from_slice(payload)
+                .map_err(|error| format!("Invalid Bybit kline timestamp: {error}"))?;
             let mut events = Vec::new();
             for de_kline in &de_kline_vec {
                 if let Some(timeframe) = string_to_timeframe(&de_kline.interval) {
@@ -666,15 +676,16 @@ impl WsAdapter for KlineAdapter {
                             ticker_info.min_ticksize,
                         );
 
-                        let meta = UpdateMeta::new(
+                        let mut meta = UpdateMeta::new(
                             1,
                             ticker_info,
-                            kline.time,
+                            UnixMs::new(envelope.ts),
                             UnixMs::now(),
                             None,
                             None,
                             UpdateCoverage::Complete,
                         );
+                        meta.kline_confirmed = de_kline.confirm;
 
                         events.push(Event::KlineReceived(
                             StreamKind::Kline {
@@ -839,6 +850,49 @@ mod tests {
         let events = adapter.on_text(&book("delta", 13, "7")).await.unwrap();
         assert_eq!(coverage(&events), Some(UpdateCoverage::Gapped));
         assert!(adapter.on_text(&book("delta", 14, "7")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn kline_keeps_message_time_and_confirmation() {
+        let ticker_info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BybitLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        let mut adapter = KlineAdapter {
+            market_type: MarketKind::LinearPerps,
+            ticker_info_map: [(
+                ticker_info.ticker,
+                (
+                    ticker_info,
+                    QtyNormalization::with_raw_qty_unit(
+                        false,
+                        ticker_info,
+                        raw_qty_unit_from_market_type(MarketKind::LinearPerps),
+                    ),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+            subscribe_message: serde_json::Value::Null,
+            proxy_cfg: None,
+        };
+        for (confirm, expected) in [("true", Some(true)), ("false", Some(false)), ("null", None)] {
+            let frame = format!(
+                r#"{{"topic":"kline.1.BTCUSDT","ts":1700000001234,"data":[{{"start":1700000000000,"timestamp":1700000001111,"interval":"1","open":"100","high":"101","low":"99","close":"100","volume":"2","confirm":{confirm}}}]}}"#
+            );
+            let events = adapter.on_text(frame.as_bytes()).await.unwrap();
+            let [Event::KlineReceived(_, kline, meta)] = events.as_slice() else {
+                panic!("expected a kline event");
+            };
+            assert_eq!(kline.time, UnixMs::new(1700000000000));
+            assert_eq!(meta.exchange_time, UnixMs::new(1700000001234));
+            assert_eq!(meta.kline_confirmed, expected);
+            assert_eq!(meta.source_sequence, None);
+        }
+        let missing_ts = br#"{"topic":"kline.1.BTCUSDT","data":[{"start":1700000000000,"interval":"1","open":"100","high":"101","low":"99","close":"100","volume":"2","confirm":true}]}"#;
+        assert!(adapter.on_text(missing_ts).await.is_err());
     }
 
     #[test]

@@ -141,7 +141,22 @@ pub enum Event {
     MiniTickersListInteraction(modal::pane::mini_tickers_list::Message),
 }
 
+// REST rows remain private until a later exchange event confirms the live boundary.
+struct CandleRepair {
+    from: UnixMs,
+    end: UnixMs,
+    generation: u64,
+    latest: UnixMs,
+    request: Option<uuid::Uuid>,
+    ready: Option<Vec<Kline>>,
+    retry_at: Instant,
+}
+
 pub struct State {
+    pending_study_bars: FxHashMap<StreamKind, std::collections::BTreeMap<UnixMs, Kline>>,
+    unresolved_trades: Vec<StreamKind>,
+    candle_anchors: FxHashMap<StreamKind, (UnixMs, UnixMs)>,
+    candle_repairs: FxHashMap<StreamKind, CandleRepair>,
     preset_editor: preset_editor::State,
     inspector: Option<InspectorPage>,
     id: uuid::Uuid,
@@ -169,6 +184,8 @@ pub struct State {
     pub last_rejection: Option<RejectionInfo>,
     pub rejected_count: u64,
     pub feed_source: FeedSource,
+    disconnected_streams: Vec<StreamKind>,
+    unreconciled_klines: Vec<StreamKind>,
     pending_paint: bool,
     coalesced_paint_count: u64,
     paint_flush_count: u64,
@@ -349,10 +366,12 @@ impl State {
 
     pub fn set_feed_source(&mut self, source: FeedSource, next_generation: u64) {
         self.clear_for_instrument_switch(next_generation);
+        self.disconnected_streams.clear();
         self.feed_source = source;
         if source == FeedSource::None {
             self.selected_instrument = None;
             self.units = None;
+            self.disconnected_streams.clear();
             self.streams = ResolvedStream::Ready(Vec::new());
             self.content = Content::placeholder(self.content.kind());
             // Without an instrument there is no book to resync.
@@ -362,15 +381,35 @@ impl State {
         self.refresh_ui_snapshot();
     }
 
-    pub fn mark_live_disconnected(&mut self) {
+    pub fn mark_live_disconnected(&mut self, stream: Option<&StreamKind>) {
+        if let Some(lost) = stream {
+            self.candle_repairs.remove(lost);
+        } else {
+            self.candle_repairs.clear();
+        }
+        if let Some(stream) = stream
+            && !self.disconnected_streams.contains(stream)
+        {
+            self.disconnected_streams.push(*stream);
+        }
         if matches!(self.feed_source, FeedSource::Live { .. }) {
             self.feed_source = FeedSource::Live { connected: false };
             self.refresh_ui_snapshot();
         }
     }
 
-    fn mark_live_connected_on_ingest(&mut self) {
-        if matches!(self.feed_source, FeedSource::Live { connected: false }) {
+    fn mark_live_connected_on_ingest(&mut self, stream: &StreamKind) {
+        let desired = &self.streams;
+        self.disconnected_streams.retain(|blocked| {
+            blocked != stream
+                && desired
+                    .ready_iter()
+                    .is_none_or(|mut streams| streams.any(|current| current == blocked))
+        });
+        if self.disconnected_streams.is_empty()
+            && self.unreconciled_klines.is_empty()
+            && matches!(self.feed_source, FeedSource::Live { connected: false })
+        {
             self.feed_source = FeedSource::Live { connected: true };
         }
     }
@@ -420,6 +459,11 @@ impl State {
         self.last_kline_sequence = None;
         self.last_trade_sequences.clear();
         self.last_kline_sequences.clear();
+        self.unreconciled_klines.clear();
+        self.pending_study_bars.clear();
+        self.unresolved_trades.clear();
+        self.candle_anchors.clear();
+        self.candle_repairs.clear();
         self.session = None;
         self.coverage = None;
         self.last_rejection = None;
@@ -531,9 +575,11 @@ impl State {
         if meta.coverage == UpdateCoverage::Snapshot {
             self.content.resync_depth_snapshot(depth, update_t);
             self.depth_sync = DepthSyncStatus::Synced;
-            self.analytics_status = AnalyticsStatus::Active;
+            if self.unreconciled_klines.is_empty() {
+                self.analytics_status = AnalyticsStatus::Active;
+            }
             self.last_depth_sequence = meta.source_sequence;
-            self.mark_live_connected_on_ingest();
+            self.mark_live_connected_on_ingest(stream);
             self.stamp_accepted_meta(&meta);
             self.request_paint();
             self.refresh_ui_snapshot();
@@ -609,7 +655,7 @@ impl State {
         if let Some(seq) = meta.source_sequence {
             self.last_depth_sequence = Some(seq);
         }
-        self.mark_live_connected_on_ingest();
+        self.mark_live_connected_on_ingest(stream);
         self.stamp_accepted_meta(&meta);
         self.request_paint();
         self.refresh_ui_snapshot();
@@ -641,6 +687,7 @@ impl State {
         // on non-depth panes, clears a gap pause. Depth-backed panes resume
         // only via a depth snapshot, handled in `ingest_live_depth`.
         if meta.coverage == UpdateCoverage::Snapshot {
+            self.unresolved_trades.retain(|pending| pending != stream);
             // Lag/coverage are observed before the payload is ingested.
             self.content.observe_update_meta(stream, &meta);
             self.content.ingest_live_trades(stream, buffer, update_t);
@@ -648,11 +695,16 @@ impl State {
                 self.last_trade_sequence = Some(seq);
                 self.last_trade_sequences.insert(inst_id, seq);
             }
-            if self.analytics_status.is_paused() && !depth_backed {
+            if self.analytics_status.is_paused()
+                && self.unresolved_trades.is_empty()
+                && !depth_backed
+                && self.unreconciled_klines.is_empty()
+            {
                 self.analytics_status = AnalyticsStatus::Active;
                 self.content.set_analytics_paused(false);
+                self.flush_study_bars();
             }
-            self.mark_live_connected_on_ingest();
+            self.mark_live_connected_on_ingest(stream);
             self.stamp_accepted_meta(&meta);
             self.request_paint();
             self.refresh_ui_snapshot();
@@ -693,6 +745,9 @@ impl State {
                 RejectionKind::SequenceGap
             };
             meta.coverage = UpdateCoverage::Gapped;
+            if !self.unresolved_trades.contains(stream) {
+                self.unresolved_trades.push(*stream);
+            }
             // Trade gaps leave depth alone: depth has its own sequence chain
             // and resyncs only on a depth gap.
             self.pause_analytics_on_gap(
@@ -721,8 +776,12 @@ impl State {
             // Contiguous resumption after a gap lifts the pause. Ladder/heatmap
             // panes resume only while their depth is synced, since a depth
             // gap (or a missing depth snapshot) keeps them waiting.
-            self.analytics_status = AnalyticsStatus::Active;
-            self.content.set_analytics_paused(false);
+            self.unresolved_trades.retain(|pending| pending != stream);
+            if self.unresolved_trades.is_empty() && self.unreconciled_klines.is_empty() {
+                self.analytics_status = AnalyticsStatus::Active;
+                self.content.set_analytics_paused(false);
+                self.flush_study_bars();
+            }
         }
 
         // Lag/coverage are observed before the payload is ingested.
@@ -732,11 +791,170 @@ impl State {
             self.last_trade_sequence = Some(seq);
             self.last_trade_sequences.insert(inst_id, seq);
         }
-        self.mark_live_connected_on_ingest();
+        self.mark_live_connected_on_ingest(stream);
         self.stamp_accepted_meta(&meta);
         self.request_paint();
         self.refresh_ui_snapshot();
         true
+    }
+
+    fn flush_study_bars(&mut self) {
+        for (stream, rows) in self.pending_study_bars.drain() {
+            for bar in rows.into_values() {
+                self.content.ingest_live_kline(&stream, &bar);
+            }
+        }
+    }
+
+    fn apply_candle(&mut self, stream: &StreamKind, bar: &Kline) -> bool {
+        // Main series can accept raw bars with evaluation disabled. Scanners and
+        // auxiliary timeframes cannot, so coalesce their updates until resumption.
+        let defer = self.analytics_status.is_paused()
+            && match (&self.content, stream) {
+                (Content::Scanner(Some(_)), _) => true,
+                (
+                    Content::Kline {
+                        chart: Some(chart), ..
+                    },
+                    StreamKind::Kline { timeframe, .. },
+                ) => chart.basis() != Basis::Time(*timeframe),
+                _ => false,
+            };
+        if defer {
+            let rows = self.pending_study_bars.entry(*stream).or_default();
+            if rows.len() >= 4096 && !rows.contains_key(&bar.time) {
+                if !self.unreconciled_klines.contains(stream) {
+                    self.unreconciled_klines.push(*stream);
+                }
+                self.mark_live_disconnected(Some(stream));
+                return false;
+            }
+            rows.insert(bar.time, *bar);
+        } else {
+            self.content.ingest_live_kline(stream, bar);
+        }
+        true
+    }
+
+    pub(crate) fn pending_candle_repair(
+        &mut self,
+        now: Instant,
+    ) -> Option<(StreamKind, uuid::Uuid, UnixMs, UnixMs)> {
+        if !self.feed_source.uses_live_transport() {
+            return None;
+        }
+        let (stream, repair) = self.candle_repairs.iter_mut().find(|(_, r)| {
+            r.request.is_none() && r.ready.is_none() && r.retry_at <= now && r.from < r.end
+        })?;
+        let id = uuid::Uuid::new_v4();
+        repair.request = Some(id);
+        Some((*stream, id, repair.from, repair.end))
+    }
+
+    pub(crate) fn finish_candle_repair(
+        &mut self,
+        stream: StreamKind,
+        id: uuid::Uuid,
+        result: Result<Vec<Kline>, String>,
+    ) {
+        let Some(r) = self.candle_repairs.get_mut(&stream) else {
+            return;
+        };
+        if r.request != Some(id) || r.generation < self.subscription_generation {
+            return;
+        }
+        r.request = None;
+        let StreamKind::Kline { timeframe, .. } = stream else {
+            return;
+        };
+        let step = timeframe.to_milliseconds();
+        let span = r.end.as_u64().saturating_sub(r.from.as_u64());
+        // Recheck coverage at publication, including synthetic/test responses.
+        r.ready = result.ok().filter(|rows| {
+            step > 0
+                && !rows.is_empty()
+                && span == step.saturating_mul(rows.len() as u64)
+                && rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| k.time == r.from.saturating_add(step.saturating_mul(i as u64)))
+        });
+        r.retry_at = Instant::now() + std::time::Duration::from_secs(15);
+    }
+
+    fn reconcile_candle(&mut self, stream: &StreamKind, bar: &Kline, meta: UpdateMeta) -> bool {
+        let StreamKind::Kline {
+            ticker_info,
+            timeframe,
+        } = stream
+        else {
+            return false;
+        };
+        let step = timeframe.to_milliseconds();
+        if !matches!(
+            ticker_info.exchange(),
+            exchange::adapter::Exchange::BybitLinear
+                | exchange::adapter::Exchange::BybitSpot
+                | exchange::adapter::Exchange::BybitInverse
+        ) || step == 0
+            || !bar.time.as_u64().is_multiple_of(step)
+            || meta.kline_confirmed != Some(false)
+            || meta.exchange_time < bar.time
+            || meta.exchange_time >= bar.time.saturating_add(step)
+            || !matches!(
+                meta.coverage,
+                UpdateCoverage::Gapped | UpdateCoverage::Complete
+            )
+        {
+            return false;
+        }
+        let Some(&(from, stamp)) = self.candle_anchors.get(stream) else {
+            return false;
+        };
+        if bar.time <= from || meta.exchange_time <= stamp {
+            return false;
+        }
+        if let Some(r) = self.candle_repairs.get_mut(stream) {
+            if meta.generation < r.generation || meta.exchange_time <= r.latest || bar.time < r.end
+            {
+                return false;
+            }
+            if r.generation == meta.generation
+                && r.end == bar.time
+                && meta.coverage == UpdateCoverage::Complete
+            {
+                r.latest = meta.exchange_time;
+                let Some(rows) = r.ready.take() else {
+                    return false;
+                };
+                for row in rows {
+                    if !self.apply_candle(stream, &row) {
+                        return false;
+                    }
+                }
+                self.candle_repairs.remove(stream);
+                self.unreconciled_klines.retain(|pending| pending != stream);
+                if self.unreconciled_klines.is_empty() && self.unresolved_trades.is_empty() {
+                    self.analytics_status = AnalyticsStatus::Active;
+                    self.content.set_analytics_paused(false);
+                    self.flush_study_bars();
+                }
+                return true;
+            }
+        }
+        self.candle_repairs.insert(
+            *stream,
+            CandleRepair {
+                from,
+                end: bar.time,
+                generation: meta.generation,
+                latest: meta.exchange_time,
+                request: None,
+                ready: None,
+                retry_at: Instant::now(),
+            },
+        );
+        false
     }
 
     pub fn ingest_live_kline(
@@ -754,24 +972,76 @@ impl State {
         let inst_id = stream.ticker_info().instrument_id();
         let last_seq = self.last_kline_sequences.get(&inst_id).copied();
 
-        // Snapshot bars resynchronize the chain outright and clear a pause.
+        if meta.kline_confirmed.is_some()
+            && meta.coverage == UpdateCoverage::Complete
+            && self
+                .candle_anchors
+                .get(stream)
+                .is_some_and(|(time, stamp)| kline.time < *time || meta.exchange_time < *stamp)
+        {
+            return false;
+        }
+        // A socket can reconnect without a delivery-layer gap marker.
+        let mut meta = meta;
+        if meta.coverage == UpdateCoverage::Complete
+            && meta.kline_confirmed.is_some()
+            && !self.unreconciled_klines.contains(stream)
+            && let StreamKind::Kline { timeframe, .. } = stream
+            && let Some(&(last, _)) = self.candle_anchors.get(stream)
+            && (kline.time > last.saturating_add(timeframe.to_milliseconds())
+                || (self.disconnected_streams.contains(stream) && kline.time > last))
+        {
+            meta.coverage = UpdateCoverage::Gapped;
+        }
+        // Any loss supersedes the pending request, even on a confirmed or malformed boundary.
+        if meta.coverage == UpdateCoverage::Gapped
+            || self.candle_repairs.get(stream).is_some_and(|r| {
+                meta.generation != r.generation
+                    || kline.time > r.end
+                    || (kline.time == r.end && meta.kline_confirmed == Some(true))
+            })
+        {
+            self.candle_repairs.remove(stream);
+        }
+        // Snapshot publishers supply a separate recovery contract.
         if meta.coverage == UpdateCoverage::Snapshot {
+            self.candle_repairs.remove(stream);
+            self.candle_anchors
+                .insert(*stream, (kline.time, meta.exchange_time));
+            self.unreconciled_klines.retain(|pending| pending != stream);
             // Lag/coverage are observed before the payload is ingested.
             self.content.observe_update_meta(stream, &meta);
-            self.content.ingest_live_kline(stream, kline);
+            if !self.apply_candle(stream, kline) {
+                return false;
+            }
             if let Some(seq) = meta.source_sequence {
                 self.last_kline_sequence = Some(seq);
                 self.last_kline_sequences.insert(inst_id, seq);
             }
-            if self.analytics_status.is_paused() {
+            if self.analytics_status.is_paused()
+                && self.unreconciled_klines.is_empty()
+                && self.unresolved_trades.is_empty()
+            {
                 self.analytics_status = AnalyticsStatus::Active;
                 self.content.set_analytics_paused(false);
+                self.flush_study_bars();
             }
-            self.mark_live_connected_on_ingest();
+            self.mark_live_connected_on_ingest(stream);
             self.stamp_accepted_meta(&meta);
             self.request_paint();
             self.refresh_ui_snapshot();
             return true;
+        }
+
+        if self.unreconciled_klines.contains(stream) && !self.reconcile_candle(stream, kline, meta)
+        {
+            self.record_rejection(
+                RejectionKind::CoverageGap,
+                "kline gap unresolved; reload chart history or await a verified snapshot"
+                    .to_string(),
+                &meta,
+            );
+            return false;
         }
 
         if let (Some(seq), Some(last)) = (meta.source_sequence, last_seq)
@@ -800,11 +1070,23 @@ impl State {
             } else {
                 RejectionKind::SequenceGap
             };
+            if meta.source_sequence.is_none() {
+                self.mark_live_disconnected(Some(stream));
+                if !self.unreconciled_klines.contains(stream) {
+                    self.unreconciled_klines.push(*stream);
+                    self.reconcile_candle(stream, kline, meta);
+                }
+            }
             self.pause_analytics_on_gap(
-                format!(
-                    "kline gap at seq {:?} (last {last_seq:?})",
-                    meta.source_sequence
-                ),
+                if meta.source_sequence.is_none() {
+                    "kline gap unresolved; reload chart history or await a verified snapshot"
+                        .to_string()
+                } else {
+                    format!(
+                        "kline gap at seq {:?} (last {last_seq:?})",
+                        meta.source_sequence
+                    )
+                },
                 false,
             );
             // Re-anchor at the gapped update (see `ingest_live_trades`) so a
@@ -825,6 +1107,8 @@ impl State {
         }
 
         let resumed = self.analytics_status.is_paused()
+            && self.unresolved_trades.is_empty()
+            && self.unreconciled_klines.is_empty()
             && last_seq.is_some_and(|last| {
                 meta.prev_source_sequence == Some(last)
                     || meta.source_sequence == Some(last.saturating_add(1))
@@ -832,16 +1116,21 @@ impl State {
         if resumed {
             self.analytics_status = AnalyticsStatus::Active;
             self.content.set_analytics_paused(false);
+            self.flush_study_bars();
         }
 
         // Lag/coverage are observed before the payload is ingested.
         self.content.observe_update_meta(stream, &meta);
-        self.content.ingest_live_kline(stream, kline);
+        if !self.apply_candle(stream, kline) {
+            return false;
+        }
+        self.candle_anchors
+            .insert(*stream, (kline.time, meta.exchange_time));
         if let Some(seq) = meta.source_sequence {
             self.last_kline_sequence = Some(seq);
             self.last_kline_sequences.insert(inst_id, seq);
         }
-        self.mark_live_connected_on_ingest();
+        self.mark_live_connected_on_ingest(stream);
         self.stamp_accepted_meta(&meta);
         self.request_paint();
         self.refresh_ui_snapshot();
@@ -958,7 +1247,29 @@ impl State {
         if *streams == desired {
             return false;
         }
+        self.disconnected_streams
+            .retain(|stream| desired.contains(stream));
+        self.unreconciled_klines
+            .retain(|stream| desired.contains(stream));
+        self.pending_study_bars
+            .retain(|stream, _| desired.contains(stream));
+        self.unresolved_trades
+            .retain(|stream| desired.contains(stream));
+        if self.unresolved_trades.is_empty()
+            && self.unreconciled_klines.is_empty()
+            && matches!(&self.analytics_status, AnalyticsStatus::PausedOnGap { reason } if reason.starts_with("kline gap unresolved"))
+        {
+            self.analytics_status = AnalyticsStatus::Active;
+            self.content.set_analytics_paused(false);
+        }
+        self.candle_anchors
+            .retain(|stream, _| desired.contains(stream));
+        self.candle_repairs
+            .retain(|stream, _| desired.contains(stream));
         *streams = desired;
+        if !self.analytics_status.is_paused() {
+            self.flush_study_bars();
+        }
         true
     }
 
@@ -1048,6 +1359,7 @@ impl State {
             self.selected_instrument = None;
             self.units = None;
             self.content = Content::placeholder(kind);
+            self.disconnected_streams.clear();
             self.streams = ResolvedStream::Ready(Vec::new());
             self.reconcile_inspector();
             self.refresh_ui_snapshot();
@@ -1198,6 +1510,8 @@ impl State {
         self.content.clear_stale_state();
         self.content = content;
         self.reconcile_inspector();
+        self.disconnected_streams
+            .retain(|stream| streams.contains(stream));
         self.streams = ResolvedStream::Ready(streams.clone());
         // Preserve the pane's existing feed mode across reconfiguration:
         // DEMO/REPLAY/PAPER panes stay in their mode (the demo pipeline
@@ -1664,6 +1978,7 @@ impl State {
                 self.settings.visual_config = None;
 
                 if !matches!(kind, ContentKind::Starter) {
+                    self.disconnected_streams.clear();
                     self.streams = ResolvedStream::waiting(vec![]);
                     let modal = Modal::MiniTickersList(MiniPanel::new());
 
@@ -1677,6 +1992,7 @@ impl State {
                     // snapshot, and ask the dashboard to refresh streams.
                     self.clear_for_instrument_switch(self.subscription_generation);
                     self.modal = None;
+                    self.disconnected_streams.clear();
                     self.streams = ResolvedStream::Ready(Vec::new());
                     self.selected_instrument = None;
                     self.units = None;
@@ -2963,6 +3279,12 @@ impl Default for State {
             last_rejection: None,
             rejected_count: 0,
             feed_source: FeedSource::None,
+            disconnected_streams: Vec::new(),
+            unreconciled_klines: Vec::new(),
+            pending_study_bars: FxHashMap::default(),
+            unresolved_trades: Vec::new(),
+            candle_anchors: FxHashMap::default(),
+            candle_repairs: FxHashMap::default(),
             pending_paint: false,
             coalesced_paint_count: 0,
             paint_flush_count: 0,
@@ -3188,6 +3510,355 @@ mod tests {
         adapter::{AdapterHandles, Exchange},
         unit::{Price, Qty},
     };
+
+    #[test]
+    fn bybit_recovery_publishes_verified_chart_rows_only_on_fresh_open() {
+        let ticker = bybit_btc();
+        let mut state = State::new();
+        let streams = state.set_content_and_streams(vec![ticker], ContentKind::CandlestickChart);
+        let stream = *streams
+            .iter()
+            .find(|s| matches!(s, StreamKind::Kline { .. }))
+            .unwrap();
+        let StreamKind::Kline { timeframe, .. } = stream else {
+            unreachable!()
+        };
+        let step = timeframe.to_milliseconds();
+        let from = step * 100;
+        state.feed_source = FeedSource::Live { connected: true };
+        let meta = |time, coverage| {
+            let mut value = UpdateMeta::new(
+                state.subscription_generation,
+                ticker,
+                UnixMs::from_millis(time),
+                UnixMs::from_millis(time),
+                None,
+                None,
+                coverage,
+            );
+            value.kline_confirmed = Some(false);
+            value
+        };
+        let anchor_meta = meta(from + 1, UpdateCoverage::Complete);
+        let gap_meta = meta(from + 2 * step + 1, UpdateCoverage::Gapped);
+        let stale_meta = meta(from + 2 * step + 1, UpdateCoverage::Complete);
+        let fresh_meta = meta(from + 2 * step + 2, UpdateCoverage::Complete);
+        let rows = |s: &State| match &s.content {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => chart.series()[0]
+                .points()
+                .map(|point| {
+                    (
+                        point.kline.time,
+                        point.kline.open,
+                        point.kline.high,
+                        point.kline.low,
+                        point.kline.close,
+                        point.kline.volume,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            _ => panic!("expected initialized candlestick chart"),
+        };
+        assert!(state.ingest_live_kline(&stream, &test_kline(100.0, from), anchor_meta, 0));
+        let before = rows(&state);
+        let open = test_kline(999.0, from + 2 * step);
+        assert!(!state.ingest_live_kline(&stream, &open, gap_meta, 0));
+        let (requested_stream, id, start, end) =
+            state.pending_candle_repair(Instant::now()).unwrap();
+        assert_eq!(requested_stream, stream);
+        assert_eq!(start, UnixMs::from_millis(from));
+        assert_eq!(end, UnixMs::from_millis(from + 2 * step));
+        let closed = vec![test_kline(110.0, from), test_kline(220.0, from + step)];
+        state.finish_candle_repair(stream, id, Ok(closed.clone()));
+        assert_eq!(rows(&state), before, "REST completion must remain buffered");
+        assert!(!state.ingest_live_kline(&stream, &open, stale_meta, 0));
+        assert_eq!(
+            rows(&state),
+            before,
+            "replayed boundary event must not publish repairs"
+        );
+        assert!(state.ingest_live_kline(&stream, &open, fresh_meta, 0));
+        let expected = closed
+            .iter()
+            .chain(std::iter::once(&open))
+            .map(|bar| (bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows(&state),
+            expected,
+            "chart must replace anchor and insert every repaired closed bar plus live open"
+        );
+        assert!(!state.analytics_status.is_paused());
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+    }
+
+    #[test]
+    fn scanner_retains_other_stream_updates_while_candle_and_trade_gaps_overlap() {
+        let mut state = State::new();
+        let ticker = bybit_btc();
+        state.set_content_and_streams(vec![ticker], ContentKind::Scanner);
+        let stream = StreamKind::Kline {
+            ticker_info: ticker,
+            timeframe: Timeframe::M1,
+        };
+        let trades = StreamKind::Trades {
+            ticker_info: ticker,
+        };
+        state.streams = ResolvedStream::Ready(vec![stream, trades]);
+        state.feed_source = FeedSource::Live { connected: true };
+        state.unresolved_trades.push(trades);
+        state.pause_analytics_on_gap("trade gap", false);
+        let generation = state.subscription_generation;
+        let send = |state: &mut State, time, stamp, coverage| {
+            let mut meta = UpdateMeta::new(
+                generation,
+                ticker,
+                UnixMs::new(stamp),
+                UnixMs::new(stamp),
+                None,
+                None,
+                coverage,
+            );
+            meta.kline_confirmed = Some(false);
+            state.ingest_live_kline(&stream, &test_kline(100.0, time), meta, 0)
+        };
+        assert!(send(&mut state, 60_000, 60_010, UpdateCoverage::Complete));
+        assert!(send(&mut state, 60_000, 60_020, UpdateCoverage::Complete));
+        assert_eq!(state.pending_study_bars[&stream].len(), 1);
+        assert!(!send(&mut state, 180_000, 180_010, UpdateCoverage::Gapped));
+        let (_, id, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
+        state.finish_candle_repair(
+            stream,
+            id,
+            Ok(vec![test_kline(110.0, 60_000), test_kline(120.0, 120_000)]),
+        );
+        assert!(send(&mut state, 180_000, 180_020, UpdateCoverage::Complete));
+        assert!(state.analytics_status.is_paused());
+        assert_eq!(state.pending_study_bars[&stream].len(), 3);
+        assert_eq!(
+            state.pending_study_bars[&stream][&UnixMs::new(60_000)],
+            test_kline(110.0, 60_000)
+        );
+        let meta = UpdateMeta::new(
+            generation,
+            ticker,
+            UnixMs::new(180_030),
+            UnixMs::new(180_030),
+            None,
+            None,
+            UpdateCoverage::Snapshot,
+        );
+        assert!(state.ingest_live_trades(&trades, &[], UnixMs::new(180_030), meta, 0));
+        assert!(!state.analytics_status.is_paused());
+        assert!(state.pending_study_bars.is_empty());
+    }
+
+    #[test]
+    fn bybit_network_gap_invalidates_inflight_history_across_markets() {
+        for exchange in [
+            Exchange::BybitLinear,
+            Exchange::BybitSpot,
+            Exchange::BybitInverse,
+        ] {
+            let ticker = TickerInfo::new(Ticker::new("BTCUSDT", exchange), 0.1, 0.001, None);
+            let stream = StreamKind::Kline {
+                ticker_info: ticker,
+                timeframe: Timeframe::M1,
+            };
+            let mut state = State::new();
+            state.streams = ResolvedStream::Ready(vec![stream]);
+            state.feed_source = FeedSource::Live { connected: true };
+            let send = |state: &mut State, time, stamp| {
+                let mut meta = UpdateMeta::new(
+                    1,
+                    ticker,
+                    UnixMs::new(stamp),
+                    UnixMs::new(stamp),
+                    None,
+                    None,
+                    UpdateCoverage::Complete,
+                );
+                meta.kline_confirmed = Some(false);
+                state.ingest_live_kline(&stream, &test_kline(100.0, time), meta, 0)
+            };
+            assert!(send(&mut state, 60_000, 60_010));
+            state.mark_live_disconnected(Some(&stream));
+            assert!(!send(&mut state, 120_000, 120_010));
+            let (_, old, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
+            state.mark_live_disconnected(Some(&stream));
+            state.finish_candle_repair(stream, old, Ok(vec![test_kline(100.0, 60_000)]));
+            assert!(!send(&mut state, 120_000, 120_020));
+            let (_, new, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
+            assert_ne!(old, new);
+            state.finish_candle_repair(stream, new, Ok(vec![test_kline(100.0, 60_000)]));
+            assert!(send(&mut state, 120_000, 120_030));
+        }
+    }
+
+    #[test]
+    fn bybit_repair_requires_current_complete_history_and_newer_open_event() {
+        let ticker = bybit_btc();
+        let stream = StreamKind::Kline {
+            ticker_info: ticker,
+            timeframe: Timeframe::M1,
+        };
+        let mut state = State::new();
+        state.streams = ResolvedStream::Ready(vec![stream]);
+        state.feed_source = FeedSource::Live { connected: true };
+        let send = |state: &mut State, time, stamp, coverage, confirmed| {
+            let mut meta = UpdateMeta::new(
+                1,
+                ticker,
+                UnixMs::new(stamp),
+                UnixMs::new(stamp),
+                None,
+                None,
+                coverage,
+            );
+            meta.kline_confirmed = confirmed;
+            state.ingest_live_kline(&stream, &test_kline(100.0, time), meta, 0)
+        };
+        let complete = UpdateCoverage::Complete;
+        let gap = UpdateCoverage::Gapped;
+        let open = Some(false);
+        assert!(send(&mut state, 60_000, 60_010, complete, open));
+        assert!(!send(&mut state, 180_000, 180_010, gap, open));
+        let now = Instant::now();
+        let (_, id, start, end) = state.pending_candle_repair(now).unwrap();
+        assert_eq!((start.as_u64(), end.as_u64()), (60_000, 180_000));
+        assert!(state.pending_candle_repair(now).is_none());
+        let rows = vec![test_kline(101.0, 60_000), test_kline(102.0, 120_000)];
+        state.finish_candle_repair(stream, uuid::Uuid::new_v4(), Ok(rows.clone()));
+        assert!(!send(&mut state, 180_000, 180_020, complete, open));
+        state.finish_candle_repair(stream, id, Ok(vec![rows[0]]));
+        assert!(!send(&mut state, 180_000, 180_030, complete, open));
+        assert!(state.analytics_status.is_paused());
+        let later = now + std::time::Duration::from_secs(30);
+        let (_, retry, _, _) = state.pending_candle_repair(later).unwrap();
+        state.finish_candle_repair(stream, retry, Err("timeout".into()));
+        assert!(state.analytics_status.is_paused());
+        let (_, retry2, _, _) = state.pending_candle_repair(later).unwrap();
+        state.finish_candle_repair(stream, retry2, Ok(rows.clone()));
+        assert!(!send(&mut state, 180_000, 180_031, gap, Some(true)));
+        assert!(!send(&mut state, 180_000, 180_032, complete, open));
+        let (_, new_id, _, _) = state.pending_candle_repair(Instant::now()).unwrap();
+        assert_ne!(new_id, retry2);
+        state.finish_candle_repair(stream, new_id, Ok(rows));
+        assert!(!send(&mut state, 180_000, 180_030, complete, open));
+        assert!(!send(&mut state, 180_000, 180_040, complete, None));
+        assert!(send(&mut state, 180_000, 180_050, complete, open));
+        assert!(!state.analytics_status.is_paused());
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+        assert!(!send(&mut state, 120_000, 120_010, complete, open));
+    }
+
+    #[test]
+    fn sequence_less_kline_gap_stays_paused_until_snapshot() {
+        let ticker = bybit_btc();
+        let stream = StreamKind::Kline {
+            ticker_info: ticker,
+            timeframe: Timeframe::M5,
+        };
+        let mut state = State::new();
+        state.streams = ResolvedStream::Ready(vec![stream]);
+        state.feed_source = FeedSource::Live { connected: true };
+        let meta = |time, coverage| {
+            UpdateMeta::new(
+                0,
+                ticker,
+                UnixMs::from_millis(time),
+                UnixMs::from_millis(time),
+                None,
+                None,
+                coverage,
+            )
+        };
+        assert!(state.ingest_live_kline(
+            &stream,
+            &test_kline(100.0, 1000),
+            meta(1000, UpdateCoverage::Complete),
+            0
+        ));
+        assert!(!state.ingest_live_kline(
+            &stream,
+            &test_kline(101.0, 2000),
+            meta(2000, UpdateCoverage::Gapped),
+            0
+        ));
+        assert!(state.analytics_status.is_paused());
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: false });
+        assert!(!state.ingest_live_kline(
+            &stream,
+            &test_kline(102.0, 3000),
+            meta(3000, UpdateCoverage::Complete),
+            0
+        ));
+        assert_eq!(state.last_exchange_time, Some(UnixMs::from_millis(1000)));
+        assert!(state.analytics_status.is_paused());
+        assert!(!state.satisfies_public_feed_acceptance());
+        assert!(state.ingest_live_kline(
+            &stream,
+            &test_kline(103.0, 4000),
+            meta(4000, UpdateCoverage::Snapshot),
+            0
+        ));
+        assert!(!state.analytics_status.is_paused());
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+        assert_eq!(state.last_exchange_time, Some(UnixMs::from_millis(4000)));
+    }
+
+    #[test]
+    fn scoped_disconnect_tracks_current_desired_streams() {
+        let ticker_info = binance_btc();
+        let candle = StreamKind::Kline {
+            ticker_info,
+            timeframe: Timeframe::M5,
+        };
+        let trades = StreamKind::Trades { ticker_info };
+        let mut state = State::new();
+        state.feed_source = FeedSource::Live { connected: true };
+        state.streams = ResolvedStream::Ready(vec![candle, trades]);
+        state.mark_live_disconnected(Some(&candle));
+        state.set_subscription_generation(1);
+        state.streams = ResolvedStream::Ready(vec![candle, trades]);
+        state.mark_live_connected_on_ingest(&trades);
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: false });
+        state.streams = ResolvedStream::Ready(vec![trades]);
+        state.mark_live_connected_on_ingest(&trades);
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+        state.streams = ResolvedStream::Ready(vec![candle, trades]);
+        state.mark_live_disconnected(Some(&candle));
+        state.mark_live_connected_on_ingest(&candle);
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+        state.mark_live_disconnected(None);
+        state.mark_live_connected_on_ingest(&trades);
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+    }
+
+    #[test]
+    fn reconfiguring_same_instrument_preserves_retained_disconnect() {
+        let ticker = binance_btc();
+        let mut state = State::new();
+        let streams = state.set_content_and_streams_with_generation(
+            vec![ticker],
+            ContentKind::TimeAndSales,
+            1,
+        );
+        let retained = streams[0];
+        state.feed_source = FeedSource::Live { connected: true };
+        state.mark_live_disconnected(Some(&retained));
+        let updated = state.set_content_and_streams_with_generation(
+            vec![ticker],
+            ContentKind::TimeAndSales,
+            1,
+        );
+        assert!(updated.contains(&retained));
+        assert!(state.disconnected_streams.contains(&retained));
+        state.mark_live_connected_on_ingest(&retained);
+        assert_eq!(state.feed_source(), FeedSource::Live { connected: true });
+    }
 
     fn data_sources() -> DataSources {
         let client = reqwest::Client::new();

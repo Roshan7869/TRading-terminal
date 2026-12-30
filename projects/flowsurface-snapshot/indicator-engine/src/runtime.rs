@@ -603,6 +603,8 @@ pub struct IndicatorInstance {
     return_value: Option<Value>,
     call_depth: usize,
     call_site_stack: Vec<crate::hir::CallSiteId>,
+    call_site_paths: BTreeMap<Vec<crate::hir::CallSiteId>, crate::hir::CallSiteId>,
+    next_call_site_id: usize,
     max_bars_back: usize,
     quarantined: Option<RuntimeError>,
     resource_check_dirty: bool,
@@ -651,6 +653,8 @@ impl IndicatorInstance {
             return_value: None,
             call_depth: 0,
             call_site_stack: Vec::new(),
+            call_site_paths: BTreeMap::new(),
+            next_call_site_id: usize::MAX,
             max_bars_back: compiled.descriptor.max_bars_back,
             quarantined: None,
             resource_check_dirty: false,
@@ -1321,38 +1325,42 @@ impl IndicatorInstance {
                 end,
                 body,
             } => {
-                let mut index = self.evaluate_expression(start)?.as_int().unwrap_or(0);
-                let limit = self.evaluate_expression(end)?.as_int().unwrap_or(-1);
-                let mut iterations = 0usize;
-                while index <= limit {
-                    if iterations >= self.limits.max_evaluated_nodes {
-                        return Err(RuntimeError::ExecutionLimitExceeded);
-                    }
-                    if let Some(value) = self.locals.get_mut(target.0) {
-                        *value = Value::Int(index);
-                    }
-                    for statement in &body {
-                        self.execute_statement(*statement, output)?;
-                        if self.return_requested || self.break_requested || self.continue_requested
-                        {
+                let start_value = self.evaluate_expression(start)?.as_int();
+                let end_value = self.evaluate_expression(end)?.as_int();
+                if let (Some(mut index), Some(limit)) = (start_value, end_value) {
+                    let mut iterations = 0usize;
+                    while index <= limit {
+                        if iterations >= self.limits.max_evaluated_nodes {
+                            return Err(RuntimeError::ExecutionLimitExceeded);
+                        }
+                        if let Some(value) = self.locals.get_mut(target.0) {
+                            *value = Value::Int(index);
+                        }
+                        for statement in &body {
+                            self.execute_statement(*statement, output)?;
+                            if self.return_requested
+                                || self.break_requested
+                                || self.continue_requested
+                            {
+                                break;
+                            }
+                        }
+                        self.checkpoint(output)?;
+                        if self.return_requested {
                             break;
                         }
+                        if self.break_requested {
+                            self.break_requested = false;
+                            break;
+                        }
+                        self.continue_requested = false;
+                        index = index
+                            .checked_add(1)
+                            .ok_or(RuntimeError::ExecutionLimitExceeded)?;
+                        iterations = iterations
+                            .checked_add(1)
+                            .ok_or(RuntimeError::ExecutionLimitExceeded)?;
                     }
-                    self.checkpoint(output)?;
-                    if self.return_requested {
-                        break;
-                    }
-                    if self.break_requested {
-                        self.break_requested = false;
-                        break;
-                    }
-                    self.continue_requested = false;
-                    index = index
-                        .checked_add(1)
-                        .ok_or(RuntimeError::ExecutionLimitExceeded)?;
-                    iterations = iterations
-                        .checked_add(1)
-                        .ok_or(RuntimeError::ExecutionLimitExceeded)?;
                 }
             }
             StatementKind::ForEach {
@@ -1744,7 +1752,11 @@ impl IndicatorInstance {
                 if stateful {
                     self.resource_check_dirty = true;
                 }
-                let state_call_site = self.state_call_site(call_site);
+                let state_call_site = if stateful {
+                    self.state_call_site(call_site)?
+                } else {
+                    call_site
+                };
                 if Arc::strong_count(&self.working.intrinsics) > 1 {
                     let work = self
                         .working
@@ -1894,9 +1906,8 @@ impl IndicatorInstance {
             .unwrap_or(crate::hir::CallSiteId(slot.0));
         if self.state_owner(slot).is_some() && !self.call_site_stack.is_empty() {
             return self
-                .working
-                .function_states
-                .get(&self.state_call_site(call_site))
+                .lookup_state_call_site(call_site)
+                .and_then(|id| self.working.function_states.get(&id))
                 .and_then(StateValue::value);
         }
         self.working.states.get(slot.0).and_then(StateValue::value)
@@ -1912,9 +1923,8 @@ impl IndicatorInstance {
             .unwrap_or(crate::hir::CallSiteId(slot.0));
         if self.state_owner(slot).is_some() && !self.call_site_stack.is_empty() {
             return self
-                .working
-                .function_states
-                .get(&self.state_call_site(call_site))
+                .lookup_state_call_site(call_site)
+                .and_then(|id| self.working.function_states.get(&id))
                 .is_some_and(StateValue::is_initialized);
         }
         self.working
@@ -1933,7 +1943,7 @@ impl IndicatorInstance {
             .unwrap_or(crate::hir::CallSiteId(slot.0));
         self.resource_check_dirty = true;
         if self.state_owner(slot).is_some() && !self.call_site_stack.is_empty() {
-            let state_call_site = self.state_call_site(call_site);
+            let state_call_site = self.state_call_site(call_site)?;
             if Arc::strong_count(&self.working.function_states) > 1 {
                 let work = self
                     .working
@@ -1975,17 +1985,39 @@ impl IndicatorInstance {
             .flatten()
     }
 
-    fn state_call_site(&self, call_site: crate::hir::CallSiteId) -> crate::hir::CallSiteId {
+    fn lookup_state_call_site(
+        &self,
+        call_site: crate::hir::CallSiteId,
+    ) -> Option<crate::hir::CallSiteId> {
         if self.call_site_stack.is_empty() {
-            return call_site;
+            return Some(call_site);
         }
-        let mut value = call_site.0.wrapping_add(1);
-        for parent in &self.call_site_stack {
-            value = value
-                .wrapping_mul(1_000_003)
-                .wrapping_add(parent.0.wrapping_add(1));
+        let mut path = Vec::with_capacity(self.call_site_stack.len() + 1);
+        path.extend_from_slice(&self.call_site_stack);
+        path.push(call_site);
+        self.call_site_paths.get(&path).copied()
+    }
+
+    fn state_call_site(
+        &mut self,
+        call_site: crate::hir::CallSiteId,
+    ) -> Result<crate::hir::CallSiteId, RuntimeError> {
+        if self.call_site_stack.is_empty() {
+            return Ok(call_site);
         }
-        crate::hir::CallSiteId(value)
+        let mut path = Vec::with_capacity(self.call_site_stack.len() + 1);
+        path.extend_from_slice(&self.call_site_stack);
+        path.push(call_site);
+        if let Some(&id) = self.call_site_paths.get(&path) {
+            return Ok(id);
+        }
+        let id = crate::hir::CallSiteId(self.next_call_site_id);
+        self.next_call_site_id = self
+            .next_call_site_id
+            .checked_sub(1)
+            .ok_or(RuntimeError::ExecutionLimitExceeded)?;
+        self.call_site_paths.insert(path, id);
+        Ok(id)
     }
 
     fn charge(&mut self) -> Result<(), RuntimeError> {
@@ -2116,7 +2148,20 @@ impl IndicatorInstance {
                 self.call_site_stack
                     .capacity()
                     .saturating_mul(size_of::<crate::hir::CallSiteId>()),
-            );
+            )
+            .saturating_add(size_of::<
+                BTreeMap<Vec<crate::hir::CallSiteId>, crate::hir::CallSiteId>,
+            >())
+            .saturating_add(self.call_site_paths.iter().fold(0usize, |sum, (path, _)| {
+                sum.saturating_add(size_of::<(
+                    Vec<crate::hir::CallSiteId>,
+                    crate::hir::CallSiteId,
+                )>())
+                .saturating_add(
+                    path.capacity()
+                        .saturating_mul(size_of::<crate::hir::CallSiteId>()),
+                )
+            }));
         if !shared_states {
             heap_bytes = heap_bytes.saturating_add(
                 self.working

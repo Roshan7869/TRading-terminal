@@ -471,6 +471,7 @@ impl KlineTrades {
             self.delta_summary = collapsed;
             return;
         }
+        let previous_poc_status = self.poc.map(|poc| poc.status);
         self.trades.clear();
         self.poc = None;
         let mut rebuilt = BarDeltaSummary::default();
@@ -541,6 +542,9 @@ impl KlineTrades {
                 .or_insert_with(|| group.clone());
         }
         self.calculate_poc();
+        if let (Some(status), Some(poc)) = (previous_poc_status, &mut self.poc) {
+            poc.status = status;
+        }
     }
 
     /// Max of some extracted qty across price levels within [`lowest`, `highest`].
@@ -575,24 +579,34 @@ impl KlineTrades {
     }
 
     /// Selects the highest-volume row and resets its fill status.
-    /// For equal positive volumes, chooses the highest price.
+    /// For equal positive volumes, chooses the highest price. Sets `poc` to
+    /// `None` when no row has positive volume.
     pub fn calculate_poc(&mut self) {
         if self.trades.is_empty() {
+            self.poc = None;
             return;
         }
 
         let mut max_volume = Qty::ZERO;
-        let mut poc_price = Price::from_f32(0.0);
+        let mut poc_price = None;
 
         for (price, group) in &self.trades {
             let total_volume = group.total_qty();
+            if total_volume <= Qty::ZERO {
+                continue;
+            }
             if total_volume > max_volume
-                || (total_volume == max_volume && !total_volume.is_zero() && *price > poc_price)
+                || (total_volume == max_volume && poc_price.is_none_or(|current| *price > current))
             {
                 max_volume = total_volume;
-                poc_price = *price;
+                poc_price = Some(*price);
             }
         }
+
+        let Some(poc_price) = poc_price else {
+            self.poc = None;
+            return;
+        };
 
         self.poc = Some(PointOfControl {
             price: poc_price,
@@ -828,9 +842,24 @@ fn directional_side_qty(
 /// units, because 1.15 has no exact `f64` and 115 would beat 100 at 15%.
 pub fn exceeds_min_ratio(own: Qty, opposite: Qty, min_ratio: f64) -> bool {
     const RATIO_SCALE: i128 = 1_000_000_000;
-    let ratio = (min_ratio * RATIO_SCALE as f64).round() as i128;
-    i128::from(own.units).saturating_mul(RATIO_SCALE)
-        > i128::from(opposite.units).saturating_mul(ratio)
+    if !min_ratio.is_finite() || min_ratio < 0.0 || own <= Qty::ZERO {
+        return false;
+    }
+    if opposite <= Qty::ZERO {
+        return true;
+    }
+    let scaled = (min_ratio * RATIO_SCALE as f64).round();
+    if !scaled.is_finite() || scaled >= i128::MAX as f64 {
+        return false;
+    }
+    let ratio = scaled as i128;
+    let Some(lhs) = i128::from(own.units).checked_mul(RATIO_SCALE) else {
+        return false;
+    };
+    let Some(rhs) = i128::from(opposite.units).checked_mul(ratio) else {
+        return false;
+    };
+    lhs > rhs
 }
 
 fn qualifies_diagonal(own_qty: Qty, opposite_qty: Qty, config: &StackedImbalanceConfig) -> bool {

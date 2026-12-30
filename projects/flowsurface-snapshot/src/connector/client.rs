@@ -23,9 +23,7 @@ impl DataSources {
         let proxy = network.proxy.as_ref();
 
         let exchange_http = http_client("exchange", proxy, |builder| builder);
-        let server_http = http_client("server", proxy, |builder| {
-            builder.danger_accept_invalid_certs(true)
-        });
+        let server_http = http_client("server", proxy, |builder| builder);
         let api_http = http_client("flowsurface api", proxy, |builder| {
             builder
                 .user_agent(concat!(
@@ -208,6 +206,11 @@ impl ServerClient {
 
         let response = request.send().await.map_err(|e| {
             log::warn!("Server arrow request failed: {e}");
+            if e.is_timeout() {
+                return AdapterError::FetchError(FetchError::timeout(
+                    "Server arrow request failed: timed out".into(),
+                ));
+            }
             AdapterError::FetchError(FetchError::new(
                 "server arrow request failed".to_string(),
                 "Market data source error. Check logs for details.",
@@ -238,6 +241,11 @@ impl ServerClient {
 
         let bytes = response.bytes().await.map_err(|e| {
             log::warn!("Failed to read arrow response body: {e}");
+            if e.is_timeout() {
+                return AdapterError::FetchError(FetchError::timeout(
+                    "Failed to read arrow response body: timed out".into(),
+                ));
+            }
             AdapterError::ParseError(format!("server (arrow): {e}"))
         })?;
 

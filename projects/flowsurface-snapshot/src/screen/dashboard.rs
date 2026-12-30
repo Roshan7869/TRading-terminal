@@ -74,6 +74,12 @@ const DEMO_FIXTURE_LABEL: &str = "Source: Demo fixture";
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    CandleRepair(
+        uuid::Uuid,
+        StreamKind,
+        uuid::Uuid,
+        Result<Vec<Kline>, String>,
+    ),
     Pane(window::Id, pane::Message),
     SavePopoutSpecs(HashMap<window::Id, WindowSpec>),
     ErrorOccurred(Option<uuid::Uuid>, DashboardError),
@@ -592,6 +598,66 @@ impl ResearchSession {
         }
         Ok(generation)
     }
+}
+
+/// A chunk keeps its identity only while it remains continuously subscribed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarketSession {
+    pub generation: u64,
+    id: uuid::Uuid,
+}
+
+#[derive(Default)]
+pub struct MarketSessions {
+    layout: Option<uuid::Uuid>,
+    active: HashMap<Vec<StreamKind>, MarketSession>,
+}
+
+impl MarketSessions {
+    fn session(
+        &self,
+        layout: Option<uuid::Uuid>,
+        streams: &[StreamKind],
+        generation: u64,
+    ) -> MarketSession {
+        if self.layout == layout
+            && let Some(old) = self.active.get(streams)
+            && old.generation == generation
+        {
+            return *old;
+        }
+        MarketSession {
+            generation,
+            id: uuid::Uuid::new_v4(),
+        }
+    }
+
+    pub fn accepts(&self, layout: Option<uuid::Uuid>, session: MarketSession) -> bool {
+        layout.is_some() && self.layout == layout && self.active.values().any(|s| *s == session)
+    }
+}
+
+#[test]
+fn retired_market_session_does_not_revive_after_aba() {
+    let layout = Some(uuid::Uuid::new_v4());
+    let mut sessions = MarketSessions {
+        layout,
+        ..Default::default()
+    };
+    let first = sessions.session(layout, &[], 5);
+    sessions.active.insert(vec![], first);
+    assert!(sessions.accepts(layout, first));
+    assert_eq!(sessions.session(layout, &[], 5), first);
+    assert!(!sessions.accepts(Some(uuid::Uuid::new_v4()), first));
+    let next = sessions.session(layout, &[], 6);
+    sessions.active.insert(vec![], next);
+    assert!(!sessions.accepts(layout, first));
+    sessions.active.clear();
+    let current = sessions.session(layout, &[], 5);
+    sessions.active.insert(vec![], current);
+    assert!(!sessions.accepts(layout, first));
+    assert!(!sessions.accepts(layout, next));
+    assert!(sessions.accepts(layout, current));
 }
 
 pub struct Dashboard {
@@ -1170,6 +1236,12 @@ impl Dashboard {
         chart_resources: &SharedChartResources,
     ) -> (Task<Message>, Option<Event>) {
         match message {
+            Message::CandleRepair(pane, stream, request, result) => {
+                if let Some(state) = self.get_mut_pane_state_by_uuid(main_window.id, pane) {
+                    state.finish_candle_repair(stream, request, result);
+                }
+                return (Task::none(), None);
+            }
             Message::SavePopoutSpecs(specs) => {
                 for (window_id, new_spec) in specs {
                     if let Some((_, spec)) = self.popout.get_mut(&window_id) {
@@ -2710,7 +2782,19 @@ impl Dashboard {
         meta: UpdateMeta,
         main_window: window::Id,
     ) -> Task<Message> {
+        self.ingest_live_kline_with_status(stream, kline, meta, main_window)
+            .1
+    }
+
+    pub fn ingest_live_kline_with_status(
+        &mut self,
+        stream: &StreamKind,
+        kline: &Kline,
+        meta: UpdateMeta,
+        main_window: window::Id,
+    ) -> (bool, Task<Message>) {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2723,10 +2807,11 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_kline(stream, kline, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_kline(stream, kline, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
@@ -2736,7 +2821,7 @@ impl Dashboard {
             self.demo.request_paint(pane_uuid);
         }
 
-        if found_match
+        if accepted
             && dispatch_source != Some(FeedSource::Replay)
             && let StreamKind::Kline {
                 ticker_info,
@@ -2746,12 +2831,13 @@ impl Dashboard {
             self.on_paper_live_kline(*ticker_info, *timeframe, *kline, meta.arrival_time);
         }
 
-        if found_match || dispatch_source.is_some() {
+        let task = if found_match || dispatch_source.is_some() {
             Task::none()
         } else {
             log::debug!("{stream:?} stream had no matching panes - dropping");
             self.refresh_streams(main_window)
-        }
+        };
+        (accepted, task)
     }
 
     pub fn ingest_live_depth(
@@ -2902,13 +2988,83 @@ impl Dashboard {
         let _ = self.refresh_streams(main_window);
     }
 
-    pub fn mark_live_disconnected(&mut self, main_window: window::Id, stream: Option<&StreamKind>) {
+    pub fn mark_live_disconnected(
+        &mut self,
+        main_window: window::Id,
+        scope: Option<&[StreamKind]>,
+        generation: u64,
+    ) {
+        let current_generation = scope.and_then(|streams| {
+            let target = streams.first()?;
+            let mut chunk = Vec::new();
+            for (_, specs) in self.streams.combined_used() {
+                for (ticker, aggr, push_freq) in &specs.depth {
+                    let candidate = StreamKind::Depth {
+                        ticker_info: *ticker,
+                        depth_aggr: *aggr,
+                        push_freq: *push_freq,
+                    };
+                    if &candidate == target {
+                        chunk = vec![candidate];
+                    }
+                }
+                for group in specs.trade.chunks(MAX_TRADE_TICKERS_PER_STREAM) {
+                    let candidates: Vec<_> = group
+                        .iter()
+                        .map(|ticker| StreamKind::Trades {
+                            ticker_info: *ticker,
+                        })
+                        .collect();
+                    if candidates.contains(target) {
+                        chunk = candidates;
+                    }
+                }
+                for group in specs.kline.chunks(MAX_KLINE_STREAMS_PER_STREAM) {
+                    let candidates: Vec<_> = group
+                        .iter()
+                        .map(|(ticker_info, timeframe)| StreamKind::Kline {
+                            ticker_info: *ticker_info,
+                            timeframe: *timeframe,
+                        })
+                        .collect();
+                    if candidates.contains(target) {
+                        chunk = candidates;
+                    }
+                }
+            }
+            if chunk.len() != streams.len() || !chunk.iter().all(|item| streams.contains(item)) {
+                return None;
+            }
+            Some(
+                self.iter_all_pane_states()
+                    .filter(|state| {
+                        state.feed_source().uses_live_transport()
+                            && state
+                                .streams
+                                .ready_iter()
+                                .is_some_and(|mut streams| streams.any(|item| chunk.contains(item)))
+                    })
+                    .map(|state| state.subscription_generation.max(1))
+                    .max()
+                    .unwrap_or(self.subscription_generation.max(1)),
+            )
+        });
+        if scope.is_some() && current_generation != Some(generation) {
+            return;
+        }
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| {
-                if state.feed_source().is_live_mode()
-                    && stream.is_none_or(|target| state.matches_stream(target))
-                {
-                    state.mark_live_disconnected();
+                if !state.feed_source().is_live_mode() {
+                    return;
+                }
+                if let Some(streams) = scope {
+                    for stream in streams {
+                        if state.matches_stream(stream) {
+                            state.mark_live_disconnected(Some(stream));
+                        }
+                    }
+                } else {
+                    state.mark_live_disconnected(None);
                 }
             });
     }
@@ -3142,6 +3298,18 @@ impl Dashboard {
         let mut tick_state = |window: window::Id,
                               pane_id: pane_grid::Pane,
                               state: &mut pane::State| {
+            if let Some((stream, request, from, end)) = state.pending_candle_repair(now) {
+                let pane = state.unique_id();
+                tasks.push(Task::perform(
+                    crate::connector::fetcher::recover_closed_klines(
+                        data_sources.exchange.clone(),
+                        stream,
+                        from,
+                        end,
+                    ),
+                    move |result| Message::CandleRepair(pane, stream, request, result),
+                ));
+            }
             let (action, indicator_task) = state.tick(now, pane_id);
             match action {
                 Some(pane::Action::Chart(action)) => match action {
@@ -3278,7 +3446,18 @@ impl Dashboard {
         }
     }
 
-    pub fn market_subscriptions(&self, handles: &AdapterHandles) -> Subscription<exchange::Event> {
+    pub fn market_subscriptions(
+        &self,
+        handles: &AdapterHandles,
+        layout: Option<uuid::Uuid>,
+        sessions: &mut MarketSessions,
+    ) -> Subscription<(MarketSession, exchange::Event)> {
+        let mut active = HashMap::new();
+        let mut register = |chunk: &[StreamKind], generation| {
+            let session = sessions.session(layout, chunk, generation);
+            active.insert(chunk.to_vec(), session);
+            session
+        };
         // Tag each stream with the highest subscription generation among the
         // panes that own it (panes in one link group share the single
         // generation allocated for their switch, but an independent pane
@@ -3340,8 +3519,10 @@ impl Dashboard {
                             )
                             .with_generation(generation_for(&[depth_stream]));
 
+                            let session = register(&[depth_stream], config.generation);
                             let data = (handles.clone(), config);
                             Subscription::run_with(data, |data| data.0.depth_stream(&data.1))
+                                .with(session)
                         })
                         .collect::<Vec<_>>();
 
@@ -3369,8 +3550,10 @@ impl Dashboard {
                             )
                             .with_generation(generation_for(&chunk_streams));
 
+                            let session = register(&chunk_streams, config.generation);
                             let data = (handles.clone(), config);
                             Subscription::run_with(data, |data| data.0.trade_stream(&data.1))
+                                .with(session)
                         })
                         .collect::<Vec<_>>();
 
@@ -3399,8 +3582,10 @@ impl Dashboard {
                             )
                             .with_generation(generation_for(&chunk_streams));
 
+                            let session = register(&chunk_streams, config.generation);
                             let data = (handles.clone(), config);
                             Subscription::run_with(data, |data| data.0.kline_stream(&data.1))
+                                .with(session)
                         })
                         .collect::<Vec<_>>();
 
@@ -3411,7 +3596,8 @@ impl Dashboard {
 
                 subs
             })
-            .collect::<Vec<Subscription<exchange::Event>>>();
+            .collect::<Vec<Subscription<(MarketSession, exchange::Event)>>>();
+        *sessions = MarketSessions { layout, active };
 
         Subscription::batch(unique_streams)
     }
@@ -5735,7 +5921,21 @@ mod tests {
         );
         assert!(live_only.satisfies_public_feed_acceptance(main));
 
-        live_only.mark_live_disconnected(main, None);
+        let trades = StreamKind::Trades { ticker_info: btc };
+        let retired = StreamKind::Trades {
+            ticker_info: TickerInfo::new(
+                Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+                0.01,
+                0.001,
+                None,
+            ),
+        };
+        assert_ne!(trades, retired);
+        live_only.mark_live_disconnected(main, Some(&[trades, retired]), generation);
+        live_only.mark_live_disconnected(main, Some(&[trades]), generation.saturating_sub(1));
+        assert!(live_only.satisfies_public_feed_acceptance(main));
+        live_only.mark_live_disconnected(main, Some(&[trades]), generation);
+
         assert_eq!(
             live_only.get_pane(main, main, lp).unwrap().feed_source(),
             demo::FeedSource::Live { connected: false }

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::adapter::hub::AdapterError;
 use fastwebsockets::Frame;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use rustc_hash::FxHashMap;
 use serde_json::json;
 use sonic_rs::{Deserialize, JsonValueTrait, to_object_iter_unchecked};
@@ -282,15 +282,12 @@ impl WsAdapter for TradeAdapter {
                 }
             });
 
-            if websocket
+            websocket
                 .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
                     deal_subscription.to_string().as_bytes(),
                 )))
                 .await
-                .is_err()
-            {
-                log::error!("Failed to subscribe to trade stream for {}", symbol);
-            }
+                .map_err(|e| format!("Failed to subscribe to trade stream for {symbol}: {e}"))?;
         }
 
         Ok(websocket)
@@ -360,6 +357,17 @@ pub fn connect_trade_stream(
             .into_boxed_slice(),
     );
 
+    if market_type == MarketKind::Spot {
+        return futures::stream::once(async move {
+            Event::Disconnected(
+                stream_scope,
+                "MEXC spot trade WebSocket is unsupported".to_string(),
+            )
+        })
+        .chain(futures::stream::pending())
+        .boxed();
+    }
+
     let ticker_info_map = tickers
         .iter()
         .map(|ticker_info| {
@@ -384,7 +392,7 @@ pub fn connect_trade_stream(
         proxy_cfg,
     };
 
-    WsSession::new(stream_scope).run(adapter)
+    WsSession::new(stream_scope).run(adapter).boxed()
 }
 
 struct DepthAdapter {
@@ -739,6 +747,17 @@ pub fn connect_depth_stream(
     let ticker = ticker_info.ticker;
     let (symbol_str, market_type) = ticker.to_full_symbol_and_type();
 
+    if market_type == MarketKind::Spot {
+        return futures::stream::once(async move {
+            Event::Disconnected(
+                stream_scope,
+                "MEXC spot depth WebSocket is unsupported".to_string(),
+            )
+        })
+        .chain(futures::stream::pending())
+        .boxed();
+    }
+
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         volume_size_unit() == SizeUnit::Quote,
         ticker_info,
@@ -756,7 +775,7 @@ pub fn connect_depth_stream(
         sync_machine: DepthSyncMachine::new(handle, ticker),
     };
 
-    WsSession::new(stream_scope).run(adapter)
+    WsSession::new(stream_scope).run(adapter).boxed()
 }
 
 struct KlineAdapter {
@@ -908,6 +927,17 @@ pub fn connect_kline_stream(
             .into_boxed_slice(),
     );
 
+    if market_type == MarketKind::Spot {
+        return futures::stream::once(async move {
+            Event::Disconnected(
+                stream_scope,
+                "MEXC spot kline WebSocket is unsupported".to_string(),
+            )
+        })
+        .chain(futures::stream::pending())
+        .boxed();
+    }
+
     let ticker_info_map: HashMap<Ticker, (TickerInfo, QtyNormalization)> = streams
         .iter()
         .filter_map(|(ticker_info, _)| {
@@ -934,7 +964,7 @@ pub fn connect_kline_stream(
         proxy_cfg,
     };
 
-    WsSession::new(stream_scope).run(adapter)
+    WsSession::new(stream_scope).run(adapter).boxed()
 }
 
 #[cfg(test)]
@@ -977,5 +1007,92 @@ mod depth_replay_tests {
 
         assert_eq!(version, 12);
         assert_eq!(left.iter().map(|d| d.version).collect::<Vec<_>>(), [14, 15]);
+    }
+}
+
+#[cfg(test)]
+mod kline_routing_tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[test]
+    fn spot_trade_reports_unsupported_once_without_connecting() {
+        let info = TickerInfo::new(
+            Ticker::new("BTC_USDT", crate::adapter::Exchange::MexcSpot),
+            0.1,
+            1.0,
+            None,
+        );
+        let mut stream = connect_trade_stream(vec![info], MarketKind::Spot, None);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Event::Disconnected(scope, reason))) if matches!(scope.as_ref(), [StreamKind::Trades { ticker_info }] if ticker_info.ticker == info.ticker) && reason.contains("spot trade") && reason.contains("unsupported"))
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+    }
+
+    #[test]
+    fn spot_depth_reports_unsupported_once_without_connecting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let handle = MexcHandle::new(reqwest::Client::new(), None).unwrap();
+        let info = TickerInfo::new(
+            Ticker::new("BTC_USDT", crate::adapter::Exchange::MexcSpot),
+            0.1,
+            1.0,
+            None,
+        );
+        let mut stream = connect_depth_stream(
+            handle,
+            info,
+            StreamTicksize::Client,
+            PushFrequency::ServerDefault,
+            None,
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Event::Disconnected(scope, reason))) if matches!(scope.as_ref(), [StreamKind::Depth { ticker_info, depth_aggr: StreamTicksize::Client, push_freq: PushFrequency::ServerDefault }] if ticker_info.ticker == info.ticker) && reason.contains("spot depth") && reason.contains("unsupported"))
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+    }
+
+    #[test]
+    fn spot_kline_reports_unsupported_once_without_connecting() {
+        let info = TickerInfo::new(
+            Ticker::new("BTC_USDT", crate::adapter::Exchange::MexcSpot),
+            0.1,
+            1.0,
+            None,
+        );
+        let mut stream = connect_kline_stream(vec![(info, Timeframe::M1)], MarketKind::Spot, None);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Event::Disconnected(scope, reason))) => {
+                assert!(
+                    matches!(scope.as_ref(), [StreamKind::Kline { ticker_info, timeframe: Timeframe::M1 }] if ticker_info.ticker == info.ticker)
+                );
+                assert!(reason.contains("spot") && reason.contains("unsupported"));
+            }
+            _ => panic!("expected an explicit unsupported disconnect"),
+        }
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
     }
 }

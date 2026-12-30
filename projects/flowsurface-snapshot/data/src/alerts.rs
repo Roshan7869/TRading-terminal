@@ -42,6 +42,9 @@ const RELATIVE_VOLUME_MAX_AGE_MS: u64 = 7_200_000;
 /// Binance publishes open interest as 5-minute points with a delay, so the
 /// latest point can lag by several minutes.
 const OPEN_INTEREST_MAX_AGE_MS: u64 = 900_000;
+/// Maximum live-clock skew accepted for incoming observation timestamps.
+/// Unlike historical `as_of` queries in `market_scan`, live alert evaluation
+/// tolerates small forward drift between venue and local clocks.
 const FUTURE_TOLERANCE_MS: u64 = 5_000;
 
 /// Market metric a condition can observe.
@@ -830,25 +833,27 @@ fn rule_references(rule: &MetricAlertRule, key: &SeriesKey) -> bool {
         .any(|condition| key_for(rule, condition) == *key)
 }
 
-/// Freshness: not more than 5 s in the future and not older than `max_age_ms`.
+/// Freshness for live evaluation: not more than `FUTURE_TOLERANCE_MS` in the
+/// future and not older than `max_age_ms`.
 fn is_fresh(time: UnixMs, now_ms: u64, max_age_ms: u64) -> bool {
     let time_ms = time.as_u64();
-    time_ms <= now_ms.saturating_add(FUTURE_TOLERANCE_MS)
-        && now_ms.saturating_sub(time_ms) <= max_age_ms
+    match time_ms.checked_sub(now_ms) {
+        Some(ahead) => ahead <= FUTURE_TOLERANCE_MS,
+        None => now_ms - time_ms <= max_age_ms,
+    }
 }
 
 /// The next time after `now_ms` at which freshness of a sample with `time_ms` changes.
 /// `None` when the sample is already stale by age and only a new sample can fix that.
 fn next_freshness_change(time_ms: u64, now_ms: u64, max_age_ms: u64) -> Option<u64> {
-    if time_ms > now_ms.saturating_add(FUTURE_TOLERANCE_MS) {
-        return Some(time_ms - FUTURE_TOLERANCE_MS);
+    if time_ms
+        .checked_sub(now_ms)
+        .is_some_and(|ahead| ahead > FUTURE_TOLERANCE_MS)
+    {
+        return Some(time_ms.saturating_sub(FUTURE_TOLERANCE_MS));
     }
     let last_fresh = time_ms.saturating_add(max_age_ms);
-    if now_ms <= last_fresh {
-        Some(last_fresh.saturating_add(1))
-    } else {
-        None
-    }
+    (now_ms <= last_fresh).then(|| last_fresh.saturating_add(1))
 }
 
 /// Cross latch update for one observation. Levels never latch.

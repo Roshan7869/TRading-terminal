@@ -6,6 +6,7 @@
 //! overstate the true value by about 5%, and never understates it.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Upper edge of the first bucket.
@@ -89,14 +90,34 @@ pub struct DurationSummary {
     pub max_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct QueueHighWater {
+    pub high_water: u64,
+    pub capacity: u64,
+}
+
+impl QueueHighWater {
+    pub fn is_bounded_within_capacity(self) -> bool {
+        self.capacity > 0 && self.high_water <= self.capacity
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Targets {
     pub input_to_paint_p95: Duration,
     /// Fewer inputs than this say too little about a p95 to pass or fail it.
     pub min_input_samples: u64,
+    /// Median active frame rate floor (derived from `frame_interval` p50).
+    pub min_median_active_fps: f64,
+    /// Fewer frame intervals than this say too little about active FPS to judge.
+    pub min_frame_samples: u64,
     pub memory_growth_mib_per_hour: f64,
+    /// Absolute peak resident memory cap (2.5 GiB).
+    pub max_peak_rss_mib: f64,
     /// Memory readings must span at least this long before growth is judged.
     pub min_memory_span: Duration,
+    /// Maximum allowed silent dropped events (strictly zero by default).
+    pub max_silent_dropped_events: u64,
 }
 
 impl Default for Targets {
@@ -104,8 +125,12 @@ impl Default for Targets {
         Self {
             input_to_paint_p95: Duration::from_millis(100),
             min_input_samples: 100,
+            min_median_active_fps: 30.0,
+            min_frame_samples: 60,
             memory_growth_mib_per_hour: 64.0,
+            max_peak_rss_mib: 2560.0,
             min_memory_span: Duration::from_secs(10 * 60),
+            max_silent_dropped_events: 0,
         }
     }
 }
@@ -124,16 +149,29 @@ pub struct Report {
     pub elapsed_secs: u64,
     pub input_to_paint: Option<DurationSummary>,
     pub frame_interval: Option<DurationSummary>,
+    pub median_active_fps: Option<f64>,
     pub update_time: Option<DurationSummary>,
     pub memory_mib: Option<f64>,
+    pub memory_peak_mib: Option<f64>,
     pub memory_growth_mib_per_hour: Option<f64>,
+    pub silent_dropped_events: u64,
+    pub queue_high_waters: BTreeMap<String, QueueHighWater>,
     pub input_to_paint_outcome: Outcome,
+    pub frame_rate_outcome: Outcome,
+    pub silent_drops_outcome: Outcome,
+    pub queue_high_water_outcome: Outcome,
     pub memory_outcome: Outcome,
 }
 
 impl Report {
     pub fn outcome(&self) -> Outcome {
-        let outcomes = [self.input_to_paint_outcome, self.memory_outcome];
+        let outcomes = [
+            self.input_to_paint_outcome,
+            self.frame_rate_outcome,
+            self.silent_drops_outcome,
+            self.queue_high_water_outcome,
+            self.memory_outcome,
+        ];
         if outcomes.contains(&Outcome::Fail) {
             Outcome::Fail
         } else if outcomes.contains(&Outcome::NotMeasured) {
@@ -155,6 +193,9 @@ pub struct PerfMonitor {
     frame_interval: DurationHistogram,
     update_time: DurationHistogram,
     memory: Vec<(Duration, u64)>,
+    peak_memory_bytes: u64,
+    silent_dropped_events: u64,
+    queue_high_waters: BTreeMap<String, QueueHighWater>,
 }
 
 impl PerfMonitor {
@@ -178,7 +219,25 @@ impl PerfMonitor {
                 keep
             });
         }
+        self.peak_memory_bytes = self.peak_memory_bytes.max(bytes);
         self.memory.push((elapsed, bytes));
+    }
+
+    pub fn record_silent_dropped_events(&mut self, count: u64) {
+        self.silent_dropped_events = self.silent_dropped_events.saturating_add(count);
+    }
+
+    pub fn record_queue_depth(&mut self, name: impl Into<String>, depth: u64, capacity: u64) {
+        let entry = self
+            .queue_high_waters
+            .entry(name.into())
+            .or_insert(QueueHighWater {
+                high_water: 0,
+                capacity,
+            });
+        entry.high_water = entry.high_water.max(depth);
+        // Never silently widen or replace a smaller/unbounded capacity limit.
+        entry.capacity = entry.capacity.min(capacity);
     }
 
     /// Least-squares slope of the memory readings, so one noisy reading at
@@ -205,6 +264,13 @@ impl PerfMonitor {
         let growth = self
             .memory_slope_bytes_per_sec()
             .map(|slope| (slope * 3600.0 / MIB * 100.0).round() / 100.0);
+        let memory_peak_mib = (self.peak_memory_bytes > 0)
+            .then(|| (self.peak_memory_bytes as f64 / MIB * 10.0).round() / 10.0);
+
+        let median_active_fps = self.frame_interval.percentile(0.50).and_then(|p50| {
+            let secs = p50.as_secs_f64();
+            (secs > 0.0).then(|| ((1.0 / secs) * 100.0).round() / 100.0)
+        });
 
         let input_to_paint_outcome = match self.input_to_paint.percentile(0.95) {
             Some(p95) if self.input_to_paint.count() >= self.targets.min_input_samples => {
@@ -216,23 +282,61 @@ impl PerfMonitor {
             }
             _ => Outcome::NotMeasured,
         };
-        let memory_outcome = match growth {
-            Some(growth) if growth <= self.targets.memory_growth_mib_per_hour => Outcome::Pass,
-            Some(_) => Outcome::Fail,
-            None => Outcome::NotMeasured,
+        let frame_rate_outcome = match median_active_fps {
+            Some(fps) if self.frame_interval.count() >= self.targets.min_frame_samples => {
+                if fps >= self.targets.min_median_active_fps {
+                    Outcome::Pass
+                } else {
+                    Outcome::Fail
+                }
+            }
+            _ => Outcome::NotMeasured,
+        };
+        let silent_drops_outcome =
+            if self.silent_dropped_events <= self.targets.max_silent_dropped_events {
+                Outcome::Pass
+            } else {
+                Outcome::Fail
+            };
+        let queue_high_water_outcome = if self.queue_high_waters.is_empty() {
+            Outcome::NotMeasured
+        } else if self
+            .queue_high_waters
+            .values()
+            .all(|q| q.is_bounded_within_capacity())
+        {
+            Outcome::Pass
+        } else {
+            Outcome::Fail
+        };
+        let memory_outcome = if memory_peak_mib.is_some_and(|p| p > self.targets.max_peak_rss_mib) {
+            Outcome::Fail
+        } else {
+            match growth {
+                Some(growth) if growth <= self.targets.memory_growth_mib_per_hour => Outcome::Pass,
+                Some(_) => Outcome::Fail,
+                None => Outcome::NotMeasured,
+            }
         };
 
         Report {
             elapsed_secs: elapsed.as_secs(),
             input_to_paint: self.input_to_paint.summary(),
             frame_interval: self.frame_interval.summary(),
+            median_active_fps,
             update_time: self.update_time.summary(),
             memory_mib: self
                 .memory
                 .last()
                 .map(|(_, bytes)| (*bytes as f64 / MIB * 10.0).round() / 10.0),
+            memory_peak_mib,
             memory_growth_mib_per_hour: growth,
+            silent_dropped_events: self.silent_dropped_events,
+            queue_high_waters: self.queue_high_waters.clone(),
             input_to_paint_outcome,
+            frame_rate_outcome,
+            silent_drops_outcome,
+            queue_high_water_outcome,
             memory_outcome,
         }
     }
@@ -362,5 +466,132 @@ mod tests {
             Some(2 * MIB)
         );
         assert_eq!(parse_vm_rss("VmPeak:\t 9 kB\n"), None);
+    }
+
+    fn passing_monitor() -> PerfMonitor {
+        let mut monitor = PerfMonitor::default();
+        for _ in 0..100 {
+            monitor.record_input_to_paint(ms(20));
+        }
+        for _ in 0..60 {
+            monitor.record_frame_interval(ms(16));
+        }
+        monitor.record_queue_depth("input_latency_events", 32, 4096);
+        for minute in 0..30u64 {
+            monitor.record_memory(Duration::from_secs(minute * 60), 300 * MIB);
+        }
+        monitor
+    }
+
+    #[test]
+    fn complete_run_meeting_all_targets_passes() {
+        let report = passing_monitor().report(Duration::from_secs(30 * 60));
+        assert_eq!(report.input_to_paint_outcome, Outcome::Pass);
+        assert_eq!(report.frame_rate_outcome, Outcome::Pass);
+        assert_eq!(report.silent_drops_outcome, Outcome::Pass);
+        assert_eq!(report.queue_high_water_outcome, Outcome::Pass);
+        assert_eq!(report.memory_outcome, Outcome::Pass);
+        assert_eq!(report.outcome(), Outcome::Pass);
+        assert!(report.median_active_fps.unwrap() >= 30.0);
+        assert_eq!(report.silent_dropped_events, 0);
+        assert_eq!(report.memory_peak_mib, Some(300.0));
+    }
+
+    #[test]
+    fn frame_rate_requires_enough_samples_and_at_least_30_median_fps() {
+        let mut too_few = passing_monitor();
+        too_few.frame_interval = DurationHistogram::default();
+        for _ in 0..59 {
+            too_few.record_frame_interval(ms(16));
+        }
+        let report = too_few.report(ms(0));
+        assert_eq!(report.frame_rate_outcome, Outcome::NotMeasured);
+        assert_eq!(report.outcome(), Outcome::NotMeasured);
+
+        let mut slow = passing_monitor();
+        slow.frame_interval = DurationHistogram::default();
+        for _ in 0..60 {
+            slow.record_frame_interval(ms(50));
+        }
+        let report = slow.report(ms(0));
+        assert_eq!(report.frame_rate_outcome, Outcome::Fail);
+        assert_eq!(report.outcome(), Outcome::Fail);
+        assert!(report.median_active_fps.unwrap() < 30.0);
+    }
+
+    #[test]
+    fn zero_duration_frame_interval_is_not_treated_as_infinite_fps() {
+        let mut monitor = passing_monitor();
+        monitor.frame_interval = DurationHistogram::default();
+        for _ in 0..60 {
+            monitor.record_frame_interval(Duration::ZERO);
+        }
+        let report = monitor.report(ms(0));
+        assert_eq!(report.median_active_fps, None);
+        assert_eq!(report.frame_rate_outcome, Outcome::NotMeasured);
+    }
+
+    #[test]
+    fn silent_dropped_events_fail_outcome() {
+        let mut monitor = PerfMonitor::default();
+        monitor.record_silent_dropped_events(1);
+        let report = monitor.report(ms(0));
+        assert_eq!(report.silent_dropped_events, 1);
+        assert_eq!(report.silent_drops_outcome, Outcome::Fail);
+        assert_eq!(report.outcome(), Outcome::Fail);
+    }
+
+    #[test]
+    fn queue_high_water_must_be_measured_bounded_and_within_capacity() {
+        let mut missing = passing_monitor();
+        missing.queue_high_waters.clear();
+        assert_eq!(
+            missing.report(ms(0)).queue_high_water_outcome,
+            Outcome::NotMeasured
+        );
+        assert_eq!(missing.report(ms(0)).outcome(), Outcome::NotMeasured);
+
+        let mut unbounded = passing_monitor();
+        unbounded.record_queue_depth("unbounded_q", 1, 0);
+        assert_eq!(
+            unbounded.report(ms(0)).queue_high_water_outcome,
+            Outcome::Fail
+        );
+        assert_eq!(unbounded.report(ms(0)).outcome(), Outcome::Fail);
+
+        let mut overflowed = passing_monitor();
+        overflowed.record_queue_depth("burst_q", 17, 16);
+        // A later call with a larger capacity must not hide the earlier breach.
+        overflowed.record_queue_depth("burst_q", 1, 64);
+        let report = overflowed.report(ms(0));
+        assert_eq!(report.queue_high_water_outcome, Outcome::Fail);
+        assert_eq!(report.outcome(), Outcome::Fail);
+        assert_eq!(
+            report.queue_high_waters.get("burst_q"),
+            Some(&QueueHighWater {
+                high_water: 17,
+                capacity: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn peak_rss_cap_fails_even_with_flat_slope_and_after_thinning() {
+        let mut short_spike = PerfMonitor::default();
+        short_spike.record_memory(Duration::from_secs(10), 2600 * MIB);
+        let report = short_spike.report(Duration::from_secs(10));
+        assert_eq!(report.memory_peak_mib, Some(2600.0));
+        assert_eq!(report.memory_outcome, Outcome::Fail);
+        assert_eq!(report.outcome(), Outcome::Fail);
+
+        let mut thinned = passing_monitor();
+        thinned.record_memory(Duration::from_secs(30 * 60), 2600 * MIB);
+        for minute in 31..2000u64 {
+            thinned.record_memory(Duration::from_secs(minute * 60), 300 * MIB);
+        }
+        let report = thinned.report(Duration::from_secs(2000 * 60));
+        assert_eq!(report.memory_peak_mib, Some(2600.0));
+        assert_eq!(report.memory_outcome, Outcome::Fail);
+        assert_eq!(report.outcome(), Outcome::Fail);
     }
 }
