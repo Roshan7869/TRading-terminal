@@ -282,6 +282,8 @@ enum DeliverOutcome {
     Closed,
 }
 
+<<<<<< recovery/main-checkout-local-20261231
+=======
 <<<<<< recovery/flowsurface-04
 fn event_stream(event: &Event) -> Option<StreamKind> {
     match event {
@@ -336,6 +338,7 @@ impl EventDelivery {
             if let Some(stream) = clears_stream {
                 self.dropped.remove(&stream);
 =======
+>>>>>> main
 #[derive(Default)]
 struct EventDelivery {
     dropped: bool,
@@ -351,22 +354,31 @@ impl EventDelivery {
             }
             if clears_drop {
                 self.dropped = false;
+<<<<<< recovery/main-checkout-local-20261231
+=======
+>>>>>> main
 >>>>>> main
             }
             return DeliverOutcome::Delivered;
         }
 
+<<<<<< recovery/main-checkout-local-20261231
+        if self.dropped {
+=======
 <<<<<< recovery/flowsurface-04
         let stream = event_stream(&event);
         if stream.is_some_and(|s| self.dropped.contains(&s)) {
 =======
         if self.dropped {
 >>>>>> main
+>>>>>> main
             mark_event_gapped(&mut event);
         }
 
         match tx.send(event) {
             Ok(()) => {
+<<<<<< recovery/main-checkout-local-20261231
+=======
 <<<<<< recovery/flowsurface-04
                 if let Some(stream) = stream {
                     self.dropped.remove(&stream);
@@ -378,6 +390,7 @@ impl EventDelivery {
                     self.record_drop(stream);
                 }
 =======
+>>>>>> main
                 self.dropped = false;
                 DeliverOutcome::Delivered
             }
@@ -388,6 +401,9 @@ impl EventDelivery {
                     );
                 }
                 self.dropped = true;
+<<<<<< recovery/main-checkout-local-20261231
+=======
+>>>>>> main
 >>>>>> main
                 DeliverOutcome::Dropped
             }
@@ -407,10 +423,14 @@ impl WsSession {
         let streams = Arc::clone(&self.streams);
 
         let task = tokio::spawn(async move {
+<<<<<< recovery/main-checkout-local-20261231
+            let mut delivery = EventDelivery::default();
+=======
 <<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&streams);
 =======
             let mut delivery = EventDelivery::default();
+>>>>>> main
 >>>>>> main
 
             if streams.is_empty() {
@@ -1795,6 +1815,8 @@ mod trade_buffer_tests {
     }
 
     #[test]
+<<<<<< recovery/main-checkout-local-20261231
+=======
 <<<<<< recovery/flowsurface-04
     fn reconnect_backoff_is_capped_and_resets_after_success() {
         let mut backoff = ReconnectBackoff::new();
@@ -1812,6 +1834,7 @@ mod trade_buffer_tests {
 
     #[test]
 =======
+>>>>>> main
 >>>>>> main
     fn on_connected_resets_seq_state_and_marks_next_batch_gapped() {
         let mut buffer = buffer();
@@ -1886,10 +1909,14 @@ mod trade_buffer_tests {
             };
 
             let (mut tx, mut rx) = channel(1);
+<<<<<< recovery/main-checkout-local-20261231
+            let mut delivery = EventDelivery::default();
+=======
 <<<<<< recovery/flowsurface-04
             let mut delivery = EventDelivery::new(&scopes);
 =======
             let mut delivery = EventDelivery::default();
+>>>>>> main
 >>>>>> main
 
             // Fill capacity=1 (futures mpsc channel(1) has cap 1 + 1 sender slot = 2).
@@ -1905,10 +1932,14 @@ mod trade_buffer_tests {
                 }
             }
             assert!(dropped_any);
+<<<<<< recovery/main-checkout-local-20261231
+            assert!(delivery.dropped);
+=======
 <<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
 =======
             assert!(delivery.dropped);
+>>>>>> main
 >>>>>> main
 
             // Drain all queued complete events to free space.
@@ -1921,10 +1952,14 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/main-checkout-local-20261231
+            assert!(!delivery.dropped);
+=======
 <<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
 =======
             assert!(!delivery.dropped);
+>>>>>> main
 >>>>>> main
             let Event::TradesReceived(_, _, _, meta) = rx.try_recv().expect("event") else {
                 panic!("expected trades event");
@@ -1932,10 +1967,14 @@ mod trade_buffer_tests {
             assert_eq!(meta.coverage, UpdateCoverage::Gapped);
 
             // Snapshot clears dropped flag and is delivered reliably.
+<<<<<< recovery/main-checkout-local-20261231
+            delivery.dropped = true;
+=======
 <<<<<< recovery/flowsurface-04
             delivery.dropped.insert(stream);
 =======
             delivery.dropped = true;
+>>>>>> main
 >>>>>> main
             assert_eq!(
                 delivery
@@ -1943,16 +1982,22 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/main-checkout-local-20261231
+=======
 <<<<<< recovery/flowsurface-04
             assert!(!delivery.dropped.contains(&stream));
 
             // Disconnected preserves dropped flag and is delivered reliably.
             delivery.dropped.insert(stream);
 =======
+>>>>>> main
             assert!(!delivery.dropped);
 
             // Disconnected clears dropped flag and is delivered reliably.
             delivery.dropped = true;
+<<<<<< recovery/main-checkout-local-20261231
+=======
+>>>>>> main
 >>>>>> main
             assert_eq!(
                 delivery
@@ -1963,10 +2008,14 @@ mod trade_buffer_tests {
                     .await,
                 DeliverOutcome::Delivered
             );
+<<<<<< recovery/main-checkout-local-20261231
+            assert!(!delivery.dropped);
+=======
 <<<<<< recovery/flowsurface-04
             assert!(delivery.dropped.contains(&stream));
 =======
             assert!(!delivery.dropped);
+>>>>>> main
 >>>>>> main
 
             // Closed receiver returns Closed.
@@ -1979,6 +2028,8 @@ mod trade_buffer_tests {
             );
         });
     }
+<<<<<< recovery/main-checkout-local-20261231
+=======
 <<<<<< recovery/flowsurface-04
 
     #[cfg(not(feature = "unbounded-channel"))]
@@ -2274,5 +2325,6 @@ mod trade_buffer_tests {
         });
     }
 =======
+>>>>>> main
 >>>>>> main
 }
