@@ -21,6 +21,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  conflict-markers:
+    name: Conflict Markers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Scan for 6+ char conflict markers
+        working-directory: .
+        run: |
+          set +e
+          git grep -nE '^(<{6,}|={6,}|>{6,}|\|{6,})([[:space:]]|$)'
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Found conflict marker(s)!"
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "git grep failed with status $status"
+            exit "$status"
+          fi
+
   fmt:
     name: Format
     runs-on: ubuntu-24.04
@@ -59,6 +82,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check unbounded-channel feature
+        run: cargo check -p flowsurface-exchange --all-targets --features unbounded-channel --locked
+
   test:
     name: Test
     runs-on: ubuntu-24.04
@@ -82,3 +108,46 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+  release-build:
+    name: Release Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev libwayland-dev
+
+      - name: Activate pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/flowsurface-snapshot
+
+      - name: Build workspace (release)
+        run: cargo build --workspace --release --locked
+
+  python-tests:
+    name: Python Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python3 -m pip install --upgrade pip pytest numpy pandas
+
+      - name: Run algotrading Python tests
+        run: python3 -m pytest scripts/algotrading/tests

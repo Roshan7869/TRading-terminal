@@ -41,7 +41,8 @@ pub(super) fn previous_value_area(series: &KlineSeries, time: UnixMs) -> Option<
     if start >= current {
         return None;
     }
-    let indices = series.time_index_range(start, UnixMs::new(current.as_u64() - 1));
+    let end = UnixMs::new(current.as_u64().checked_sub(1)?);
+    let indices = series.time_index_range(start, end);
     let expected = Timeframe::D1.to_milliseconds() / timeframe.to_milliseconds();
     if indices.len() as u64 != expected {
         return None;

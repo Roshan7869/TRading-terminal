@@ -18,6 +18,8 @@ const LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Caches and history fill up at the start; that is not a leak.
 const WARM_UP: Duration = Duration::from_secs(120);
 const MEMORY_INTERVAL: Duration = Duration::from_secs(10);
+/// Bounded capacity for pending input-to-paint samples between frames.
+pub const LATENCY_QUEUE_CAPACITY: usize = 4096;
 
 pub const SOAK_ENV: &str = "FLOWSURFACE_SOAK_SECS";
 pub const SOAK_REPORT_FILE: &str = "perf-report.json";
@@ -29,6 +31,7 @@ static TRACKER: Mutex<LatencyTracker> = Mutex::new(LatencyTracker {
     painting: None,
     last_frame: None,
     finished: Vec::new(),
+    dropped: 0,
 });
 
 struct LatencyTracker {
@@ -38,6 +41,7 @@ struct LatencyTracker {
     painting: Option<(window::Id, Instant)>,
     last_frame: Option<Instant>,
     finished: Vec<Duration>,
+    dropped: u64,
 }
 
 impl LatencyTracker {
@@ -51,7 +55,11 @@ impl LatencyTracker {
     /// window's next frame proves that its previous one was presented.
     fn frame_started(&mut self, window: window::Id, at: Instant) {
         if let Some((_, input)) = self.painting.take_if(|(id, _)| *id == window) {
-            self.finished.push(at.saturating_duration_since(input));
+            if self.finished.len() < LATENCY_QUEUE_CAPACITY {
+                self.finished.push(at.saturating_duration_since(input));
+            } else {
+                self.dropped = self.dropped.saturating_add(1);
+            }
         }
         self.last_frame = Some(at);
         if self.painting.is_none() {
@@ -89,6 +97,7 @@ pub fn input_subscription<M: Send + 'static>() -> Subscription<M> {
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum TickOutcome {
     Continue,
     /// The soak run reached its requested length.
@@ -125,13 +134,38 @@ impl Perf {
         self.monitor.record_update(duration);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn record_silent_dropped_events(&mut self, count: u64) {
+        self.monitor.record_silent_dropped_events(count);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn record_queue_depth(&mut self, name: impl Into<String>, depth: u64, capacity: u64) {
+        self.monitor.record_queue_depth(name, depth, capacity);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn report(&self, elapsed: Duration) -> Report {
+        self.monitor.report(elapsed)
+    }
+
     /// Call once per frame with the time the frame started.
     pub fn on_frame(&mut self, frame_start: Instant) -> TickOutcome {
         let now = Instant::now();
 
         if let Ok(mut tracker) = TRACKER.lock() {
+            let drained = tracker.finished.len() as u64;
+            let dropped = std::mem::take(&mut tracker.dropped);
             for latency in tracker.finished.drain(..) {
                 self.monitor.record_input_to_paint(latency);
+            }
+            self.monitor.record_queue_depth(
+                "input_latency_events",
+                drained,
+                LATENCY_QUEUE_CAPACITY as u64,
+            );
+            if dropped > 0 {
+                self.monitor.record_silent_dropped_events(dropped);
             }
         }
         if let Some(previous) = self.last_frame.replace(frame_start)
@@ -218,6 +252,7 @@ mod tests {
             painting: None,
             last_frame: None,
             finished: Vec::new(),
+            dropped: 0,
         };
         let (window, other) = (window::Id::unique(), window::Id::unique());
         let start = Instant::now();
@@ -238,5 +273,40 @@ mod tests {
 
         tracker.frame_started(window, at(52));
         assert_eq!(tracker.finished.len(), 1);
+        assert_eq!(tracker.dropped, 0);
+    }
+
+    #[test]
+    fn latency_queue_overflow_is_counted_as_dropped() {
+        let mut tracker = LatencyTracker {
+            waiting: None,
+            painting: None,
+            last_frame: None,
+            finished: vec![Duration::from_millis(1); LATENCY_QUEUE_CAPACITY],
+            dropped: 0,
+        };
+        let window = window::Id::unique();
+        let start = Instant::now();
+
+        tracker.frame_started(window, start);
+        tracker.input(window, start + Duration::from_millis(1));
+        tracker.frame_started(window, start + Duration::from_millis(5));
+        tracker.frame_started(window, start + Duration::from_millis(10));
+
+        assert_eq!(tracker.finished.len(), LATENCY_QUEUE_CAPACITY);
+        assert_eq!(tracker.dropped, 1);
+    }
+
+    #[test]
+    fn perf_forwards_queue_and_drop_metrics_to_report() {
+        let mut perf = Perf::new(None);
+        perf.record_queue_depth("ws_ingest", 4, 64);
+        perf.record_silent_dropped_events(2);
+
+        let report = perf.report(Duration::from_secs(1));
+        assert_eq!(report.silent_dropped_events, 2);
+        assert_eq!(report.silent_drops_outcome, Outcome::Fail);
+        assert_eq!(report.queue_high_water_outcome, Outcome::Pass);
+        assert_eq!(report.outcome(), Outcome::Fail);
     }
 }

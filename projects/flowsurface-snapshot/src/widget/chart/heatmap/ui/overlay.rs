@@ -393,7 +393,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 return;
             }
 
-            let x_bin_rel = x_bin_rel_f.round();
+            let x_bin_rel = x_bin_rel_f.floor();
             let snapped_world_x = (x_bin_rel - origin0) * cell_width;
 
             let steps_per_y_bin = self.scene.params.steps_per_y_bin();
@@ -427,9 +427,7 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
                 return;
             }
 
-            let base_bucket_abs = self
-                .scroll_ref_bucket
-                .saturating_add(x_bin_rel_f.round() as i64);
+            let base_bucket_abs = self.scroll_ref_bucket.saturating_add(x_bin_rel as i64);
 
             let y_start_bin = self.scene.params.heatmap_start_bin();
 
@@ -471,6 +469,8 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
             frame.fill_rectangle(layout.rect.position(), layout.rect.size(), bg);
 
+            let oldest_bucket = self.latest_bucket.saturating_sub(tex_w.saturating_sub(1));
+
             for (row_idx, &dy) in TOOLTIP_ROW_OFFSETS.iter().enumerate() {
                 let rel_y_bin = base_rel_y_bin.saturating_add(dy);
                 let y_tex = rel_y_bin.saturating_sub(y_start_bin);
@@ -480,6 +480,9 @@ impl<'a> canvas::Program<Message> for OverlayCanvas<'a> {
 
                 for (col_idx, &dx) in TOOLTIP_COL_OFFSETS.iter().enumerate() {
                     let bucket = base_bucket_abs.saturating_add(dx);
+                    if bucket < oldest_bucket || bucket > self.latest_bucket {
+                        continue;
+                    }
                     let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
                     if x_ring < 0 || x_ring >= tex_w {
                         continue;
@@ -1022,6 +1025,8 @@ impl<'a> OverlayCanvas<'a> {
         base_bucket_abs: i64,
         y_start_bin: i64,
     ) -> bool {
+        let oldest_bucket = self.latest_bucket.saturating_sub(tex_w.saturating_sub(1));
+
         for &dy in &TOOLTIP_ROW_OFFSETS {
             let rel_y_bin = base_rel_y_bin.saturating_add(dy);
             let y_tex = rel_y_bin.saturating_sub(y_start_bin);
@@ -1031,6 +1036,9 @@ impl<'a> OverlayCanvas<'a> {
 
             for &dx in &TOOLTIP_COL_OFFSETS {
                 let bucket = base_bucket_abs.saturating_add(dx);
+                if bucket < oldest_bucket || bucket > self.latest_bucket {
+                    continue;
+                }
                 let x_ring = self.depth_grid.ring_x_for_bucket(bucket) as i64;
                 if x_ring < 0 || x_ring >= tex_w {
                     continue;

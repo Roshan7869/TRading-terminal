@@ -213,6 +213,9 @@ impl<'a> FootprintImbalance<'a> {
     }
 
     fn sides(&self, sell_qty: f64, buy_qty: f64) -> ImbalanceSides {
+        let current = self.footprint.trades.get(&self.price);
+        let own_sell_qty = current.map_or(Qty::ZERO, |group| group.sell_qty);
+        let own_buy_qty = current.map_or(Qty::ZERO, |group| group.buy_qty);
         let higher_buy_qty = self
             .price
             .checked_add_steps(1, self.tick_size)
@@ -220,7 +223,7 @@ impl<'a> FootprintImbalance<'a> {
                 self.footprint
                     .trades
                     .get(&price)
-                    .map_or(0.0, |group| group.buy_qty.to_f64())
+                    .map_or(Qty::ZERO, |group| group.buy_qty)
             });
         let lower_sell_qty = self
             .price
@@ -229,14 +232,14 @@ impl<'a> FootprintImbalance<'a> {
                 self.footprint
                     .trades
                     .get(&price)
-                    .map_or(0.0, |group| group.sell_qty.to_f64())
+                    .map_or(Qty::ZERO, |group| group.sell_qty)
             });
 
         ImbalanceSides {
             sell: sell_qty >= self.min_volume
                 && higher_buy_qty.is_some_and(|diagonal_qty| {
                     exceeds_diagonal_threshold(
-                        sell_qty,
+                        own_sell_qty,
                         diagonal_qty,
                         self.threshold_percent,
                         self.ignore_zeros,
@@ -245,7 +248,7 @@ impl<'a> FootprintImbalance<'a> {
             buy: buy_qty >= self.min_volume
                 && lower_sell_qty.is_some_and(|diagonal_qty| {
                     exceeds_diagonal_threshold(
-                        buy_qty,
+                        own_buy_qty,
                         diagonal_qty,
                         self.threshold_percent,
                         self.ignore_zeros,
@@ -262,19 +265,19 @@ struct ImbalanceSides {
 }
 
 fn exceeds_diagonal_threshold(
-    qty: f64,
-    diagonal_qty: f64,
+    qty: Qty,
+    diagonal_qty: Qty,
     threshold_percent: usize,
     ignore_zeros: bool,
 ) -> bool {
-    if ignore_zeros && (qty <= 0.0 || diagonal_qty <= 0.0) {
+    if ignore_zeros && (qty <= Qty::ZERO || diagonal_qty <= Qty::ZERO) {
         return false;
     }
 
     exceeds_min_ratio(
-        Qty::from_f64(qty),
-        Qty::from_f64(diagonal_qty),
-        (100 + threshold_percent) as f64 / 100.0,
+        qty,
+        diagonal_qty,
+        100usize.saturating_add(threshold_percent) as f64 / 100.0,
     )
 }
 
@@ -4334,9 +4337,29 @@ mod tests {
 
     #[test]
     fn cell_volume_exactly_at_the_threshold_is_not_marked() {
-        assert!(!exceeds_diagonal_threshold(1.15, 1.0, 15, true));
-        assert!(exceeds_diagonal_threshold(1.16, 1.0, 15, true));
-        assert!(!exceeds_diagonal_threshold(1.16, 0.0, 15, true));
-        assert!(exceeds_diagonal_threshold(1.16, 0.0, 15, false));
+        assert!(!exceeds_diagonal_threshold(
+            Qty::from_f64(1.15),
+            Qty::from_f64(1.0),
+            15,
+            true
+        ));
+        assert!(exceeds_diagonal_threshold(
+            Qty::from_f64(1.16),
+            Qty::from_f64(1.0),
+            15,
+            true
+        ));
+        assert!(!exceeds_diagonal_threshold(
+            Qty::from_f64(1.16),
+            Qty::ZERO,
+            15,
+            true
+        ));
+        assert!(exceeds_diagonal_threshold(
+            Qty::from_f64(1.16),
+            Qty::ZERO,
+            15,
+            false
+        ));
     }
 }

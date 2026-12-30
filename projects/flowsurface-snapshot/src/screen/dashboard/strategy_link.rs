@@ -829,6 +829,7 @@ impl Dashboard {
     /// signals are processed even when no frame is drawn. Returns the
     /// notifications to show.
     pub fn strategy_link_tick(&mut self, now: UnixMs) -> Vec<Toast> {
+        self.sync_paper_account();
         let tickers = self.pane_tickers();
         self.strategy_link_tick_with(now, &tickers)
     }
@@ -1090,9 +1091,19 @@ impl Dashboard {
         }
     }
 
-    /// Instruments of the open panes, which decide what the signals can trade.
+    /// Instruments of the open panes matching the active feed source, which
+    /// decide what the signals can trade.
     fn pane_tickers(&self) -> Vec<TickerInfo> {
+        let source = self.paper_price_source();
         self.iter_all_pane_states()
+            .filter(|state| {
+                let feed = state.feed_source();
+                match source {
+                    super::orders::PriceSource::Live => feed.is_live_mode(),
+                    super::orders::PriceSource::Replay => feed.is_replay(),
+                    super::orders::PriceSource::Demo => feed.is_demo(),
+                }
+            })
             .filter_map(|state| state.stream_pair())
             .collect()
     }
@@ -1651,7 +1662,7 @@ mod tests {
 
     fn session_line(version: &str, lookahead: &str) -> String {
         format!(
-            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{version}","pair":"{PAIR}","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"{lookahead}"}},"minimal_roi":{{"0":0.35}},"trailing_stop":true,"not_modelled":["custom_exit"],"source":"binance-usdm","started_at":{T0}}}"#
+            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{version}","pair":"{PAIR}","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"{lookahead}"}},"minimal_roi":{{}},"trailing_stop":false,"not_modelled":["custom_exit"],"source":"binance-usdm","started_at":{T0}}}"#
         )
     }
 

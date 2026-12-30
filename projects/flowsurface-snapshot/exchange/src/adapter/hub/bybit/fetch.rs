@@ -237,6 +237,28 @@ pub(super) async fn fetch_klines(
 
     let response: ApiResponse = hub.get_json(&url, 1).await?;
 
+    let klines = parse_kline_response(response, ticker_info, *market_type, volume_size_unit())?;
+    Ok(KlinePage::new(klines, from, page_to))
+}
+
+/// Parse a Bybit REST kline response using the same conversion as the fetch path.
+pub fn parse_bybit_kline_json(
+    json: &str,
+    ticker_info: TickerInfo,
+    market_type: MarketKind,
+    size_unit: SizeUnit,
+) -> Result<Vec<Kline>, AdapterError> {
+    let response =
+        serde_json::from_str(json).map_err(|error| AdapterError::ParseError(error.to_string()))?;
+    parse_kline_response(response, ticker_info, market_type, size_unit)
+}
+
+fn parse_kline_response(
+    response: ApiResponse,
+    ticker_info: TickerInfo,
+    market_type: MarketKind,
+    size_unit: SizeUnit,
+) -> Result<Vec<Kline>, AdapterError> {
     if response.ret_code != 0 {
         return Err(AdapterError::ParseError(format!(
             "Bybit kline request failed: {} ({})",
@@ -244,11 +266,11 @@ pub(super) async fn fetch_klines(
         )));
     }
 
-    let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
+    let size_in_quote_ccy = size_unit == SizeUnit::Quote;
     let qty_norm = QtyNormalization::with_raw_qty_unit(
         size_in_quote_ccy,
         ticker_info,
-        raw_qty_unit_from_market_type(*market_type),
+        raw_qty_unit_from_market_type(market_type),
     );
 
     let klines: Vec<Kline> = response
@@ -286,7 +308,7 @@ pub(super) async fn fetch_klines(
         })
         .collect::<Result<Vec<Kline>, AdapterError>>()?;
 
-    Ok(KlinePage::new(klines, from, page_to))
+    Ok(klines)
 }
 
 pub(super) async fn fetch_historical_oi(

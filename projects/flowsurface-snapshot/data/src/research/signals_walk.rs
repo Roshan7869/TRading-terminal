@@ -5,6 +5,7 @@ use super::lab::{WalkForwardReport, WalkForwardSpec, walk_forward_windows};
 use super::signals::{
     BarFlags, ExitModel, SignalError, SignalRange, SignalSet, flags_per_bar, simulate,
 };
+use super::stats::{deflated_sharpe_ratio, moments, pbo_cscv, sharpe_ratio};
 use super::{
     CostModel, ResearchBar, ResearchDataset, ResearchError, SimulatedTrade, TradingCalendar,
 };
@@ -17,6 +18,9 @@ use std::ops::Range;
 pub struct SignalWalkForward {
     pub family: String,
     pub settings: Vec<String>,
+    pub embargo_bars: usize,
+    pub deflated_sharpe: Option<f64>,
+    pub pbo: Option<f64>,
     pub report: WalkForwardReport,
 }
 
@@ -33,6 +37,35 @@ pub fn walk_forward_signals(
     exit_model: ExitModel,
     calendar: &TradingCalendar,
     spec: &WalkForwardSpec,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<SignalWalkForward, SignalError> {
+    walk_forward_signals_with_embargo(
+        dataset,
+        candidates,
+        family,
+        costs,
+        notional,
+        exit_model,
+        calendar,
+        spec,
+        0,
+        should_cancel,
+    )
+}
+
+/// Walk-forward over trusted signal files with an explicit `embargo_bars` gap
+/// between train and test windows, plus DSR and PBO-CSCV summary metrics.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_forward_signals_with_embargo(
+    dataset: &ResearchDataset,
+    candidates: &[(String, &SignalSet)],
+    family: &str,
+    costs: CostModel,
+    notional: f64,
+    exit_model: ExitModel,
+    calendar: &TradingCalendar,
+    spec: &WalkForwardSpec,
+    embargo_bars: usize,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<SignalWalkForward, SignalError> {
     if candidates.is_empty() {
@@ -78,17 +111,23 @@ pub fn walk_forward_signals(
             if should_cancel() {
                 return Err(ResearchError::Cancelled.into());
             }
+            let effective_range = if embargo_bars > 0 && range.len() > embargo_bars {
+                range.start..(range.end - embargo_bars)
+            } else {
+                range
+            };
             let (Some((_, set)), Some(set_flags)) =
                 (candidates.get(candidate), flags.get(candidate))
             else {
                 return Ok(None);
             };
-            if !covers(set.header().range, &bars, range.clone()) {
+            if !covers(set.header().range, &bars, effective_range.clone()) {
                 return Ok(None);
             }
-            let (Some(window_bars), Some(window_flags)) =
-                (bars.get(range.clone()), set_flags.get(range))
-            else {
+            let (Some(window_bars), Some(window_flags)) = (
+                bars.get(effective_range.clone()),
+                set_flags.get(effective_range),
+            ) else {
                 return Err(
                     ResearchError::InvalidDataset("window outside the bars".to_owned()).into(),
                 );
@@ -106,9 +145,45 @@ pub fn walk_forward_signals(
         },
     )?;
 
+    let oos_pnls: Vec<f64> = report.oos_trades.iter().map(|t| t.net_pnl).collect();
+    let deflated_sharpe = moments(&oos_pnls).and_then(|m| {
+        let sr = sharpe_ratio(&oos_pnls)?;
+        let var_trials = (m.std * m.std).max(1e-12);
+        deflated_sharpe_ratio(sr, m.n, m.skew, m.kurtosis, candidates.len(), var_trials)
+    });
+
+    let pbo = if candidates.len() >= 2 && bars.len() >= 4 {
+        let mut columns: Vec<Vec<f64>> = Vec::with_capacity(candidates.len());
+        for (idx, (_, set)) in candidates.iter().enumerate() {
+            let mut bar_pnls = vec![0.0; bars.len()];
+            if let Ok(trades) = simulate(
+                &bars,
+                &flags[idx],
+                set,
+                costs,
+                notional,
+                exit_model,
+                should_cancel,
+            ) {
+                for t in trades {
+                    if let Ok(idx) = bars.binary_search_by_key(&t.exit_time, |b| b.time) {
+                        bar_pnls[idx] += t.net_pnl;
+                    }
+                }
+            }
+            columns.push(bar_pnls);
+        }
+        pbo_cscv(&columns, 2, should_cancel).ok().map(|r| r.pbo)
+    } else {
+        None
+    };
+
     Ok(SignalWalkForward {
         family: family.to_owned(),
         settings: candidates.iter().map(|(label, _)| label.clone()).collect(),
+        embargo_bars,
+        deflated_sharpe,
+        pbo,
         report,
     })
 }

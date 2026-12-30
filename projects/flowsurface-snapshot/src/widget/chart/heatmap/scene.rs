@@ -201,7 +201,7 @@ impl Scene {
             return;
         }
 
-        let latest_bucket: i64 = (latest_time / aggr_time) as i64;
+        let latest_bucket: i64 = (latest_time / aggr_time.max(1)) as i64;
         let latest_rel: i64 = latest_bucket - scroll_ref_bucket;
 
         self.params.set_heatmap_latest_rel_bucket(latest_rel);
@@ -231,11 +231,10 @@ impl Scene {
         // A slow or hidden window can receive several snapshots between draws.
         // Keep changes in the ring until prepare() submits the outstanding upload.
         let uploaded = self.uploaded_generation.load(Ordering::Acquire);
-        if uploaded == 0 {
+        let reset_uploaded = uploaded == 0;
+        if reset_uploaded {
             // The renderer lost its texture. Start it from the complete CPU ring.
             grid.force_full_upload();
-            self.uploaded_generation
-                .store(self.heatmap_tex_gen, Ordering::Release);
         } else if !grid.is_full_dirty()
             && self.heatmap_upload.is_some()
             && uploaded < self.heatmap_tex_gen
@@ -246,6 +245,11 @@ impl Scene {
         let Some(upload) = grid.upload_to_scene() else {
             return false;
         };
+
+        if reset_uploaded {
+            self.uploaded_generation
+                .store(self.heatmap_tex_gen, Ordering::Release);
+        }
 
         let is_full = matches!(&upload, HeatmapUpload::Full { .. });
         self.schedule_heatmap_upload(upload);

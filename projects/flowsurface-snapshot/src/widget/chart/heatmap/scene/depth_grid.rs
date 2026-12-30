@@ -177,7 +177,20 @@ impl GridRing {
             return;
         }
 
+        if !qty_scale.is_finite() || qty_scale <= 0.0 {
+            self.last_bucket = Some(latest_bucket);
+            self.mark_full_dirty();
+            return;
+        }
+
         let w = self.tex_w as i64;
+        let oldest_bucket = oldest_bucket.max(latest_bucket.saturating_sub(w - 1));
+        let bucket_span = (latest_bucket - oldest_bucket + 1) as usize;
+
+        let mut bid_acc = StepBucketAcc::new(bucket_span);
+        let mut ask_acc = StepBucketAcc::new(bucket_span);
+        let mut price_bid_max = vec![Qty::ZERO; bucket_span];
+        let mut price_ask_max = vec![Qty::ZERO; bucket_span];
 
         for (price, runs) in hist.iter_time_filtered(
             oldest_time_unix,
@@ -185,13 +198,10 @@ impl GridRing {
             highest,
             lowest,
         ) {
-            // Map price -> y bin (view-relative around base_price).
-            let dy_bins: i64 = self.price_delta_y_bins(*price, base_price, step_units);
-
-            let Some(y) = Self::texture_y_index(half_h, dy_bins, self.tex_h) else {
-                continue;
-            };
-            let y = y as usize;
+            let mut bid_min: Option<usize> = None;
+            let mut bid_max: usize = 0;
+            let mut ask_min: Option<usize> = None;
+            let mut ask_max: usize = 0;
 
             for run in runs.iter() {
                 // Overlap run with [oldest_time, latest_time+aggr)
@@ -218,44 +228,98 @@ impl GridRing {
                 if q <= Qty::ZERO {
                     continue;
                 }
-                if order_size_filter > 0.0 {
-                    let order_size = market_type.qty_in_quote_value(q, *price, size_in_quote_ccy);
-                    if order_size as f32 <= order_size_filter {
-                        continue;
+
+                let off0 = (b0 - oldest_bucket) as usize;
+                let off1 = (b1 - oldest_bucket) as usize;
+                if run.is_bid {
+                    for slot in &mut price_bid_max[off0..=off1] {
+                        *slot = (*slot).max(q);
                     }
-                }
-
-                let q_u32 = (q.to_f32_lossy() * qty_scale)
-                    .round()
-                    .clamp(0.0, u32::MAX as f32) as u32;
-                if q_u32 == 0 {
-                    continue;
-                }
-
-                // Fill each bucket column this run covers.
-                for bucket in b0..=b1 {
-                    let x = (bucket.rem_euclid(w)) as usize;
-                    let idx = y * (self.tex_w as usize) + x;
-
-                    if run.is_bid {
-                        self.bid[idx] = self.bid[idx].max(q_u32);
-                        self.col_max_bid[x] = self.col_max_bid[x].max(q_u32);
-                        let by = (y as u32) / Y_MAX_BLOCK_HEIGHT_BINS;
-                        let bidx = (by as usize) * (self.tex_w as usize) + x;
-                        if bidx < self.block_max_bid.len() {
-                            self.block_max_bid[bidx] = self.block_max_bid[bidx].max(q_u32);
-                        }
-                    } else {
-                        self.ask[idx] = self.ask[idx].max(q_u32);
-                        self.col_max_ask[x] = self.col_max_ask[x].max(q_u32);
-                        let by = (y as u32) / Y_MAX_BLOCK_HEIGHT_BINS;
-                        let bidx = (by as usize) * (self.tex_w as usize) + x;
-                        if bidx < self.block_max_ask.len() {
-                            self.block_max_ask[bidx] = self.block_max_ask[bidx].max(q_u32);
-                        }
+                    bid_min = Some(bid_min.map_or(off0, |m| m.min(off0)));
+                    bid_max = bid_max.max(off1);
+                } else {
+                    for slot in &mut price_ask_max[off0..=off1] {
+                        *slot = (*slot).max(q);
                     }
+                    ask_min = Some(ask_min.map_or(off0, |m| m.min(off0)));
+                    ask_max = ask_max.max(off1);
                 }
             }
+
+            if let Some(t_min) = bid_min {
+                let rounded = price.round_to_side_step(true, step);
+                if bid_acc.current_price != Some(rounded)
+                    && let Some(prev_price) = bid_acc.current_price.replace(rounded)
+                {
+                    self.flush_step_buckets(
+                        true,
+                        prev_price,
+                        &mut bid_acc,
+                        base_price,
+                        step_units,
+                        half_h,
+                        oldest_bucket,
+                        qty_scale,
+                        market_type,
+                        size_in_quote_ccy,
+                        order_size_filter,
+                    );
+                }
+                bid_acc.fold_from(&mut price_bid_max, t_min, bid_max);
+            }
+
+            if let Some(t_min) = ask_min {
+                let rounded = price.round_to_side_step(false, step);
+                if ask_acc.current_price != Some(rounded)
+                    && let Some(prev_price) = ask_acc.current_price.replace(rounded)
+                {
+                    self.flush_step_buckets(
+                        false,
+                        prev_price,
+                        &mut ask_acc,
+                        base_price,
+                        step_units,
+                        half_h,
+                        oldest_bucket,
+                        qty_scale,
+                        market_type,
+                        size_in_quote_ccy,
+                        order_size_filter,
+                    );
+                }
+                ask_acc.fold_from(&mut price_ask_max, t_min, ask_max);
+            }
+        }
+
+        if let Some(prev_price) = bid_acc.current_price.take() {
+            self.flush_step_buckets(
+                true,
+                prev_price,
+                &mut bid_acc,
+                base_price,
+                step_units,
+                half_h,
+                oldest_bucket,
+                qty_scale,
+                market_type,
+                size_in_quote_ccy,
+                order_size_filter,
+            );
+        }
+        if let Some(prev_price) = ask_acc.current_price.take() {
+            self.flush_step_buckets(
+                false,
+                prev_price,
+                &mut ask_acc,
+                base_price,
+                step_units,
+                half_h,
+                oldest_bucket,
+                qty_scale,
+                market_type,
+                size_in_quote_ccy,
+                order_size_filter,
+            );
         }
 
         self.last_bucket = Some(latest_bucket);
@@ -391,7 +455,7 @@ impl GridRing {
 
         if let Some(prev_bucket) = prev_bucket_opt {
             let jump = bucket - prev_bucket;
-            if jump > 1 && jump <= self.tex_w as i64 {
+            if jump > 1 && jump < self.tex_w as i64 {
                 self.retain_current_presence_in_carried_gap(prev_bucket, bucket, x);
             }
         }
@@ -582,6 +646,77 @@ impl GridRing {
     fn mark_dirty(&mut self, x: u32) {
         if !self.full_dirty {
             self.dirty_cols.insert(x);
+        }
+    }
+
+    fn flush_step_buckets(
+        &mut self,
+        is_bid: bool,
+        rounded_price: Price,
+        acc: &mut StepBucketAcc,
+        base_price: Price,
+        step_units: i64,
+        half_h: i64,
+        oldest_bucket: i64,
+        qty_scale: f32,
+        market_type: &MarketKind,
+        size_in_quote_ccy: bool,
+        order_size_filter: f32,
+    ) {
+        let Some(t_min) = acc.touched_min.take() else {
+            return;
+        };
+        let t_max = acc.touched_max;
+        acc.touched_max = 0;
+
+        let dy_bins = self.price_delta_y_bins(rounded_price, base_price, step_units);
+        let Some(y) = Self::texture_y_index(half_h, dy_bins, self.tex_h) else {
+            acc.bucket_qty[t_min..=t_max].fill(Qty::ZERO);
+            return;
+        };
+
+        let y_usize = y as usize;
+        let by = y / Y_MAX_BLOCK_HEIGHT_BINS;
+        let tex_w_usize = self.tex_w as usize;
+        let w = self.tex_w as i64;
+
+        for offset in t_min..=t_max {
+            let q = std::mem::replace(&mut acc.bucket_qty[offset], Qty::ZERO);
+            if q <= Qty::ZERO {
+                continue;
+            }
+            if order_size_filter > 0.0 {
+                let order_size =
+                    market_type.qty_in_quote_value(q, rounded_price, size_in_quote_ccy);
+                if order_size as f32 <= order_size_filter {
+                    continue;
+                }
+            }
+            let q_u32 = (q.to_f32_lossy() * qty_scale)
+                .round()
+                .clamp(0.0, u32::MAX as f32) as u32;
+            if q_u32 == 0 {
+                continue;
+            }
+
+            let bucket = oldest_bucket + offset as i64;
+            let x = bucket.rem_euclid(w) as usize;
+            let idx = y_usize * tex_w_usize + x;
+            let bidx = (by as usize) * tex_w_usize + x;
+
+            if is_bid {
+                self.bid[idx] = self.bid[idx].max(q_u32);
+                self.col_max_bid[x] = self.col_max_bid[x].max(q_u32);
+                if bidx < self.block_max_bid.len() {
+                    self.block_max_bid[bidx] = self.block_max_bid[bidx].max(q_u32);
+                }
+            } else {
+                self.ask[idx] = self.ask[idx].max(q_u32);
+                self.col_max_ask[x] = self.col_max_ask[x].max(q_u32);
+                if bidx < self.block_max_ask.len() {
+                    self.block_max_ask[bidx] = self.block_max_ask[bidx].max(q_u32);
+                }
+            }
         }
     }
 
@@ -895,7 +1030,7 @@ impl GridRing {
         let w = self.tex_w as i64;
         let max_steps = self.tex_w as i64;
 
-        if jump > max_steps {
+        if jump >= max_steps {
             self.clear_all();
             self.last_bucket = Some(new_bucket);
             return;
@@ -956,6 +1091,41 @@ impl GridRing {
     }
 }
 
+struct StepBucketAcc {
+    current_price: Option<Price>,
+    bucket_qty: Vec<Qty>,
+    touched_min: Option<usize>,
+    touched_max: usize,
+}
+
+impl StepBucketAcc {
+    fn new(bucket_span: usize) -> Self {
+        Self {
+            current_price: None,
+            bucket_qty: vec![Qty::ZERO; bucket_span],
+            touched_min: None,
+            touched_max: 0,
+        }
+    }
+
+    fn fold_from(&mut self, src: &mut [Qty], t_min: usize, t_max: usize) {
+        for (src_slot, dst_slot) in src[t_min..=t_max]
+            .iter_mut()
+            .zip(self.bucket_qty[t_min..=t_max].iter_mut())
+        {
+            let q = std::mem::replace(src_slot, Qty::ZERO);
+            if q <= Qty::ZERO {
+                continue;
+            }
+            *dst_slot = Qty {
+                units: dst_slot.units.saturating_add(q.units),
+            };
+        }
+        self.touched_min = Some(self.touched_min.map_or(t_min, |m| m.min(t_min)));
+        self.touched_max = self.touched_max.max(t_max);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapPalette {
     pub bid_rgb: [f32; 3],
@@ -1008,5 +1178,119 @@ impl HeatmapPalette {
             Self::srgb_to_linear_channel(rgb[1]),
             Self::srgb_to_linear_channel(rgb[2]),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::chart::Basis;
+    use exchange::Timeframe;
+    use exchange::adapter::MarketKind;
+    use exchange::unit::{MinQtySize, Price, PriceStep, Qty};
+
+    fn test_ring(tex_w: u32, tex_h: u32, aggr_time_ms: u64) -> GridRing {
+        let mut ring = GridRing::new();
+        ring.horizon_buckets = tex_w;
+        ring.tex_h = tex_h;
+        ring.ensure_layout(aggr_time_ms);
+        ring
+    }
+
+    #[test]
+    fn advance_and_fill_clears_full_ring_when_jump_equals_width() {
+        // width=8, prev at bucket=0 (delta=-8 relative to new_bucket=8)
+        let mut ring = test_ring(8, 4, 100);
+        ring.bid[0] = 42;
+        ring.ask[0] = 7;
+        ring.col_max_bid[0] = 42;
+        ring.col_max_ask[0] = 7;
+        ring.block_max_bid[0] = 42;
+        ring.block_max_ask[0] = 7;
+        ring.full_dirty = false;
+        ring.last_bucket = Some(0);
+
+        ring.advance_and_fill_columns(8);
+
+        assert_eq!(ring.last_bucket, Some(8));
+        assert!(ring.is_full_dirty());
+        assert!(ring.bid.iter().all(|&v| v == 0));
+        assert!(ring.ask.iter().all(|&v| v == 0));
+        assert!(ring.col_max_bid.iter().all(|&v| v == 0));
+        assert!(ring.col_max_ask.iter().all(|&v| v == 0));
+        assert!(ring.block_max_bid.iter().all(|&v| v == 0));
+        assert!(ring.block_max_ask.iter().all(|&v| v == 0));
+
+        // Out-of-order delta=-8 (new_bucket=0, prev=8) is ignored.
+        ring.bid[0] = 99;
+        ring.full_dirty = false;
+        ring.advance_and_fill_columns(0);
+        assert_eq!(ring.last_bucket, Some(8));
+        assert_eq!(ring.bid[0], 99);
+        assert!(!ring.is_full_dirty());
+    }
+
+    #[test]
+    fn advance_and_fill_carries_forward_when_jump_less_than_width() {
+        let mut ring = test_ring(8, 4, 100);
+        ring.bid[0] = 55;
+        ring.col_max_bid[0] = 55;
+        ring.full_dirty = false;
+        ring.last_bucket = Some(0);
+
+        ring.advance_and_fill_columns(7);
+
+        assert_eq!(ring.last_bucket, Some(7));
+        assert!(!ring.is_full_dirty());
+        for x in 0..7 {
+            assert_eq!(ring.bid[x], 55, "col {x} should carry forward");
+        }
+        assert_eq!(ring.bid[7], 0, "target col must remain untouched");
+    }
+
+    #[test]
+    fn rebuild_from_historical_rounds_by_side_and_sums_per_step() {
+        let raw_step = PriceStep { units: 1 };
+        let agg_step = PriceStep { units: 10 };
+        let base_price = Price::from_units(100);
+        let mut hist =
+            HistoricalDepth::new(MinQtySize::new(0), raw_step, Basis::Time(Timeframe::MS100));
+
+        let mut depth = Depth::default();
+        // Two bid levels (101, 102) both floor to step 100 -> sum = 5 + 7 = 12
+        depth.bids.insert(Price::from_units(101), Qty { units: 5 });
+        depth.bids.insert(Price::from_units(102), Qty { units: 7 });
+        // Two ask levels (103, 109) both ceil to step 110 -> sum = 3 + 4 = 7
+        depth.asks.insert(Price::from_units(103), Qty { units: 3 });
+        depth.asks.insert(Price::from_units(109), Qty { units: 4 });
+
+        hist.insert_latest_depth(&depth, UnixMs::new(1000));
+
+        let mut ring = test_ring(8, 16, 100);
+        // Scale so Qty { units: 1 } maps to 1u32 regardless of Qty's unit scale.
+        let qty_scale = 1.0 / Qty { units: 1 }.to_f32_lossy();
+        ring.rebuild_from_historical(
+            &hist,
+            1000,
+            1000,
+            base_price,
+            agg_step,
+            1,
+            qty_scale,
+            Price::from_units(150),
+            Price::from_units(50),
+            &MarketKind::Spot,
+            false,
+            0.0,
+        );
+
+        let x = ring.ring_x_for_bucket(10) as usize;
+        let half_h = (ring.tex_h() as i64) / 2;
+        let y_bid_100 = half_h as usize; // (100 - 100) / 10 = 0
+        let y_ask_110 = (half_h + 1) as usize; // (110 - 100) / 10 = +1
+
+        assert_eq!(ring.bid[y_bid_100 * 8 + x], 12);
+        assert_eq!(ring.ask[y_bid_100 * 8 + x], 0);
+        assert_eq!(ring.ask[y_ask_110 * 8 + x], 7);
     }
 }

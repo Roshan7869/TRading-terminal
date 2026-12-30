@@ -6,9 +6,11 @@
 //! [`OrderFlowSignalKind::UnfinishedAuction`], which is listed only until price
 //! trades beyond it.
 
+pub mod ofi;
 mod value_area;
 mod zones;
 
+pub use ofi::{L1OfiTracker, L1Quote, OfiSample};
 pub(crate) use value_area::ValueAreaCache;
 pub use zones::{OrderFlowZone, ZoneState};
 
