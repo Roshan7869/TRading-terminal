@@ -683,6 +683,9 @@ pub struct Dashboard {
     assistant: assistant::AssistantPanel,
     paper: orders::PaperSession,
     paper_accounts: orders::PaperAccounts,
+    /// Live trade and depth streams that are broken now. Their instrument gets
+    /// no paper fills until the stream sends data again.
+    paper_feed_down: rustc_hash::FxHashSet<StreamKind>,
 }
 
 impl Default for Dashboard {
@@ -1060,6 +1063,7 @@ impl Dashboard {
             assistant: assistant::AssistantPanel::default(),
             paper: orders::PaperSession::default(),
             paper_accounts: orders::PaperAccounts::default(),
+            paper_feed_down: rustc_hash::FxHashSet::default(),
         }
     }
 
@@ -2872,6 +2876,17 @@ impl Dashboard {
                 }
             });
 
+        let gates_paper = found_match
+            && matches!(dispatch_source, None | Some(FeedSource::Live { .. }))
+            && matches!(stream, StreamKind::Depth { .. });
+        if gates_paper && meta.coverage == exchange::UpdateCoverage::Gapped {
+            self.paper_feed_down.insert(*stream);
+            self.sync_paper_feed();
+        } else if gates_paper && accepted && meta.coverage == exchange::UpdateCoverage::Snapshot {
+            self.paper_feed_down.remove(stream);
+            self.sync_paper_feed();
+        }
+
         // Only a book some pane accepted as in sync may price paper fills.
         if accepted
             && dispatch_source != Some(FeedSource::Replay)
@@ -2939,6 +2954,23 @@ impl Dashboard {
                     found_match = true;
                 }
             });
+
+        let gates_paper = found_match
+            && matches!(dispatch_source, None | Some(FeedSource::Live { .. }))
+            && matches!(stream, StreamKind::Trades { .. });
+        if gates_paper && meta.coverage == exchange::UpdateCoverage::Gapped {
+            // The gap lies before this batch: freeze, then resume on the
+            // current prices before the batch is applied.
+            self.paper_feed_down.insert(*stream);
+            self.sync_paper_feed();
+            if !buffer.is_empty() {
+                self.paper_feed_down.remove(stream);
+                self.sync_paper_feed();
+            }
+        } else if gates_paper && accepted {
+            self.paper_feed_down.remove(stream);
+            self.sync_paper_feed();
+        }
 
         if accepted
             && dispatch_source != Some(FeedSource::Replay)
@@ -3067,6 +3099,29 @@ impl Dashboard {
         });
         if scope.is_some() && current_generation != Some(generation) {
             return;
+        }
+        let mut down = Vec::new();
+        for state in self
+            .iter_all_pane_states()
+            .filter(|state| state.feed_source().is_live_mode())
+        {
+            match scope {
+                Some(streams) => down.extend(streams.iter().filter(|s| state.matches_stream(s))),
+                None => {
+                    if let Some(ready) = state.streams.ready_iter() {
+                        down.extend(ready);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for stream in down {
+            if matches!(stream, StreamKind::Trades { .. } | StreamKind::Depth { .. }) {
+                changed |= self.paper_feed_down.insert(stream);
+            }
+        }
+        if changed {
+            self.sync_paper_feed();
         }
         self.iter_all_panes_mut(main_window)
             .for_each(|(_, _, state)| {
@@ -4056,6 +4111,15 @@ impl Dashboard {
             }
         }
         self.streams = UniqueStreams::from(collected_streams.iter());
+
+        // A broken stream that no live pane shows any more must not freeze its
+        // instrument for ever.
+        let shown = self.paper_feed_down.len();
+        self.paper_feed_down
+            .retain(|stream| collected_streams.contains(stream));
+        if self.paper_feed_down.len() != shown {
+            self.sync_paper_feed();
+        }
 
         Task::none()
     }
@@ -6041,6 +6105,321 @@ mod tests {
             demo::FeedSource::Live { connected: false }
         );
         assert!(!live_only.satisfies_public_feed_acceptance(main));
+    }
+
+    /// Dashboard with one BTC time-and-sales pane on a live account, a
+    /// resting-capable quote at 104/105 and a working limit buy at 100.
+    fn live_paper_tape() -> (Dashboard, window::Id, pane_grid::Pane, TickerInfo) {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let pane = pane_ids(&dash)[0];
+        let btc = binance_btc();
+        select_pane(&mut dash, &ds, main, pane, btc, ContentKind::TimeAndSales);
+        dash.init_paper_session(
+            data::paper::PaperConfig::new(100_000_000, 5).expect("config"),
+            UnixMs::new(1_000),
+        )
+        .expect("init");
+        dash.use_live_account_for_tests();
+        dash.paper
+            .on_market_quote(paper_quote(btc, 1_000, 104.0, 105.0), None, None)
+            .expect("quote");
+        dash.paper.set_ticket_ticker(Some(btc));
+        dash.paper.set_qty_input("0.5".to_string());
+        dash.paper.set_price_input("100".to_string());
+        dash.paper.set_side(data::paper::PaperOrderSide::Buy);
+        dash.paper.set_kind(orders::TicketOrderKind::Limit);
+        dash.submit_paper_ticket().expect("resting limit");
+        (dash, main, pane, btc)
+    }
+
+    fn paper_quote(
+        ticker: TickerInfo,
+        at: u64,
+        bid: f64,
+        ask: f64,
+    ) -> data::paper::PaperMarketQuote {
+        data::paper::PaperMarketQuote::mid_or_mark(
+            ticker.instrument_id(),
+            UnixMs::new(at),
+            Price::from_f64(bid),
+            Price::from_f64(ask),
+        )
+    }
+
+    fn timed_meta(
+        generation: u64,
+        ticker: TickerInfo,
+        at: u64,
+        coverage: UpdateCoverage,
+    ) -> UpdateMeta {
+        UpdateMeta::new(
+            generation,
+            ticker,
+            UnixMs::new(at),
+            UnixMs::new(at),
+            None,
+            None,
+            coverage,
+        )
+    }
+
+    fn timed_trade(price: f64, at: u64) -> Trade {
+        Trade::native(
+            UnixMs::new(at),
+            false,
+            Price::from_f64(price),
+            Qty::from_f64(1.0),
+        )
+    }
+
+    #[test]
+    fn live_trade_gap_blocks_fills_until_the_trades_return() {
+        let (mut dash, main, pane, btc) = live_paper_tape();
+        let instrument = btc.instrument_id();
+        let t = dash.paper.engine().expect("engine").clock().as_u64();
+        let stream = pane_stream(&dash, main, pane, |s| {
+            matches!(s, StreamKind::Trades { .. })
+        });
+        let generation = pane_generation(&dash, main, pane);
+        let frozen = |dash: &Dashboard| {
+            dash.paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&instrument)
+        };
+
+        let _ = dash.ingest_live_trades(
+            &stream,
+            &[timed_trade(105.0, t + 100)],
+            UnixMs::new(t + 100),
+            timed_meta(generation, btc, t + 100, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(!frozen(&dash));
+
+        dash.mark_live_disconnected(main, Some(&[stream]), generation);
+        assert!(frozen(&dash));
+        assert!(dash.paper_feed_is_down(instrument));
+        // The quote falls through the limit during the outage: no fill.
+        assert_eq!(
+            dash.paper
+                .on_market_quote(paper_quote(btc, t + 500, 99.0, 99.5), None, None),
+            Ok(0)
+        );
+
+        let _ = dash.ingest_live_trades(
+            &stream,
+            &[timed_trade(105.0, t + 1_000)],
+            UnixMs::new(t + 1_000),
+            timed_meta(generation, btc, t + 1_000, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(!frozen(&dash));
+        assert_eq!(
+            dash.paper
+                .on_market_quote(paper_quote(btc, t + 1_100, 99.0, 99.5), None, None),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn feed_gap_refuses_market_tickets_and_keeps_limits() {
+        let (mut dash, main, pane, btc) = live_paper_tape();
+        let generation = pane_generation(&dash, main, pane);
+        let stream = pane_stream(&dash, main, pane, |s| {
+            matches!(s, StreamKind::Trades { .. })
+        });
+        dash.mark_live_disconnected(main, Some(&[stream]), generation);
+
+        dash.paper.set_kind(orders::TicketOrderKind::Market);
+        assert_eq!(
+            dash.submit_paper_ticket(),
+            Err("price feed is down; try again when it is back".to_string())
+        );
+        dash.paper.set_kind(orders::TicketOrderKind::Limit);
+        assert!(dash.submit_paper_ticket().is_ok());
+        assert!(dash.paper_feed_is_down(btc.instrument_id()));
+    }
+
+    #[test]
+    fn depth_gap_freezes_the_instrument_until_a_snapshot() {
+        let (mut dash, main, _pane, btc) = live_paper_tape();
+        let ladder = pane_ids(&dash)[1];
+        select_pane(
+            &mut dash,
+            &data_sources(),
+            main,
+            ladder,
+            btc,
+            ContentKind::Ladder,
+        );
+        let generation = pane_generation(&dash, main, ladder);
+        let t = dash.paper.engine().expect("engine").clock().as_u64();
+        let frozen = |dash: &Dashboard| {
+            dash.paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        };
+        let send = |dash: &mut Dashboard, at: u64, coverage| {
+            let depth = depth(104.0, 105.0);
+            let meta = timed_meta(generation, btc, t + at, coverage);
+            feed_depth(dash, main, ladder, btc, &depth, meta);
+        };
+
+        send(&mut dash, 100, UpdateCoverage::Snapshot);
+        assert!(!frozen(&dash));
+        send(&mut dash, 200, UpdateCoverage::Gapped);
+        assert!(frozen(&dash));
+        // Trades that still arrive don't repair the book.
+        let trades = StreamKind::Trades { ticker_info: btc };
+        let _ = dash.ingest_live_trades(
+            &trades,
+            &[timed_trade(104.0, t + 250)],
+            UnixMs::new(t + 250),
+            timed_meta(generation, btc, t + 250, UpdateCoverage::Complete),
+            main,
+        );
+        assert!(frozen(&dash));
+        send(&mut dash, 300, UpdateCoverage::Snapshot);
+        assert!(!frozen(&dash));
+    }
+
+    #[test]
+    fn gap_on_every_live_stream_freezes_every_instrument() {
+        let (mut dash, main, _pane, btc) = live_paper_tape();
+        let eth = TickerInfo::new(
+            Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+            0.01,
+            0.001,
+            None,
+        );
+        let eth_pane = pane_ids(&dash)[1];
+        select_pane(
+            &mut dash,
+            &data_sources(),
+            main,
+            eth_pane,
+            eth,
+            ContentKind::TimeAndSales,
+        );
+        let generation = pane_generation(&dash, main, eth_pane);
+
+        dash.mark_live_disconnected(main, None, generation);
+        let engine = dash.paper.engine().expect("engine");
+        assert!(engine.is_fills_frozen(&btc.instrument_id()));
+        assert!(engine.is_fills_frozen(&eth.instrument_id()));
+    }
+
+    #[test]
+    fn stale_disconnect_and_practice_account_stay_unfrozen() {
+        let (mut dash, main, pane, _btc) = live_paper_tape();
+        let generation = pane_generation(&dash, main, pane);
+        let stream = pane_stream(&dash, main, pane, |s| {
+            matches!(s, StreamKind::Trades { .. })
+        });
+        dash.mark_live_disconnected(main, Some(&[stream]), generation.saturating_sub(1));
+        assert!(dash.paper_feed_down.is_empty());
+
+        // A practice account (replay or demo) never takes the live feed's gaps.
+        let (mut practice, main, pane, btc) = live_paper_tape();
+        practice.paper = orders::PaperSession::default();
+        practice
+            .init_paper_session(
+                data::paper::PaperConfig::new(100_000_000, 5).expect("config"),
+                UnixMs::new(1_000),
+            )
+            .expect("init");
+        let generation = pane_generation(&practice, main, pane);
+        practice.mark_live_disconnected(main, None, generation);
+        assert!(
+            !practice
+                .paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        );
+    }
+
+    #[test]
+    fn switching_the_broken_pane_unfreezes_its_instrument() {
+        let (mut dash, main, pane, btc) = live_paper_tape();
+        let generation = pane_generation(&dash, main, pane);
+        let stream = pane_stream(&dash, main, pane, |s| {
+            matches!(s, StreamKind::Trades { .. })
+        });
+        dash.mark_live_disconnected(main, Some(&[stream]), generation);
+        assert!(
+            dash.paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        );
+
+        let eth = TickerInfo::new(
+            Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+            0.01,
+            0.001,
+            None,
+        );
+        select_pane(
+            &mut dash,
+            &data_sources(),
+            main,
+            pane,
+            eth,
+            ContentKind::TimeAndSales,
+        );
+        assert!(dash.paper_feed_down.is_empty());
+        assert!(
+            !dash
+                .paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        );
+    }
+
+    #[test]
+    fn gapped_trade_batch_with_trades_does_not_leave_the_account_frozen() {
+        let (mut dash, main, pane, btc) = live_paper_tape();
+        let t = dash.paper.engine().expect("engine").clock().as_u64();
+        let stream = pane_stream(&dash, main, pane, |s| {
+            matches!(s, StreamKind::Trades { .. })
+        });
+        let generation = pane_generation(&dash, main, pane);
+        let _ = dash.ingest_live_trades(
+            &stream,
+            &[timed_trade(104.0, t + 200)],
+            UnixMs::new(t + 200),
+            timed_meta(generation, btc, t + 200, UpdateCoverage::Gapped),
+            main,
+        );
+        assert!(dash.paper_feed_down.is_empty());
+        assert!(
+            !dash
+                .paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        );
+
+        // An empty gapped batch keeps the instrument frozen until data returns.
+        let _ = dash.ingest_live_trades(
+            &stream,
+            &[],
+            UnixMs::new(t + 300),
+            timed_meta(generation, btc, t + 300, UpdateCoverage::Gapped),
+            main,
+        );
+        assert!(
+            dash.paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        );
     }
 
     fn scanner_highlight_of(

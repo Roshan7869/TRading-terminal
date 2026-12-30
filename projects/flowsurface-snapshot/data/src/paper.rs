@@ -2665,6 +2665,20 @@ pub struct PaperEngine {
     /// Last observed feed coverage per instrument. When `UpdateCoverage::Gapped`,
     /// all simulated fills for that instrument are frozen.
     feed_coverage: BTreeMap<InstrumentId, UpdateCoverage>,
+    /// Feeds that came back from a gap. Not saved.
+    feed_resumes: BTreeMap<InstrumentId, FeedResume>,
+    /// Gap end of each replay instrument whose gap closed or is open. Not saved.
+    replay_gap_end: BTreeMap<InstrumentId, UnixMs>,
+    /// Limit orders accepted without a match test, waiting for their first
+    /// usable quote. Not saved, so after a restart they use the resting rule.
+    arrival_untested: BTreeSet<u64>,
+}
+
+/// When a feed came back from a gap, and whether the next usable quote is the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FeedResume {
+    at: UnixMs,
+    first_quote: bool,
 }
 
 impl PaperEngine {
@@ -2681,6 +2695,9 @@ impl PaperEngine {
             queues: BTreeMap::new(),
             feed_connected: true,
             feed_coverage: BTreeMap::new(),
+            feed_resumes: BTreeMap::new(),
+            replay_gap_end: BTreeMap::new(),
+            arrival_untested: BTreeSet::new(),
             companion,
             config,
             ledger,
@@ -2718,6 +2735,9 @@ impl PaperEngine {
             queues: BTreeMap::new(),
             feed_connected: true,
             feed_coverage: BTreeMap::new(),
+            feed_resumes: BTreeMap::new(),
+            replay_gap_end: BTreeMap::new(),
+            arrival_untested: BTreeSet::new(),
             companion,
             config: journal.config,
             ledger: journal.ledger,
@@ -2895,7 +2915,39 @@ impl PaperEngine {
     /// is [`UpdateCoverage::Gapped`], all simulated fills for that instrument
     /// are frozen until coverage recovers.
     pub fn set_feed_coverage(&mut self, instrument: InstrumentId, coverage: UpdateCoverage) {
+        self.set_coverage_at(instrument, coverage, self.clock);
+    }
+
+    /// Sets whether `instrument` has a gap in its feed. Fills stay frozen
+    /// while it does.
+    pub fn set_feed_gapped(&mut self, instrument: InstrumentId, gapped: bool, at: UnixMs) {
+        let coverage = if gapped {
+            UpdateCoverage::Gapped
+        } else {
+            UpdateCoverage::Complete
+        };
+        self.set_coverage_at(instrument, coverage, at);
+    }
+
+    /// Stores `coverage`. Leaving `Gapped` drops the queue spots of the
+    /// instrument's orders and makes the next usable quote the first one.
+    fn set_coverage_at(&mut self, instrument: InstrumentId, coverage: UpdateCoverage, at: UnixMs) {
+        let was_gapped = self.feed_coverage(&instrument) == UpdateCoverage::Gapped;
         self.feed_coverage.insert(instrument, coverage);
+        if was_gapped && coverage != UpdateCoverage::Gapped {
+            for order in &self.cache.working_orders {
+                if order.instrument == instrument {
+                    self.queues.remove(&order.order_id);
+                }
+            }
+            self.feed_resumes.insert(
+                instrument,
+                FeedResume {
+                    at: at.max(self.clock),
+                    first_quote: true,
+                },
+            );
+        }
     }
 
     /// Returns the last recorded feed coverage for `instrument`, defaulting to
@@ -2961,6 +3013,11 @@ impl PaperEngine {
             self.market_marks = marks;
         }
         self.cache = folded;
+        if !self.arrival_untested.is_empty() {
+            let working = &self.cache.working_orders;
+            self.arrival_untested
+                .retain(|id| working.iter().any(|o| o.order_id == *id));
+        }
         Ok(())
     }
 
@@ -3681,6 +3738,14 @@ impl PaperEngine {
             }
         };
 
+        // Accepted resting without a match test: the first usable quote tests it.
+        let untested = matches!(request.order_type, PaperOrderType::Limit { .. })
+            && request.time_in_force == PaperTimeInForce::GoodTilCancelled
+            && (effective_at > as_of
+                || self.is_fills_frozen(&request.instrument)
+                || quote.is_none())
+            && matches!(outcome, SubmitOutcome::Working);
+
         // Commit state only after all validation, folding, and arithmetic succeed.
         let start = self.ledger.entries.len();
         let mut staged_ledger = self.ledger.clone();
@@ -3821,6 +3886,9 @@ impl PaperEngine {
             next_fill_id,
             risk,
         )?;
+        if untested {
+            self.arrival_untested.insert(order_id);
+        }
 
         Ok(order_id)
     }
@@ -4368,7 +4436,7 @@ impl PaperEngine {
         quote: PaperMarketQuote,
         coverage: UpdateCoverage,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
-        self.feed_coverage.insert(quote.instrument, coverage);
+        self.set_feed_coverage(quote.instrument, coverage);
         self.on_market_quote(quote)
     }
 
@@ -4405,6 +4473,21 @@ impl PaperEngine {
                 .observe(&self.config.risk, quote.as_of, remark.equity_cents);
             self.cache.apply_remark(remark);
             return Ok(Vec::new());
+        }
+
+        let mut bar_start = bar_start;
+        let mut first_quote = false;
+        if queue_fills.is_none()
+            && let Some(resume) = self.feed_resumes.get(&quote.instrument).copied()
+        {
+            first_quote = resume.first_quote;
+            if bar_start.is_some_and(|start| start < resume.at) {
+                // A bar that began in the gap has a range the gap may have made up.
+                quote.bar_high = None;
+                quote.bar_low = None;
+                quote.bar_volume = None;
+                bar_start = None;
+            }
         }
 
         let prior_quote = self.market_marks.get(&quote.instrument).copied();
@@ -4457,6 +4540,7 @@ impl PaperEngine {
 
         let mut triggered_fills: Vec<TriggeredOrder> = Vec::new();
         let mut non_fill_actions: Vec<PlannedOrderEval> = Vec::new();
+        let mut consumed_untested: Vec<u64> = Vec::new();
 
         // A bar that began before an order existed may have reached its high or
         // low before it too, so that order only sees the bar's latest price.
@@ -4502,13 +4586,48 @@ impl PaperEngine {
                 continue;
             }
 
-            if let Some((fill_price, liquidity)) = evaluate_resting_fill(
-                order.order_type,
-                order.side,
-                quote,
-                self.config.spread_bps,
-                self.config.slippage_bps,
-            ) {
+            // An order accepted without a match test gets the taker rule once.
+            // The caps applied when it fills are the same as for resting fills.
+            let first_usable = self.arrival_untested.contains(&order.order_id);
+            if first_usable {
+                consumed_untested.push(order.order_id);
+            }
+            let taker = match order.order_type {
+                PaperOrderType::Limit { .. } if first_usable => evaluate_immediate_fill(
+                    order.order_type,
+                    order.side,
+                    quote,
+                    self.config.spread_bps,
+                    self.config.slippage_bps,
+                ),
+                _ => None,
+            };
+            // A stop the market jumped over fills at the price after the gap.
+            let fill_quote = match order.order_type {
+                PaperOrderType::StopMarket { .. }
+                    if first_quote
+                        && quote.bid.is_none()
+                        && quote.ask.is_none()
+                        && quote.last.is_some() =>
+                {
+                    PaperMarketQuote {
+                        bid: quote.last,
+                        ask: quote.last,
+                        ..quote
+                    }
+                }
+                _ => quote,
+            };
+
+            if let Some((fill_price, liquidity)) = taker.or_else(|| {
+                evaluate_resting_fill(
+                    order.order_type,
+                    order.side,
+                    fill_quote,
+                    self.config.spread_bps,
+                    self.config.slippage_bps,
+                )
+            }) {
                 triggered_fills.push(TriggeredOrder {
                     order: order.clone(),
                     fill_price,
@@ -4937,6 +5056,7 @@ impl PaperEngine {
             self.companion.risk = risk;
             self.mark_excursion(&quote, bar_start, prior_mark_as_of);
             self.touch_no_fill_count = self.touch_no_fill_count.saturating_add(touch_no_fill_delta);
+            self.finish_usable_quote(quote.instrument, first_quote, &consumed_untested);
             return Ok(Vec::new());
         }
 
@@ -4958,12 +5078,29 @@ impl PaperEngine {
         )?;
         self.mark_excursion(&quote, bar_start, prior_mark_as_of);
         self.touch_no_fill_count = self.touch_no_fill_count.saturating_add(touch_no_fill_delta);
+        self.finish_usable_quote(quote.instrument, first_quote, &consumed_untested);
         Ok(self
             .ledger
             .entries
             .get(start..)
             .unwrap_or_default()
             .to_vec())
+    }
+
+    /// Runs once `apply_quote` has succeeded on a usable quote: the orders it
+    /// tested leave the untested set, and the gap's first quote is used up.
+    fn finish_usable_quote(
+        &mut self,
+        instrument: InstrumentId,
+        first_quote: bool,
+        consumed: &[u64],
+    ) {
+        for id in consumed {
+            self.arrival_untested.remove(id);
+        }
+        if first_quote && let Some(resume) = self.feed_resumes.get_mut(&instrument) {
+            resume.first_quote = false;
+        }
     }
 
     /// Extends the open episode's price range with a quote. A bar that may have
@@ -5168,6 +5305,10 @@ impl PaperEngine {
                 let PaperOrderType::Limit { limit_price } = order.order_type else {
                     continue;
                 };
+                // Not yet tested against the book, so not in a queue.
+                if self.arrival_untested.contains(&order.order_id) {
+                    continue;
+                }
                 let hits = match order.side {
                     PaperOrderSide::Buy => trade.side.is_sell() && trade.price <= limit_price,
                     PaperOrderSide::Sell => trade.side.is_buy() && trade.price >= limit_price,
@@ -5252,17 +5393,13 @@ impl PaperEngine {
         }
 
         let instrument = snapshot.instrument;
-        match snapshot.completeness {
-            ReplayCompleteness::Gapped | ReplayCompleteness::Damaged => {
-                self.feed_coverage
-                    .insert(instrument, UpdateCoverage::Gapped);
-            }
-            ReplayCompleteness::Complete => {
-                self.feed_coverage
-                    .insert(instrument, UpdateCoverage::Complete);
-            }
-            ReplayCompleteness::NotStarted => {}
+        if let Some(end) = snapshot.open_gap {
+            self.replay_gap_end.insert(instrument, end);
+            self.set_feed_gapped(instrument, true, snapshot.as_of);
+        } else if snapshot.completeness != ReplayCompleteness::NotStarted {
+            self.set_feed_gapped(instrument, false, snapshot.as_of);
         }
+        let gap_end = self.replay_gap_end.get(&instrument).copied();
         let bid = snapshot
             .raw_bids
             .iter()
@@ -5289,7 +5426,12 @@ impl PaperEngine {
         }
         let new_trades = &snapshot.trades[prev_trade_count..];
 
-        let latest_trade = snapshot.trades.last().copied();
+        // Trades from before the gap's end are not a current price.
+        let latest_trade = snapshot
+            .trades
+            .last()
+            .copied()
+            .filter(|t| gap_end.is_none_or(|end| t.time > end));
 
         let latest_bar = snapshot
             .confirmed_bars
@@ -5337,7 +5479,8 @@ impl PaperEngine {
             range_low = Some(range_low.map_or(trade.price, |l| l.min(trade.price)));
         }
 
-        let mark = match (bid, ask, latest_trade, latest_bar) {
+        let mark_bar = latest_bar.filter(|(bar_ts, _)| gap_end.is_none_or(|end| *bar_ts > end));
+        let mark = match (bid, ask, latest_trade, mark_bar) {
             (Some(b), Some(a), _, _) => Price::from_units(b.units.saturating_add(a.units) / 2),
             (_, _, Some(t), Some((bar_ts, bar))) => {
                 if bar_ts >= t.time {
@@ -8503,6 +8646,10 @@ fn compute_replay_snapshot_fingerprint(
         &mut h,
         &serde_json::to_vec(&latest_trade).unwrap_or_default(),
     );
+    if let Some(end) = snapshot.open_gap {
+        h.write_str("open_gap");
+        h.write_u64(end.as_u64());
+    }
     match latest_bar {
         Some((bar_ts, bar)) => {
             h.write_u32(1);
@@ -8818,6 +8965,16 @@ mod tests {
         assert_eq!(engine.paper_label().as_str(), PAPER_MODE_BADGE);
         assert!(!engine.transport().is_live());
         assert!(!engine.transport().can_instantiate_live_transport());
+
+        // A quote above the limit, so the buy is tested on submit and rests.
+        engine
+            .on_market_quote(PaperMarketQuote::mid_or_mark(
+                instrument,
+                UnixMs::from_millis(1_050),
+                Price::from_f64(50_100.0),
+                Price::from_f64(50_200.0),
+            ))
+            .expect("pre-submit quote");
 
         // 1. Submit a working limit buy: 1.0 BTC @ $50,000.00
         let buy_order_id = engine
@@ -9788,6 +9945,15 @@ mod tests {
             .unwrap();
         let mut engine = PaperEngine::new(cfg, UnixMs::from_millis(1_000)).unwrap();
 
+        // A quote above the limit, so the buy is tested on submit and rests as maker.
+        engine
+            .on_market_quote(PaperMarketQuote::mid_or_mark(
+                instrument,
+                UnixMs::from_millis(1_050),
+                Price::from_f64(50_100.0),
+                Price::from_f64(50_200.0),
+            ))
+            .unwrap();
         engine
             .submit_order(
                 PaperOrderRequest::limit(
@@ -12106,9 +12272,23 @@ mod tests {
 #[cfg(test)]
 mod idempotent_owner_tests {
     use super::*;
-    use exchange::{Ticker, TickerInfo, adapter::Exchange};
+    use crate::replay::{
+        HistoryKind, NormalizedEvent, ReplayPlayerConfig, ReplayRecorder, ReplayRecorderConfig,
+        ReplayStream,
+    };
+    use crate::scanner::OrderBlockConfig;
+    use exchange::{Ticker, TickerInfo, Timeframe, UpdateCoverage, UpdateMeta, adapter::Exchange};
 
     const PREFIX: &str = "sig1|EmaTrend|";
+
+    fn test_ticker() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
 
     fn instrument() -> InstrumentId {
         TickerInfo::new(
@@ -12761,5 +12941,588 @@ mod idempotent_owner_tests {
         // Residual 2 units remain resting.
         assert_eq!(engine.cache.working_orders.len(), 1);
         assert_eq!(engine.cache.working_orders[0].remaining_qty.units, 2);
+    }
+
+    fn book(engine: &mut PaperEngine, at_ms: u64, bid: f64, ask: f64) -> Vec<PaperLedgerEntry> {
+        engine
+            .on_market_quote(PaperMarketQuote::mid_or_mark(
+                instrument(),
+                UnixMs::from_millis(at_ms),
+                Price::from_f64(bid),
+                Price::from_f64(ask),
+            ))
+            .expect("book quote")
+    }
+
+    /// (price, liquidity, units) of each fill in `entries`.
+    fn fills_of(entries: &[PaperLedgerEntry]) -> Vec<(Price, PaperLiquidityRole, i64)> {
+        entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                PaperLedgerEventKind::OrderFilled {
+                    fill_price,
+                    liquidity,
+                    fill_qty,
+                    ..
+                } => Some((*fill_price, *liquidity, fill_qty.units)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn costed_engine() -> PaperEngine {
+        engine_with(costed_engine_config())
+    }
+
+    #[test]
+    fn freeze_marketable_limit_fills_taker() {
+        let mut engine = costed_engine();
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Gapped);
+        book(&mut engine, 1_100, 99.5, 100.0);
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                ),
+                UnixMs::from_millis(1_200),
+            )
+            .expect("submit");
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Complete);
+        let entries = book(&mut engine, 1_300, 99.5, 100.0);
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(100.05),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+        assert!(engine.arrival_untested.is_empty());
+    }
+
+    #[test]
+    fn passive_limit_fills_maker_later() {
+        let mut engine = costed_engine();
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Gapped);
+        book(&mut engine, 1_100, 99.5, 100.0);
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(99.0),
+                ),
+                UnixMs::from_millis(1_200),
+            )
+            .expect("submit");
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Complete);
+        assert!(fills_of(&book(&mut engine, 1_300, 99.5, 100.0)).is_empty());
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+
+        let entries = book(&mut engine, 1_400, 98.4, 98.9);
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(99.0),
+                PaperLiquidityRole::Maker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+    }
+
+    #[test]
+    fn latency_marketable_limit_taker() {
+        let cfg = costed_engine_config().with_latency_ms(200);
+        let mut engine = engine_with(cfg);
+        book(&mut engine, 1_000, 99.5, 100.0);
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                ),
+                UnixMs::from_millis(1_000),
+            )
+            .expect("submit");
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+        let entries = book(&mut engine, 1_200, 99.5, 100.0);
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(100.05),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+    }
+
+    #[test]
+    fn no_quote_then_quote_taker() {
+        let mut engine = costed_engine();
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                ),
+                UnixMs::from_millis(1_100),
+            )
+            .expect("submit");
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+        let entries = book(&mut engine, 1_200, 99.5, 100.0);
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(100.05),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+    }
+
+    #[test]
+    fn post_only_crossing_rejected() {
+        let mut engine = costed_engine();
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Gapped);
+        book(&mut engine, 1_100, 99.5, 100.0);
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                )
+                .with_post_only(true),
+                UnixMs::from_millis(1_200),
+            )
+            .expect("submit");
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Complete);
+        let entries = book(&mut engine, 1_300, 99.5, 100.0);
+        assert!(entries.iter().any(|e| matches!(
+            &e.kind,
+            PaperLedgerEventKind::OrderRejected { reason, .. }
+                if reason == "post-only order would take liquidity"
+        )));
+        assert!(engine.working_orders().expect("working").is_empty());
+        assert!(engine.arrival_untested.is_empty());
+    }
+
+    #[test]
+    fn cancel_clears_untested_flag() {
+        let mut engine = costed_engine();
+        engine.set_feed_coverage(instrument(), UpdateCoverage::Gapped);
+        book(&mut engine, 1_100, 99.5, 100.0);
+        let order_id = engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                ),
+                UnixMs::from_millis(1_200),
+            )
+            .expect("submit");
+        assert!(engine.arrival_untested.contains(&order_id));
+        engine
+            .cancel_order(order_id, UnixMs::from_millis(1_300), "test cancel")
+            .expect("cancel");
+        assert!(engine.arrival_untested.is_empty());
+    }
+
+    #[test]
+    fn partial_cap_keeps_remainder_working() {
+        let mut engine = costed_engine();
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(101.0),
+                ),
+                UnixMs::from_millis(1_100),
+            )
+            .expect("submit");
+        let entries = engine
+            .on_market_quote(
+                PaperMarketQuote::mid_or_mark(
+                    instrument(),
+                    UnixMs::from_millis(1_200),
+                    Price::from_f64(99.5),
+                    Price::from_f64(100.0),
+                )
+                .with_available_liquidity(None, Some(Qty::from_f64(0.4))),
+            )
+            .expect("quote");
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(100.05),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(0.4).units
+            )]
+        );
+        let working = engine.working_orders().expect("working");
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0].remaining_qty.units, Qty::from_f64(0.6).units);
+        assert!(engine.arrival_untested.is_empty());
+    }
+
+    #[test]
+    fn feed_gapped_then_complete_drops_queue_spot() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_000);
+        let order_id = engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_units(3),
+                    Price::from_f64(99.0),
+                ),
+                UnixMs::from_millis(1_100),
+            )
+            .expect("limit order");
+        engine.queues.insert(
+            order_id,
+            QueueSpot {
+                ahead_units: 5,
+                book_time: UnixMs::from_millis(1_100),
+            },
+        );
+        engine.set_feed_gapped(instrument(), true, UnixMs::from_millis(1_150));
+        assert!(engine.queues.contains_key(&order_id));
+        engine.set_feed_gapped(instrument(), false, UnixMs::from_millis(1_200));
+        assert!(!engine.queues.contains_key(&order_id));
+        assert_eq!(
+            engine
+                .feed_resumes
+                .get(&instrument())
+                .map(|r| r.first_quote),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn untested_order_is_not_filled_by_trade_print() {
+        let cfg = PaperConfig::new(10_000_000, 0)
+            .expect("config")
+            .with_latency_ms(200);
+        let mut engine = engine_with(cfg);
+        quote(&mut engine, 100.0, 1_000);
+        let order_id = engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_units(3),
+                    Price::from_f64(99.0),
+                ),
+                UnixMs::from_millis(1_000),
+            )
+            .expect("limit order");
+        assert!(engine.arrival_untested.contains(&order_id));
+        engine.queues.insert(
+            order_id,
+            QueueSpot {
+                ahead_units: 0,
+                book_time: UnixMs::from_millis(1_000),
+            },
+        );
+        let trade = Trade::native(
+            UnixMs::from_millis(1_300),
+            true,
+            Price::from_f64(98.0),
+            Qty::from_units(5),
+        );
+        let entries = engine
+            .on_trade_prints(instrument(), &[trade], UnixMs::from_millis(1_300))
+            .expect("trade print");
+        assert!(entries.is_empty());
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+        assert!(engine.arrival_untested.contains(&order_id));
+    }
+
+    #[test]
+    fn bar_started_before_resume_does_not_fill_from_its_low() {
+        let mut engine = engine();
+        quote(&mut engine, 100.0, 1_000);
+        engine
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument(),
+                    PaperOrderSide::Buy,
+                    Qty::from_units(3),
+                    Price::from_f64(95.0),
+                ),
+                UnixMs::from_millis(1_000),
+            )
+            .expect("limit order");
+        engine.set_feed_gapped(instrument(), true, UnixMs::from_millis(1_100));
+        engine.set_feed_gapped(instrument(), false, UnixMs::from_millis(1_500));
+        let bar = Kline::new(
+            UnixMs::from_millis(1_200),
+            100.0,
+            100.0,
+            94.0,
+            99.0,
+            exchange::Volume::TotalOnly(Qty::from_f64(10.0)),
+            exchange::unit::MinTicksize::from(0.1),
+        );
+        let entries = engine
+            .on_bar(instrument(), bar, UnixMs::from_millis(1_600))
+            .expect("bar");
+        assert!(fills_of(&entries).is_empty());
+        assert_eq!(engine.working_orders().expect("working").len(), 1);
+    }
+
+    fn replay_meta(ticker: TickerInfo, ms: u64, seq: u64) -> UpdateMeta {
+        UpdateMeta::new(
+            1,
+            ticker,
+            UnixMs::from_millis(ms),
+            UnixMs::from_millis(ms),
+            Some(seq),
+            None,
+            UpdateCoverage::Complete,
+        )
+    }
+
+    fn replay_depth(
+        ticker: TickerInfo,
+        ms: u64,
+        seq: u64,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+    ) -> NormalizedEvent {
+        let level = |(p, q): &(f64, f64)| (Price::from_f64(*p), Qty::from_f64(*q));
+        let depth = exchange::depth::Depth {
+            bids: bids.iter().map(level).collect(),
+            asks: asks.iter().map(level).collect(),
+        };
+        NormalizedEvent::depth_snapshot(
+            ticker.instrument_id(),
+            replay_meta(ticker, ms, seq),
+            &depth,
+            Some(UnixMs::from_millis(ms)),
+        )
+    }
+
+    fn replay_trade(ticker: TickerInfo, ms: u64, seq: u64, price: f64) -> NormalizedEvent {
+        NormalizedEvent::trade(
+            ticker.instrument_id(),
+            replay_meta(ticker, ms, seq),
+            Trade::native(
+                UnixMs::from_millis(ms),
+                false,
+                Price::from_f64(price),
+                Qty::from_f64(1.0),
+            ),
+            Some(UnixMs::from_millis(ms)),
+        )
+    }
+
+    fn replay_gap(ticker: TickerInfo, ms: u64) -> NormalizedEvent {
+        let marker = crate::replay::GapMarker {
+            segment_id: 1,
+            instrument: ticker.instrument_id(),
+            from_sequence: None,
+            to_sequence: None,
+            from_availability_time: Some(UnixMs::from_millis(ms)),
+            to_availability_time: Some(UnixMs::from_millis(ms)),
+            reason: crate::replay::GapReason::UpstreamCoverageGap,
+        };
+        NormalizedEvent::gap(
+            marker,
+            ticker.tick_lot_units(),
+            UnixMs::from_millis(ms),
+            UnixMs::from_millis(ms),
+        )
+    }
+
+    fn replay_player_of(
+        ticker: TickerInfo,
+        history: HistoryKind,
+        events: Vec<NormalizedEvent>,
+    ) -> ReplayPlayer {
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            ticker.instrument_id(),
+            history,
+        ))
+        .expect("recorder");
+        for ev in events {
+            rec.record(ev).expect("record");
+        }
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+        ReplayPlayer::new(
+            stream,
+            ReplayPlayerConfig {
+                instrument: ticker.instrument_id(),
+                ticker_info: ticker,
+                default_timeframe: Timeframe::M1,
+                price_step: PriceStep::from(ticker.min_ticksize),
+                scanner_config: OrderBlockConfig::default(),
+                step_mode: crate::replay::ReplayStepMode::Event,
+                initial_speed: crate::replay::ReplaySpeed::X1,
+                size_unit: exchange::SizeUnit::default(),
+            },
+        )
+        .expect("replay player")
+    }
+
+    #[test]
+    fn gap_then_depth_snapshot_then_fill() {
+        let ticker = test_ticker();
+        let instrument = ticker.instrument_id();
+        let mut player = replay_player_of(
+            ticker,
+            HistoryKind::FullDepthAndTrades,
+            vec![
+                replay_depth(ticker, 1_000, 1, &[(99.0, 2.0)], &[(101.0, 2.0)]),
+                replay_gap(ticker, 1_100),
+                replay_depth(ticker, 2_000, 3, &[(99.0, 2.0)], &[(100.0, 1.0)]),
+            ],
+        );
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(10_000_000, 0).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+
+        paper.step_replay(&mut player).unwrap();
+        paper.step_replay(&mut player).unwrap();
+        assert_eq!(player.open_gap(), Some(UnixMs::from_millis(1_100)));
+        assert_eq!(player.completeness(), ReplayCompleteness::Gapped);
+
+        // Accepted while frozen: no match test at submit.
+        paper
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(100.0),
+                ),
+                UnixMs::from_millis(1_500),
+            )
+            .unwrap();
+        assert_eq!(paper.working_orders().unwrap().len(), 1);
+
+        let entries = paper.step_replay(&mut player).unwrap();
+        assert_eq!(player.open_gap(), None);
+        // The label stays as the run's history: a gap still makes the run Gapped.
+        assert_eq!(player.completeness(), ReplayCompleteness::Gapped);
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(100.0),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+    }
+
+    #[test]
+    fn stop_jump_in_gap_fills_at_resumed_price() {
+        let ticker = test_ticker();
+        let instrument = ticker.instrument_id();
+        let mut player = replay_player_of(
+            ticker,
+            HistoryKind::FullDepthAndTrades,
+            vec![
+                replay_depth(ticker, 1_000, 1, &[(100.0, 2.0)], &[(100.5, 2.0)]),
+                replay_gap(ticker, 1_100),
+                replay_depth(ticker, 2_000, 3, &[(97.0, 2.0)], &[(97.5, 2.0)]),
+            ],
+        );
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(10_000_000, 0).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+        paper.step_replay(&mut player).unwrap();
+        paper
+            .submit_order(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(99.0),
+                ),
+                UnixMs::from_millis(1_000),
+            )
+            .unwrap();
+        paper.step_replay(&mut player).unwrap();
+        let entries = paper.step_replay(&mut player).unwrap();
+        assert_eq!(
+            fills_of(&entries),
+            vec![(
+                Price::from_f64(97.0),
+                PaperLiquidityRole::Taker,
+                Qty::from_f64(1.0).units
+            )]
+        );
+    }
+
+    #[test]
+    fn trades_only_resumes_on_first_trade_after_gap() {
+        let ticker = test_ticker();
+        let instrument = ticker.instrument_id();
+        let mut player = replay_player_of(
+            ticker,
+            HistoryKind::TradesAndBars,
+            vec![
+                replay_trade(ticker, 1_000, 1, 100.0),
+                replay_gap(ticker, 1_100),
+                replay_trade(ticker, 1_500, 3, 100.0),
+                replay_trade(ticker, 1_600, 4, 97.0),
+            ],
+        );
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(10_000_000, 0).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+        paper.step_replay(&mut player).unwrap();
+        paper
+            .submit_order(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(99.0),
+                ),
+                UnixMs::from_millis(1_000),
+            )
+            .unwrap();
+        paper.step_replay(&mut player).unwrap();
+        assert_eq!(player.open_gap(), Some(UnixMs::from_millis(1_100)));
+        paper.step_replay(&mut player).unwrap();
+        assert_eq!(player.open_gap(), None);
+        let entries = paper.step_replay(&mut player).unwrap();
+        assert_eq!(fills_of(&entries).len(), 1);
+        assert!(paper.working_orders().unwrap().is_empty());
+    }
+
+    fn costed_engine_config() -> PaperConfig {
+        PaperConfig::new(10_000_000, 0)
+            .expect("config")
+            .with_fees(5, 10)
+            .expect("fees")
+            .with_slippage_bps(5)
+            .expect("slippage")
     }
 }
