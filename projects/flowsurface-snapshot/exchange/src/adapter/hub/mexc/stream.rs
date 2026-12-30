@@ -282,15 +282,12 @@ impl WsAdapter for TradeAdapter {
                 }
             });
 
-            if websocket
+            websocket
                 .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
                     deal_subscription.to_string().as_bytes(),
                 )))
                 .await
-                .is_err()
-            {
-                log::error!("Failed to subscribe to trade stream for {}", symbol);
-            }
+                .map_err(|e| format!("Failed to subscribe to trade stream for {symbol}: {e}"))?;
         }
 
         Ok(websocket)

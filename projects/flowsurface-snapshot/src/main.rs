@@ -317,8 +317,11 @@ impl Flowsurface {
 
                 match event {
                     exchange::Event::Connected(_streams) => {}
-                    exchange::Event::Disconnected(_streams, reason) => {
+                    exchange::Event::Disconnected(streams, reason) => {
                         log::info!("a stream disconnected from WS: {reason:?}");
+                        for stream in streams.iter() {
+                            dashboard.mark_live_disconnected(main_window_id, Some(stream));
+                        }
                     }
                     exchange::Event::DepthReceived(stream, update_t, depth, meta) => {
                         let task = dashboard.ingest_live_depth(
@@ -346,9 +349,15 @@ impl Flowsurface {
                         return self.map_dashboard_task(task, None);
                     }
                     exchange::Event::KlineReceived(stream, kline, meta) => {
-                        let task =
-                            dashboard.ingest_live_kline(&stream, &kline, meta, main_window_id);
-                        self.observe_live_kline(&stream, &kline);
+                        let (accepted, task) = dashboard.ingest_live_kline_with_status(
+                            &stream,
+                            &kline,
+                            meta,
+                            main_window_id,
+                        );
+                        if accepted {
+                            self.observe_live_kline(&stream, &kline);
+                        }
                         return self.map_dashboard_task(task, None);
                     }
                 }

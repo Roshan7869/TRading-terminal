@@ -2710,7 +2710,19 @@ impl Dashboard {
         meta: UpdateMeta,
         main_window: window::Id,
     ) -> Task<Message> {
+        self.ingest_live_kline_with_status(stream, kline, meta, main_window)
+            .1
+    }
+
+    pub fn ingest_live_kline_with_status(
+        &mut self,
+        stream: &StreamKind,
+        kline: &Kline,
+        meta: UpdateMeta,
+        main_window: window::Id,
+    ) -> (bool, Task<Message>) {
         let mut found_match = false;
+        let mut accepted = false;
         let dispatch_source = self.active_dispatch_source;
         let mut painted_demo_panes = Vec::new();
 
@@ -2723,10 +2735,11 @@ impl Dashboard {
                 if Self::accepts_dispatch(pane_state, dispatch_source)
                     && pane_state.matches_stream(stream)
                 {
-                    if pane_state.ingest_live_kline(stream, kline, meta, 0)
-                        && dispatch_source == Some(FeedSource::Demo)
-                    {
-                        painted_demo_panes.push(pane_state.unique_id());
+                    if pane_state.ingest_live_kline(stream, kline, meta, 0) {
+                        accepted = true;
+                        if dispatch_source == Some(FeedSource::Demo) {
+                            painted_demo_panes.push(pane_state.unique_id());
+                        }
                     }
                     found_match = true;
                 }
@@ -2736,7 +2749,7 @@ impl Dashboard {
             self.demo.request_paint(pane_uuid);
         }
 
-        if found_match
+        if accepted
             && dispatch_source != Some(FeedSource::Replay)
             && let StreamKind::Kline {
                 ticker_info,
@@ -2746,12 +2759,13 @@ impl Dashboard {
             self.on_paper_live_kline(*ticker_info, *timeframe, *kline, meta.arrival_time);
         }
 
-        if found_match || dispatch_source.is_some() {
+        let task = if found_match || dispatch_source.is_some() {
             Task::none()
         } else {
             log::debug!("{stream:?} stream had no matching panes - dropping");
             self.refresh_streams(main_window)
-        }
+        };
+        (accepted, task)
     }
 
     pub fn ingest_live_depth(

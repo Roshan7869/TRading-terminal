@@ -935,7 +935,7 @@ impl MarketIntel {
                     }
                     LiquidationEvent::Liquidations(events) => {
                         for event in events {
-                            self.scanner.ingest_liquidation(event);
+                            self.scanner.ingest_liquidation_as_of(event, now);
                         }
                     }
                 }

@@ -34,8 +34,6 @@ const OPEN_INTEREST_MAX_AGE_MS: u64 = 15 * MINUTE_MS;
 
 /// Snapshots older than this (relative to the newest ingested) are dropped.
 const STALE_TICKER_MS: u64 = DAY_MS;
-/// A snapshot up to this far ahead of `as_of` counts as age 0, not stale.
-const FUTURE_TOLERANCE_MS: u64 = 5_000;
 
 const LIQUIDATION_CAP: usize = 2000;
 
@@ -265,36 +263,35 @@ enum Gate {
     Venue,
     Stale,
     Turnover,
-    Pass { turnover: f64 },
+    Pass { turnover: f64, age_ms: u64 },
 }
 
 fn gate(filter: &ScanFilter, ticker: &Ticker, latest: &PerpSnapshot, as_of: UnixMs) -> Gate {
     if !filter.venues.is_empty() && !filter.venues.contains(&ticker.exchange.venue()) {
         return Gate::Venue;
     }
-    if age_ms(latest, as_of).is_none_or(|age| age > filter.max_age_ms) {
+    let Some(age) = age_ms(latest, as_of).filter(|&age| age <= filter.max_age_ms) else {
         return Gate::Stale;
-    }
+    };
     match latest.turnover_24h_usd {
-        Some(turnover) if turnover >= filter.min_turnover_usd => Gate::Pass { turnover },
+        Some(turnover) if turnover >= filter.min_turnover_usd => Gate::Pass {
+            turnover,
+            age_ms: age,
+        },
         _ => Gate::Turnover,
     }
 }
 
-/// Age of a snapshot at `as_of`. A snapshot up to `FUTURE_TOLERANCE_MS` ahead
-/// counts as age 0; further ahead it has no age and is stale.
+/// Age of a snapshot at `as_of`. Snapshots strictly after `as_of` have no age
+/// and are excluded from `as_of` queries.
 fn age_ms(latest: &PerpSnapshot, as_of: UnixMs) -> Option<u64> {
     time_age_ms(latest.time, as_of)
 }
 
-/// Age of data stamped `time` at `as_of`, with the same future tolerance as
-/// snapshots.
+/// Age of data stamped `time` at `as_of`. Future timestamps (`time > as_of`)
+/// return `None` so `as_of` queries never include future data.
 fn time_age_ms(time: UnixMs, as_of: UnixMs) -> Option<u64> {
-    if time > as_of {
-        let ahead = time.0 - as_of.0;
-        return (ahead <= FUTURE_TOLERANCE_MS).then_some(0);
-    }
-    Some(as_of.0 - time.0)
+    as_of.0.checked_sub(time.0)
 }
 
 struct Ranked {
@@ -341,7 +338,7 @@ impl MarketScanner {
 
         let cutoff = self.newest_snapshot.0.saturating_sub(STALE_TICKER_MS);
         self.tickers
-            .retain(|_, state| state.latest.is_none_or(|l| l.time.0 >= cutoff));
+            .retain(|_, state| state.latest.is_some_and(|l| l.time.0 >= cutoff));
     }
 
     /// Ingests bars of one timeframe. Only bars with `time + timeframe_ms <=
@@ -400,17 +397,16 @@ impl MarketScanner {
 
     /// Ingests open interest points in coins for one ticker, for venues without
     /// bulk open interest. Points are sorted and de-duplicated (the later entry
-    /// wins). Non-finite or non-positive values, and points more than
-    /// `FUTURE_TOLERANCE_MS` after `as_of`, are ignored. The newest point is
+    /// wins). Non-finite or non-positive values and points after `as_of` are
+    /// ignored. The newest point is
     /// compared with the point 50 to 70 min before it, nearest to 60 min, ties
     /// going to the older point. Only the reduced change is kept, and only if
     /// the newest point is not older than the stored one.
     pub fn ingest_open_interest(&mut self, ticker: Ticker, points: &[OpenInterest], as_of: UnixMs) {
-        let latest_allowed = as_of.0.saturating_add(FUTURE_TOLERANCE_MS);
         let mut valid: Vec<OpenInterest> = points
             .iter()
             .copied()
-            .filter(|p| p.value.is_finite() && p.value > 0.0 && p.time.0 <= latest_allowed)
+            .filter(|p| p.value.is_finite() && p.value > 0.0 && p.time <= as_of)
             .collect();
         valid.sort_by_key(|p| p.time);
         valid.dedup_by(|later, earlier| {
@@ -459,8 +455,25 @@ impl MarketScanner {
     /// are ignored. An event late by less than an hour is inserted in time
     /// order. One older than the newest event's hour is discarded, and its time
     /// is recorded as pruned.
+    ///
+    /// For deterministic `as_of` ingestion that rejects future events, use
+    /// [`Self::ingest_liquidation_as_of`].
     pub fn ingest_liquidation(&mut self, liq: Liquidation) {
+        self.ingest_liquidation_inner(liq, None);
+    }
+
+    /// Ingests one liquidation as of `as_of`. Events with `liq.time > as_of`
+    /// are ignored alongside non-finite or negative notionals so future events
+    /// cannot advance the pruning window or evict historical records.
+    pub fn ingest_liquidation_as_of(&mut self, liq: Liquidation, as_of: UnixMs) {
+        self.ingest_liquidation_inner(liq, Some(as_of));
+    }
+
+    fn ingest_liquidation_inner(&mut self, liq: Liquidation, as_of: Option<UnixMs>) {
         if !(liq.notional_usd.is_finite() && liq.notional_usd >= 0.0) {
+            return;
+        }
+        if as_of.is_some_and(|limit| liq.time > limit) {
             return;
         }
 
@@ -624,7 +637,7 @@ impl MarketScanner {
             let Some(latest) = state.latest.as_ref() else {
                 continue;
             };
-            let turnover = match gate(filter, ticker, latest, as_of) {
+            let (turnover, age_ms) = match gate(filter, ticker, latest, as_of) {
                 Gate::Venue => continue,
                 Gate::Stale => {
                     report.excluded_stale += 1;
@@ -634,7 +647,7 @@ impl MarketScanner {
                     report.excluded_turnover += 1;
                     continue;
                 }
-                Gate::Pass { turnover } => turnover,
+                Gate::Pass { turnover, age_ms } => (turnover, age_ms),
             };
             let Some(value) = self.value_in(ticker, state, metric, as_of) else {
                 report.missing_metric += 1;
@@ -655,7 +668,7 @@ impl MarketScanner {
                 row: ScanRow {
                     ticker: *ticker,
                     time: latest.time,
-                    age_ms: age_ms(latest, as_of).unwrap_or(0),
+                    age_ms,
                     mark_price: latest.mark_price,
                     values,
                     percentile: None,
@@ -705,7 +718,7 @@ impl MarketScanner {
             .filter_map(|(ticker, state)| {
                 let latest = state.latest.as_ref()?;
                 match gate(filter, ticker, latest, as_of) {
-                    Gate::Pass { turnover } => Some((turnover, *ticker)),
+                    Gate::Pass { turnover, .. } => Some((turnover, *ticker)),
                     _ => None,
                 }
             })
@@ -763,7 +776,7 @@ fn open_interest_change(state: &TickerState, as_of: UnixMs) -> Option<(f64, Unix
     from_snapshot.filter(|(v, _)| v.is_finite()).or_else(|| {
         let ingested = state.open_interest?;
         let change = ingested.change?;
-        let age = time_age_ms(ingested.time, as_of)?;
+        let age = as_of.0.checked_sub(ingested.time.0)?;
         (age <= OPEN_INTEREST_MAX_AGE_MS && change.is_finite()).then_some((change, ingested.time))
     })
 }
@@ -914,6 +927,7 @@ mod tests {
     use std::sync::Arc;
 
     const MIN: u64 = MINUTE_MS;
+    const LIVE_SKEW_MS: u64 = 5_000;
 
     fn ticker(symbol: &str) -> Ticker {
         Ticker::new(symbol, Exchange::BinanceLinear)
@@ -1055,26 +1069,58 @@ mod tests {
     // ---- snapshots --------------------------------------------------------
 
     #[test]
-    fn snapshot_up_to_five_seconds_ahead_is_not_stale() {
-        let as_of = UnixMs(500_000);
+    fn report_excludes_every_snapshot_after_as_of() {
+        let as_of = UnixMs(21 * MIN);
         let mut scanner = MarketScanner::default();
-        let ahead = perp(ticker("AHEADUSDT"), as_of.0 + 5_000);
-        let far = perp(ticker("FARUSDT"), as_of.0 + 5_001);
-        scanner.ingest_snapshots(&[ahead, far]);
+        let exact = perp(ticker("EXACTUSDT"), as_of.0);
+        let ahead = perp(ticker("AHEADUSDT"), as_of.0 + 1);
+        let skew = perp(ticker("SKEWUSDT"), as_of.0 + LIVE_SKEW_MS);
+        let far = perp(ticker("FARUSDT"), as_of.0 + LIVE_SKEW_MS + 1);
+        scanner.ingest_snapshots(&[exact, ahead, skew, far]);
 
-        // Non-bar metrics need the snapshot at or before as_of, so the ahead
-        // row is counted as a missing metric, not as stale.
-        let report = scanner.report(
+        // Bars exist for the future snapshots so non-snapshot metrics would
+        // leak future row metadata if gate() allowed snap.time > as_of.
+        let bars = relvol_bars(21);
+        for sym in ["EXACTUSDT", "AHEADUSDT", "SKEWUSDT", "FARUSDT"] {
+            scanner.ingest_bars(ticker(sym), MIN, &bars, as_of);
+        }
+
+        let price_report = scanner.report(
             ScanMetric::PriceChange24h,
             &ScanFilter::default(),
             as_of,
             10,
         );
-        assert_eq!(report.excluded_stale, 1, "only the far snapshot is stale");
-        assert_eq!(report.missing_metric, 1);
+        assert_eq!(price_report.excluded_stale, 3);
+        assert_eq!(price_report.missing_metric, 1);
+        assert!(price_report.rows.is_empty());
+
+        let bar_report = scanner.report(
+            ScanMetric::RelativeVolume,
+            &ScanFilter::default(),
+            as_of,
+            10,
+        );
+        assert_eq!(bar_report.excluded_stale, 3);
+        assert_eq!(bar_report.rows.len(), 1);
+        assert_eq!(bar_report.rows[0].ticker, ticker("EXACTUSDT"));
+        assert_eq!(bar_report.rows[0].age_ms, 0);
 
         let candidates = scanner.candidates_for_bars(&ScanFilter::default(), as_of, 10);
-        assert_eq!(candidates, vec![ticker("AHEADUSDT")]);
+        assert_eq!(candidates, vec![ticker("EXACTUSDT")]);
+    }
+
+    #[test]
+    fn ingest_snapshots_evicts_entries_without_latest_snapshot() {
+        let mut scanner = MarketScanner::default();
+        let orphan = ticker("ORPHANUSDT");
+        let kept = ticker("KEPTUSDT");
+        scanner.ingest_bars(orphan, MIN, &relvol_bars(21), UnixMs(21 * MIN));
+        assert!(scanner.tickers.contains_key(&orphan));
+
+        scanner.ingest_snapshots(&[perp(kept, 21 * MIN)]);
+        assert!(!scanner.tickers.contains_key(&orphan));
+        assert!(scanner.tickers.contains_key(&kept));
     }
 
     #[test]
@@ -1901,28 +1947,63 @@ mod tests {
     }
 
     #[test]
-    fn ingested_oi_drops_points_past_future_tolerance() {
+    fn ingest_liquidation_as_of_rejects_future_events() {
+        let mut scanner = MarketScanner::default();
+        let t = btc();
+        let as_of = UnixMs(4_000_000);
+        scanner.set_liquidation_feed(Venue::Binance, Some((UnixMs(0), LiquidationCoverage::All)));
+        scanner.ingest_snapshots(&[perp(t, as_of.0)]);
+        scanner.ingest_liquidation_as_of(liq(t, as_of.0 - 1_000, LiquidatedSide::Long, 2.0), as_of);
+        scanner.ingest_liquidation_as_of(liq(t, as_of.0, LiquidatedSide::Short, 3.0), as_of);
+
+        // Future events — including one within live skew tolerance and one far
+        // enough ahead to advance the 1h cutoff — must be rejected outright.
+        scanner.ingest_liquidation_as_of(liq(t, as_of.0 + 1, LiquidatedSide::Long, 10.0), as_of);
+        scanner.ingest_liquidation_as_of(
+            liq(t, as_of.0 + LIVE_SKEW_MS, LiquidatedSide::Long, 20.0),
+            as_of,
+        );
+        scanner.ingest_liquidation_as_of(
+            liq(t, as_of.0 + 2 * HOUR_MS, LiquidatedSide::Short, 30.0),
+            as_of,
+        );
+
+        let state = &scanner.tickers[&t];
+        assert_eq!(state.liquidations.len(), 2);
+        assert_eq!(state.liq_newest, as_of);
+        assert_eq!(state.liq_pruned_before, UnixMs(0));
+        assert_close(scanner.value(&t, ScanMetric::LiquidationUsd1h, as_of), 5.0);
+    }
+
+    #[test]
+    fn ingested_oi_drops_every_point_after_as_of() {
         let mut scanner = MarketScanner::default();
         let t = btc();
         let as_of = UnixMs(120 * MIN);
-        // A point 5 s ahead is kept. One 5.001 s ahead is dropped.
-        let kept = oi_points(&[(60 * MIN, 100.0), (as_of.0 + FUTURE_TOLERANCE_MS, 110.0)]);
-        scanner.ingest_open_interest(t, &kept, as_of);
-        assert_eq!(
-            scanner.open_interest_at(&t, as_of),
-            Some(UnixMs(as_of.0 + FUTURE_TOLERANCE_MS))
+        // Exact-time points are available, while even a point inside live
+        // snapshot skew tolerance must not enter the historical OI state.
+        let points = oi_points(&[
+            (60 * MIN, 100.0),
+            (as_of.0, 110.0),
+            (as_of.0 + LIVE_SKEW_MS, 120.0),
+        ]);
+        scanner.ingest_open_interest(t, &points, as_of);
+        assert_eq!(scanner.open_interest_at(&t, as_of), Some(as_of));
+        assert_close(
+            scanner.value(&t, ScanMetric::OpenInterestChange1h, as_of),
+            0.1,
         );
 
-        let mut dropped = MarketScanner::default();
-        let ahead = oi_points(&[
-            (60 * MIN, 100.0),
-            (as_of.0 + FUTURE_TOLERANCE_MS + 1, 110.0),
-        ]);
-        dropped.ingest_open_interest(t, &ahead, as_of);
+        let mut future_only = MarketScanner::default();
+        future_only.ingest_open_interest(
+            t,
+            &oi_points(&[(60 * MIN, 100.0), (as_of.0 + 1, 110.0)]),
+            as_of,
+        );
+        assert_eq!(future_only.open_interest_at(&t, as_of), None);
         assert_eq!(
-            dropped.tickers[&t].open_interest.map(|oi| oi.time),
-            Some(UnixMs(60 * MIN)),
-            "the point 5.001 s ahead is not the newest"
+            future_only.value(&t, ScanMetric::OpenInterestChange1h, as_of),
+            None
         );
     }
 
@@ -1982,9 +2063,10 @@ mod tests {
         assert_close(at(newest), 0.1);
         assert_close(at(newest + 15 * MIN), 0.1);
         assert_eq!(at(newest + 15 * MIN + 1), None);
-        // The newest point is ahead of as_of: fine within the tolerance only.
-        assert_close(at(newest - FUTURE_TOLERANCE_MS), 0.1);
-        assert_eq!(at(newest - FUTURE_TOLERANCE_MS - 1), None);
+        // A future OI point is unavailable before its timestamp, including
+        // within the snapshot live-skew tolerance.
+        assert_eq!(at(newest - LIVE_SKEW_MS), None);
+        assert_eq!(at(newest - 1), None);
     }
 
     #[test]

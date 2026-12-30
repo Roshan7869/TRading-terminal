@@ -1851,7 +1851,8 @@ fn eval_anchored_vwap(
     if let (Some(source), Some(volume_value)) = (
         args.first().and_then(Value::as_float),
         args.get(1).and_then(Value::as_float),
-    ) {
+    ) && volume_value > 0.0
+    {
         let next_price_volume = *price_volume + source * volume_value;
         let next_volume = *volume + volume_value;
         if !next_price_volume.is_finite() || !next_volume.is_finite() {

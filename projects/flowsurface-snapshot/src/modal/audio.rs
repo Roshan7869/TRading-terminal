@@ -355,6 +355,22 @@ impl AudioStream {
     ) -> Option<String> {
         let cfg = self.should_play_sound(stream)?;
 
+        let play_one = |this: &mut Self, s: SoundType| -> Option<String> {
+            match this.play(s) {
+                Ok(()) => None,
+                Err(err) => {
+                    let msg = err.to_string();
+                    log::error!("Audio play error: {msg}");
+
+                    if this.disable_audio(err) {
+                        Some(format!("Audio disabled: {msg}"))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
         match cfg.threshold {
             data::audio::Threshold::Count(v) => {
                 let (buy_count, sell_count) =
@@ -384,22 +400,6 @@ impl AudioStream {
                     }
                 };
 
-                let play_one = |this: &mut Self, s: SoundType| -> Option<String> {
-                    match this.play(s) {
-                        Ok(()) => None,
-                        Err(err) => {
-                            let msg = err.to_string();
-                            log::error!("Audio play error: {msg}");
-
-                            if this.disable_audio(err) {
-                                Some(format!("Audio disabled: {msg}"))
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                };
-
                 match buy_count.cmp(&sell_count) {
                     std::cmp::Ordering::Greater => play_one(self, sound(buy_count, false)),
                     std::cmp::Ordering::Less => play_one(self, sound(sell_count, true)),
@@ -407,7 +407,53 @@ impl AudioStream {
                         .or_else(|| play_one(self, sound(sell_count, true))),
                 }
             }
-            data::audio::Threshold::Qty(_) => todo!(),
+            data::audio::Threshold::Qty(threshold) => {
+                if threshold.units <= 0 {
+                    return None;
+                }
+
+                let mut max_buy: Option<i64> = None;
+                let mut max_sell: Option<i64> = None;
+                for trade in trades_buffer {
+                    let qty = trade.qty.units;
+                    if qty < threshold.units {
+                        continue;
+                    }
+                    let slot = if trade.is_sell {
+                        &mut max_sell
+                    } else {
+                        &mut max_buy
+                    };
+                    *slot = Some(slot.map_or(qty, |prev| prev.max(qty)));
+                }
+
+                let hard_limit = i128::from(threshold.units) * HARD_THRESHOLD as i128;
+                let sound = |qty: i64, is_sell: bool| {
+                    if i128::from(qty) > hard_limit {
+                        if is_sell {
+                            SoundType::HardSell
+                        } else {
+                            SoundType::HardBuy
+                        }
+                    } else if is_sell {
+                        SoundType::Sell
+                    } else {
+                        SoundType::Buy
+                    }
+                };
+
+                match (max_buy, max_sell) {
+                    (None, None) => None,
+                    (Some(buy), None) => play_one(self, sound(buy, false)),
+                    (None, Some(sell)) => play_one(self, sound(sell, true)),
+                    (Some(buy), Some(sell)) => match buy.cmp(&sell) {
+                        std::cmp::Ordering::Greater => play_one(self, sound(buy, false)),
+                        std::cmp::Ordering::Less => play_one(self, sound(sell, true)),
+                        std::cmp::Ordering::Equal => play_one(self, sound(buy, false))
+                            .or_else(|| play_one(self, sound(sell, true))),
+                    },
+                }
+            }
         }
     }
 

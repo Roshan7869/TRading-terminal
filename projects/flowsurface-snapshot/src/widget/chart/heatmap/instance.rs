@@ -80,6 +80,16 @@ impl OverlayBuild {
     }
 }
 
+const MAX_ACC_BINS: usize = 65_536;
+
+fn bounded_bin_len(min_bin: i64, max_bin: i64) -> Option<usize> {
+    if max_bin < min_bin {
+        return None;
+    }
+    let len = max_bin.checked_sub(min_bin)?.checked_add(1)?;
+    usize::try_from(len).ok().filter(|&n| n <= MAX_ACC_BINS)
+}
+
 #[derive(Default)]
 pub struct InstanceBuilder {
     // Reusable buffers
@@ -194,11 +204,9 @@ impl InstanceBuilder {
         let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
         let max_rel_y_bin =
             w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
-        if max_rel_y_bin < min_rel_y_bin {
+        let Some(len) = bounded_bin_len(min_rel_y_bin, max_rel_y_bin) else {
             return;
-        }
-
-        let len = (max_rel_y_bin - min_rel_y_bin + 1) as usize;
+        };
 
         self.volume_profile_bid_acc.resize(len, Qty::ZERO);
         self.volume_profile_ask_acc.resize(len, Qty::ZERO);
@@ -390,11 +398,9 @@ impl InstanceBuilder {
         let min_rel_y_bin = w.y_bin_for_price_texture_aligned(w.lowest, base_price, step, y_anchor);
         let max_rel_y_bin =
             w.y_bin_for_price_texture_aligned(w.highest, base_price, step, y_anchor);
-        if max_rel_y_bin < min_rel_y_bin {
+        let Some(len) = bounded_bin_len(min_rel_y_bin, max_rel_y_bin) else {
             return;
-        }
-
-        let len = (max_rel_y_bin - min_rel_y_bin + 1) as usize;
+        };
 
         self.depth_profile_bid_acc.resize(len, Qty::ZERO);
         self.depth_profile_ask_acc.resize(len, Qty::ZERO);
@@ -460,19 +466,20 @@ impl InstanceBuilder {
             return;
         }
         let cols_per_x_bin =
-            super::scene::pipeline::rectangle::bar_buckets(w.cam_scale * w.column_width_world);
+            super::scene::pipeline::rectangle::bar_buckets(w.cam_scale * w.column_width_world)
+                .max(1);
 
-        let start_bucket = (w.earliest / w.aggr_time) as i64;
-        let latest_bucket = (w.latest_vis / w.aggr_time) as i64;
+        let aggr = w.aggr_time.max(1);
+        let start_bucket = (w.earliest / aggr) as i64;
+        let latest_bucket = (w.latest_vis / aggr) as i64;
 
         let min_x_bin = start_bucket.div_euclid(cols_per_x_bin);
         let max_x_bin = latest_bucket.div_euclid(cols_per_x_bin);
-        if max_x_bin < min_x_bin {
+        let Some(bins_len) = bounded_bin_len(min_x_bin, max_x_bin) else {
             return;
-        }
+        };
 
         // Accumulate buy/sell volumes into bins
-        let bins_len = (max_x_bin - min_x_bin + 1) as usize;
         self.volume_acc.resize(bins_len, (Qty::ZERO, Qty::ZERO));
         self.volume_acc
             .iter_mut()
@@ -483,7 +490,7 @@ impl InstanceBuilder {
             .datapoints
             .range(UnixMs::new(w.earliest)..=UnixMs::new(w.latest_vis))
         {
-            let bucket = (time.as_u64() / w.aggr_time) as i64;
+            let bucket = (time.as_u64() / aggr) as i64;
             let x_bin = bucket.div_euclid(cols_per_x_bin);
             let idx = (x_bin - min_x_bin) as usize;
 

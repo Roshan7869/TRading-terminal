@@ -1,5 +1,24 @@
 # FlowSurface optimization implementation plan
 
+> **Re-Baseline Notice**
+>
+> This `plann/` bundle was originally generated against commit `23e1d56` (`95560b77665e191c6d07ea5e46db0b202e24b561` → `23e1d56bd76aa54af2be12736357f53d07b58ab7`). Since then:
+>
+> - **PR `#16` (`aab2673`)** repaired `main` after the PR `#9` merge (including resolving the `src/screen/dashboard.rs` merge-conflict markers cited in `A01`).
+> - **PR `#17` (`09083fa`)** landed fixes for heatmap rows, footprint ratio ties, and late trades.
+> - **Waves 0–4 (P0–P1 hardening)** have landed or superseded items across `A01`–`A04` and `A10` (plus hardening across CI checks in `.github/workflows/checks.yml`, stream recovery, orderflow/footprint, heatmap, DOM/tape, paper ledger, worker approvals, research checks, and the deterministic soak harness in `projects/flowsurface-snapshot/scripts/soak.sh`).
+>
+> Treat the `.obj` cards and workstream descriptions below as a historical baseline and audit checklist against current `main` (`09083fa` + Wave 0–4 changes) — do **not** apply them verbatim against `23e1d56`.
+>
+> ### `M6.4` Rollback Rehearsal Checklist
+>
+> Rehearse rollback on a copy in reverse dependency order before signing off `M6.4`:
+>
+> 1. **Disable the new preset** so the workspace no longer activates the updated configuration.
+> 2. **Restore the saved layout copy** and confirm panes load cleanly without error.
+> 3. **Retain versioned raw recordings and ledgers read-only** (never delete, truncate, or rewrite raw recordings or paper/event journals).
+> 4. Archive the rehearsal result alongside the pinned revision, commands, raw measurements, `1366x768` / `1920x1080` screenshots, failing-fixture reruns, and independent reviewer verdict (keeping `DEMO`, `Replay`, and `LivePublicFeed` evidence strictly separated).
+
 Source: `95560b77665e191c6d07ea5e46db0b202e24b561` → `23e1d56bd76aa54af2be12736357f53d07b58ab7`. Inventory: 226 changed paths plus depth_grid.rs. JSON .obj cards specify path, status, action, source anchor, dependencies, task, shared lane checks and rollback. Verify-only means inspect integration, not a finding or a request to rewrite the file. Anchors for those cards are navigation aids. No performance or trading qualification.
 
 ## Critical path
