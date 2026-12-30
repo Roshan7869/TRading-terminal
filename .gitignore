@@ -5,3 +5,4 @@ target/
 *.key
 *.pem
 __pycache__/
+.claude-flow/
