@@ -1318,6 +1318,8 @@ pub(super) struct TradeBuffer {
     force_gapped: FxHashSet<Ticker>,
     /// Tickers whose continuity was invalidated and must mark gapped after reconnect.
     needs_gap_on_connect: FxHashSet<Ticker>,
+    /// Tickers whose skipped ranges were evicted and can no longer be verified.
+    forgotten_gaps: FxHashSet<Ticker>,
 }
 
 impl TradeBuffer {
@@ -1334,6 +1336,7 @@ impl TradeBuffer {
             recent_seqs: FxHashMap::default(),
             force_gapped: FxHashSet::default(),
             needs_gap_on_connect: FxHashSet::default(),
+            forgotten_gaps: FxHashSet::default(),
         }
     }
 
@@ -1357,6 +1360,9 @@ impl TradeBuffer {
         for ticker in had_seq {
             self.force_gapped.insert(ticker);
         }
+        for ticker in self.forgotten_gaps.drain() {
+            self.force_gapped.insert(ticker);
+        }
         for ticker in self.needs_gap_on_connect.drain() {
             self.force_gapped.insert(ticker);
         }
@@ -1368,6 +1374,7 @@ impl TradeBuffer {
         self.skipped.remove(&ticker);
         self.recent_seqs.remove(&ticker);
         self.pending_seq.remove(&ticker);
+        self.forgotten_gaps.remove(&ticker);
         self.force_gapped.insert(ticker);
         self.needs_gap_on_connect.insert(ticker);
     }
@@ -1405,6 +1412,7 @@ impl TradeBuffer {
                     "Trade sequence rollover for {ticker}: last={last}, seq={seq}; resetting continuity"
                 );
                 self.skipped.remove(&ticker);
+                self.forgotten_gaps.remove(&ticker);
                 self.recent_seqs.remove(&ticker);
                 self.pending_seq.remove(&ticker);
                 self.force_gapped.insert(ticker);
@@ -1465,10 +1473,10 @@ impl TradeBuffer {
         {
             pending.missing = pending.missing.saturating_add(seq - last - 1);
             let skipped = self.skipped.entry(ticker).or_default();
-            while skipped.len() >= Self::MAX_SKIPPED_RANGES {
-                skipped.pop_front();
-            }
             skipped.push_back((last + 1, seq - 1));
+            if Self::trim_skipped(skipped) {
+                self.forgotten_gaps.insert(ticker);
+            }
         }
         self.last_seq.insert(ticker, seq);
         self.record_recent_seq(ticker, seq, &trade);
@@ -1495,9 +1503,8 @@ impl TradeBuffer {
         if first < seq {
             skipped.insert(index, (first, seq - 1));
         }
-        // Enforce the bound immediately after a split can add a range.
-        while skipped.len() > Self::MAX_SKIPPED_RANGES {
-            skipped.pop_front();
+        if Self::trim_skipped(skipped) {
+            self.forgotten_gaps.insert(ticker);
         }
 
         // A gap from before the last flush was already reported.
@@ -1507,6 +1514,25 @@ impl TradeBuffer {
             pending.missing = pending.missing.saturating_sub(1);
         }
         true
+    }
+
+    /// Drop the smallest skipped ranges first, preserving the greatest number
+    /// of late sequence values that can still be recognized within the bound.
+    /// Returns whether any range was forgotten; that permanently invalidates
+    /// continuity until the ticker is reset or reconnects.
+    fn trim_skipped(skipped: &mut VecDeque<(u64, u64)>) -> bool {
+        let mut forgotten = false;
+        while skipped.len() > Self::MAX_SKIPPED_RANGES {
+            let index = skipped
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(first, last))| last - first)
+                .map(|(index, _)| index)
+                .unwrap();
+            skipped.remove(index);
+            forgotten = true;
+        }
+        forgotten
     }
 
     /// Drain all buffered trades, clearing internal buffers.
@@ -1534,7 +1560,15 @@ impl TradeBuffer {
             let pending = self.pending_seq.remove(ticker);
             let source_seq = pending.as_ref().map(|pending| pending.source);
             let prev_seq = pending.as_ref().and_then(|pending| pending.prev);
-            let coverage = if forced_gap || pending.is_some_and(|pending| pending.missing > 0) {
+            let has_skipped = self
+                .skipped
+                .get(ticker)
+                .is_some_and(|ranges| !ranges.is_empty());
+            let coverage = if forced_gap
+                || pending.is_some_and(|pending| pending.missing > 0)
+                || has_skipped
+                || self.forgotten_gaps.contains(ticker)
+            {
                 UpdateCoverage::Gapped
             } else {
                 UpdateCoverage::Complete
@@ -1688,7 +1722,7 @@ mod trade_buffer_tests {
     }
 
     #[test]
-    fn a_split_range_counts_toward_the_bound_and_is_pruned_immediately() {
+    fn a_split_range_at_capacity_preserves_wide_ranges_and_marks_lost_history() {
         let mut buffer = buffer();
         // One wide gap (2..=99), then 63 single-trade gaps: 64 ranges.
         push(&mut buffer, &[1, 100]);
@@ -1699,19 +1733,19 @@ mod trade_buffer_tests {
             TradeBuffer::MAX_SKIPPED_RANGES
         );
 
-        // A late trade in the middle of the wide gap splits it into two;
-        // the bound must be enforced immediately after the split.
+        // A late trade splits the wide interval. Evict a smaller interval so
+        // the bounded index retains more candidate late trades, but remember
+        // that some sequence history is no longer verifiable.
         push(&mut buffer, &[50]);
-        assert_eq!(
-            buffer.skipped[&ticker()].len(),
-            TradeBuffer::MAX_SKIPPED_RANGES
-        );
-        // The oldest split half (2..=49) was evicted.
-        assert_eq!(buffer.skipped[&ticker()].front().copied(), Some((51, 99)));
+        let skipped = &buffer.skipped[&ticker()];
+        assert_eq!(skipped.len(), TradeBuffer::MAX_SKIPPED_RANGES);
+        assert!(skipped.contains(&(2, 49)));
+        assert!(skipped.contains(&(51, 99)));
+        assert!(buffer.forgotten_gaps.contains(&ticker()));
 
-        // Another gap keeps the count within the bound.
         push(&mut buffer, &[300]);
         assert!(buffer.skipped[&ticker()].len() <= TradeBuffer::MAX_SKIPPED_RANGES);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
     }
 
     #[test]
@@ -1753,6 +1787,44 @@ mod trade_buffer_tests {
             let (_, meta) = flush(&mut b);
             assert_eq!(meta.coverage, UpdateCoverage::Gapped);
         }
+    }
+
+    #[test]
+    fn unresolved_retained_gap_does_not_become_complete_after_flush() {
+        let mut buffer = buffer();
+        push(&mut buffer, &[5, 7]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[8]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[6]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
+    }
+
+    #[test]
+    fn evicted_gap_stays_gapped_until_continuity_resets() {
+        let mut buffer = buffer();
+        let forward: Vec<u64> = (0..=TradeBuffer::MAX_SKIPPED_RANGES as u64 + 1)
+            .map(|n| n * 2 + 1)
+            .collect();
+        push(&mut buffer, &forward);
+
+        let retained: Vec<u64> = (2..=TradeBuffer::MAX_SKIPPED_RANGES as u64 + 1)
+            .map(|n| n * 2)
+            .collect();
+        push(&mut buffer, &retained);
+        assert!(buffer.skipped[&ticker()].is_empty());
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        push(&mut buffer, &[132]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+
+        assert!(buffer.on_connected().is_empty());
+        push(&mut buffer, &[133]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Gapped);
+        push(&mut buffer, &[134]);
+        assert_eq!(flush(&mut buffer).1.coverage, UpdateCoverage::Complete);
     }
 
     #[test]
