@@ -13,9 +13,12 @@
 pub use crate::journal::EpisodeExcursion;
 use crate::journal::JournalAnnotations;
 use crate::replay::{
-    CanonicalHasher, ReplayCompleteness, ReplayError, ReplayPlayer, ReplayPlayerSnapshot,
+    CanonicalHasher, NormalizedEventPayload, ReplayCompleteness, ReplayError, ReplayKline,
+    ReplayPlayer, ReplayPlayerSnapshot, ReplayTick,
 };
-pub use crate::risk::{RiskLimits, RiskLock, RiskLockReason, RiskState, risk_based_qty};
+pub use crate::risk::{
+    ExitCosts, RiskLimits, RiskLock, RiskLockReason, RiskState, loss_at_stop_cents, risk_based_qty,
+};
 use exchange::{
     InstrumentId, Kline, Trade, UnixMs, UpdateCoverage,
     unit::{Price, PriceStep, Qty},
@@ -48,7 +51,7 @@ pub const SUB_CENT_SCALE: i128 = 100_000_000;
 /// Number of sub-cent (`1e-8` quote) units in one cent (`1e-2` quote).
 pub const SUB_CENT_PER_CENT: i128 = 1_000_000;
 const SUB_CENT_DIVISOR_NO_CS: i128 = 100_000_000_000; // 10^11 (Price) * 10^8 (Qty) / 10^8 (1e-8 quote)
-const SUB_CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000; // 10^17 * 10^8 / 10^8
+const SUB_CENT_DIVISOR_WITH_CS: i128 = 10_000_000_000_000_000_000; // 10^17 * 10^8 / 10^6
 
 /// Typed failures for paper configuration, execution, ledger integrity, and
 /// cent-exact reconciliation.
@@ -2672,6 +2675,9 @@ pub struct PaperEngine {
     /// Limit orders accepted without a match test, waiting for their first
     /// usable quote. Not saved, so after a restart they use the resting rule.
     arrival_untested: BTreeSet<u64>,
+    /// Newest replay quote held back for an instrument with no order and no
+    /// position, with its bar start. Not saved; flushed by `finish_replay_tick`.
+    pending_replay_quote: Option<(PaperMarketQuote, Option<UnixMs>)>,
 }
 
 /// When a feed came back from a gap, and whether the next usable quote is the first.
@@ -2698,6 +2704,7 @@ impl PaperEngine {
             feed_resumes: BTreeMap::new(),
             replay_gap_end: BTreeMap::new(),
             arrival_untested: BTreeSet::new(),
+            pending_replay_quote: None,
             companion,
             config,
             ledger,
@@ -2738,6 +2745,7 @@ impl PaperEngine {
             feed_resumes: BTreeMap::new(),
             replay_gap_end: BTreeMap::new(),
             arrival_untested: BTreeSet::new(),
+            pending_replay_quote: None,
             companion,
             config: journal.config,
             ledger: journal.ledger,
@@ -5370,6 +5378,152 @@ impl PaperEngine {
         self.apply_quote(quote, Some(bar.time), None)
     }
 
+    /// Applies one replayed event as it happens, so fills match single steps.
+    /// Quotes for an instrument with no order and no position are held in
+    /// `pending_replay_quote`; `finish_replay_tick` applies the newest one.
+    pub fn on_replay_tick(
+        &mut self,
+        tick: ReplayTick<'_>,
+        order_qty: impl Fn(Qty, Price) -> Qty,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        if tick.as_of < self.clock {
+            return Err(PaperError::ClockRegression {
+                current: self.clock,
+                requested: tick.as_of,
+            });
+        }
+        let instrument = tick.instrument;
+        match tick.open_gap {
+            Some(end) => {
+                self.replay_gap_end.insert(instrument, end);
+                self.set_feed_gapped(instrument, true, tick.as_of);
+                // A quote from before the gap is not a price to fill on after it.
+                self.pending_replay_quote = None;
+            }
+            None => self.set_feed_gapped(instrument, false, tick.as_of),
+        }
+
+        let (bid, ask) = match tick.depth {
+            Some(book) => depth_best_bid_ask(book.bids.iter(), book.asks.iter()),
+            None => (None, None),
+        };
+        let (quote_bid, quote_ask) = match (bid, ask) {
+            (Some(b), Some(a)) if b < a => (Some(b), Some(a)),
+            _ => (None, None),
+        };
+        let mid = match (bid, ask) {
+            (Some(b), Some(a)) => Some(Price::from_units(b.units.saturating_add(a.units) / 2)),
+            _ => None,
+        };
+
+        let mut bar_start = None;
+        let quote = match tick.payload {
+            NormalizedEventPayload::Trade { trade } => Some(PaperMarketQuote {
+                instrument,
+                as_of: tick.as_of,
+                bid: quote_bid,
+                ask: quote_ask,
+                last: Some(trade.price),
+                mark: mid.unwrap_or(trade.price),
+                bar_high: Some(trade.price),
+                bar_low: Some(trade.price),
+                price_step: None,
+                available_bid_qty: None,
+                available_ask_qty: None,
+                bar_volume: None,
+            }),
+            NormalizedEventPayload::DepthSnapshot { .. }
+            | NormalizedEventPayload::DepthDelta { .. } => match (quote_bid, quote_ask) {
+                (Some(b), Some(a)) => {
+                    Some(PaperMarketQuote::mid_or_mark(instrument, tick.as_of, b, a))
+                }
+                _ => None,
+            },
+            // A completed bar's range counts even beside trades, as the snapshot sync does.
+            NormalizedEventPayload::Bar {
+                kline,
+                status: crate::scanner::BarStatus::Completed,
+                ..
+            } => {
+                bar_start = Some(kline.time);
+                Some(PaperMarketQuote {
+                    instrument,
+                    as_of: tick.as_of,
+                    bid: quote_bid,
+                    ask: quote_ask,
+                    last: Some(kline.close),
+                    mark: kline.close,
+                    bar_high: Some(kline.high),
+                    bar_low: Some(kline.low),
+                    price_step: None,
+                    available_bid_qty: None,
+                    available_ask_qty: None,
+                    bar_volume: Some(order_qty(
+                        exchange::Volume::from(kline.volume).total(),
+                        kline.close,
+                    )),
+                })
+            }
+            NormalizedEventPayload::Bar { .. } | NormalizedEventPayload::Gap { .. } => None,
+        };
+
+        let Some(quote) = quote else {
+            self.advance_clock(tick.as_of)?;
+            return Ok(Vec::new());
+        };
+
+        let has_order = self
+            .cache
+            .working_orders
+            .iter()
+            .any(|o| o.instrument == instrument);
+        let has_position = self
+            .cache
+            .positions
+            .iter()
+            .any(|p| p.instrument == instrument && p.signed_qty_units != 0);
+        if !has_order && !has_position {
+            self.pending_replay_quote = Some((quote, bar_start));
+            return Ok(Vec::new());
+        }
+        self.pending_replay_quote = None;
+        self.apply_quote(quote, bar_start, None)
+    }
+
+    /// Ends a replay batch: applies the held quote, moves the clock and risk to
+    /// the snapshot, and records the trade, bar and snapshot markers that
+    /// `sync_from_replay_snapshot` would record, so a sync right after is a
+    /// suppressed duplicate.
+    pub fn finish_replay_tick(
+        &mut self,
+        snapshot: &ReplayPlayerSnapshot,
+    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
+        let instrument = snapshot.instrument;
+        let emitted = match self.pending_replay_quote.take() {
+            Some((quote, bar_start)) => self.apply_quote(quote, bar_start, None)?,
+            None => Vec::new(),
+        };
+        if snapshot.as_of > self.clock {
+            self.clock = snapshot.as_of;
+        }
+        self.companion.risk = self.risk_at(snapshot.as_of);
+
+        let gap_end = self.replay_gap_end.get(&instrument).copied();
+        let (bid, ask) = snapshot_best_bid_ask(snapshot);
+        let latest_trade = latest_trade_after_gap(snapshot, gap_end);
+        let latest_bar = latest_replay_bar(snapshot);
+        let fingerprint =
+            compute_replay_snapshot_fingerprint(snapshot, bid, ask, latest_trade, latest_bar);
+        self.last_replay_trade_count
+            .insert(instrument, snapshot.trades.len());
+        if let Some((bar_ts, _)) = latest_bar {
+            self.last_replay_bar_time.insert(instrument, bar_ts);
+        }
+        self.last_replay_snapshot_fingerprint
+            .insert(instrument, fingerprint);
+        Ok(emitted)
+    }
+
     /// Follows a replay whose quantities are already order quantities.
     pub fn sync_from_replay_snapshot(
         &mut self,
@@ -5400,18 +5554,7 @@ impl PaperEngine {
             self.set_feed_gapped(instrument, false, snapshot.as_of);
         }
         let gap_end = self.replay_gap_end.get(&instrument).copied();
-        let bid = snapshot
-            .raw_bids
-            .iter()
-            .filter(|l| l.qty.units > 0)
-            .map(|l| l.price)
-            .max();
-        let ask = snapshot
-            .raw_asks
-            .iter()
-            .filter(|l| l.qty.units > 0)
-            .map(|l| l.price)
-            .min();
+        let (bid, ask) = snapshot_best_bid_ask(snapshot);
 
         let prev_trade_count = self
             .last_replay_trade_count
@@ -5426,24 +5569,8 @@ impl PaperEngine {
         }
         let new_trades = &snapshot.trades[prev_trade_count..];
 
-        // Trades from before the gap's end are not a current price.
-        let latest_trade = snapshot
-            .trades
-            .last()
-            .copied()
-            .filter(|t| gap_end.is_none_or(|end| t.time > end));
-
-        let latest_bar = snapshot
-            .confirmed_bars
-            .iter()
-            .map(|b| (b.availability_time, b.kline))
-            .chain(
-                snapshot
-                    .chart_series
-                    .values()
-                    .flat_map(|bars| bars.iter().map(|b| (b.kline.time, b.kline))),
-            )
-            .max_by_key(|(ts, _)| *ts);
+        let latest_trade = latest_trade_after_gap(snapshot, gap_end);
+        let latest_bar = latest_replay_bar(snapshot);
 
         let prev_bar_time = self.last_replay_bar_time.get(&instrument).copied();
         if let (Some(prev_ts), Some((bar_ts, _))) = (prev_bar_time, latest_bar)
@@ -8623,6 +8750,49 @@ fn compute_paper_journal_checksum(journal: &PaperPersistedJournal) -> u64 {
         );
     }
     h.finish_u64()
+}
+
+/// Best bid (highest) and ask (lowest) with a non-zero quantity.
+fn depth_best_bid_ask<'a>(
+    bids: impl Iterator<Item = (&'a Price, &'a Qty)>,
+    asks: impl Iterator<Item = (&'a Price, &'a Qty)>,
+) -> (Option<Price>, Option<Price>) {
+    let bid = bids.filter(|(_, q)| q.units > 0).map(|(p, _)| *p).max();
+    let ask = asks.filter(|(_, q)| q.units > 0).map(|(p, _)| *p).min();
+    (bid, ask)
+}
+
+fn snapshot_best_bid_ask(snapshot: &ReplayPlayerSnapshot) -> (Option<Price>, Option<Price>) {
+    let bids = snapshot.raw_bids.iter().map(|l| (&l.price, &l.qty));
+    let asks = snapshot.raw_asks.iter().map(|l| (&l.price, &l.qty));
+    depth_best_bid_ask(bids, asks)
+}
+
+/// The newest trade, unless it is no newer than the gap's end.
+fn latest_trade_after_gap(
+    snapshot: &ReplayPlayerSnapshot,
+    gap_end: Option<UnixMs>,
+) -> Option<Trade> {
+    snapshot
+        .trades
+        .last()
+        .copied()
+        .filter(|t| gap_end.is_none_or(|end| t.time > end))
+}
+
+/// The bar with the latest timestamp among confirmed and chart bars.
+fn latest_replay_bar(snapshot: &ReplayPlayerSnapshot) -> Option<(UnixMs, ReplayKline)> {
+    snapshot
+        .confirmed_bars
+        .iter()
+        .map(|b| (b.availability_time, b.kline))
+        .chain(
+            snapshot
+                .chart_series
+                .values()
+                .flat_map(|bars| bars.iter().map(|b| (b.kline.time, b.kline))),
+        )
+        .max_by_key(|(ts, _)| *ts)
 }
 
 fn compute_replay_snapshot_fingerprint(
@@ -13524,5 +13694,336 @@ mod idempotent_owner_tests {
             .expect("fees")
             .with_slippage_bps(5)
             .expect("slippage")
+    }
+}
+
+#[cfg(test)]
+mod replay_batch_tests {
+    use super::*;
+    use crate::replay::{
+        GapMarker, GapReason, HistoryKind, NormalizedEvent, PlaybackState, ReplayPlayerConfig,
+        ReplayRecorder, ReplayRecorderConfig, ReplaySpeed, ReplayStepMode, ReplayStream,
+        ReplayTick,
+    };
+    use crate::scanner::OrderBlockConfig;
+    use exchange::{
+        Ticker, TickerInfo, Timeframe, Trade, UpdateCoverage, UpdateMeta, adapter::Exchange,
+    };
+
+    fn ticker() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+
+    /// Trades `(ms, price)` in time order, with gaps `(from_ms, to_ms)` recorded
+    /// before the first trade at or after `from_ms`.
+    fn stream(ticker: TickerInfo, trades: &[(u64, f64)], gaps: &[(u64, u64)]) -> ReplayStream {
+        let instrument = ticker.instrument_id();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::FullDepthAndTrades,
+        ))
+        .expect("recorder");
+        let mut pending = gaps.to_vec();
+        pending.sort();
+        for &(ms, price) in trades {
+            while let Some(&(from, to)) = pending.first()
+                && from <= ms
+            {
+                pending.remove(0);
+                let marker = GapMarker {
+                    segment_id: 1,
+                    instrument,
+                    from_sequence: None,
+                    to_sequence: None,
+                    from_availability_time: Some(UnixMs::from_millis(from)),
+                    to_availability_time: Some(UnixMs::from_millis(to)),
+                    reason: GapReason::UpstreamCoverageGap,
+                };
+                rec.record(NormalizedEvent::gap(
+                    marker,
+                    ticker.tick_lot_units(),
+                    UnixMs::from_millis(from),
+                    UnixMs::from_millis(from),
+                ))
+                .expect("gap");
+            }
+            rec.record(NormalizedEvent::trade(
+                instrument,
+                UpdateMeta::new(
+                    1,
+                    ticker,
+                    UnixMs::from_millis(ms),
+                    UnixMs::from_millis(ms),
+                    Some(ms),
+                    None,
+                    UpdateCoverage::Complete,
+                ),
+                Trade::native(
+                    UnixMs::from_millis(ms),
+                    false,
+                    Price::from_f64(price),
+                    Qty::from_f64(0.5),
+                ),
+                Some(UnixMs::from_millis(ms)),
+            ))
+            .expect("trade");
+        }
+        ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream")
+    }
+
+    fn player(ticker: TickerInfo, stream: ReplayStream, speed: ReplaySpeed) -> ReplayPlayer {
+        let mut player = ReplayPlayer::new(
+            stream,
+            ReplayPlayerConfig {
+                instrument: ticker.instrument_id(),
+                ticker_info: ticker,
+                default_timeframe: Timeframe::M1,
+                price_step: PriceStep::from(ticker.min_ticksize),
+                scanner_config: OrderBlockConfig::default(),
+                step_mode: ReplayStepMode::Event,
+                initial_speed: speed,
+                size_unit: exchange::SizeUnit::default(),
+            },
+        )
+        .expect("player");
+        player.play();
+        player
+    }
+
+    /// A practice account with a resting buy limit at 49,800 and a sell stop at 49,700.
+    fn account_with_orders(ticker: TickerInfo) -> PaperEngine {
+        let instrument = ticker.instrument_id();
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(5_000_000, 10).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+        paper
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(0.5),
+                    Price::from_f64(49_800.0),
+                ),
+                UnixMs::from_millis(900),
+            )
+            .unwrap();
+        paper
+            .submit_order(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(0.5),
+                    Price::from_f64(49_700.0),
+                ),
+                UnixMs::from_millis(900),
+            )
+            .unwrap();
+        paper
+    }
+
+    fn feed(paper: &mut PaperEngine, tick: ReplayTick<'_>, first_error: &mut Option<PaperError>) {
+        if first_error.is_some() {
+            return;
+        }
+        if let Err(err) = paper.on_replay_tick(tick, |qty, _| qty) {
+            *first_error = Some(err);
+        }
+    }
+
+    /// Plays like the dashboard: `wall_ms` per tick call, or single steps when
+    /// `None`. Each batch feeds the account per event, then finishes once.
+    fn play(
+        ticker: TickerInfo,
+        stream: ReplayStream,
+        mut paper: PaperEngine,
+        speed: ReplaySpeed,
+        wall_ms: Option<u64>,
+    ) -> (PaperEngine, ReplayPlayer) {
+        let mut player = player(ticker, stream, speed);
+        for _ in 0..100_000 {
+            let mut first_error = None;
+            let applied = match wall_ms {
+                Some(ms) => player
+                    .tick_with(ms, |tick| feed(&mut paper, tick, &mut first_error))
+                    .expect("tick"),
+                None => player
+                    .step_with(|tick| feed(&mut paper, tick, &mut first_error))
+                    .expect("step"),
+            };
+            if let Some(err) = first_error {
+                panic!("paper error during replay: {err}");
+            }
+            if applied > 0 {
+                paper
+                    .finish_replay_tick(&player.snapshot())
+                    .expect("finish");
+            }
+            let done = match wall_ms {
+                Some(_) => player.state() != PlaybackState::Playing,
+                None => applied == 0,
+            };
+            if done {
+                break;
+            }
+        }
+        (paper, player)
+    }
+
+    fn fill_count(paper: &PaperEngine) -> usize {
+        paper
+            .ledger()
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, PaperLedgerEventKind::OrderFilled { .. }))
+            .count()
+    }
+
+    const TRADES: [(u64, f64); 6] = [
+        (1_000, 50_000.0),
+        (2_000, 49_600.0),
+        (3_000, 50_500.0),
+        (4_000, 49_000.0),
+        (5_000, 50_200.0),
+        (6_000, 50_100.0),
+    ];
+
+    #[test]
+    fn ledger_checksum_equal_across_speeds_and_steps() {
+        let t = ticker();
+        let runs = [
+            (ReplaySpeed::X1, Some(100)),
+            (ReplaySpeed::X4, Some(100)),
+            (ReplaySpeed::X16, Some(100)),
+            (ReplaySpeed::X16, Some(7)),
+            (ReplaySpeed::X1, None),
+        ];
+        let mut sums = Vec::new();
+        for (speed, wall) in runs {
+            let (paper, _) = play(
+                t,
+                stream(t, &TRADES, &[(3_500, 4_500)]),
+                account_with_orders(t),
+                speed,
+                wall,
+            );
+            assert!(fill_count(&paper) >= 2, "limit and stop should both fill");
+            sums.push(paper.ledger().ledger_checksum);
+        }
+        assert!(sums.iter().all(|s| *s == sums[0]), "checksums {sums:?}");
+    }
+
+    #[test]
+    fn stop_hit_and_recovered_in_one_tick() {
+        let t = ticker();
+        let instrument = t.instrument_id();
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(5_000_000, 10).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+        paper
+            .submit_order(
+                PaperOrderRequest::stop_market(
+                    instrument,
+                    PaperOrderSide::Sell,
+                    Qty::from_f64(0.5),
+                    Price::from_f64(49_900.0),
+                ),
+                UnixMs::from_millis(900),
+            )
+            .unwrap();
+        // One tick at 16x covers all three trades: the stop must see the dip.
+        let trades = [(1_000, 50_500.0), (2_000, 49_800.0), (3_000, 50_200.0)];
+        let (paper, _) = play(
+            t,
+            stream(t, &trades, &[]),
+            paper,
+            ReplaySpeed::X16,
+            Some(10_000),
+        );
+        assert_eq!(fill_count(&paper), 1);
+        let pos = paper.position(instrument).unwrap().expect("short position");
+        assert_eq!(pos.side, PaperPositionSide::Short);
+    }
+
+    #[test]
+    fn visitor_sees_every_event_in_order() {
+        let t = ticker();
+        let mut p = player(t, stream(t, &TRADES, &[]), ReplaySpeed::X16);
+        let mut seen = Vec::new();
+        let applied = p
+            .tick_with(10_000, |tick| seen.push(tick.as_of))
+            .expect("tick");
+        assert_eq!(seen.len(), applied);
+        assert_eq!(applied, TRADES.len());
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn fast_path_keeps_only_the_newest_quote_until_finish() {
+        let t = ticker();
+        let instrument = t.instrument_id();
+        let mut paper = PaperEngine::new(
+            PaperConfig::new(5_000_000, 10).unwrap(),
+            UnixMs::from_millis(500),
+        )
+        .unwrap();
+        let mut p = player(t, stream(t, &TRADES, &[]), ReplaySpeed::X16);
+        let mut first_error = None;
+        p.tick_with(10_000, |tick| feed(&mut paper, tick, &mut first_error))
+            .expect("tick");
+        assert!(first_error.is_none());
+        let (quote, _) = paper.pending_replay_quote.expect("pending quote");
+        assert_eq!(quote.last, Some(Price::from_f64(50_100.0)));
+        assert!(!paper.market_marks.contains_key(&instrument));
+        paper.finish_replay_tick(&p.snapshot()).expect("finish");
+        assert_eq!(
+            paper.market_marks.get(&instrument).and_then(|q| q.last),
+            Some(Price::from_f64(50_100.0))
+        );
+    }
+
+    #[test]
+    fn sync_right_after_finish_is_a_suppressed_duplicate() {
+        let t = ticker();
+        let (mut paper, player) = play(
+            t,
+            stream(t, &TRADES, &[]),
+            account_with_orders(t),
+            ReplaySpeed::X16,
+            Some(10_000),
+        );
+        let fills = fill_count(&paper);
+        let entries = paper.ledger().entries.len();
+        let before = paper.suppressed_duplicate_replays();
+        let emitted = paper
+            .sync_from_replay_snapshot(&player.snapshot())
+            .expect("sync");
+        assert!(emitted.is_empty());
+        assert_eq!(fill_count(&paper), fills);
+        assert_eq!(paper.ledger().entries.len(), entries);
+        assert_eq!(paper.suppressed_duplicate_replays(), before + 1);
+    }
+
+    #[test]
+    fn two_gaps_in_one_tick_are_both_counted() {
+        let t = ticker();
+        let mut p = player(
+            t,
+            stream(t, &TRADES, &[(1_500, 1_600), (2_500, 2_600)]),
+            ReplaySpeed::X16,
+        );
+        let before = p.gap_event_count();
+        p.tick_with(10_000, |_| {}).expect("tick");
+        // The pause itself is the dashboard's rule; the player must count both.
+        assert_eq!(p.gap_event_count() - before, 2);
     }
 }

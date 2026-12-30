@@ -27,7 +27,7 @@ use data::paper::{
     PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
     PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
-use data::replay::{ReplayPlayer, ReplayPlayerSnapshot};
+use data::replay::{ReplayPlayer, ReplayPlayerSnapshot, ReplayTick};
 use data::scanner::OrderBlockState;
 use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
@@ -456,7 +456,10 @@ fn expected_fee_cents(notional_cents: i64, fee_bps: u32) -> Result<i64, String> 
 /// links, and the last generated journal export.
 pub struct PaperSession {
     engine: Option<PaperEngine>,
-    ticket_ticker: Option<TickerInfo>,
+    /// Follow the focused chart, or stay on one pinned symbol.
+    ticket_target: TicketTarget,
+    /// Symbol the ticket form was last cleared for.
+    ticket_shown: Option<InstrumentId>,
     qty_input: String,
     price_input: String,
     side: PaperOrderSide,
@@ -495,6 +498,27 @@ struct BookTop {
 
 /// Tallest the paper drawer may grow before it scrolls.
 const DRAWER_MAX_HEIGHT: f32 = 340.0;
+
+/// `paper-practice-<ms>.json` beside the live journal. A counter is added when
+/// the name exists or was already handed out, so two runs in one ms differ.
+fn unused_practice_path(live_path: &std::path::Path, ms: u64) -> std::path::PathBuf {
+    static ISSUED: std::sync::Mutex<BTreeSet<std::path::PathBuf>> =
+        std::sync::Mutex::new(BTreeSet::new());
+    let mut issued = ISSUED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 {
+            format!("paper-practice-{ms}.json")
+        } else {
+            format!("paper-practice-{ms}-{n}.json")
+        };
+        let path = live_path.with_file_name(name);
+        if !path.exists() && issued.insert(path.clone()) {
+            return path;
+        }
+        n += 1;
+    }
+}
 
 /// Fill rows drawn in the journal; the export has all of them.
 const MAX_FILL_ROWS: usize = 200;
@@ -583,11 +607,20 @@ const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1)
 /// Equity high-water marks move without ledger entries; keep them recent too.
 const AUTOSAVE_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Which symbol the paper ticket trades: the focused chart's, or a pinned one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum TicketTarget {
+    #[default]
+    Follow,
+    Pinned(TickerInfo),
+}
+
 impl Default for PaperSession {
     fn default() -> Self {
         Self {
             engine: None,
-            ticket_ticker: None,
+            ticket_target: TicketTarget::Follow,
+            ticket_shown: None,
             qty_input: String::new(),
             price_input: String::new(),
             side: PaperOrderSide::Buy,
@@ -733,12 +766,42 @@ impl PaperSession {
         self.error = None;
     }
 
-    pub fn ticket_ticker(&self) -> Option<TickerInfo> {
-        self.ticket_ticker
+    pub(super) fn ticket_target(&self) -> TicketTarget {
+        self.ticket_target
     }
 
+    pub(super) fn ticket_shown(&self) -> Option<InstrumentId> {
+        self.ticket_shown
+    }
+
+    pub(super) fn set_ticket_shown(&mut self, shown: Option<InstrumentId>) {
+        self.ticket_shown = shown;
+    }
+
+    /// Pin button: the ticket stays on `ticker` whatever chart is focused.
+    pub(super) fn pin_ticket(&mut self, ticker: TickerInfo) {
+        self.ticket_target = TicketTarget::Pinned(ticker);
+        self.ticket_shown = Some(ticker.instrument_id());
+    }
+
+    /// Unpin button: the ticket follows the focused chart again.
+    pub(super) fn follow_focused_chart(&mut self) {
+        self.ticket_target = TicketTarget::Follow;
+    }
+
+    /// Test helper: `Some` pins the ticket, `None` makes it follow the focus.
+    #[cfg(test)]
     pub fn set_ticket_ticker(&mut self, ticker: Option<TickerInfo>) {
-        self.ticket_ticker = ticker;
+        match ticker {
+            Some(ticker) => self.pin_ticket(ticker),
+            None => self.follow_focused_chart(),
+        }
+    }
+
+    /// Clears the typed size and price; side, kind and levels are kept.
+    pub(super) fn clear_ticket_inputs(&mut self) {
+        self.qty_input.clear();
+        self.price_input.clear();
     }
 
     pub fn qty_input(&self) -> &str {
@@ -850,6 +913,33 @@ impl PaperSession {
         Ok(())
     }
 
+    /// Starts a fresh engine at `as_of` on this account, keeping its file.
+    pub(super) fn restart_engine_at(
+        &mut self,
+        config: PaperConfig,
+        as_of: UnixMs,
+    ) -> Result<(), String> {
+        let engine = PaperEngine::new(config, as_of).map_err(|e| e.to_string())?;
+        self.engine = Some(engine);
+        self.error = None;
+        self.selected_fill = None;
+        self.fill_links.clear();
+        self.links_scanned = 0;
+        self.last_export = None;
+        Ok(())
+    }
+
+    /// Copies the ticket settings of `old`: symbol, side, order kind, quantity.
+    pub(super) fn carry_ticket_from(&mut self, old: &PaperSession) {
+        self.ticket_target = old.ticket_target;
+        self.ticket_shown = old.ticket_shown;
+        self.side = old.side;
+        self.kind = old.kind;
+        self.qty_input = old.qty_input.clone();
+        self.price_input = old.price_input.clone();
+        self.desk.carry_inputs_from(&old.desk);
+    }
+
     /// Start with the drawer's default simulated account ($1,000,000
     /// paper cash, 5 bps taker/maker) at `started_at`.
     pub fn start_default(&mut self, started_at: UnixMs) -> Result<(), String> {
@@ -954,17 +1044,102 @@ impl PaperSession {
         }
     }
 
-    /// Step a [`ReplayPlayer`] once and sync any resulting fills with
-    /// full replay position and scanner snapshot provenance.
+    /// Step a [`ReplayPlayer`] once. Every applied event goes to the account
+    /// in order, then the batch is finished once, with fills observed.
     pub fn step_replay(
         &mut self,
         player: &mut ReplayPlayer,
         units: FeedUnits,
         scanner: Option<&ScannerSnapshot>,
     ) -> Result<usize, String> {
-        player.step().map_err(|e| e.to_string())?;
+        let mut first_error = None;
+        player
+            .step_with(|tick| self.feed_replay_tick(tick, units, &mut first_error))
+            .map_err(|e| e.to_string())?;
         let snapshot = player.snapshot();
-        self.sync_from_replay(&snapshot, units, scanner)
+        self.finish_batch(&snapshot, scanner, first_error)
+    }
+
+    /// Passes one replayed event to the account. Keeps the first error and
+    /// skips the rest of the batch. An event behind the account clock is
+    /// skipped silently, as `sync_from_replay` skips a stale snapshot.
+    pub(super) fn feed_replay_tick(
+        &mut self,
+        tick: ReplayTick<'_>,
+        units: FeedUnits,
+        first_error: &mut Option<String>,
+    ) {
+        if first_error.is_some() || self.engine().is_none_or(|e| tick.as_of < e.clock()) {
+            return;
+        }
+        if let Err(err) = self.on_replay_tick(tick, units) {
+            *first_error = Some(err);
+        }
+    }
+
+    pub(super) fn on_replay_tick(
+        &mut self,
+        tick: ReplayTick<'_>,
+        units: FeedUnits,
+    ) -> Result<(), String> {
+        let result = self
+            .engine_mut()?
+            .on_replay_tick(tick, |qty, price| units.order_qty(qty, price))
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        match &result {
+            Ok(()) => self.error = None,
+            Err(err) => self.error = Some(err.clone()),
+        }
+        result
+    }
+
+    /// Ends a replay batch on the account and observes its new fills with
+    /// the batch's position. A snapshot behind the account clock is skipped.
+    pub(super) fn finish_replay_tick(
+        &mut self,
+        snapshot: &ReplayPlayerSnapshot,
+        scanner: Option<&ScannerSnapshot>,
+    ) -> Result<usize, String> {
+        if self.engine().is_none_or(|e| snapshot.as_of < e.clock()) {
+            return Ok(0);
+        }
+        let result = self
+            .engine_mut()?
+            .finish_replay_tick(snapshot)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(()) => {
+                self.error = None;
+                Ok(self.observe_new_fills_with_position(
+                    scanner,
+                    Some(ReplayPosition::from_snapshot(snapshot)),
+                ))
+            }
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Finishes a batch whose events were fed by [`Self::feed_replay_tick`].
+    /// The first feed error, if any, wins and stays the account error.
+    pub(super) fn finish_batch(
+        &mut self,
+        snapshot: &ReplayPlayerSnapshot,
+        scanner: Option<&ScannerSnapshot>,
+        first_error: Option<String>,
+    ) -> Result<usize, String> {
+        let finished = self.finish_replay_tick(snapshot, scanner);
+        match first_error {
+            Some(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+            None => finished,
+        }
     }
 
     /// Deliver an external fill idempotently, linking any newly applied
@@ -1027,11 +1202,13 @@ impl PaperSession {
     /// before the engine is touched, so the ledger is unchanged.
     pub fn submit_ticket(
         &mut self,
+        ticker: TickerInfo,
         as_of: UnixMs,
         scanner: Option<&ScannerSnapshot>,
         replay_time: Option<UnixMs>,
     ) -> Result<u64, String> {
         self.submit_ticket_with_replay_position(
+            ticker,
             as_of,
             scanner,
             replay_time.map(ReplayPosition::from_clock),
@@ -1040,13 +1217,11 @@ impl PaperSession {
 
     pub fn submit_ticket_with_replay_position(
         &mut self,
+        ticker: TickerInfo,
         as_of: UnixMs,
         scanner: Option<&ScannerSnapshot>,
         replay_position: Option<ReplayPosition>,
     ) -> Result<u64, String> {
-        let ticker = self
-            .ticket_ticker
-            .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
         let qty = parse_positive_qty(&self.qty_input)?;
         let request = match self.kind {
             TicketOrderKind::Market => {
@@ -2186,6 +2361,25 @@ impl PaperSession {
             summary.ambiguous_bar_count,
             review_status,
         ));
+        // Comment lines, like the MODE line above, so row readers skip them.
+        match self.desk.costs(engine) {
+            Ok(costs) => {
+                out.push_str(
+                    "# COSTS_FIELDS,FEES_E8,FUNDING_E8,NET_E8,TAKER_ONLY_NET_E8,DIFFERENCE_E8,FILLS,PASSIVE_SHARE_BPS\n",
+                );
+                out.push_str(&format!(
+                    "# COSTS,{},{},{},{},{},{},{}\n",
+                    costs.fees_e8,
+                    costs.funding_e8,
+                    costs.net_e8,
+                    costs.taker_only_net_e8,
+                    costs.difference_e8,
+                    costs.fills,
+                    costs.passive_fill_share_bps,
+                ));
+            }
+            Err(err) => out.push_str(&format!("# COSTS,FAIL,{}\n", csv_escape(&err))),
+        }
         out.push_str(
             "RECORD_TYPE,LEDGER_EVENT_INDEX,FILL_ID,ORDER_ID,MODE,TIME_MS,INSTRUMENT,SIDE,QTY,PRICE,NOTIONAL_CENTS,FEE_CENTS,GROSS_REALIZED_PNL_CENTS,SIGNED_QTY_UNITS,UNREALIZED_PNL_CENTS,TOTAL_PNL_CENTS,TRANSPORT,LIQUIDITY,FEE_BPS,NET_REALIZED_PNL_CENTS,SCANNER_ZONE_ID,SCANNER_TIMEFRAME,SCANNER_LOWER,SCANNER_UPPER,SCANNER_LINK_GROUP,SCANNER_PANE_UUID,REPLAY_TIME_MS,REPLAY_EVENT_COUNT,REPLAY_SEQUENCE,REPLAY_SNAPSHOT_CHECKSUM,AMBIGUOUS_BAR,ASSUMED_TIE_BREAK,AMBIGUOUS_COMPETING_ORDERS,REVIEW_STATUS\n",
         );
@@ -2629,9 +2823,8 @@ impl Dashboard {
             practice_source: Some(source),
             ..PaperSession::default()
         };
-        session.autosave.path = live_path.map(|path| {
-            path.with_file_name(format!("paper-practice-{}.json", UnixMs::now().as_u64()))
-        });
+        session.autosave.path =
+            live_path.map(|path| unused_practice_path(path, UnixMs::now().as_u64()));
         session
     }
 
@@ -2650,13 +2843,85 @@ impl Dashboard {
             .as_ref()
             .and_then(|live| live.autosave.path.as_deref());
         let practice = self.new_practice_account(live_path, source);
+        self.install_practice_account(practice, source);
+    }
+
+    /// Saves the account in use and makes `next` the one in use.
+    fn install_practice_account(&mut self, next: PaperSession, source: PriceSource) {
         if let Err(err) = self.paper.flush() {
             log::error!("Practice journal not saved: {err}");
         }
-        self.paper = practice;
+        self.paper = next;
         self.paper_accounts.practice_source = source;
         self.paper_accounts.strategies.practice_reset();
         self.push_paper_markers_to_charts();
+    }
+
+    /// Runs `act` on a practice account at the replay time. When the replay was
+    /// sought back before the account's clock, `act` gets a new run: a ledger
+    /// is never rewound, and the old run keeps its file. Seeking alone starts
+    /// nothing, so the journal stays open for review. A failed `act` puts the
+    /// old run back.
+    pub(super) fn with_practice_run_at_replay_time<T>(
+        &mut self,
+        act: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(old) = self.start_practice_run_if_behind()? else {
+            return act(self);
+        };
+        match act(self) {
+            Ok(value) => {
+                self.paper_accounts.strategies.practice_reset();
+                self.paper.desk.set_status(
+                    "New practice run from the replay time. The previous run is saved.".to_owned(),
+                );
+                self.push_paper_markers_to_charts();
+                Ok(value)
+            }
+            Err(err) => {
+                self.paper = *old;
+                self.push_paper_markers_to_charts();
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns the replaced session when a new run was started.
+    fn start_practice_run_if_behind(&mut self) -> Result<Option<Box<PaperSession>>, String> {
+        let source = self.paper_price_source();
+        if source != PriceSource::Replay || self.paper.is_live_account() {
+            return Ok(None);
+        }
+        let Some(snapshot) = self.replay_session().player().map(ReplayPlayer::snapshot) else {
+            return Ok(None);
+        };
+        let Some(engine) = self.paper.engine() else {
+            return Ok(None);
+        };
+        if engine.clock() <= snapshot.as_of {
+            return Ok(None);
+        }
+        let config = engine.config().clone();
+        let old = if engine.ledger().entries.is_empty() {
+            self.paper.restart_engine_at(config, snapshot.as_of)?;
+            None
+        } else {
+            let live_path = self
+                .paper_accounts
+                .parked_live
+                .as_ref()
+                .and_then(|live| live.autosave.path.as_deref());
+            let mut next = self.new_practice_account(live_path, source);
+            next.init(config, snapshot.as_of)?;
+            next.carry_ticket_from(&self.paper);
+            if let Err(err) = self.paper.flush() {
+                log::error!("Practice journal not saved: {err}");
+            }
+            Some(Box::new(std::mem::replace(&mut self.paper, next)))
+        };
+        // Gives the new run the price at the replay time.
+        self.sync_paper_from_replay_snapshot(&snapshot);
+        Ok(old)
     }
 
     /// Notices about the account itself, shown above everything else.
@@ -2750,10 +3015,14 @@ impl Dashboard {
         Ok(())
     }
 
-    /// Instrument for the paper ticket: the session's remembered ticker,
-    /// else the first candlestick pane's ticker, else any pane's ticker.
+    /// Instrument for the paper ticket: the pinned ticker, else the focused
+    /// chart's, else the last focused chart's, else the first candlestick
+    /// pane's ticker, else any pane's ticker.
     pub(super) fn paper_ticket_instrument(&self) -> Option<TickerInfo> {
-        if let Some(ticker) = self.paper.ticket_ticker() {
+        if let TicketTarget::Pinned(ticker) = self.paper.ticket_target() {
+            return Some(ticker);
+        }
+        if let Some(ticker) = self.focused_ticker().or_else(|| self.last_focused_ticker()) {
             return Some(ticker);
         }
         let mut fallback = None;
@@ -2767,6 +3036,33 @@ impl Dashboard {
             fallback.get_or_insert(ticker);
         }
         fallback
+    }
+
+    /// Clears the ticket form when the symbol it shows changes. The first
+    /// symbol seen is only stored: nothing typed was for another symbol.
+    pub(super) fn sync_ticket_symbol(&mut self) {
+        let Some(now) = self.paper_ticket_instrument().map(|t| t.instrument_id()) else {
+            return;
+        };
+        if self.paper.ticket_shown().is_some_and(|shown| shown != now) {
+            self.paper.clear_ticket_inputs();
+            self.paper.desk.clear_ticket_levels();
+        }
+        self.paper.set_ticket_shown(Some(now));
+    }
+
+    /// Pin button: pins the symbol shown now, or goes back to the focused chart.
+    pub(super) fn toggle_ticket_pin(&mut self) {
+        self.sync_ticket_symbol();
+        match self.paper.ticket_target() {
+            TicketTarget::Follow => {
+                if let Some(ticker) = self.paper_ticket_instrument() {
+                    self.paper.pin_ticket(ticker);
+                }
+            }
+            TicketTarget::Pinned(_) => self.paper.follow_focused_chart(),
+        }
+        self.sync_ticket_symbol();
     }
 
     /// Current scanner snapshot for `instrument`: the selected zone of
@@ -3211,23 +3507,45 @@ impl Dashboard {
     /// Submit the drawer ticket form. The order's fill (if any) captures
     /// the current scanner snapshot for its instrument and, while
     /// replay is active, the live replay stream position as its provenance.
+    #[cfg(test)]
     pub(super) fn submit_paper_ticket(&mut self) -> Result<u64, String> {
+        self.submit_paper_ticket_shown(None)
+    }
+
+    /// Submit for the symbol the row showed (`shown`). Refuses, sending
+    /// nothing, when the ticket now shows another symbol.
+    pub(super) fn submit_paper_ticket_shown(
+        &mut self,
+        shown: Option<InstrumentId>,
+    ) -> Result<u64, String> {
         self.sync_paper_feed();
+        self.sync_ticket_symbol();
         let ticker = self
             .paper_ticket_instrument()
             .ok_or_else(|| "no instrument selected for the paper ticket".to_string())?;
+        if let Some(shown) = shown
+            && shown != ticker.instrument_id()
+        {
+            return Err(format!(
+                "the ticket now shows {}; check the price and size and press Submit again",
+                ticker.instrument_id()
+            ));
+        }
         if ticker.market_type() == MarketKind::InversePerps {
             return Err(
                 "coin-margined contracts are not supported: their profit is paid in the coin"
                     .to_owned(),
             );
         }
-        self.paper.set_ticket_ticker(Some(ticker));
         if self.paper.kind() == TicketOrderKind::Market
             && self.paper_feed_is_down(ticker.instrument_id())
         {
             return Err("price feed is down; try again when it is back".to_owned());
         }
+        self.with_practice_run_at_replay_time(|dashboard| dashboard.submit_ticket_for(ticker))
+    }
+
+    fn submit_ticket_for(&mut self, ticker: TickerInfo) -> Result<u64, String> {
         let replay_active = self.replay_session().is_active();
         let live_snapshot = if replay_active {
             self.replay_session()
@@ -3275,9 +3593,12 @@ impl Dashboard {
                     .to_owned(),
             );
         }
-        let result =
-            self.paper
-                .submit_ticket_with_replay_position(as_of, scanner.as_ref(), replay_position);
+        let result = self.paper.submit_ticket_with_replay_position(
+            ticker,
+            as_of,
+            scanner.as_ref(),
+            replay_position,
+        );
         if seeded_fills > 0 || result.is_ok() {
             self.push_paper_markers_to_charts();
         }
@@ -3632,10 +3953,14 @@ impl Dashboard {
     }
 
     fn paper_ticket_row<'a>(&'a self) -> Element<'a, Message> {
-        let instrument = self.paper_ticket_instrument().map_or_else(
-            || "—".to_string(),
-            |ticker| ticker.instrument_id().to_string(),
-        );
+        let shown = self
+            .paper_ticket_instrument()
+            .map(|ticker| ticker.instrument_id());
+        let instrument = shown.map_or_else(|| "—".to_string(), |id| id.to_string());
+        let pin_label = match self.paper.ticket_target() {
+            TicketTarget::Follow => "Pin",
+            TicketTarget::Pinned(_) => "Unpin",
+        };
         let side_btn = |side: PaperOrderSide, label: &'static str| {
             let selected = self.paper.side() == side;
             button(text(label).size(style::text_size::SMALL))
@@ -3648,8 +3973,12 @@ impl Dashboard {
                 .style(move |theme, status| style::button::menu_body(theme, status, selected))
                 .on_press(Message::PaperKindChanged(kind))
         };
+        let pin_btn = button(text(pin_label).size(style::text_size::SMALL))
+            .on_press(Message::PaperToggleTicketPin);
         let mut form = row![
-            text(format!("PAPER ticket · {instrument}")).size(style::text_size::SMALL),
+            text("PAPER ticket ·").size(style::text_size::SMALL),
+            text(instrument).size(style::text_size::EMPHASIS),
+            pin_btn,
             side_btn(PaperOrderSide::Buy, "Buy"),
             side_btn(PaperOrderSide::Sell, "Sell"),
             kind_btn(TicketOrderKind::Market),
@@ -3670,15 +3999,13 @@ impl Dashboard {
                     .width(Length::Fixed(110.0)),
             );
         }
-        let feed_down = self
-            .paper_ticket_instrument()
-            .is_some_and(|ticker| self.paper_feed_is_down(ticker.instrument_id()));
+        let feed_down = shown.is_some_and(|id| self.paper_feed_is_down(id));
         if let Some(label) = feed_gap_label(feed_down) {
             form = form.push(text(label).size(style::text_size::SMALL));
         }
         form = form.push(
             button(text("Submit PAPER order").size(style::text_size::SMALL))
-                .on_press(Message::PaperSubmitTicket),
+                .on_press(Message::PaperSubmitTicket(shown)),
         );
         form.into()
     }
@@ -3920,7 +4247,7 @@ mod tests {
         session.set_kind(TicketOrderKind::Market);
         let mid = zone("mid", ticker, 63_990.0, 64_010.0);
         let order_id = session
-            .submit_ticket(UnixMs::new(t1), Some(&mid), Some(UnixMs::new(t1)))
+            .submit_ticket(ticker, UnixMs::new(t1), Some(&mid), Some(UnixMs::new(t1)))
             .expect("market buy fills");
 
         let rows = session.journal_rows().expect("journal");
@@ -3945,7 +4272,12 @@ mod tests {
             .expect("quote2");
         let eth_zone = zone("eth-zone", eth(), 3_000.0, 3_010.0);
         session
-            .submit_ticket(UnixMs::new(t2), Some(&eth_zone), Some(UnixMs::new(t2)))
+            .submit_ticket(
+                ticker,
+                UnixMs::new(t2),
+                Some(&eth_zone),
+                Some(UnixMs::new(t2)),
+            )
             .expect("second buy fills");
         let rows = session.journal_rows().expect("journal2");
         assert_eq!(rows.len(), 2);
@@ -3992,7 +4324,12 @@ mod tests {
         session.set_kind(TicketOrderKind::Limit);
         let at_submit = zone("at-submit", ticker, 63_900.0, 64_100.0);
         let order_id = session
-            .submit_ticket(UnixMs::new(t1), Some(&at_submit), Some(UnixMs::new(t1)))
+            .submit_ticket(
+                ticker,
+                UnixMs::new(t1),
+                Some(&at_submit),
+                Some(UnixMs::new(t1)),
+            )
             .expect("limit accepted");
         assert_eq!(session.working_orders().expect("working").len(), 1);
         assert!(session.journal_rows().expect("journal").is_empty());
@@ -4035,7 +4372,7 @@ mod tests {
         session.set_side(PaperOrderSide::Buy);
         session.set_kind(TicketOrderKind::Market);
         session
-            .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+            .submit_ticket(ticker, UnixMs::new(t0 + 1_000), None, None)
             .expect("buy");
 
         let rows = session.journal_rows().expect("journal");
@@ -4083,7 +4420,7 @@ mod tests {
         // Sell submitted at t0+2000 needs its quote already on the clock:
         // (clock is t0+2000 after the quote above)
         session
-            .submit_ticket(UnixMs::new(t0 + 2_000), None, None)
+            .submit_ticket(ticker, UnixMs::new(t0 + 2_000), None, None)
             .expect("sell closes");
         let rows2 = session.journal_rows().expect("journal2");
         assert_eq!(rows2.len(), 2);
@@ -4104,7 +4441,11 @@ mod tests {
         let mut session = PaperSession::new();
         session.set_ticket_ticker(Some(ticker));
         session.set_qty_input("1".to_string());
-        assert!(session.submit_ticket(UnixMs::new(t0), None, None).is_err());
+        assert!(
+            session
+                .submit_ticket(ticker, UnixMs::new(t0), None, None)
+                .is_err()
+        );
 
         session
             .init(
@@ -4120,7 +4461,7 @@ mod tests {
             session.set_kind(TicketOrderKind::Market);
             assert!(
                 session
-                    .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                    .submit_ticket(ticker, UnixMs::new(t0 + 1_000), None, None)
                     .is_err(),
                 "qty {bad_qty:?} must be rejected"
             );
@@ -4130,13 +4471,13 @@ mod tests {
         session.set_price_input("not-a-price".to_string());
         assert!(
             session
-                .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                .submit_ticket(ticker, UnixMs::new(t0 + 1_000), None, None)
                 .is_err()
         );
         session.set_price_input("0".to_string());
         assert!(
             session
-                .submit_ticket(UnixMs::new(t0 + 1_000), None, None)
+                .submit_ticket(ticker, UnixMs::new(t0 + 1_000), None, None)
                 .is_err()
         );
 
@@ -4418,6 +4759,19 @@ mod tests {
 
         let csv = restarted.export_journal_csv().expect("export csv");
         assert!(csv.contains("# MODE=PAPER,"));
+        let cost_line = csv
+            .lines()
+            .find(|l| l.starts_with("# COSTS,"))
+            .expect("costs line");
+        let sub = restarted
+            .engine()
+            .expect("engine")
+            .sub_cent_summary()
+            .expect("sub-cent summary");
+        assert_eq!(
+            cost_line.split(',').nth(1),
+            Some(sub.total_fees_e8.to_string().as_str())
+        );
         assert!(!csv.to_ascii_uppercase().contains("LIVE"));
         let fill_csv_lines: Vec<&str> = csv.lines().filter(|l| l.starts_with("FILL,")).collect();
         assert_eq!(fill_csv_lines.len(), 2);
@@ -4516,6 +4870,123 @@ mod tests {
     }
 
     #[test]
+    fn practice_file_names_differ_within_one_ms() {
+        let live = std::path::Path::new("/tmp/flowsurface-o02/paper.json");
+        let first = unused_practice_path(live, 4_242);
+        let second = unused_practice_path(live, 4_242);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn seek_back_starts_a_practice_run_and_accepts_orders() {
+        use data::replay::{
+            HistoryKind, NormalizedEvent, ReplayRecorder, ReplayRecorderConfig, ReplayStream,
+        };
+        use exchange::{Kline, UpdateCoverage, Volume};
+
+        let ticker = btc();
+        let instrument = ticker.instrument_id();
+        let units = ticker.tick_lot_units();
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(60_000),
+                50_000.0,
+                50_200.0,
+                49_800.0,
+                50_050.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(120_000)),
+        ))
+        .expect("bar1");
+        rec.record(NormalizedEvent::completed_bar(
+            instrument,
+            units,
+            Timeframe::M1,
+            Kline::new(
+                UnixMs::from_millis(120_000),
+                50_050.0,
+                50_400.0,
+                49_900.0,
+                50_300.0,
+                Volume::TotalOnly(Qty::from_f64(10.0)),
+                ticker.min_ticksize,
+            ),
+            UpdateCoverage::Complete,
+            Some(UnixMs::from_millis(180_000)),
+        ))
+        .expect("bar2");
+        let stream = ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream");
+        let (mut dash, _main, _scanner, _chart) = setup_replay_dashboard_with_scanner(
+            ticker,
+            stream,
+            &[("seek-zone", 49_900.0, 50_100.0)],
+        );
+
+        dash.replay_seek(UnixMs::from_millis(170_000));
+        dash.sync_paper_account();
+        let cfg = PaperConfig::new(10_000_000, 10).expect("cfg");
+        dash.init_paper_session(cfg, UnixMs::from_millis(170_000))
+            .expect("init");
+        dash.paper.set_ticket_ticker(Some(ticker));
+        // A resting order makes the run non-empty, so the seek back must start a new run.
+        dash.paper
+            .submit_order(
+                PaperOrderRequest::limit(
+                    instrument,
+                    PaperOrderSide::Buy,
+                    Qty::from_f64(1.0),
+                    Price::from_f64(40_000.0),
+                ),
+                UnixMs::from_millis(170_000),
+                None,
+                None,
+            )
+            .expect("resting order");
+
+        let checksum = |dash: &Dashboard| {
+            let ledger = dash.paper.engine().expect("engine").ledger();
+            (ledger.entries.len(), ledger.ledger_checksum)
+        };
+        let old_run = checksum(&dash);
+
+        // Seeking back only reviews: the run and its journal stay.
+        dash.replay_seek(UnixMs::from_millis(130_000));
+        assert_eq!(checksum(&dash), old_run);
+
+        // A refused order puts the old run back.
+        dash.paper.set_qty_input("not a number".to_string());
+        assert!(dash.submit_paper_ticket().is_err());
+        assert_eq!(checksum(&dash), old_run);
+
+        dash.paper.set_qty_input("1".to_string());
+        dash.paper.set_side(PaperOrderSide::Buy);
+        dash.paper.set_kind(TicketOrderKind::Market);
+        dash.submit_paper_ticket()
+            .expect("order after a seek back is accepted");
+        let engine = dash.paper.engine().expect("engine");
+        assert_eq!(engine.clock(), UnixMs::from_millis(130_000));
+        assert!(
+            engine
+                .ledger()
+                .entries
+                .iter()
+                .any(|e| matches!(e.kind, PaperLedgerEventKind::OrderFilled { .. }))
+        );
+    }
+
+    #[test]
     fn m55_ambiguous_bar_fill_shows_assumed_tie_break_and_ambiguous_flag() {
         use data::paper::PaperBarTieBreak;
         use data::replay::{
@@ -4582,6 +5053,8 @@ mod tests {
             .expect("fees")
             .with_ambiguous_bar_tie_break(PaperBarTieBreak::StopFirstPessimistic)
             .expect("tie break");
+        // Production opens the replay account through sync_paper_account first.
+        dash.sync_paper_account();
         dash.init_paper_session(cfg, UnixMs::from_millis(1_000))
             .expect("init");
         dash.paper.set_ticket_ticker(Some(ticker));
@@ -4765,6 +5238,7 @@ mod tests {
             setup_replay_dashboard_with_scanner(ticker, stream.clone(), &[]);
         // Unlink scanner so no snapshot is captured.
         no_snap_dash.panes.get_mut(scanner_pane).unwrap().link_group = None;
+        no_snap_dash.sync_paper_account();
         no_snap_dash
             .init_paper_session(
                 PaperConfig::new(10_000_000, 5).expect("cfg"),
@@ -4845,7 +5319,7 @@ mod tests {
         no_replay_dash.paper.set_qty_input("0.5".to_string());
         no_replay_dash
             .paper
-            .submit_ticket(UnixMs::new(t1), Some(&snap_zone), None)
+            .submit_ticket(ticker, UnixMs::new(t1), Some(&snap_zone), None)
             .expect("fill without replay");
         let err = no_replay_dash
             .paper
@@ -5025,7 +5499,12 @@ mod tests {
             .expect("quote");
         conflated_session.set_qty_input("0.5".to_string());
         conflated_session
-            .submit_ticket(UnixMs::new(t1), Some(&snap_zone), Some(UnixMs::new(t1)))
+            .submit_ticket(
+                ticker,
+                UnixMs::new(t1),
+                Some(&snap_zone),
+                Some(UnixMs::new(t1)),
+            )
             .expect("fill");
         assert!(
             conflated_session.journal_rows().is_err(),
@@ -5164,6 +5643,7 @@ mod tests {
             .expect("cfg")
             .with_ambiguous_bar_tie_break(PaperBarTieBreak::StopFirstPessimistic)
             .expect("tie break");
+        dash.sync_paper_account();
         dash.init_paper_session(cfg, UnixMs::from_millis(1_000))
             .expect("init");
         dash.replay_step();

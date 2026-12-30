@@ -15,7 +15,9 @@ use flowsurface_data::paper::{
     PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPositionEffect,
     PaperTicket, PaperTicketStatus, PaperWorkingOrder,
 };
-use flowsurface_data::risk::{RiskLimits, RiskLockReason};
+use flowsurface_data::risk::{
+    ExitCosts, RiskLimits, RiskLockReason, loss_at_stop_cents, risk_based_qty,
+};
 
 const DAY_MS: u64 = 86_400_000;
 /// Day 10 of the epoch, 01:00 UTC.
@@ -1376,16 +1378,19 @@ fn rule12_max_risk_per_trade_rejects_too_much_loss_and_no_stop_and_accepts_sized
     assert_eq!(signed_units(&e, btc), 0);
 
     // Sized at 99 bps so the loss stays under the 100 bps cap.
-    let sized = flowsurface_data::risk::risk_based_qty(
+    let sized = risk_based_qty(
         INITIAL_CASH,
         99,
+        PaperOrderSide::Buy,
         px(50_000.0),
         px(49_000.0),
         None,
         None,
+        ExitCosts::ZERO,
     )
     .expect("sizing");
-    assert_eq!(sized, Qty::from_units(99_000_000));
+    // The ledger rounds each notional to a cent, so 489 more units still book $990.00.
+    assert_eq!(sized, Qty::from_units(99_000_489));
     let ok = e
         .submit_bracket(
             PaperOrderRequest::market(btc, PaperOrderSide::Buy, sized),
@@ -1815,4 +1820,287 @@ fn rule16_speed_on_market_quote_with_2000_fills_and_one_open_position() {
         build_elapsed.as_secs_f64() * 1e3,
         elapsed.as_secs_f64() * 1e3,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Risk sizing with fees and slippage
+// ---------------------------------------------------------------------------
+
+/// Same generator as the sizing tests in `risk.rs`.
+fn next_rand(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+fn costs(entry_fee: u32, exit_fee: u32, entry_slip: u32, exit_slip: u32) -> ExitCosts {
+    ExitCosts {
+        entry_fee_bps: entry_fee,
+        exit_fee_bps: exit_fee,
+        entry_slip_bps: entry_slip,
+        exit_slip_bps: exit_slip,
+    }
+}
+
+#[test]
+fn sizing_counts_fees_and_slippage_example_80_units() {
+    // Per unit: 1 + 0.10 (entry fee) + 0.099 (exit fee) + 0.0495 (exit slippage) = 1.2485.
+    let sized = risk_based_qty(
+        1_000_000,
+        100,
+        PaperOrderSide::Buy,
+        px(100.0),
+        px(99.0),
+        None,
+        Some(qty(1.0)),
+        costs(10, 10, 0, 5),
+    )
+    .expect("sizing");
+    assert_eq!(sized, qty(80.0));
+}
+
+#[test]
+fn sizing_random_never_over_budget_20000_cases() {
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut sized = 0;
+    for _ in 0..20_000 {
+        let equity = 1 + (next_rand(&mut seed) % 5_000_000_000) as i64;
+        let bps = 1 + (next_rand(&mut seed) % 10_000) as u32;
+        let entry = 1 + (next_rand(&mut seed) % 10_000_000_000_000) as i64;
+        let stop = 1 + (next_rand(&mut seed) % (2 * entry as u64)) as i64;
+        if stop == entry {
+            continue;
+        }
+        let side = if stop < entry {
+            PaperOrderSide::Buy
+        } else {
+            PaperOrderSide::Sell
+        };
+        let cs = [None, Some(1.0), Some(0.001), Some(100.0)][(next_rand(&mut seed) % 4) as usize];
+        let lot = [1_i64, 1_000, 100_000][(next_rand(&mut seed) % 3) as usize];
+        let rate = |seed: &mut u64| (next_rand(seed) % 101) as u32;
+        let c = costs(
+            rate(&mut seed),
+            rate(&mut seed),
+            rate(&mut seed) / 2,
+            rate(&mut seed) / 2,
+        );
+        let entry_px = Price::from_units(entry);
+        let stop_px = Price::from_units(stop);
+        let Ok(result) = risk_based_qty(
+            equity,
+            bps,
+            side,
+            entry_px,
+            stop_px,
+            cs,
+            Some(Qty::from_units(lot)),
+            c,
+        ) else {
+            continue;
+        };
+        sized += 1;
+        let budget = i128::from(equity) * i128::from(bps) / 10_000;
+        let loss_at = |q: Qty| loss_at_stop_cents(side, entry_px, stop_px, q, cs, c);
+        let loss = i128::from(loss_at(result).expect("loss at the sized quantity"));
+        assert!(
+            loss <= budget,
+            "loss {loss} above budget {budget} for {result:?}"
+        );
+        assert_eq!(result.units % lot, 0);
+        // One more lot does not fit (an overflow error counts as not fitting).
+        if let Ok(over) = loss_at(Qty::from_units(result.units + lot)) {
+            assert!(i128::from(over) > budget, "one more lot still fits");
+        }
+    }
+    assert!(sized > 10_000, "only {sized} cases sized");
+}
+
+#[test]
+fn sizing_refuses_stop_on_the_winning_side_of_entry() {
+    let err = risk_based_qty(
+        10_000_000,
+        100,
+        PaperOrderSide::Buy,
+        px(100.0),
+        px(101.0),
+        None,
+        None,
+        ExitCosts::ZERO,
+    )
+    .expect_err("wrong side");
+    assert_eq!(err, "stop is on the winning side of entry");
+}
+
+#[test]
+fn sizing_refuses_when_one_lot_exceeds_budget() {
+    // Budget 100 bps of $10 = 10 cents; one unit loses $5 = 500 cents.
+    let err = risk_based_qty(
+        1_000,
+        100,
+        PaperOrderSide::Buy,
+        px(50.0),
+        px(45.0),
+        None,
+        Some(qty(1.0)),
+        ExitCosts::ZERO,
+    )
+    .expect_err("one lot too big");
+    assert_eq!(err, "one lot risks more than the budget");
+}
+
+#[test]
+fn sizing_zero_costs_match_price_rule_within_a_cent() {
+    // Exact price-distance rule, the size without fees or rounding.
+    const CENT_DIVISOR_NO_CS: i128 = 100_000_000_000_000_000;
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut compared = 0;
+    for _ in 0..1_000 {
+        let equity = 1 + (next_rand(&mut seed) % 5_000_000_000) as i64;
+        let bps = 1 + (next_rand(&mut seed) % 10_000) as u32;
+        let entry = 1 + (next_rand(&mut seed) % 10_000_000_000_000) as i64;
+        let stop = 1 + (next_rand(&mut seed) % (2 * entry as u64)) as i64;
+        if stop == entry {
+            continue;
+        }
+        let side = if stop < entry {
+            PaperOrderSide::Buy
+        } else {
+            PaperOrderSide::Sell
+        };
+        let lot = [1_i64, 1_000, 100_000][(next_rand(&mut seed) % 3) as usize];
+        let Ok(new) = risk_based_qty(
+            equity,
+            bps,
+            side,
+            Price::from_units(entry),
+            Price::from_units(stop),
+            None,
+            Some(Qty::from_units(lot)),
+            ExitCosts::ZERO,
+        ) else {
+            continue;
+        };
+        compared += 1;
+        let budget = i128::from(equity) * i128::from(bps) / 10_000;
+        let distance = i128::from(entry - stop).abs();
+        let raw = budget * CENT_DIVISOR_NO_CS / distance;
+        let old = raw - raw % i128::from(lot);
+        let new = i128::from(new.units);
+        // The engine rounds each notional to a cent, so the sized quantity may
+        // differ from the exact floor by about a cent of loss, at most.
+        assert!(
+            (old - new).abs() * distance <= 2 * CENT_DIVISOR_NO_CS + i128::from(lot) * distance,
+            "gap {} units too large (old {old}, new {new})",
+            old - new
+        );
+    }
+    assert!(compared > 900, "only {compared} compared");
+}
+
+#[test]
+fn sizing_large_contract_does_not_panic() {
+    let result = risk_based_qty(
+        10_000_000,
+        100,
+        PaperOrderSide::Buy,
+        px(1_000_000.0),
+        px(999_000.0),
+        Some(0.001),
+        None,
+        ExitCosts::ZERO,
+    );
+    match result {
+        Ok(qty) => assert!(qty.units > 0),
+        Err(err) => assert_eq!(err, "risk sizing overflow"),
+    }
+}
+
+/// Engine with explicit taker fee and slippage; cash large enough for every case.
+fn engine_with_rates(taker_bps: u32, slippage_bps: u32) -> PaperEngine {
+    let mut cfg = PaperConfig::new(1_000_000_000_000, 0).expect("paper config");
+    cfg.maker_fee_bps = taker_bps;
+    cfg.taker_fee_bps = taker_bps;
+    cfg.slippage_bps = slippage_bps;
+    PaperEngine::new(cfg, ms(T0)).expect("paper engine")
+}
+
+#[test]
+fn ledger_loss_at_stop_never_above_estimate_1000_cases() {
+    let mut seed = 0x5DEE_CE66_D1CE_4E5B_u64;
+    let mut worst_gap = i64::MIN;
+    for case in 0..1_000 {
+        let buy = next_rand(&mut seed).is_multiple_of(2);
+        let contract_size = if next_rand(&mut seed).is_multiple_of(2) {
+            Some(0.001 + (next_rand(&mut seed) % 100_000) as f32 / 1000.0)
+        } else {
+            None
+        };
+        let info = TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            contract_size,
+        );
+        let inst = info.instrument_id();
+        let cs = info.contract_size.map(|c| c.as_f64());
+        let fee = (next_rand(&mut seed) % 101) as u32;
+        let slip = (next_rand(&mut seed) % 51) as u32;
+        let price = 1_000.0 + (next_rand(&mut seed) % 90_000) as f64 + 0.37;
+        let stop_frac = 0.01 + (next_rand(&mut seed) % 300) as f64 / 1000.0;
+        let stop = if buy {
+            price * (1.0 - stop_frac)
+        } else {
+            price * (1.0 + stop_frac)
+        };
+        let order_qty = qty(0.01 + (next_rand(&mut seed) % 1000) as f64 / 100.0);
+        let side = if buy {
+            PaperOrderSide::Buy
+        } else {
+            PaperOrderSide::Sell
+        };
+
+        let mut e = engine_with_rates(fee, slip);
+        e.on_market_quote(quote(inst, T0, price)).expect("quote");
+        let id = e
+            .submit_bracket(
+                PaperOrderRequest::market(inst, side, order_qty),
+                Some(px(stop)),
+                None,
+                ms(T0 + 1),
+            )
+            .expect("bracket");
+        assert_eq!(
+            ticket(&e, id).status,
+            PaperTicketStatus::Filled,
+            "case {case}"
+        );
+        e.on_market_quote(quote(inst, T0 + 2, stop))
+            .expect("stop quote");
+        assert_eq!(signed_units(&e, inst), 0, "case {case} flat after stop");
+
+        let ledger_loss = units_cash_loss(&e);
+        let estimate = loss_at_stop_cents(
+            side,
+            px(price),
+            px(stop),
+            order_qty,
+            cs,
+            costs(fee, fee, slip, slip),
+        )
+        .expect("estimate");
+        let gap = estimate - ledger_loss;
+        assert!(
+            gap >= 0,
+            "case {case}: estimate {estimate} below ledger {ledger_loss}"
+        );
+        worst_gap = worst_gap.max(gap);
+    }
+    assert!(worst_gap <= 6, "largest gap {worst_gap} cents");
+}
+
+/// Realised loss of a flat account that started at the test's initial cash.
+fn units_cash_loss(e: &PaperEngine) -> i64 {
+    1_000_000_000_000 - e.live_summary().equity_cents
 }

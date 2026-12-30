@@ -137,7 +137,10 @@ pub enum Message {
     PaperPriceChanged(String),
     PaperSideChanged(data::paper::PaperOrderSide),
     PaperKindChanged(orders::TicketOrderKind),
-    PaperSubmitTicket,
+    /// Submit, with the symbol the ticket row displayed (`None` when none).
+    PaperSubmitTicket(Option<exchange::InstrumentId>),
+    /// Pin the ticket to its shown symbol, or unpin it back to the focused chart.
+    PaperToggleTicketPin,
     PaperCancelOrder(u64),
     /// A journal fill was clicked in the paper drawer: highlight its
     /// originating scanner zone and replay position on the linked chart.
@@ -686,6 +689,12 @@ pub struct Dashboard {
     /// Live trade and depth streams that are broken now. Their instrument gets
     /// no paper fills until the stream sends data again.
     paper_feed_down: rustc_hash::FxHashSet<StreamKind>,
+    /// Last focused pane that had a ticker; its symbol is looked up when needed,
+    /// so a chart that changed symbol after losing focus is still right.
+    last_focused_chart: Option<(window::Id, pane_grid::Pane)>,
+    /// Main window id, learned in `refresh_streams`. Lets a closed popout's
+    /// id resolve to no pane instead of a main-window pane with the same id.
+    main_window: Option<window::Id>,
 }
 
 impl Default for Dashboard {
@@ -1064,6 +1073,8 @@ impl Dashboard {
             paper: orders::PaperSession::default(),
             paper_accounts: orders::PaperAccounts::default(),
             paper_feed_down: rustc_hash::FxHashSet::default(),
+            last_focused_chart: None,
+            main_window: None,
         }
     }
 
@@ -1682,21 +1693,28 @@ impl Dashboard {
                 }
             }
             Message::PaperQtyChanged(value) => {
+                self.sync_ticket_symbol();
                 self.paper.set_qty_input(value);
             }
             Message::PaperPriceChanged(value) => {
+                self.sync_ticket_symbol();
                 self.paper.set_price_input(value);
             }
             Message::PaperSideChanged(side) => {
+                self.sync_ticket_symbol();
                 self.paper.set_side(side);
             }
             Message::PaperKindChanged(kind) => {
+                self.sync_ticket_symbol();
                 self.paper.set_kind(kind);
             }
-            Message::PaperSubmitTicket => {
-                if let Err(err) = self.submit_paper_ticket() {
+            Message::PaperSubmitTicket(shown) => {
+                if let Err(err) = self.submit_paper_ticket_shown(shown) {
                     self.paper.set_error(err);
                 }
+            }
+            Message::PaperToggleTicketPin => {
+                self.toggle_ticket_pin();
             }
             Message::PaperCancelOrder(order_id) => {
                 if let Err(err) = self.cancel_paper_order(order_id) {
@@ -1717,6 +1735,12 @@ impl Dashboard {
                 self.on_paper_funding(instrument, asked_at, result);
             }
             Message::PaperDesk(message) => {
+                if matches!(
+                    message,
+                    paper_desk::Message::StopChanged(_) | paper_desk::Message::TargetChanged(_)
+                ) {
+                    self.sync_ticket_symbol();
+                }
                 self.paper_desk_update(message);
             }
             Message::StrategyLink(message) => {
@@ -1790,6 +1814,34 @@ impl Dashboard {
 
     fn set_focus(&mut self, window: window::Id, pane: pane_grid::Pane) {
         self.focus = Some((window, pane));
+        let has_ticker = self
+            .pane_state_at(window, pane)
+            .is_some_and(|state| state.stream_pair().is_some());
+        if has_ticker {
+            self.last_focused_chart = Some((window, pane));
+        }
+        self.sync_ticket_symbol();
+    }
+
+    /// Pane at `window`/`pane`. A popout id that is no longer open finds nothing.
+    fn pane_state_at(&self, window: window::Id, pane: pane_grid::Pane) -> Option<&pane::State> {
+        match self.popout.get(&window) {
+            Some((panes, _)) => panes.get(pane),
+            None if self.main_window.is_none_or(|main| main == window) => self.panes.get(pane),
+            None => None,
+        }
+    }
+
+    /// Ticker of the focused pane, when it has one.
+    fn focused_ticker(&self) -> Option<TickerInfo> {
+        let (window, pane) = self.focus?;
+        self.pane_state_at(window, pane)?.stream_pair()
+    }
+
+    /// Ticker of the last focused pane that had one, while that pane is open.
+    fn last_focused_ticker(&self) -> Option<TickerInfo> {
+        let (window, pane) = self.last_focused_chart?;
+        self.pane_state_at(window, pane)?.stream_pair()
     }
 
     pub fn clear_focus(&mut self) {
@@ -4086,6 +4138,7 @@ impl Dashboard {
     }
 
     fn refresh_streams(&mut self, main_window: window::Id) -> Task<Message> {
+        self.main_window = Some(main_window);
         let mut collected_streams: Vec<StreamKind> = Vec::new();
         for (_, _, pane_state) in self.iter_all_panes(main_window) {
             if !pane_state.feed_source().uses_live_transport() {
@@ -4121,6 +4174,8 @@ impl Dashboard {
             self.sync_paper_feed();
         }
 
+        // A pane that changed its symbol clears the ticket form at once.
+        self.sync_ticket_symbol();
         Task::none()
     }
 }
@@ -9687,5 +9742,336 @@ mod tests {
         dash.sync_research_trade_marks();
         assert!(!research_marks_requested(&dash, main, live_chart));
         assert!(!research_marks_requested(&dash, main, demo_chart));
+    }
+
+    fn binance_eth() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("ETHUSDT", Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+    }
+
+    fn send(dash: &mut Dashboard, ds: &DataSources, main: window::Id, message: Message) {
+        let _ = dash.update(
+            message,
+            &Window::new(main),
+            ds,
+            &SharedChartResources::default(),
+        );
+    }
+
+    /// Dashboard with a live paper account and two candlestick charts:
+    /// the first pane shows BTC, the second ETH. Focus is on the BTC pane.
+    fn ticket_fixture() -> (
+        Dashboard,
+        DataSources,
+        window::Id,
+        pane_grid::Pane,
+        pane_grid::Pane,
+    ) {
+        let mut dash = Dashboard::blank();
+        let ds = data_sources();
+        let main = window::Id::unique();
+        let panes = pane_ids(&dash);
+        let (btc_pane, eth_pane) = (panes[0], panes[1]);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            btc_pane,
+            binance_btc(),
+            ContentKind::CandlestickChart,
+        );
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            btc_pane,
+            binance_btc(),
+            ContentKind::CandlestickChart,
+        );
+        dash.init_paper_session(
+            data::paper::PaperConfig::new(100_000_000, 5).expect("config"),
+            UnixMs::new(1_000),
+        )
+        .expect("init");
+        dash.use_live_account_for_tests();
+        for ticker in [binance_btc(), binance_eth()] {
+            dash.paper
+                .on_market_quote(paper_quote(ticker, 1_000, 104.0, 105.0), None, None)
+                .expect("quote");
+        }
+        (dash, ds, main, btc_pane, eth_pane)
+    }
+
+    #[test]
+    fn ticket_follows_focused_chart_and_clears_typed_form() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperQtyChanged("2".to_string()),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperPriceChanged("100".to_string()),
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_btc()));
+
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_eth()));
+        assert_eq!(dash.paper.qty_input(), "");
+        assert_eq!(dash.paper.price_input(), "");
+    }
+
+    #[test]
+    fn submit_refused_when_ticket_symbol_changed() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperKindChanged(orders::TicketOrderKind::Limit),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperQtyChanged("1".to_string()),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperPriceChanged("100".to_string()),
+        );
+        let orders_before = dash.paper.ledger_entries().len();
+
+        // The row was drawn for BTC; the focus has since moved to ETH.
+        let err = dash
+            .submit_paper_ticket_shown(Some(binance_btc().instrument_id()))
+            .expect_err("symbol changed");
+        assert!(err.contains("now shows"), "{err}");
+        assert_eq!(dash.paper.ledger_entries().len(), orders_before);
+    }
+
+    #[test]
+    fn pin_keeps_symbol_after_focus_moves() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(&mut dash, &ds, main, Message::PaperToggleTicketPin);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_btc()));
+    }
+
+    #[test]
+    fn unpin_goes_back_to_focused_chart() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(&mut dash, &ds, main, Message::PaperToggleTicketPin);
+        send(&mut dash, &ds, main, Message::PaperToggleTicketPin);
+        assert_eq!(dash.paper.ticket_target(), orders::TicketTarget::Follow);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_eth()));
+    }
+
+    #[test]
+    fn stop_and_target_cleared_on_symbol_change() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperDesk(paper_desk::Message::StopChanged("95".to_string())),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperDesk(paper_desk::Message::TargetChanged("150".to_string())),
+        );
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper.desk.bracket_levels(), Ok((None, None)));
+    }
+
+    #[test]
+    fn side_and_kind_kept_on_symbol_change() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperSideChanged(data::paper::PaperOrderSide::Sell),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperKindChanged(orders::TicketOrderKind::Limit),
+        );
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper.side(), data::paper::PaperOrderSide::Sell);
+        assert_eq!(dash.paper.kind(), orders::TicketOrderKind::Limit);
+    }
+
+    #[test]
+    fn set_ticket_ticker_pins_past_focus_change() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        dash.paper.set_ticket_ticker(Some(binance_btc()));
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_btc()));
+    }
+
+    #[test]
+    fn chart_changing_symbol_clears_form_at_once() {
+        let (mut dash, ds, main, btc_pane, _) = ticket_fixture();
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperQtyChanged("2".to_string()),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperPriceChanged("100".to_string()),
+        );
+        // The focused BTC pane switches its symbol to ETH.
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            btc_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_eth()));
+        assert_eq!(dash.paper.qty_input(), "");
+        assert_eq!(dash.paper.price_input(), "");
+    }
+
+    #[test]
+    fn price_typed_after_symbol_change_is_kept() {
+        let (mut dash, ds, main, btc_pane, _) = ticket_fixture();
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            btc_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperPriceChanged("101".to_string()),
+        );
+        assert_eq!(dash.paper.price_input(), "101");
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_eth()));
+    }
+
+    #[test]
+    fn submitting_twice_does_not_pin_ticket() {
+        let (mut dash, ds, main, _, eth_pane) = ticket_fixture();
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperKindChanged(orders::TicketOrderKind::Limit),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperQtyChanged("0.5".to_string()),
+        );
+        send(
+            &mut dash,
+            &ds,
+            main,
+            Message::PaperPriceChanged("100".to_string()),
+        );
+        for _ in 0..2 {
+            send(
+                &mut dash,
+                &ds,
+                main,
+                Message::PaperSubmitTicket(Some(binance_btc().instrument_id())),
+            );
+            assert_eq!(dash.paper.error(), None);
+        }
+        assert_eq!(dash.paper.ticket_target(), orders::TicketTarget::Follow);
+        select_pane(
+            &mut dash,
+            &ds,
+            main,
+            eth_pane,
+            binance_eth(),
+            ContentKind::CandlestickChart,
+        );
+        assert_eq!(dash.paper_ticket_instrument(), Some(binance_eth()));
     }
 }

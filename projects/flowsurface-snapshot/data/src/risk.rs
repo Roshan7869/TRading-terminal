@@ -9,6 +9,8 @@ use exchange::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::paper::PaperOrderSide;
+
 const MS_PER_DAY: u64 = 86_400_000;
 const BPS: i128 = 10_000;
 const CONTRACT_SCALE: f64 = 100_000_000.0;
@@ -261,8 +263,131 @@ impl RiskState {
     }
 }
 
+/// Fee and slippage rates paid on a stop-out, on top of the price move.
+/// Slippage moves the entry and exit fill prices; fees apply to both notionals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitCosts {
+    pub entry_fee_bps: u32,
+    pub exit_fee_bps: u32,
+    pub entry_slip_bps: u32,
+    pub exit_slip_bps: u32,
+}
+
+impl ExitCosts {
+    pub const ZERO: Self = Self {
+        entry_fee_bps: 0,
+        exit_fee_bps: 0,
+        entry_slip_bps: 0,
+        exit_slip_bps: 0,
+    };
+}
+
+const E8: i128 = 100_000_000;
+
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `(scale, divisor)` with `product * scale / divisor` equal to the exact
+/// cents of a price-times-quantity product in units.
+fn loss_scale(contract_size: Option<f64>) -> Result<(i128, i128), String> {
+    let Some(cs) = contract_size else {
+        return Ok((1, CENT_DIVISOR_NO_CS));
+    };
+    if !cs.is_finite() || cs <= 0.0 {
+        return Err("contract_size must be positive and finite".to_owned());
+    }
+    if (cs - 1.0).abs() <= f64::EPSILON {
+        return Ok((1, CENT_DIVISOR_NO_CS));
+    }
+    let scale = (cs * CONTRACT_SCALE).round() as i128;
+    if scale <= 0 {
+        return Err("contract_size out of supported range".to_owned());
+    }
+    let g = gcd(scale, E8);
+    Ok((scale / g, CENT_DIVISOR_WITH_CS / g))
+}
+
+/// `value / den` rounded half away from zero, as the ledger rounds cents.
+fn round_div(value: i128, den: i128) -> Option<i128> {
+    let half = den / 2;
+    if value >= 0 {
+        value.checked_add(half).map(|v| v / den)
+    } else {
+        value.checked_sub(half).map(|v| v / den)
+    }
+}
+
+/// Loss in cents if a position of `qty` opened at `entry` is closed at `stop`,
+/// with the fees and slippage of `costs`.
+///
+/// Follows the paper engine's arithmetic: each fill price slips by a whole
+/// unit rounding, each notional and fee is rounded to a cent, and the loss is
+/// the difference of the rounded values. For a single round trip this is the
+/// ledger's realised loss. A buy pays up on entry and gets less on exit; a
+/// sell is the mirror. A resting limit has no slippage (pass 0 for it).
+/// Price-step rounding of the engine is not modelled.
+pub fn loss_at_stop_cents(
+    side: PaperOrderSide,
+    entry: Price,
+    stop: Price,
+    qty: Qty,
+    contract_size: Option<f64>,
+    costs: ExitCosts,
+) -> Result<i64, String> {
+    if qty.units <= 0 {
+        return Err("quantity must be positive".to_owned());
+    }
+    let (scale, divisor) = loss_scale(contract_size)?;
+    let overflow = || "loss calculation overflowed".to_owned();
+    let d: i128 = match side {
+        PaperOrderSide::Buy => 1,
+        PaperOrderSide::Sell => -1,
+    };
+    // Same factor and rounding as the engine's apply_slippage.
+    let slipped = |units: i64, factor: i128| -> Result<i128, String> {
+        let factor = factor.max(0);
+        i128::from(units)
+            .checked_mul(factor)
+            .and_then(|v| v.checked_add(5_000))
+            .map(|v| v / BPS)
+            .ok_or_else(overflow)
+    };
+    let entry_units = slipped(entry.units, BPS + d * i128::from(costs.entry_slip_bps))?;
+    let exit_units = slipped(stop.units, BPS - d * i128::from(costs.exit_slip_bps))?;
+    let q = i128::from(qty.units)
+        .checked_mul(scale)
+        .ok_or_else(overflow)?;
+    let notional = |units: i128| {
+        units
+            .checked_mul(q)
+            .and_then(|v| round_div(v, divisor))
+            .ok_or_else(overflow)
+    };
+    let entry_notional = notional(entry_units)?;
+    let exit_notional = notional(exit_units)?;
+    let fee = |value: i128, bps: u32| {
+        value
+            .checked_mul(i128::from(bps))
+            .and_then(|v| round_div(v, BPS))
+            .ok_or_else(overflow)
+    };
+    let entry_fee = fee(entry_notional, costs.entry_fee_bps)?;
+    let exit_fee = fee(exit_notional, costs.exit_fee_bps)?;
+    let loss = d
+        .checked_mul(entry_notional - exit_notional)
+        .and_then(|v| v.checked_add(entry_fee))
+        .and_then(|v| v.checked_add(exit_fee))
+        .ok_or_else(overflow)?;
+    i64::try_from(loss).map_err(|_| overflow())
+}
+
 /// Price-times-quantity in cents, rounded half away from zero, as the paper
 /// ledger computes it. `None` on overflow.
+#[cfg(test)]
 fn cents(price_units: i64, qty_units: i64, scale: Option<i128>) -> Option<i128> {
     let raw = i128::from(price_units).checked_mul(i128::from(qty_units))?;
     let (num, den) = match scale {
@@ -272,17 +397,17 @@ fn cents(price_units: i64, qty_units: i64, scale: Option<i128>) -> Option<i128> 
     Some(num.checked_add(den / 2)? / den)
 }
 
-/// Largest quantity, floored to `lot_size`, whose loss between `entry` and
-/// `stop` is at most `risk_bps` of `equity_cents`. The loss is measured as the
-/// ledger books it (difference of rounded notionals); fees and slippage are
-/// not included.
+/// Largest quantity, floored to `lot_size`, whose loss at `stop` including
+/// `costs` is at most `risk_bps` of `equity_cents` (see [`loss_at_stop_cents`]).
 pub fn risk_based_qty(
     equity_cents: i64,
     risk_bps: u32,
+    side: PaperOrderSide,
     entry: Price,
     stop: Price,
     contract_size: Option<f64>,
     lot_size: Option<Qty>,
+    costs: ExitCosts,
 ) -> Result<Qty, String> {
     if equity_cents <= 0 {
         return Err("equity must be positive".to_owned());
@@ -296,55 +421,63 @@ pub fn risk_based_qty(
     if entry == stop {
         return Err("stop must differ from entry".to_owned());
     }
+    let winning_side = match side {
+        PaperOrderSide::Buy => stop.units < entry.units,
+        PaperOrderSide::Sell => stop.units > entry.units,
+    };
+    if !winning_side {
+        return Err("stop is on the winning side of entry".to_owned());
+    }
     let lot = lot_size.map_or(1, |q| q.units);
     if lot <= 0 {
         return Err("lot size must be positive".to_owned());
     }
-    let scale = match contract_size {
-        None => None,
-        Some(cs) if !cs.is_finite() || cs <= 0.0 => {
-            return Err("contract_size must be positive and finite".to_owned());
-        }
-        Some(cs) if (cs - 1.0).abs() <= f64::EPSILON => None,
-        Some(cs) => {
-            let scaled = (cs * CONTRACT_SCALE).round() as i128;
-            if scaled <= 0 {
-                return Err("contract_size out of supported range".to_owned());
-            }
-            Some(scaled)
-        }
-    };
-
     let budget = i128::from(equity_cents) * i128::from(risk_bps) / BPS;
-    let distance = (i128::from(entry.units) - i128::from(stop.units)).abs();
-    let too_large = || "risk sizing overflow".to_owned();
-    let (divisor, per_unit) = match scale {
-        None => (CENT_DIVISOR_NO_CS, distance),
-        Some(cs) => (
-            CENT_DIVISOR_WITH_CS,
-            distance.checked_mul(cs).ok_or_else(too_large)?,
-        ),
+    let loss_of = |lots: i64| -> Result<i128, String> {
+        let units = lots
+            .checked_mul(lot)
+            .ok_or_else(|| "risk sizing overflow".to_owned())?;
+        loss_at_stop_cents(
+            side,
+            entry,
+            stop,
+            Qty::from_units(units),
+            contract_size,
+            costs,
+        )
+        .map(i128::from)
     };
-
-    let sized = |allowance: i128| -> Result<i64, String> {
-        let raw = allowance.checked_mul(divisor).ok_or_else(too_large)? / per_unit;
-        let units = i64::try_from(raw).unwrap_or(i64::MAX);
-        Ok(units - units % lot)
-    };
-    let fits = |units: i64| -> Option<bool> {
-        let loss = cents(entry.units, units, scale)? - cents(stop.units, units, scale)?;
-        Some(loss.abs() <= budget)
-    };
-
-    let mut units = sized(budget)?;
-    if units > 0 && !fits(units).ok_or_else(too_large)? {
-        // Two rounded notionals differ from the exact loss by less than one
-        // cent, so sizing for one cent less always fits.
-        units = sized(budget - 1)?;
+    if loss_of(1)? > budget {
+        return Err("one lot risks more than the budget".to_owned());
     }
-    if units <= 0 {
-        return Err("risk budget is too small for one lot".to_owned());
+
+    // A lot count that errors (for example on overflow) counts as not fitting.
+    let fits = |lots: i64| loss_of(lots).is_ok_and(|loss| loss <= budget);
+    let max_lots = i64::MAX / lot;
+    let mut good = 0_i64;
+    let mut step = 1_i64;
+    let bad = loop {
+        if !fits(step) {
+            break step;
+        }
+        good = step;
+        if step == max_lots {
+            return Err("risk sizing overflow".to_owned());
+        }
+        step = step.saturating_mul(2).min(max_lots);
+    };
+    let (mut lo, mut hi) = (good, bad);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
+    let units = lo
+        .checked_mul(lot)
+        .ok_or_else(|| "risk sizing overflow".to_owned())?;
     Ok(Qty::from_units(units))
 }
 
@@ -456,22 +589,38 @@ mod tests {
         let qty = risk_based_qty(
             10_000_000,
             100,
+            PaperOrderSide::Buy,
             price(50_000.0),
             price(49_500.0),
             None,
             Some(Qty::from_f64(0.3)),
+            ExitCosts::ZERO,
         )
         .expect("qty");
         assert_eq!(qty, Qty::from_f64(1.8));
-        assert!(risk_based_qty(100, 1, price(10.0), price(10.0), None, None).is_err());
+        assert!(
+            risk_based_qty(
+                100,
+                1,
+                PaperOrderSide::Buy,
+                price(10.0),
+                price(10.0),
+                None,
+                None,
+                ExitCosts::ZERO
+            )
+            .is_err()
+        );
         assert!(
             risk_based_qty(
                 10_000,
                 1,
+                PaperOrderSide::Buy,
                 price(50_000.0),
                 price(1.0),
                 None,
-                Some(Qty::from_f64(1.0))
+                Some(Qty::from_f64(1.0)),
+                ExitCosts::ZERO
             )
             .is_err()
         );
@@ -494,13 +643,20 @@ mod tests {
             let stop = (entry + next(2_000_000_000_000) as i64 - 1_000_000_000_000).max(1);
             let cs = [None, Some(1.0), Some(0.001), Some(100.0)][next(4) as usize];
             let lot = [None, Some(1_000), Some(100_000)][next(3) as usize].map(Qty::from_units);
+            let side = if stop < entry {
+                PaperOrderSide::Buy
+            } else {
+                PaperOrderSide::Sell
+            };
             let Ok(qty) = risk_based_qty(
                 equity,
                 bps,
+                side,
                 Price::from_units(entry),
                 Price::from_units(stop),
                 cs,
                 lot,
+                ExitCosts::ZERO,
             ) else {
                 continue;
             };
@@ -509,8 +665,14 @@ mod tests {
                 Some(c) if c != 1.0 => Some((c * CONTRACT_SCALE).round() as i128),
                 _ => None,
             };
-            let loss = cents(entry, qty.units, scale).expect("entry")
-                - cents(stop, qty.units, scale).expect("stop");
+            // Sizes whose ledger-style cents overflow i128 are not checked.
+            let (Some(entry_cents), Some(stop_cents)) = (
+                cents(entry, qty.units, scale),
+                cents(stop, qty.units, scale),
+            ) else {
+                continue;
+            };
+            let loss = entry_cents - stop_cents;
             let budget = i128::from(equity) * i128::from(bps) / BPS;
             assert!(loss.abs() <= budget, "{loss} > {budget}");
             assert_eq!(qty.units % lot.map_or(1, |l| l.units), 0);

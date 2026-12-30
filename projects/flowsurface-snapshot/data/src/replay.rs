@@ -4062,6 +4062,20 @@ fn spawn_replay_worker(
     }
 }
 
+/// One applied recorded event, handed to a visitor in timeline order.
+pub struct ReplayTick<'a> {
+    /// Clock after this event (its availability time).
+    pub as_of: UnixMs,
+    pub instrument: InstrumentId,
+    pub payload: &'a NormalizedEventPayload,
+    /// `None` while the book is not in sync.
+    pub depth: Option<&'a Depth>,
+    /// History kind in force for this event.
+    pub history: HistoryKind,
+    /// Gap end that freezes fills after this event, if any.
+    pub open_gap: Option<UnixMs>,
+}
+
 /// Deterministic point-in-time replay player driving the live production reducers
 /// (`KlineSeries`, ladder `TradeStore` / `GroupedDepth` / `InferredBookTracker`,
 /// and `HardenedScanner` / `scan_kline_series`) with transport controls and
@@ -4449,6 +4463,11 @@ impl ReplayPlayer {
         &self.reducers.ledger
     }
 
+    /// Number of trades applied so far. Trades are only ever appended.
+    pub fn trades_seen(&self) -> usize {
+        self.reducers.trades.len()
+    }
+
     pub fn snapshot(&self) -> ReplayPlayerSnapshot {
         self.reducers.snapshot(self.clock)
     }
@@ -4482,6 +4501,15 @@ impl ReplayPlayer {
     /// Advance simulation clock by `wall_elapsed_ms * speed` when [`PlaybackState::Playing`].
     /// While paused, the simulation clock is strictly frozen and returns `Ok(0)`.
     pub fn tick(&mut self, wall_elapsed_ms: u64) -> Result<usize, ReplayError> {
+        self.tick_with(wall_elapsed_ms, |_| {})
+    }
+
+    /// Like [`Self::tick`], calling `visit` once per applied event, in order.
+    pub fn tick_with<F: FnMut(ReplayTick<'_>)>(
+        &mut self,
+        wall_elapsed_ms: u64,
+        visit: F,
+    ) -> Result<usize, ReplayError> {
         if self.state != PlaybackState::Playing {
             return Ok(0);
         }
@@ -4493,7 +4521,7 @@ impl ReplayPlayer {
         self.sub_ms_remainder = (total_num % (den as u128)) as u64;
 
         let target = self.clock.saturating_add(sim_delta);
-        self.advance_clock_and_apply(target)
+        self.advance_clock_and_apply_with(target, visit)
     }
 
     /// Advance simulation clock to `target_as_of` when [`PlaybackState::Playing`].
@@ -4520,6 +4548,14 @@ impl ReplayPlayer {
     /// Advance by exactly one canonical recorded event, moving the simulation
     /// clock forward to `clock.max(event.availability_time)` if needed.
     pub fn step_event(&mut self) -> Result<usize, ReplayError> {
+        self.step_event_with(|_| {})
+    }
+
+    /// Like [`Self::step_event`], calling `visit` for the applied event.
+    pub fn step_event_with<F: FnMut(ReplayTick<'_>)>(
+        &mut self,
+        mut visit: F,
+    ) -> Result<usize, ReplayError> {
         if self.cursor >= self.timeline.len() {
             return Ok(0);
         }
@@ -4534,6 +4570,14 @@ impl ReplayPlayer {
         let scan_relevant = self.reducers.apply_entry(entry)?;
         self.cursor += 1;
         self.reducers.apply_history_kind(hk);
+        visit(ReplayTick {
+            as_of: self.clock,
+            instrument: self.reducers.config.instrument,
+            payload: &self.timeline[self.cursor - 1].event.event.payload,
+            depth: self.reducers.raw_depth.as_ref(),
+            history: hk,
+            open_gap: self.reducers.open_gap,
+        });
         self.offer_playback_checkpoint();
 
         if scan_relevant {
@@ -4543,9 +4587,26 @@ impl ReplayPlayer {
         Ok(1)
     }
 
+    /// Like [`Self::step`], calling `visit` once per applied event.
+    pub fn step_with<F: FnMut(ReplayTick<'_>)>(&mut self, visit: F) -> Result<usize, ReplayError> {
+        match self.step_mode {
+            ReplayStepMode::Event => self.step_event_with(visit),
+            ReplayStepMode::BarBoundary(tf) => self.step_bar_boundary_with(tf, visit),
+        }
+    }
+
     /// Advance the simulation clock by exactly one bar boundary (`Timeframe`)
     /// and apply all events with `availability_time <= new_clock`.
     pub fn step_bar_boundary(&mut self, timeframe: Timeframe) -> Result<usize, ReplayError> {
+        self.step_bar_boundary_with(timeframe, |_| {})
+    }
+
+    /// Like [`Self::step_bar_boundary`], calling `visit` once per applied event.
+    pub fn step_bar_boundary_with<F: FnMut(ReplayTick<'_>)>(
+        &mut self,
+        timeframe: Timeframe,
+        visit: F,
+    ) -> Result<usize, ReplayError> {
         let interval = timeframe.to_milliseconds();
         if interval == 0 {
             return Ok(0);
@@ -4554,7 +4615,7 @@ impl ReplayPlayer {
         let next_boundary = UnixMs::new(
             ((self.clock.as_u64() / interval).saturating_add(1)).saturating_mul(interval),
         );
-        self.advance_clock_and_apply(next_boundary)
+        self.advance_clock_and_apply_with(next_boundary, visit)
     }
 
     /// Cancel any pending or in-flight bounded worker scan immediately by
@@ -4720,25 +4781,51 @@ impl ReplayPlayer {
     }
 
     fn advance_clock_and_apply(&mut self, target: UnixMs) -> Result<usize, ReplayError> {
-        self.clock = self.clock.max(target);
-        let hk = history_kind_from_windows(&self.segment_windows, self.clock);
-        self.reducers.apply_history_kind(hk);
+        self.advance_clock_and_apply_with(target, |_| {})
+    }
 
+    /// Applies every event up to `target`, one at a time, with the clock at
+    /// each event's availability time, so a batch equals single steps. `visit`
+    /// sees each applied event in order.
+    fn advance_clock_and_apply_with<F: FnMut(ReplayTick<'_>)>(
+        &mut self,
+        target: UnixMs,
+        mut visit: F,
+    ) -> Result<usize, ReplayError> {
         let mut applied = 0usize;
         let mut scan_relevant = false;
         while self.cursor < self.timeline.len() {
-            let entry = &self.timeline[self.cursor];
-            if entry.event.event.availability_time > self.clock {
+            let available = self.timeline[self.cursor].event.event.availability_time;
+            if available > target {
                 break;
             }
+            let new_clock = self.clock.max(available);
+            let hk = history_kind_from_windows(&self.segment_windows, new_clock);
+            if hk != self.reducers.history_kind {
+                self.reducers.apply_history_kind(hk);
+            }
+            self.clock = new_clock;
+            let entry = &self.timeline[self.cursor];
             if self.reducers.apply_entry(entry)? {
                 scan_relevant = true;
             }
             self.cursor += 1;
             applied += 1;
+            // Same post-apply reset as step_event, so a batch and single steps agree.
+            self.reducers.apply_history_kind(hk);
+            visit(ReplayTick {
+                as_of: self.clock,
+                instrument: self.reducers.config.instrument,
+                payload: &self.timeline[self.cursor - 1].event.event.payload,
+                depth: self.reducers.raw_depth.as_ref(),
+                history: hk,
+                open_gap: self.reducers.open_gap,
+            });
             self.offer_playback_checkpoint();
         }
-        self.reducers.apply_history_kind(hk);
+        self.clock = self.clock.max(target);
+        let hk_end = history_kind_from_windows(&self.segment_windows, self.clock);
+        self.reducers.apply_history_kind(hk_end);
 
         if self.cursor >= self.timeline.len() && self.state == PlaybackState::Playing {
             self.state = PlaybackState::Completed;

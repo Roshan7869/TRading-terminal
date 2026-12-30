@@ -902,6 +902,7 @@ impl Dashboard {
             return;
         }
         if self.paper.is_initialized() {
+            self.sync_paper_account();
             let scanner = self
                 .replay
                 .ticker_info
@@ -922,12 +923,14 @@ impl Dashboard {
             match res {
                 Ok(_) => {
                     self.replay.error = None;
-                    self.sync_replay_panes(false);
+                    self.sync_replay_panes_only(false);
+                    self.push_paper_markers_to_charts();
                 }
                 Err(err) => {
                     if player_advanced && self.paper.error().is_some_and(|e| e == err) {
                         self.replay.error = None;
-                        self.sync_replay_panes(false);
+                        self.sync_replay_panes_only(false);
+                        self.push_paper_markers_to_charts();
                     } else {
                         self.replay.error = Some(err);
                     }
@@ -1046,7 +1049,17 @@ impl Dashboard {
             }
             return;
         }
-        let (applied, prev_state, new_state, entered_gap) = {
+        // The practice account in use must be the one this playback feeds.
+        self.sync_paper_account();
+        let units = self.replay_units();
+        let scanner = self
+            .replay
+            .ticker_info
+            .and_then(|ticker| self.paper_scanner_snapshot(ticker.instrument_id()));
+        let paper_ready = self.paper.is_initialized();
+
+        let mut first_error = None;
+        let (ticked, prev_state, new_state, entered_gap) = {
             let Some(player) = self.replay.player.as_mut() else {
                 return;
             };
@@ -1055,26 +1068,40 @@ impl Dashboard {
             }
             let prev_state = player.state();
             let prev_gaps = player.gap_event_count();
-            match player.tick(wall_elapsed_ms) {
-                Ok(applied) => {
-                    let entered_gap = player.gap_event_count() > prev_gaps;
-                    if entered_gap {
-                        // Never continue silently past a gap: halt transport and surface failure.
+            let ticked = if paper_ready {
+                let paper = &mut self.paper;
+                player.tick_with(wall_elapsed_ms, |tick| {
+                    paper.feed_replay_tick(tick, units, &mut first_error)
+                })
+            } else {
+                player.tick(wall_elapsed_ms)
+            };
+            let entered_gap = player.gap_event_count() > prev_gaps;
+            if entered_gap || ticked.is_err() {
+                // Never continue silently past a gap: halt transport and surface failure.
+                player.pause();
+            }
+            (ticked, prev_state, player.state(), entered_gap)
+        };
+        let applied = *ticked.as_ref().unwrap_or(&0);
+        let mut error = ticked.err().map(|err| err.to_string());
+
+        if applied > 0 || prev_state != new_state || entered_gap || first_error.is_some() {
+            let snapshot = self.sync_replay_panes_only(false);
+            if paper_ready && let Some(snapshot) = snapshot {
+                if let Err(err) = self
+                    .paper
+                    .finish_batch(&snapshot, scanner.as_ref(), first_error)
+                {
+                    if let Some(player) = self.replay.player.as_mut() {
                         player.pause();
                     }
-                    (applied, prev_state, player.state(), entered_gap)
+                    error.get_or_insert(format!("paper: {err}"));
                 }
-                Err(err) => {
-                    player.pause();
-                    self.replay.error = Some(err.to_string());
-                    return;
-                }
+                self.push_paper_markers_to_charts();
             }
-        };
-        self.replay.error = None;
-        if applied > 0 || prev_state != new_state || entered_gap {
-            self.sync_replay_panes(false);
         }
+        self.replay.error = error;
     }
 
     /// Poll the bounded replay worker once without blocking. When a
@@ -1448,12 +1475,19 @@ impl Dashboard {
     }
 
     fn sync_replay_panes(&mut self, cancel_pending: bool) {
-        let Some(player) = self.replay.player.as_ref() else {
-            return;
-        };
-        let Some(ticker_info) = self.replay.ticker_info else {
-            return;
-        };
+        if let Some(snapshot) = self.sync_replay_panes_only(cancel_pending) {
+            // Drive the simulated paper ledger from the same replay clock
+            // (no-op without a paper session; skipped on rewind past the
+            // paper clock so inspecting an older fill never rewrites it).
+            self.sync_paper_from_replay_snapshot(&snapshot);
+        }
+    }
+
+    /// Updates the linked panes from the player without touching the paper
+    /// account. Returns the snapshot it showed, if any.
+    fn sync_replay_panes_only(&mut self, cancel_pending: bool) -> Option<ReplayPlayerSnapshot> {
+        let player = self.replay.player.as_ref()?;
+        let ticker_info = self.replay.ticker_info?;
         let snapshot = player.snapshot();
         let worker_scan = player.painted_worker_scan().cloned();
         let failure = compute_failure_reason(player, &snapshot);
@@ -1491,11 +1525,7 @@ impl Dashboard {
         self.replay.active_failure = failure;
         self.replay.last_snapshot = Some(snapshot.clone());
         self.replay.last_worker_scan = worker_scan;
-
-        // Drive the simulated paper ledger from the same replay clock
-        // (no-op without a paper session; skipped on rewind past the
-        // paper clock so inspecting an older fill never rewrites it).
-        self.sync_paper_from_replay_snapshot(&snapshot);
+        Some(snapshot)
     }
 
     fn replay_import_row<'a>(&'a self) -> Element<'a, Message> {
@@ -2232,6 +2262,113 @@ mod tests {
         dash.replay_tick_wall(3_000);
         assert_eq!(dash.replay.player.as_ref().unwrap().gap_event_count(), 2);
         assert_eq!(dash.replay_session().state(), Some(PlaybackState::Paused));
+    }
+
+    /// Plays trades that dip through a stop and recover, with a gap later on,
+    /// in ticks of `tick_ms`. Returns the ledger length and checksum.
+    fn play_paper_run(tick_ms: u64) -> (usize, u64) {
+        use data::paper::{PaperConfig, PaperOrderRequest, PaperOrderSide};
+        let mut dash = Dashboard::orderflow();
+        let main = window::Id::unique();
+        let ticker = test_ticker();
+        let instrument = ticker.instrument_id();
+        let t0 = 1_700_000_040_000u64;
+        let mut rec = ReplayRecorder::new(ReplayRecorderConfig::new(
+            1,
+            instrument,
+            HistoryKind::TradesAndBars,
+        ))
+        .expect("recorder");
+        let prices = [
+            64_000.0, 64_010.0, 63_890.0, 64_020.0, 63_700.0, 64_050.0, 64_000.0,
+        ];
+        for (i, price) in prices.into_iter().enumerate() {
+            let at = t0 + 1_000 + 300 * i as u64;
+            if i == 5 {
+                let gap_at = UnixMs::from_millis(at - 100);
+                rec.record(NormalizedEvent::gap(
+                    data::replay::GapMarker {
+                        segment_id: 1,
+                        instrument,
+                        from_sequence: None,
+                        to_sequence: None,
+                        from_availability_time: Some(gap_at),
+                        to_availability_time: Some(gap_at),
+                        reason: data::replay::GapReason::UpstreamCoverageGap,
+                    },
+                    ticker.tick_lot_units(),
+                    gap_at,
+                    gap_at,
+                ))
+                .expect("gap");
+            }
+            rec.record(NormalizedEvent::trade(
+                instrument,
+                meta(ticker, at, i as u64 + 1, None, UpdateCoverage::Complete),
+                Trade::native(
+                    UnixMs::from_millis(at),
+                    false,
+                    Price::from_f64(price),
+                    Qty::from_f64(1.0),
+                ),
+                Some(UnixMs::from_millis(at)),
+            ))
+            .expect("trade");
+        }
+        dash.load_replay_stream(
+            main,
+            ReplayStream::from_segments(vec![rec.finish_segment()]).expect("stream"),
+            ReplayPlayerConfig::new(ticker).with_timeframe(Timeframe::M1),
+        )
+        .expect("load");
+        let start = UnixMs::from_millis(t0 + 1_000);
+        dash.replay_seek(start);
+        dash.sync_paper_account();
+        dash.init_paper_session(PaperConfig::new(1_000_000_000, 5).expect("config"), start)
+            .expect("init");
+        for request in [
+            PaperOrderRequest::stop_market(
+                instrument,
+                PaperOrderSide::Sell,
+                Qty::from_f64(1.0),
+                Price::from_f64(63_900.0),
+            ),
+            PaperOrderRequest::limit(
+                instrument,
+                PaperOrderSide::Buy,
+                Qty::from_f64(1.0),
+                Price::from_f64(63_800.0),
+            ),
+            PaperOrderRequest::limit(
+                instrument,
+                PaperOrderSide::Sell,
+                Qty::from_f64(1.0),
+                Price::from_f64(64_040.0),
+            ),
+        ] {
+            dash.paper
+                .submit_order(request, start, None, None)
+                .expect("order");
+        }
+        for _ in 0..200 {
+            if dash.replay_session().state() == Some(PlaybackState::Completed) {
+                break;
+            }
+            dash.replay_play();
+            dash.replay_tick_wall(tick_ms);
+        }
+        let engine = dash.paper.engine().expect("engine");
+        assert!(engine.working_orders().expect("orders").is_empty());
+        let ledger = engine.ledger();
+        (ledger.entries.len(), ledger.ledger_checksum)
+    }
+
+    #[test]
+    fn paper_ledger_is_the_same_for_every_tick_size() {
+        let slow = play_paper_run(50);
+        for tick_ms in [300, 777, 60_000] {
+            assert_eq!(play_paper_run(tick_ms), slow, "tick of {tick_ms} ms");
+        }
     }
 
     #[test]
