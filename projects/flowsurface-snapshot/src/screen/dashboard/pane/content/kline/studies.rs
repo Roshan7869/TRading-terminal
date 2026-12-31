@@ -161,6 +161,7 @@ impl StudyState {
                     profile_status,
                 )
             }
+            StudyDataSource::OrderBook => self.profiles.clear_tpo_source(),
         }
     }
 
@@ -499,6 +500,11 @@ impl StudyState {
 
     fn legend_expanded(&self) -> bool {
         self.legend_expanded
+    }
+
+    /// The liquidity study when it is on, whether or not it is shown.
+    pub(super) fn active_liquidity(&self) -> Option<KlineStudy> {
+        self.active().find(|study| study.liquidity().is_some())
     }
 
     pub(super) fn study(&self, id: KlineStudyId) -> Option<KlineStudy> {

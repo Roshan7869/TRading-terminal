@@ -5,7 +5,9 @@ use data::layout::presets::Library as PresetLibrary;
 use super::content::{
     self, Content,
     heatmap::{HeatmapContent, HeatmapShader},
-    kline::{Action as KlineAction, ChartCommand, KlineChart},
+    kline::{
+        Action as KlineAction, ChartCommand, KlineChart, liquidity::BookMeta as LiquidityBookMeta,
+    },
     ladder::Ladder,
     scanner::{Scanner, ZoneHighlight},
     timesales::TimeAndSales,
@@ -325,6 +327,9 @@ impl State {
         if cancel_pending {
             self.cancel_pending_paint();
         }
+        if self.feed_source != FeedSource::Replay {
+            self.content.clear_liquidity();
+        }
         self.feed_source = FeedSource::Replay;
         self.sync_content_feed_source();
         if !self.content.apply_replay_snapshot(snapshot, ticker_info) {
@@ -387,6 +392,9 @@ impl State {
     }
 
     pub fn set_feed_source(&mut self, source: FeedSource, next_generation: u64) {
+        if std::mem::discriminant(&self.feed_source) != std::mem::discriminant(&source) {
+            self.content.clear_liquidity();
+        }
         self.clear_for_instrument_switch(next_generation);
         self.disconnected_streams.clear();
         self.feed_source = source;
@@ -404,6 +412,7 @@ impl State {
     }
 
     pub fn mark_live_disconnected(&mut self, stream: Option<&StreamKind>) {
+        self.content.mark_liquidity_disconnected(stream);
         // A running repair stays: it asks for closed candles, which a new
         // disconnect does not change.
         if let Some(stream) = stream
@@ -619,6 +628,10 @@ impl State {
         meta: UpdateMeta,
         min_active_generation: u64,
     ) -> bool {
+        if self.content.is_candle_chart() {
+            return self.ingest_candle_depth(stream, update_t, depth, meta, min_active_generation);
+        }
+
         if let Err((kind, reason)) = self.validate_common(stream, &meta, min_active_generation) {
             self.record_rejection(kind, reason, &meta);
             return false;
@@ -713,6 +726,41 @@ impl State {
         self.stamp_accepted_meta(&meta);
         self.request_paint();
         self.refresh_ui_snapshot();
+        true
+    }
+
+    /// A candle chart uses depth only for its liquidity layer. Nothing here touches
+    /// the chart's analytics, sync or rejection state, and a gap never pauses it.
+    fn ingest_candle_depth(
+        &mut self,
+        stream: &StreamKind,
+        update_t: UnixMs,
+        depth: &Depth,
+        meta: UpdateMeta,
+        min_active_generation: u64,
+    ) -> bool {
+        if self
+            .validate_common(stream, &meta, min_active_generation)
+            .is_err()
+        {
+            return false;
+        }
+
+        let book = LiquidityBookMeta {
+            coverage: meta.coverage,
+            sequence: meta.source_sequence,
+            prev_sequence: meta.prev_source_sequence,
+        };
+        let Some(outcome) = self.content.ingest_candle_book(depth, update_t, book) else {
+            return false;
+        };
+        if outcome.redraw {
+            self.request_paint();
+        }
+        if !outcome.accepted {
+            return false;
+        }
+        self.mark_live_connected_on_ingest(stream);
         true
     }
 
@@ -1257,7 +1305,7 @@ impl State {
         })
     }
 
-    fn sync_desired_streams(&mut self) -> bool {
+    pub(crate) fn sync_desired_streams(&mut self) -> bool {
         let Some(desired) = (match &self.content {
             Content::Kline {
                 chart: Some(chart), ..
@@ -2118,7 +2166,10 @@ impl State {
                                     .map(|ti| ti.exchange().is_depth_client_aggr())
                                     .unwrap_or(false);
 
-                                if let Some(mut it) = self.streams.ready_iter_mut() {
+                                // A candle chart's book does not follow the chart's tick size.
+                                if !self.content.is_candle_chart()
+                                    && let Some(mut it) = self.streams.ready_iter_mut()
+                                {
                                     for s in &mut it {
                                         if let StreamKind::Depth { depth_aggr, .. } = s {
                                             *depth_aggr = if is_client {
@@ -3533,7 +3584,30 @@ fn basis_modifier<'a>(
 }
 
 #[cfg(test)]
+impl State {
+    /// Turns the liquidity study on through the chart's own command path and resyncs streams.
+    pub(crate) fn enable_liquidity_study_for_tests(&mut self) {
+        use data::chart::kline::{HeatContrast, KlineStudy};
+        if let Content::Kline {
+            chart: Some(chart), ..
+        } = &mut self.content
+        {
+            let _ = chart.apply_command(ChartCommand::Study(
+                super::content::kline::StudyCommand::Toggle(KlineStudy::Liquidity {
+                    visible: true,
+                    opacity_percent: 55,
+                    range_bps: 100,
+                    contrast: HeatContrast::Auto,
+                }),
+            ));
+        }
+        self.sync_desired_streams();
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::content::kline::StudyCommand;
     use super::*;
     use exchange::{
         Ticker, Volume,
@@ -4741,5 +4815,497 @@ mod tests {
             scanner_of(&prior).coverage_for(bybit_btc().instrument_id()),
             None
         );
+    }
+
+    fn liquidity_study(visible: bool, range_bps: u16) -> data::chart::kline::KlineStudy {
+        data::chart::kline::KlineStudy::Liquidity {
+            visible,
+            opacity_percent: 55,
+            range_bps,
+            contrast: data::chart::kline::HeatContrast::Auto,
+        }
+    }
+
+    /// A candle chart with its M1 kline stream and, when asked, the liquidity study on.
+    fn candle_state_with_liquidity(ticker: TickerInfo, visible: bool) -> State {
+        let mut state = State::new();
+        state.set_content_and_streams(vec![ticker], ContentKind::CandlestickChart);
+        state.feed_source = FeedSource::Live { connected: true };
+        if visible {
+            apply_chart_command(
+                &mut state,
+                ChartCommand::Study(StudyCommand::Toggle(liquidity_study(true, 100))),
+            );
+        }
+        state
+    }
+
+    fn apply_chart_command(state: &mut State, command: ChartCommand) {
+        let Content::Kline {
+            chart: Some(chart), ..
+        } = &mut state.content
+        else {
+            panic!("candle chart expected");
+        };
+        let _ = chart.apply_command(command);
+        state.sync_desired_streams();
+    }
+
+    fn depth_streams(state: &State) -> Vec<StreamKind> {
+        state
+            .streams
+            .ready_iter()
+            .into_iter()
+            .flatten()
+            .filter(|stream| matches!(stream, StreamKind::Depth { .. }))
+            .copied()
+            .collect()
+    }
+
+    fn liquidity_columns(state: &State) -> usize {
+        let Content::Kline {
+            chart: Some(chart), ..
+        } = &state.content
+        else {
+            panic!("candle chart expected");
+        };
+        chart.liquidity_column_count().expect("liquidity layer")
+    }
+
+    fn sized_book(bid: f64, ask: f64) -> Depth {
+        Depth {
+            bids: [(Price::from_f64(bid), Qty::from_f64(2.0))]
+                .into_iter()
+                .collect(),
+            asks: [(Price::from_f64(ask), Qty::from_f64(3.0))]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn send_book(
+        state: &mut State,
+        stream: &StreamKind,
+        at: u64,
+        sequence: Option<u64>,
+        prev: Option<u64>,
+        coverage: UpdateCoverage,
+    ) -> bool {
+        let meta = UpdateMeta::new(
+            state.subscription_generation.max(1),
+            stream.ticker_info(),
+            UnixMs::new(at),
+            UnixMs::new(at),
+            sequence,
+            prev,
+            coverage,
+        );
+        let depth = sized_book(100.0, 100.1);
+        state.ingest_live_depth(stream, UnixMs::new(at), &depth, meta, 0)
+    }
+
+    #[test]
+    fn a_book_gap_on_a_candle_chart_leaves_its_analytics_alone() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        // The chart opens on M5, so the candle is a five-minute bar.
+        let kline = StreamKind::Kline {
+            ticker_info: ticker,
+            timeframe: Timeframe::M5,
+        };
+        assert!(send_candle(&mut state, &kline, 5, UpdateCoverage::Complete));
+        assert!(send_book(
+            &mut state,
+            &depth,
+            60_500,
+            Some(1),
+            None,
+            UpdateCoverage::Complete
+        ));
+
+        let before = (
+            state.analytics_status.clone(),
+            state.last_exchange_time,
+            state.last_arrival_time,
+            state.coverage,
+            state.rejected_count,
+            state.notifications.toasts().len(),
+        );
+        assert!(matches!(before.0, AnalyticsStatus::Active));
+
+        // A gapped book pauses nothing and is not counted as a rejection.
+        assert!(!send_book(
+            &mut state,
+            &depth,
+            61_000,
+            Some(5),
+            Some(4),
+            UpdateCoverage::Gapped
+        ));
+        // The next incremental book waits for the snapshot and is ignored silently.
+        assert!(!send_book(
+            &mut state,
+            &depth,
+            61_500,
+            Some(6),
+            Some(5),
+            UpdateCoverage::Complete
+        ));
+        let during = (
+            state.analytics_status.clone(),
+            state.last_exchange_time,
+            state.last_arrival_time,
+            state.coverage,
+            state.rejected_count,
+            state.notifications.toasts().len(),
+        );
+        assert_eq!(during, before);
+        assert!(!state.analytics_status.is_paused());
+
+        assert!(send_book(
+            &mut state,
+            &depth,
+            62_000,
+            Some(7),
+            None,
+            UpdateCoverage::Snapshot
+        ));
+        assert_eq!(state.rejected_count, 0);
+        assert_eq!(state.coverage, Some(UpdateCoverage::Complete));
+        assert_eq!(state.last_exchange_time, Some(UnixMs::new(300_000)));
+    }
+
+    #[test]
+    fn first_incremental_book_on_a_candle_chart_needs_no_snapshot() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        assert!(send_book(
+            &mut state,
+            &depth,
+            1_000,
+            Some(10),
+            None,
+            UpdateCoverage::Complete
+        ));
+        assert!(send_book(
+            &mut state,
+            &depth,
+            2_000,
+            Some(11),
+            Some(10),
+            UpdateCoverage::Complete
+        ));
+        assert_eq!(state.rejected_count, 0);
+        assert!(state.notifications.toasts().is_empty());
+    }
+
+    #[test]
+    fn stale_sequence_on_a_candle_chart_is_refused_without_a_rejection() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        assert!(send_book(
+            &mut state,
+            &depth,
+            1_000,
+            Some(10),
+            None,
+            UpdateCoverage::Complete
+        ));
+        assert!(!send_book(
+            &mut state,
+            &depth,
+            1_500,
+            Some(10),
+            Some(9),
+            UpdateCoverage::Complete
+        ));
+        assert!(!send_book(
+            &mut state,
+            &depth,
+            1_600,
+            Some(9),
+            Some(8),
+            UpdateCoverage::Complete
+        ));
+        assert_eq!(state.rejected_count, 0);
+        assert!(!state.analytics_status.is_paused());
+        assert_eq!(state.last_exchange_time, None);
+    }
+
+    #[test]
+    fn sequence_jump_on_a_candle_chart_restarts_the_holding_without_pausing() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        assert!(send_book(
+            &mut state,
+            &depth,
+            1_000,
+            Some(10),
+            None,
+            UpdateCoverage::Complete
+        ));
+        assert!(send_book(
+            &mut state,
+            &depth,
+            2_000,
+            Some(11),
+            Some(10),
+            UpdateCoverage::Complete
+        ));
+        // Books 12 to 19 were missed. The jump is accepted as a fresh start.
+        assert!(send_book(
+            &mut state,
+            &depth,
+            3_000,
+            Some(20),
+            Some(19),
+            UpdateCoverage::Complete
+        ));
+        assert!(send_book(
+            &mut state,
+            &depth,
+            4_000,
+            Some(21),
+            Some(20),
+            UpdateCoverage::Complete
+        ));
+        assert_eq!(state.rejected_count, 0);
+        assert!(!state.analytics_status.is_paused());
+        assert!(liquidity_columns(&state) >= 1);
+    }
+
+    #[test]
+    fn liquidity_depth_stream_matches_a_ladder_for_every_venue() {
+        let hyperliquid = TickerInfo::new(
+            Ticker::new("BTC", Exchange::HyperliquidLinear),
+            0.1,
+            0.001,
+            None,
+        );
+        for ticker in [binance_btc(), hyperliquid] {
+            let mut ladder = State::new();
+            ladder.set_content_and_streams(vec![ticker], ContentKind::Ladder);
+            let ladder_depth = depth_streams(&ladder);
+            assert_eq!(ladder_depth.len(), 1, "ladder depth for {ticker:?}");
+
+            let candle = candle_state_with_liquidity(ticker, true);
+            assert_eq!(depth_streams(&candle), ladder_depth, "{ticker:?}");
+
+            let plain = candle_state_with_liquidity(ticker, false);
+            assert!(depth_streams(&plain).is_empty(), "{ticker:?}");
+        }
+    }
+
+    #[test]
+    fn liquidity_study_adds_hides_and_removes_the_depth_stream() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, false);
+        assert!(depth_streams(&state).is_empty());
+
+        apply_chart_command(
+            &mut state,
+            ChartCommand::Study(StudyCommand::Toggle(liquidity_study(true, 100))),
+        );
+        let added = depth_streams(&state);
+        assert_eq!(added.len(), 1);
+
+        // Hidden still collects, so the stream stays subscribed.
+        apply_chart_command(
+            &mut state,
+            ChartCommand::Study(StudyCommand::ToggleVisibility(
+                data::chart::kline::KlineStudyId::Liquidity,
+            )),
+        );
+        assert_eq!(depth_streams(&state), added);
+
+        apply_chart_command(
+            &mut state,
+            ChartCommand::Study(StudyCommand::Remove(
+                data::chart::kline::KlineStudyId::Liquidity,
+            )),
+        );
+        assert!(depth_streams(&state).is_empty());
+    }
+
+    #[test]
+    fn liquidity_study_on_a_tick_chart_has_no_depth_stream() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, false);
+        apply_chart_command(
+            &mut state,
+            ChartCommand::SetBasis(data::chart::Basis::Tick(data::aggr::TickCount(50))),
+        );
+        apply_chart_command(
+            &mut state,
+            ChartCommand::Study(StudyCommand::Toggle(liquidity_study(true, 100))),
+        );
+        assert!(depth_streams(&state).is_empty());
+    }
+
+    /// A recorded stream of one full book and a few deltas, or bars only.
+    fn replay_recording(
+        ticker: TickerInfo,
+        history: data::replay::HistoryKind,
+    ) -> data::replay::ReplayStream {
+        use data::replay::{NormalizedEvent, ReplayRecorder, ReplayRecorderConfig, ReplayStream};
+        let instrument = ticker.instrument_id();
+        let mut recorder = ReplayRecorder::new(ReplayRecorderConfig::new(1, instrument, history))
+            .expect("recorder");
+        let t0 = 1_700_000_040_000u64;
+        let meta = |at: u64, seq: u64, prev: Option<u64>, coverage| {
+            UpdateMeta::new(
+                1,
+                ticker,
+                UnixMs::from_millis(at),
+                UnixMs::from_millis(at),
+                Some(seq),
+                prev,
+                coverage,
+            )
+        };
+        let book = Depth {
+            bids: [(Price::from_f64(64_000.0), Qty::from_f64(3.0))]
+                .into_iter()
+                .collect(),
+            asks: [(Price::from_f64(64_001.0), Qty::from_f64(2.0))]
+                .into_iter()
+                .collect(),
+        };
+        if history == data::replay::HistoryKind::BarOnly {
+            for i in 0..4u64 {
+                let open = t0 + i * 60_000;
+                let bar = exchange::Kline::new(
+                    UnixMs::from_millis(open),
+                    64_000.0,
+                    64_002.0,
+                    63_998.0,
+                    64_001.0,
+                    exchange::Volume::BuySell(Qty::from_f64(5.0), Qty::from_f64(3.0)),
+                    ticker.min_ticksize,
+                );
+                recorder
+                    .record(NormalizedEvent::completed_bar(
+                        instrument,
+                        ticker.tick_lot_units(),
+                        exchange::Timeframe::M1,
+                        bar,
+                        UpdateCoverage::Complete,
+                        Some(UnixMs::from_millis(open + 60_000)),
+                    ))
+                    .expect("bar");
+            }
+        } else {
+            recorder
+                .record(NormalizedEvent::depth_snapshot(
+                    instrument,
+                    meta(t0, 1, None, UpdateCoverage::Snapshot),
+                    &book,
+                    Some(UnixMs::from_millis(t0)),
+                ))
+                .expect("snapshot");
+            for i in 1..=8u64 {
+                let at = t0 + i * 1_000;
+                recorder
+                    .record(NormalizedEvent::depth_delta(
+                        instrument,
+                        meta(at, i + 1, Some(i), UpdateCoverage::Complete),
+                        [(Price::from_f64(64_000.0), Qty::from_f64(3.0 + i as f64))],
+                        [],
+                        Some(UnixMs::from_millis(at)),
+                    ))
+                    .expect("delta");
+            }
+        }
+        let jsonl = recorder.finish_segment().to_jsonl().expect("jsonl");
+        ReplayStream::load_jsonl_segments([&jsonl]).expect("stream")
+    }
+
+    fn replay_player(
+        ticker: TickerInfo,
+        history: data::replay::HistoryKind,
+    ) -> data::replay::ReplayPlayer {
+        use data::replay::{ReplayPlayer, ReplayPlayerConfig};
+        let config = ReplayPlayerConfig::new(ticker).with_timeframe(Timeframe::M1);
+        ReplayPlayer::new(replay_recording(ticker, history), config).expect("player")
+    }
+
+    /// Seeks the player to `at_ms` and returns the snapshot the replay tick applies.
+    fn replay_tick(
+        player: &mut data::replay::ReplayPlayer,
+        at_ms: u64,
+    ) -> data::replay::ReplayPlayerSnapshot {
+        player.seek(UnixMs::from_millis(at_ms)).expect("seek");
+        player.snapshot()
+    }
+
+    #[test]
+    fn replay_keeps_the_liquidity_layer_across_ticks_and_clears_on_seek_back() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let mut player = replay_player(ticker, data::replay::HistoryKind::FullDepthAndTrades);
+        let t0 = 1_700_000_040_000u64;
+
+        let first = replay_tick(&mut player, t0 + 2_000);
+        assert!(state.apply_replay_snapshot(&first, ticker, None, false));
+        assert_eq!(liquidity_columns(&state), 0);
+
+        let second = replay_tick(&mut player, t0 + 5_000);
+        assert!(state.apply_replay_snapshot(&second, ticker, None, false));
+        // The layer survived the tick and now holds the time between the two ticks.
+        assert!(liquidity_columns(&state) >= 1);
+
+        // A seek back drops what was held and starts again from the older tick.
+        assert!(state.apply_replay_snapshot(&first, ticker, None, false));
+        assert_eq!(liquidity_columns(&state), 0);
+    }
+
+    #[test]
+    fn replay_without_depth_holds_nothing_and_live_data_does_not_mix_in() {
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        assert!(send_book(
+            &mut state,
+            &depth,
+            1_000,
+            Some(1),
+            None,
+            UpdateCoverage::Snapshot
+        ));
+        assert!(send_book(
+            &mut state,
+            &depth,
+            3_000,
+            Some(2),
+            Some(1),
+            UpdateCoverage::Complete
+        ));
+        assert!(liquidity_columns(&state) >= 1);
+
+        // Entering replay clears the live book, so the two sources never mix.
+        let mut bars = replay_player(ticker, data::replay::HistoryKind::BarOnly);
+        let t0 = 1_700_000_040_000u64;
+        let bar_tick = replay_tick(&mut bars, t0 + 90_000);
+        assert!(state.apply_replay_snapshot(&bar_tick, ticker, None, false));
+        assert_eq!(liquidity_columns(&state), 0);
+        let later = replay_tick(&mut bars, t0 + 150_000);
+        assert!(state.apply_replay_snapshot(&later, ticker, None, false));
+        assert_eq!(
+            liquidity_columns(&state),
+            0,
+            "bars-only replay has no depth"
+        );
+
+        // Depth returns with a full-depth replay and is held again from its own ticks.
+        let mut full = replay_player(ticker, data::replay::HistoryKind::FullDepthAndTrades);
+        let a = replay_tick(&mut full, t0 + 2_000);
+        assert!(state.apply_replay_snapshot(&a, ticker, None, false));
+        let b = replay_tick(&mut full, t0 + 6_000);
+        assert!(state.apply_replay_snapshot(&b, ticker, None, false));
+        assert!(liquidity_columns(&state) >= 1);
     }
 }

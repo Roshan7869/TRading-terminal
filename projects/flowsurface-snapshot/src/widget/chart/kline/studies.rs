@@ -1,6 +1,7 @@
 use super::painting::PaintInputs;
 mod big_trades;
 mod developing;
+mod liquidity;
 mod nodes;
 mod tpo;
 mod volume_profile;
@@ -12,6 +13,8 @@ use data::chart::kline::KlineStudyId;
 use data::config::theme::ACCENT_COUNT;
 use iced::advanced::mouse::Interaction;
 use iced::theme::palette::Extended;
+pub(super) use liquidity::fill_liquidity;
+pub use liquidity::{LiquidityPaint, LiquiditySource};
 use rustc_hash::FxHashMap;
 pub use tpo::{TpoInteraction, TpoObject};
 pub use volume_profile::{ProfileBarSource, VolumeProfileObject};

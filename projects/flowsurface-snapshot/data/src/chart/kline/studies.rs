@@ -40,6 +40,7 @@ use self::tpo::{
 use self::volume_profile::default_volume_profile_width_percent;
 
 use crate::chart::Basis;
+use crate::chart::kline::liquidity_grid::HeatContrast;
 use crate::config::theme::ThemeColor;
 use crate::session::SessionKind;
 use exchange::Timeframe;
@@ -48,14 +49,39 @@ use std::fmt::{Display, Formatter};
 
 const MAX_PROFILE_PRICE_ROWS: usize = 4_096;
 
+pub const DEFAULT_LIQUIDITY_OPACITY_PERCENT: u8 = 55;
+pub const MIN_LIQUIDITY_OPACITY_PERCENT: u8 = 5;
+pub const MAX_LIQUIDITY_OPACITY_PERCENT: u8 = 100;
+pub const DEFAULT_LIQUIDITY_RANGE_BPS: u16 = 100;
+pub const MIN_LIQUIDITY_RANGE_BPS: u16 = 10;
+pub const MAX_LIQUIDITY_RANGE_BPS: u16 = 500;
+
 const fn default_study_visible() -> bool {
     true
+}
+
+const fn default_liquidity_opacity_percent() -> u8 {
+    DEFAULT_LIQUIDITY_OPACITY_PERCENT
+}
+
+const fn default_liquidity_range_bps() -> u16 {
+    DEFAULT_LIQUIDITY_RANGE_BPS
+}
+
+/// Settings of the order book liquidity heatmap, as read by the chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiquidityConfig {
+    pub opacity_percent: u8,
+    pub range_bps: u16,
+    pub contrast: HeatContrast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StudyDataSource {
     Kline,
     Trades,
+    /// Full order book snapshots. Independent of the profile source.
+    OrderBook,
 }
 
 impl StudyDataSource {
@@ -75,6 +101,7 @@ impl Display for StudyDataSource {
         formatter.write_str(match self {
             Self::Kline => "Kline",
             Self::Trades => "Trades",
+            Self::OrderBook => "Order book",
         })
     }
 }
@@ -129,6 +156,16 @@ enum PersistedKlineStudy {
         #[serde(default)]
         show_size_text: bool,
     },
+    Liquidity {
+        #[serde(default = "default_study_visible")]
+        visible: bool,
+        #[serde(default = "default_liquidity_opacity_percent")]
+        opacity_percent: u8,
+        #[serde(default = "default_liquidity_range_bps")]
+        range_bps: u16,
+        #[serde(default)]
+        contrast: HeatContrast,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -178,6 +215,16 @@ pub enum KlineStudy {
         mode: ThresholdMode,
         #[serde(default)]
         show_size_text: bool,
+    },
+    Liquidity {
+        #[serde(default = "default_study_visible")]
+        visible: bool,
+        #[serde(default = "default_liquidity_opacity_percent")]
+        opacity_percent: u8,
+        #[serde(default = "default_liquidity_range_bps")]
+        range_bps: u16,
+        #[serde(default)]
+        contrast: HeatContrast,
     },
 }
 
@@ -242,6 +289,18 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 mode,
                 show_size_text,
             }),
+            PersistedKlineStudy::Liquidity {
+                visible,
+                opacity_percent,
+                range_bps,
+                contrast,
+            } => Ok(Self::Liquidity {
+                visible,
+                opacity_percent: opacity_percent
+                    .clamp(MIN_LIQUIDITY_OPACITY_PERCENT, MAX_LIQUIDITY_OPACITY_PERCENT),
+                range_bps: range_bps.clamp(MIN_LIQUIDITY_RANGE_BPS, MAX_LIQUIDITY_RANGE_BPS),
+                contrast,
+            }),
         }
     }
 }
@@ -253,10 +312,11 @@ pub enum KlineStudyId {
     VolumeProfileSession(StudyDataSource),
     TpoProfile(StudyDataSource),
     BigTrades,
+    Liquidity,
 }
 
 impl KlineStudy {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::VolumeProfile {
             source: StudyDataSource::Kline,
             schedule: VolumeProfileSchedule::VisibleRange,
@@ -339,6 +399,12 @@ impl KlineStudy {
             mode: ThresholdMode::Fixed,
             show_size_text: false,
         },
+        Self::Liquidity {
+            visible: false,
+            opacity_percent: DEFAULT_LIQUIDITY_OPACITY_PERCENT,
+            range_bps: DEFAULT_LIQUIDITY_RANGE_BPS,
+            contrast: HeatContrast::Auto,
+        },
     ];
 
     pub fn defaults() -> Vec<Self> {
@@ -405,6 +471,21 @@ impl KlineStudy {
                 *buy_color = other_buy;
                 *sell_color = other_sell;
             }
+            (
+                Self::Liquidity {
+                    opacity_percent,
+                    contrast,
+                    ..
+                },
+                Self::Liquidity {
+                    opacity_percent: other_opacity,
+                    contrast: other_contrast,
+                    ..
+                },
+            ) => {
+                *opacity_percent = other_opacity;
+                *contrast = other_contrast;
+            }
             _ => unreachable!("study defaults retain the study type"),
         }
         self
@@ -414,7 +495,8 @@ impl KlineStudy {
         match self {
             Self::VolumeProfile { visible, .. }
             | Self::TpoProfile { visible, .. }
-            | Self::BigTrades { visible, .. } => visible,
+            | Self::BigTrades { visible, .. }
+            | Self::Liquidity { visible, .. } => visible,
         }
     }
 
@@ -473,6 +555,17 @@ impl KlineStudy {
                 mode,
                 show_size_text,
             },
+            Self::Liquidity {
+                opacity_percent,
+                range_bps,
+                contrast,
+                ..
+            } => Self::Liquidity {
+                visible,
+                opacity_percent,
+                range_bps,
+                contrast,
+            },
         }
     }
 
@@ -495,6 +588,7 @@ impl KlineStudy {
             } => KlineStudyId::VolumeProfileSession(source),
             Self::TpoProfile { source, .. } => KlineStudyId::TpoProfile(source),
             Self::BigTrades { .. } => KlineStudyId::BigTrades,
+            Self::Liquidity { .. } => KlineStudyId::Liquidity,
         }
     }
 
@@ -548,6 +642,9 @@ impl KlineStudy {
                         previous_value_area_percent,
                     )
             }
+            // Opacity, contrast and visibility only change the drawing. Range
+            // is applied to the live grid, which keeps its columns when it can.
+            (Self::Liquidity { .. }, Self::Liquidity { .. }) => false,
             (
                 Self::BigTrades {
                     threshold,
@@ -587,13 +684,16 @@ impl KlineStudy {
             Self::VolumeProfile { schedule, .. } => schedule.is_available(basis),
             Self::TpoProfile { .. } => matches!(basis, Basis::Time(_)),
             Self::BigTrades { .. } => true,
+            Self::Liquidity { .. } => matches!(basis, Basis::Time(_)),
         }
     }
 
     pub fn is_interval_available(self, basis: Basis) -> bool {
         match self {
             Self::VolumeProfile { schedule, .. } => schedule.is_interval_available(basis),
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => self.is_available(basis),
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => {
+                self.is_available(basis)
+            }
         }
     }
 
@@ -605,6 +705,7 @@ impl KlineStudy {
         match self {
             Self::VolumeProfile { source, .. } | Self::TpoProfile { source, .. } => source,
             Self::BigTrades { .. } => StudyDataSource::Trades,
+            Self::Liquidity { .. } => StudyDataSource::OrderBook,
         }
     }
 
@@ -614,7 +715,7 @@ impl KlineStudy {
             Self::VolumeProfile { source, .. } | Self::TpoProfile { source, .. } => {
                 SourceConstraint::Exclusive(source)
             }
-            Self::BigTrades { .. } => SourceConstraint::Independent,
+            Self::BigTrades { .. } | Self::Liquidity { .. } => SourceConstraint::Independent,
         }
     }
 
@@ -650,6 +751,7 @@ impl KlineStudy {
                 },
             ) | (Self::TpoProfile { .. }, Self::TpoProfile { .. })
                 | (Self::BigTrades { .. }, Self::BigTrades { .. })
+                | (Self::Liquidity { .. }, Self::Liquidity { .. })
         )
     }
 
@@ -679,7 +781,7 @@ impl KlineStudy {
             // A session profile has no coarser fallback: it is unavailable on
             // charts above 30 minutes.
             Self::VolumeProfile { .. } => None,
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => {
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => {
                 self.is_available(basis).then_some(self)
             }
         }
@@ -688,21 +790,21 @@ impl KlineStudy {
     pub const fn volume_profile_schedule(self) -> Option<VolumeProfileSchedule> {
         match self {
             Self::VolumeProfile { schedule, .. } => Some(schedule),
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
     pub const fn volume_profile_colors(self) -> Option<VolumeProfileColorConfig> {
         match self {
             Self::VolumeProfile { colors, .. } => Some(colors),
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
     const fn volume_profile_width_percent(self) -> Option<u8> {
         match self {
             Self::VolumeProfile { width_percent, .. } => Some(width_percent),
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
@@ -711,7 +813,7 @@ impl KlineStudy {
             Self::VolumeProfile {
                 opacity_percent, ..
             } => Some(opacity_percent),
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
@@ -739,6 +841,23 @@ impl KlineStudy {
                 MAX_VOLUME_PROFILE_WIDTH_PERCENT,
             )) / f32::from(MAX_VOLUME_PROFILE_WIDTH_PERCENT),
         )
+    }
+
+    /// Settings of the liquidity heatmap. `None` for other studies.
+    pub const fn liquidity(self) -> Option<LiquidityConfig> {
+        match self {
+            Self::Liquidity {
+                opacity_percent,
+                range_bps,
+                contrast,
+                ..
+            } => Some(LiquidityConfig {
+                opacity_percent,
+                range_bps,
+                contrast,
+            }),
+            _ => None,
+        }
     }
 
     pub const fn is_tpo_profile(self) -> bool {
@@ -772,14 +891,14 @@ impl KlineStudy {
     pub const fn tpo_anchor(self) -> Option<TpoAnchor> {
         match self {
             Self::TpoProfile { anchor, .. } => Some(anchor),
-            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
     pub const fn tpo_colors(self) -> Option<TpoColorConfig> {
         match self {
             Self::TpoProfile { colors, .. } => Some(colors),
-            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
@@ -787,14 +906,14 @@ impl KlineStudy {
     pub const fn tpo_merge_sessions(self) -> Option<u8> {
         match self {
             Self::TpoProfile { merge_sessions, .. } => Some(merge_sessions),
-            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
     pub const fn tpo_split_periods(self) -> Option<bool> {
         match self {
             Self::TpoProfile { split_periods, .. } => Some(split_periods),
-            Self::VolumeProfile { .. } | Self::BigTrades { .. } => None,
+            Self::VolumeProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 
@@ -808,7 +927,7 @@ impl KlineStudy {
                 }
                 VolumeProfileSchedule::VisibleRange => None,
             },
-            Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
+            Self::TpoProfile { .. } | Self::BigTrades { .. } | Self::Liquidity { .. } => None,
         }
     }
 }
@@ -832,6 +951,7 @@ impl Display for KlineStudy {
                     "{source} TPO Profile ({anchor}, {letter_period})"
                 )
             }
+            Self::Liquidity { .. } => write!(formatter, "Liquidity heatmap"),
             Self::BigTrades {
                 threshold, mode, ..
             } => match mode {
@@ -1080,5 +1200,100 @@ mod tests {
         let auto = big_trades(ThresholdMode::Auto(AutoLevel::Medium), false);
         assert!(auto.requires_reconfiguration(fixed));
         assert!(!big_trades(ThresholdMode::Fixed, true).requires_reconfiguration(fixed));
+    }
+
+    fn liquidity(opacity_percent: u8, range_bps: u16, contrast: HeatContrast) -> KlineStudy {
+        KlineStudy::Liquidity {
+            visible: true,
+            opacity_percent,
+            range_bps,
+            contrast,
+        }
+    }
+
+    fn tick_count() -> crate::aggr::TickCount {
+        crate::aggr::TickCount(50)
+    }
+
+    #[test]
+    fn liquidity_study_round_trips() {
+        let study = liquidity(70, 250, HeatContrast::Linear);
+        let json = serde_json::to_string(&study).unwrap();
+        let loaded: KlineStudy = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, study);
+        assert_eq!(loaded.to_string(), "Liquidity heatmap");
+        assert_eq!(loaded.id(), KlineStudyId::Liquidity);
+    }
+
+    #[test]
+    fn liquidity_study_clamps_and_fills_missing_fields() {
+        let study: KlineStudy = serde_json::from_str(r#"{"Liquidity":{}}"#).unwrap();
+        assert_eq!(
+            study,
+            liquidity(55, 100, HeatContrast::Auto).with_visibility(true)
+        );
+
+        let study: KlineStudy = serde_json::from_str(
+            r#"{"Liquidity":{"visible":false,"opacity_percent":1,"range_bps":9000,"contrast":"Linear"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            study,
+            KlineStudy::Liquidity {
+                visible: false,
+                opacity_percent: MIN_LIQUIDITY_OPACITY_PERCENT,
+                range_bps: MAX_LIQUIDITY_RANGE_BPS,
+                contrast: HeatContrast::Linear,
+            }
+        );
+
+        let study: KlineStudy =
+            serde_json::from_str(r#"{"Liquidity":{"opacity_percent":200,"range_bps":1}}"#).unwrap();
+        let config = study.liquidity().unwrap();
+        assert_eq!(config.opacity_percent, MAX_LIQUIDITY_OPACITY_PERCENT);
+        assert_eq!(config.range_bps, MIN_LIQUIDITY_RANGE_BPS);
+    }
+
+    #[test]
+    fn liquidity_study_is_an_independent_order_book_study() {
+        let study = liquidity(55, 100, HeatContrast::Auto);
+        assert_eq!(study.source(), StudyDataSource::OrderBook);
+        assert!(!study.requires_trade_data());
+        assert_eq!(study.source_constraint(), SourceConstraint::Independent);
+        assert!(!study.is_tpo_profile());
+        assert_eq!(study.volume_profile_schedule(), None);
+        assert_eq!(study.tpo_anchor(), None);
+        assert!(study.big_trades().is_none());
+        assert!(study.is_available(Basis::Time(Timeframe::M1)));
+        let tick = Basis::Tick(tick_count());
+        assert!(!study.is_available(tick));
+        assert_eq!(study.normalized_for_basis(tick), None);
+    }
+
+    #[test]
+    fn liquidity_study_changes_draw_only_and_default_is_off() {
+        let base = liquidity(55, 100, HeatContrast::Auto);
+        assert!(!liquidity(80, 100, HeatContrast::Auto).requires_reconfiguration(base));
+        assert!(!liquidity(55, 100, HeatContrast::Linear).requires_reconfiguration(base));
+        assert!(!base.with_visibility(false).requires_reconfiguration(base));
+        assert!(!liquidity(55, 200, HeatContrast::Auto).requires_reconfiguration(base));
+
+        let default = KlineStudy::ALL
+            .into_iter()
+            .find(|study| study.id() == KlineStudyId::Liquidity)
+            .expect("liquidity default");
+        assert!(!default.visible());
+    }
+
+    #[test]
+    fn liquidity_study_style_is_kept_when_inputs_reset() {
+        let styled = liquidity(20, 300, HeatContrast::Linear);
+        let reset = styled.with_default_inputs(Basis::Time(Timeframe::M1));
+        assert_eq!(
+            reset.liquidity().unwrap().range_bps,
+            DEFAULT_LIQUIDITY_RANGE_BPS
+        );
+        assert_eq!(reset.liquidity().unwrap().opacity_percent, 20);
+        assert_eq!(reset.liquidity().unwrap().contrast, HeatContrast::Linear);
     }
 }

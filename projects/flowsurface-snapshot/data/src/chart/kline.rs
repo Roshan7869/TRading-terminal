@@ -5,6 +5,7 @@ pub mod drawing;
 pub mod fetch_plan;
 pub mod footprint;
 pub mod indicators;
+pub mod liquidity_grid;
 pub mod orderflow;
 pub mod poc;
 pub mod series;
@@ -42,6 +43,10 @@ pub use indicators::{
     declared_input_requirements, indicator_definition, table_columns, unsupported_reason,
 };
 pub use indicators::{IndicatorConfig, IndicatorId};
+pub use liquidity_grid::{
+    HeatContrast, LiquidityGrid, LiquidityQuery, LiquidityRect, LiquiditySide, LiquidityView,
+    SHADE_MAX, UnknownRange, column_ms_for_bar,
+};
 pub use orderflow::{
     BarEdge, OrderFlowOverlay, OrderFlowSignal, OrderFlowSignalConfig, OrderFlowSignalKind,
     OrderFlowZone, ZoneState,
@@ -66,14 +71,16 @@ pub use studies::volume_profile::{
 };
 pub use studies::{
     AutoLevel, AutoStatus, BigTradesConfig, BigTradesSetup, ClusterSettings,
-    DEFAULT_BIG_TRADES_THRESHOLD, DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL,
-    DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT, DEFAULT_TPO_LETTER_PERIOD,
-    DEFAULT_TPO_VALUE_AREA_PERCENT, DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT,
-    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT, DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT, KlineStudy,
-    KlineStudyId, MAX_BIG_TRADES_THRESHOLD, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
-    MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
-    MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_WIDTH_PERCENT,
-    MIN_BIG_TRADES_THRESHOLD, MIN_TPO_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_OPACITY_PERCENT,
+    DEFAULT_BIG_TRADES_THRESHOLD, DEFAULT_LIQUIDITY_OPACITY_PERCENT, DEFAULT_LIQUIDITY_RANGE_BPS,
+    DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL, DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
+    DEFAULT_TPO_LETTER_PERIOD, DEFAULT_TPO_VALUE_AREA_PERCENT,
+    DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT, DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
+    DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT, KlineStudy, KlineStudyId, LiquidityConfig,
+    MAX_BIG_TRADES_THRESHOLD, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
+    MAX_LIQUIDITY_OPACITY_PERCENT, MAX_LIQUIDITY_RANGE_BPS, MAX_TPO_VALUE_AREA_PERCENT,
+    MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT,
+    MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD, MIN_LIQUIDITY_OPACITY_PERCENT,
+    MIN_LIQUIDITY_RANGE_BPS, MIN_TPO_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_OPACITY_PERCENT,
     MIN_VOLUME_PROFILE_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_WIDTH_PERCENT, SourceConstraint,
     StudyDataSource, ThresholdMode, TpoColorConfig, VolumeProfileColorConfig,
     VolumeProfileColorSlot, VolumeProfileColorSpec, VolumeProfileSchedule, big_trades_step_count,

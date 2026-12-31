@@ -7,13 +7,13 @@ use crate::{
 };
 use data::chart::kline::studies::analysis::NodeSettings;
 use data::chart::kline::{
-    AutoLevel, AutoStatus, ClusterSettings, KlineStudy, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
-    MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
-    MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD, MIN_TPO_VALUE_AREA_PERCENT,
-    MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource,
-    ThresholdMode, TpoAnchor, TpoColorConfig, VolumeProfileColorConfig, VolumeProfileSchedule,
-    big_trades_step_count, big_trades_step_for_threshold, big_trades_threshold_at_step,
-    big_trades_threshold_label,
+    AutoLevel, AutoStatus, ClusterSettings, HeatContrast, KlineStudy, MAX_CLUSTER_TICKS,
+    MAX_CLUSTER_WINDOW_MS, MAX_LIQUIDITY_OPACITY_PERCENT, MAX_TPO_VALUE_AREA_PERCENT,
+    MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD,
+    MIN_LIQUIDITY_OPACITY_PERCENT, MIN_TPO_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_OPACITY_PERCENT,
+    MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource, ThresholdMode, TpoAnchor, TpoColorConfig,
+    VolumeProfileColorConfig, VolumeProfileSchedule, big_trades_step_count,
+    big_trades_step_for_threshold, big_trades_threshold_at_step, big_trades_threshold_label,
 };
 use data::config::theme::ThemeColor;
 use exchange::Timeframe;
@@ -672,7 +672,142 @@ fn kline_study_config_view<'a>(
                 inspector::InspectorTab::Source => column![].into(),
             }
         }
+        KlineStudy::Liquidity {
+            visible,
+            opacity_percent,
+            range_bps,
+            contrast,
+        } => liquidity_study_config_view(
+            LiquiditySettings {
+                visible: *visible,
+                opacity_percent: *opacity_percent,
+                range_bps: *range_bps,
+                contrast: *contrast,
+            },
+            tab,
+        ),
         KlineStudy::TpoProfile { .. } => tpo_study_config_view(*study, basis, theme_accents, tab),
+    }
+}
+
+const LIQUIDITY_HELP: &str =
+    "Starts when switched on. Earlier order book history is not available.";
+
+/// Every field of a liquidity study, so each control writes the whole study back.
+#[derive(Clone, Copy)]
+struct LiquiditySettings {
+    visible: bool,
+    opacity_percent: u8,
+    range_bps: u16,
+    contrast: HeatContrast,
+}
+
+impl LiquiditySettings {
+    fn study(self) -> KlineStudy {
+        KlineStudy::Liquidity {
+            visible: self.visible,
+            opacity_percent: self.opacity_percent,
+            range_bps: self.range_bps,
+            contrast: self.contrast,
+        }
+    }
+}
+
+/// Half the total price span the heatmap covers on each side of the mid, in basis points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiquidityRangeChoice(u16);
+
+impl std::fmt::Display for LiquidityRangeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self.0 {
+            25 => "0.25%",
+            50 => "0.5%",
+            100 => "1%",
+            200 => "2%",
+            500 => "5%",
+            other => return write!(f, "{}%", f64::from(other) / 100.0),
+        };
+        f.write_str(label)
+    }
+}
+
+const LIQUIDITY_RANGE_OPTIONS: [LiquidityRangeChoice; 5] = [
+    LiquidityRangeChoice(25),
+    LiquidityRangeChoice(50),
+    LiquidityRangeChoice(100),
+    LiquidityRangeChoice(200),
+    LiquidityRangeChoice(500),
+];
+
+const LIQUIDITY_CONTRAST_OPTIONS: [HeatContrast; 2] = [HeatContrast::Auto, HeatContrast::Linear];
+
+fn liquidity_study_config_view<'a>(
+    settings: LiquiditySettings,
+    tab: inspector::InspectorTab,
+) -> Element<'a, KlineStudy> {
+    match tab {
+        inspector::InspectorTab::Inputs => {
+            let range = pick_list(
+                LIQUIDITY_RANGE_OPTIONS,
+                Some(LiquidityRangeChoice(settings.range_bps)),
+                move |choice: LiquidityRangeChoice| {
+                    LiquiditySettings {
+                        range_bps: choice.0,
+                        ..settings
+                    }
+                    .study()
+                },
+            )
+            .width(Length::Fill);
+            column![
+                study_setting("Range", range),
+                text(LIQUIDITY_HELP).size(crate::style::text_size::SMALL),
+            ]
+            .spacing(inspector::MODAL_SECTION_SPACING)
+            .into()
+        }
+        inspector::InspectorTab::Style => {
+            let opacity = classic_slider_row(
+                None,
+                f32::from(MIN_LIQUIDITY_OPACITY_PERCENT)..=f32::from(MAX_LIQUIDITY_OPACITY_PERCENT),
+                f32::from(
+                    settings
+                        .opacity_percent
+                        .clamp(MIN_LIQUIDITY_OPACITY_PERCENT, MAX_LIQUIDITY_OPACITY_PERCENT),
+                ),
+                move |value| {
+                    LiquiditySettings {
+                        opacity_percent: value.round().clamp(
+                            f32::from(MIN_LIQUIDITY_OPACITY_PERCENT),
+                            f32::from(MAX_LIQUIDITY_OPACITY_PERCENT),
+                        ) as u8,
+                        ..settings
+                    }
+                    .study()
+                },
+                |value| format!("{value:.0}%"),
+                Some(5.0),
+            );
+            let contrast = pick_list(
+                LIQUIDITY_CONTRAST_OPTIONS,
+                Some(settings.contrast),
+                move |contrast: HeatContrast| {
+                    LiquiditySettings {
+                        contrast,
+                        ..settings
+                    }
+                    .study()
+                },
+            )
+            .width(Length::Fill);
+            column![
+                study_setting("Opacity", opacity),
+                study_setting("Contrast", contrast),
+            ]
+            .spacing(inspector::MODAL_SECTION_SPACING)
+            .into()
+        }
+        inspector::InspectorTab::Source => column![].into(),
     }
 }
 

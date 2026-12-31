@@ -6390,6 +6390,78 @@ mod tests {
     }
 
     #[test]
+    fn candle_book_gap_stops_and_lifts_the_paper_feed_like_a_ladder() {
+        let (mut dash, main, _pane, btc) = live_paper_tape();
+        let chart = pane_ids(&dash)[1];
+        select_pane(
+            &mut dash,
+            &data_sources(),
+            main,
+            chart,
+            btc,
+            ContentKind::CandlestickChart,
+        );
+        dash.get_mut_pane(main, main, chart)
+            .expect("chart pane")
+            .enable_liquidity_study_for_tests();
+        let generation = pane_generation(&dash, main, chart);
+        let t = dash.paper.engine().expect("engine").clock().as_u64();
+        let frozen = |dash: &Dashboard| {
+            dash.paper
+                .engine()
+                .expect("engine")
+                .is_fills_frozen(&btc.instrument_id())
+        };
+        let send = |dash: &mut Dashboard, at: u64, coverage| {
+            let depth = depth(104.0, 105.0);
+            let meta = timed_meta(generation, btc, t + at, coverage);
+            feed_depth(dash, main, chart, btc, &depth, meta);
+        };
+
+        send(&mut dash, 100, UpdateCoverage::Snapshot);
+        assert!(!frozen(&dash));
+        send(&mut dash, 200, UpdateCoverage::Gapped);
+        assert!(frozen(&dash));
+        // Incremental books wait for a snapshot; the snapshot lifts the stop.
+        send(&mut dash, 250, UpdateCoverage::Complete);
+        assert!(frozen(&dash));
+        send(&mut dash, 300, UpdateCoverage::Snapshot);
+        assert!(!frozen(&dash));
+    }
+
+    #[test]
+    fn demo_candle_chart_with_only_the_liquidity_study_records_columns() {
+        let mut dash = Dashboard::blank();
+        dash.demo = demo::DemoPipeline::new_with_anchor(1_700_000_040_000);
+        let main = window::Id::unique();
+        let chart = pane_ids(&dash)[0];
+        let generation = dash.next_subscription_generation(0);
+        dash.get_mut_pane(main, main, chart)
+            .expect("chart pane")
+            .set_content_and_streams_for_source(
+                vec![demo::demo_ticker()],
+                ContentKind::CandlestickChart,
+                generation,
+                demo::FeedSource::Demo,
+            );
+        dash.get_mut_pane(main, main, chart)
+            .expect("chart pane")
+            .enable_liquidity_study_for_tests();
+
+        for _ in 0..6 {
+            dash.step_demo(main, Instant::now());
+        }
+
+        let state = dash.get_pane(main, main, chart).expect("chart pane");
+        assert!(state.feed_source().is_demo());
+        let columns = state
+            .content
+            .liquidity_column_count()
+            .expect("candle chart with a liquidity layer");
+        assert!(columns >= 1, "columns {columns}");
+    }
+
+    #[test]
     fn gap_on_every_live_stream_freezes_every_instrument() {
         let (mut dash, main, _pane, btc) = live_paper_tape();
         let eth = TickerInfo::new(

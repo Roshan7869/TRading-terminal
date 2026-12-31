@@ -477,6 +477,7 @@ fn source_label(source: StudyDataSource) -> &'static str {
     match source {
         StudyDataSource::Kline => "Candles",
         StudyDataSource::Trades => "Trades",
+        StudyDataSource::OrderBook => "Order book",
     }
 }
 

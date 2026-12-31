@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use heatmap::HeatmapContent;
-use kline::{ChartCommand, DataUpdate, FetchUpdate, KlineChart};
+use kline::{ChartCommand, DataUpdate, FetchUpdate, KlineChart, liquidity};
 use ladder::Ladder;
 use scanner::Scanner;
 use timesales::TimeAndSales;
@@ -400,7 +400,13 @@ impl Content {
             Self::Kline {
                 chart: Some(chart), ..
             } => {
+                let liquidity = chart.take_liquidity_layer();
                 chart.clear_state();
+                chart.restore_liquidity_layer(liquidity);
+                if chart.has_liquidity_layer() {
+                    let depth = replay_depth(snapshot);
+                    chart.ingest_replay_book(depth.as_ref(), snapshot.as_of);
+                }
                 let mut by_tf: std::collections::BTreeMap<Timeframe, Vec<Kline>> =
                     std::collections::BTreeMap::new();
                 for bar in &snapshot.confirmed_bars {
@@ -604,8 +610,58 @@ impl Content {
                     panel.insert_depth(depth, update_t);
                 }
             }
-            Self::Scanner(_) => {}
+            Self::Scanner(_) | Self::Kline { .. } => {}
             _ => log::error!("No chart found for the stream: {stream:?}"),
+        }
+    }
+
+    /// Whether this pane is a candle chart, whose depth goes to its liquidity layer.
+    pub fn is_candle_chart(&self) -> bool {
+        matches!(self, Self::Kline { chart: Some(_), .. })
+    }
+
+    /// Applies a live book to the candle chart's liquidity layer. `None` when the chart has none.
+    pub fn ingest_candle_book(
+        &mut self,
+        depth: &Depth,
+        time: UnixMs,
+        meta: liquidity::BookMeta,
+    ) -> Option<liquidity::BookOutcome> {
+        match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => chart.ingest_liquidity_book(depth, time, meta),
+            _ => None,
+        }
+    }
+
+    pub fn mark_liquidity_disconnected(&mut self, stream: Option<&StreamKind>) {
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
+            chart.mark_liquidity_disconnected(stream);
+        }
+    }
+
+    /// Columns held by the liquidity layer. `None` when the chart has no layer.
+    #[cfg(test)]
+    pub fn liquidity_column_count(&self) -> Option<usize> {
+        match self {
+            Self::Kline {
+                chart: Some(chart), ..
+            } => chart.liquidity_column_count(),
+            _ => None,
+        }
+    }
+
+    /// Drops the liquidity data, keeping the layer. Used when the data source changes.
+    pub fn clear_liquidity(&mut self) {
+        if let Self::Kline {
+            chart: Some(chart), ..
+        } = self
+        {
+            chart.clear_liquidity();
         }
     }
 
@@ -910,6 +966,26 @@ impl PartialEq for Content {
                 | (Content::Scanner(_), Content::Scanner(_))
         )
     }
+}
+
+/// The book a replay snapshot shows for the liquidity layer. `None` when the
+/// snapshot has no usable depth, which breaks the layer's holding.
+fn replay_depth(snapshot: &ReplayPlayerSnapshot) -> Option<Depth> {
+    let usable = snapshot.depth_reconstruction.is_available()
+        && snapshot.open_gap.is_none()
+        && (!snapshot.raw_bids.is_empty() || !snapshot.raw_asks.is_empty());
+    usable.then(|| Depth {
+        bids: snapshot
+            .raw_bids
+            .iter()
+            .map(|level| (level.price, level.qty))
+            .collect(),
+        asks: snapshot
+            .raw_asks
+            .iter()
+            .map(|level| (level.price, level.qty))
+            .collect(),
+    })
 }
 
 fn settings_message(pane: pane_grid::Pane, message: settings::Message) -> Message {
