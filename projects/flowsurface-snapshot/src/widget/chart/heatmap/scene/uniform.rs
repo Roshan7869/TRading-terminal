@@ -13,7 +13,7 @@ const PROFILE_FADE_ALPHA_MAX: f32 = 1.0;
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ParamsUniform {
-    /// (max_depth_denom, alpha_min, alpha_max, *pad*)
+    /// (max_depth_denom, alpha_min, alpha_max, colour_curve exponent for t^curve)
     depth: [f32; 4],
     /// (r, g, b, alpha for indicator layouts)
     bid_rgb: [f32; 4],
@@ -34,7 +34,7 @@ pub struct ParamsUniform {
 impl Default for ParamsUniform {
     fn default() -> Self {
         Self {
-            depth: [1.0, 0.01, 0.99, 0.0],
+            depth: [1.0, 0.01, 0.99, 0.5],
             bid_rgb: [0.0, 1.0, 0.0, 0.0],
             ask_rgb: [1.0, 0.0, 0.0, 0.0],
             grid: [0.1, 0.1, 1.0, 0.0],
@@ -235,5 +235,15 @@ impl GpuUniforms {
 
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
         self.uploaded_params = *params;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_colour_curve_is_half() {
+        assert_eq!(ParamsUniform::default().depth[3], 0.5);
     }
 }

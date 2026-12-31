@@ -5,7 +5,7 @@ use crate::widget::chart::heatmap::scene::{
 use data::chart::heatmap::HistoricalDepth;
 use exchange::UnixMs;
 use exchange::adapter::MarketKind;
-use exchange::unit::{Price, PriceStep};
+use exchange::unit::{Price, PriceStep, Qty};
 
 #[derive(Clone, Copy)]
 pub struct TimeView<'a> {
@@ -39,6 +39,12 @@ use iced::time::Instant;
 
 /// Throttle depth denom recompute while interacting (keeps zoom smooth)
 const NORM_RECOMPUTE_THROTTLE_MS: u64 = 100;
+/// Share of visible order sizes that reach full colour. Bigger orders are clipped.
+const SCALE_QUANTILE: f64 = 0.97;
+/// Time constant (ms) of the colour scale smoothing.
+const SCALE_EMA_MS: f64 = 1000.0;
+const SKETCH_BINS: usize = 1024;
+const SKETCH_BINS_PER_DOUBLING: f64 = 16.0;
 const DEPTH_PROFILE_RIGHT_PAD_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -792,13 +798,70 @@ struct NormKey {
     order_filter_bits: u32,
 }
 
+/// Fixed-size log histogram that estimates a quantile of order sizes.
+/// Each doubling of size has 16 bins, so the estimate is within about 4.4 percent.
+struct QuantileSketch {
+    bins: [u32; SKETCH_BINS],
+    count: u64,
+    max: f64,
+}
+
+impl QuantileSketch {
+    fn new() -> Self {
+        Self {
+            bins: [0; SKETCH_BINS],
+            count: 0,
+            max: 0.0,
+        }
+    }
+
+    /// Adds one size. Non-finite and zero or negative sizes are ignored.
+    fn insert(&mut self, qty: f64) {
+        if !qty.is_finite() || qty <= 0.0 {
+            return;
+        }
+
+        let index =
+            (qty.log2() * SKETCH_BINS_PER_DOUBLING).floor() as i64 + (SKETCH_BINS as i64 / 2);
+        let index = index.clamp(0, SKETCH_BINS as i64 - 1) as usize;
+
+        self.bins[index] = self.bins[index].saturating_add(1);
+        self.count += 1;
+        self.max = self.max.max(qty);
+    }
+
+    /// Returns the upper edge of the bin that holds rank ceil(q * n).
+    /// The result is never more than the largest size seen. None when empty.
+    fn quantile(&self, q: f64) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+
+        let rank = ((q.clamp(0.0, 1.0) * self.count as f64).ceil() as u64).clamp(1, self.count);
+
+        let mut seen = 0u64;
+        for (index, bin) in self.bins.iter().enumerate() {
+            seen += u64::from(*bin);
+            if seen >= rank {
+                let exponent =
+                    (index as f64 + 1.0 - (SKETCH_BINS / 2) as f64) / SKETCH_BINS_PER_DOUBLING;
+                return Some(exponent.exp2().min(self.max));
+            }
+        }
+
+        Some(self.max)
+    }
+}
+
 #[derive(Debug)]
-/// Cache for depth normalization denom (max qty) to avoid per-frame scans.
+/// Cache for depth normalization denom (colour scale) to avoid per-frame scans.
 pub struct DepthNormCache {
     key: Option<NormKey>,
     value: f32,
+    target: Option<f32>,
     generation: u64,
     last_recompute: Option<Instant>,
+    last_step: Option<Instant>,
 }
 
 impl DepthNormCache {
@@ -806,8 +869,10 @@ impl DepthNormCache {
         Self {
             key: None,
             value: 1.0,
+            target: None,
             generation: 0,
             last_recompute: None,
+            last_step: None,
         }
     }
 
@@ -866,20 +931,45 @@ impl DepthNormCache {
             .map(|last| now.saturating_duration_since(last).as_millis() as u64)
             .unwrap_or(u64::MAX);
 
-        if !key_changed && dt_ms < throttle_ms {
-            return self.value.max(1e-6);
+        if key_changed || dt_ms >= throttle_ms {
+            self.last_recompute = Some(now);
+            self.compute_with_key(
+                hist,
+                w,
+                latest_incl,
+                key,
+                market_type,
+                order_size_filter,
+                data_gen,
+            );
         }
 
-        self.last_recompute = Some(now);
-        self.compute_with_key(
-            hist,
-            w,
-            latest_incl,
-            key,
-            market_type,
-            order_size_filter,
-            data_gen,
-        )
+        // Settle every call, so the scale keeps moving even without a rescan.
+        self.settle(now);
+        self.value.max(1e-6)
+    }
+
+    /// Moves the value toward the target. The first target is taken directly.
+    fn settle(&mut self, now: Instant) {
+        let Some(target) = self.target else {
+            return;
+        };
+
+        let Some(last) = self.last_step.replace(now) else {
+            self.value = target;
+            return;
+        };
+
+        let dt_ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+        let alpha = 1.0 - (-dt_ms / SCALE_EMA_MS).exp();
+        let value = f64::from(self.value);
+        let next = value + alpha * (f64::from(target) - value);
+        self.value = next as f32;
+
+        // Snap to the target when it is close enough.
+        if (self.value - target).abs() <= target.abs() * 0.001 {
+            self.value = target;
+        }
     }
 
     fn compute_with_key(
@@ -891,36 +981,37 @@ impl DepthNormCache {
         market_type: &MarketKind,
         order_size_filter: f32,
         data_gen: u64,
-    ) -> f32 {
+    ) {
         if self.key == Some(key) && self.generation == data_gen {
-            return self.value.max(1e-6);
+            return;
         }
 
-        let max_qty = if order_size_filter > 0.0 {
-            hist.max_depth_qty_in_range(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-                *market_type,
-                order_size_filter,
-            )
-        } else {
-            hist.max_qty_in_range_raw(
-                UnixMs::new(w.earliest),
-                UnixMs::new(latest_incl),
-                w.highest,
-                w.lowest,
-            )
-        };
+        let mut sketch = QuantileSketch::new();
+        hist.for_each_qty_in_range(
+            UnixMs::new(w.earliest),
+            UnixMs::new(latest_incl),
+            w.highest,
+            w.lowest,
+            *market_type,
+            order_size_filter,
+            |qty| {
+                // Zero is not counted. Its scale value would be the fallback 1.0.
+                if qty > Qty::ZERO {
+                    sketch.insert(qty.to_scale_or_one());
+                }
+            },
+        );
 
-        let max_qty = max_qty.to_scale_or_one() as f32;
+        // With no visible order, the previous target is kept.
+        if let Some(target) = sketch.quantile(SCALE_QUANTILE) {
+            let target = target as f32;
+            if target.is_finite() && target > 0.0 {
+                self.target = Some(target);
+            }
+        }
 
         self.key = Some(key);
-        self.value = max_qty;
         self.generation = data_gen;
-
-        max_qty
     }
 }
 
@@ -934,6 +1025,11 @@ pub fn round_time_to_bucket(t_ms: u64, aggr_time: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::widget::chart::heatmap::scene::depth_grid::GridRing;
+    use data::chart::Basis;
+    use exchange::Timeframe;
+    use exchange::depth::Depth;
+    use exchange::unit::MinQtySize;
+    use std::time::Duration;
 
     fn window(steps_per_y_bin: i64) -> ViewWindow {
         ViewWindow {
@@ -986,5 +1082,180 @@ mod tests {
                 }
             }
         }
+    }
+
+    const SCALE_LATEST: u64 = 120_000;
+
+    /// One bid level per size, all in one snapshot at 60 s.
+    fn scale_hist(qtys: &[f64]) -> HistoricalDepth {
+        let mut hist = HistoricalDepth::new(
+            MinQtySize::new(0),
+            PriceStep { units: 1 },
+            Basis::Time(Timeframe::M1),
+        );
+        let mut depth = Depth::default();
+        for (i, qty) in qtys.iter().enumerate() {
+            depth.bids.insert(
+                Price::from_units(1_000_000 + i as i64 * 10),
+                Qty::from_f64(*qty),
+            );
+        }
+        hist.insert_latest_depth(&depth, UnixMs::new(60_000));
+        hist
+    }
+
+    fn scale_window() -> ViewWindow {
+        let mut w = window(1);
+        w.earliest = 0;
+        w.lowest = Price::from_units(0);
+        w.highest = Price::from_units(10_000_000_000);
+        w
+    }
+
+    fn scale_value(
+        cache: &mut DepthNormCache,
+        hist: &HistoricalDepth,
+        w: &ViewWindow,
+        data_gen: u64,
+        now: Instant,
+        order_size_filter: f32,
+    ) -> f32 {
+        cache.compute_throttled(
+            hist,
+            w,
+            SCALE_LATEST,
+            PriceStep { units: 1 },
+            &MarketKind::Spot,
+            order_size_filter,
+            data_gen,
+            now,
+            false,
+        )
+    }
+
+    fn close(a: f32, b: f32, rel: f32) -> bool {
+        (a - b).abs() <= b.abs() * rel
+    }
+
+    #[test]
+    fn one_huge_order_does_not_set_the_scale() {
+        let mut qtys = vec![10.0; 200];
+        qtys.push(1000.0);
+        let hist = scale_hist(&qtys);
+        let mut cache = DepthNormCache::new();
+        let v = scale_value(&mut cache, &hist, &scale_window(), 0, Instant::now(), 0.0);
+        assert!(close(v, 10.0, 0.05), "scale was {v}");
+    }
+
+    #[test]
+    fn scale_is_the_97th_percentile_of_sizes() {
+        let qtys: Vec<f64> = (1..=100).map(f64::from).collect();
+        let hist = scale_hist(&qtys);
+        let mut cache = DepthNormCache::new();
+        let v = scale_value(&mut cache, &hist, &scale_window(), 0, Instant::now(), 0.0);
+        assert!(close(v, 97.0, 0.05), "scale was {v}");
+    }
+
+    #[test]
+    fn fewer_than_twenty_sizes_use_the_largest() {
+        let qtys: Vec<f64> = (1..=19).map(f64::from).collect();
+        let hist = scale_hist(&qtys);
+        let mut cache = DepthNormCache::new();
+        let v = scale_value(&mut cache, &hist, &scale_window(), 0, Instant::now(), 0.0);
+        assert!((v - 19.0).abs() < 1e-4, "scale was {v}");
+    }
+
+    #[test]
+    fn empty_view_keeps_the_previous_value() {
+        let hist = scale_hist(&[10.0; 5]);
+        let mut cache = DepthNormCache::new();
+        let now = Instant::now();
+        let w = scale_window();
+        assert_eq!(
+            scale_value(&mut cache, &scale_hist(&[]), &w, 0, now, 0.0),
+            1.0
+        );
+
+        let later = now + Duration::from_millis(200);
+        assert!(close(
+            scale_value(&mut cache, &hist, &w, 1, later, 0.0),
+            10.0,
+            1e-4
+        ));
+
+        let mut empty_view = scale_window();
+        empty_view.highest = Price::from_units(1);
+        let v = scale_value(
+            &mut cache,
+            &hist,
+            &empty_view,
+            2,
+            later + Duration::from_millis(200),
+            0.0,
+        );
+        assert!(close(v, 10.0, 1e-4), "scale was {v}");
+    }
+
+    #[test]
+    fn a_target_jump_settles_with_the_time_constant() {
+        let mut cache = DepthNormCache::new();
+        let t0 = Instant::now();
+        let w = scale_window();
+        let v0 = scale_value(&mut cache, &scale_hist(&[10.0]), &w, 0, t0, 0.0);
+        assert!((v0 - 10.0).abs() < 1e-4);
+
+        let t1 = t0 + Duration::from_millis(100);
+        let v1 = scale_value(&mut cache, &scale_hist(&[100.0]), &w, 1, t1, 0.0);
+        let expected = 10.0 + (1.0 - (-0.1f64).exp()) * 90.0;
+        assert!((f64::from(v1) - expected).abs() < 0.01, "scale was {v1}");
+    }
+
+    #[test]
+    fn cached_key_call_still_settles() {
+        let mut cache = DepthNormCache::new();
+        let t0 = Instant::now();
+        let w = scale_window();
+        let hist = scale_hist(&[10.0]);
+        scale_value(&mut cache, &hist, &w, 0, t0, 0.0);
+        cache.target = Some(100.0);
+
+        let v = scale_value(
+            &mut cache,
+            &hist,
+            &w,
+            0,
+            t0 + Duration::from_millis(100),
+            0.0,
+        );
+        let expected = 10.0 + (1.0 - (-0.1f64).exp()) * 90.0;
+        assert!((f64::from(v) - expected).abs() < 0.01, "scale was {v}");
+    }
+
+    #[test]
+    fn same_instant_twice_changes_nothing() {
+        let mut cache = DepthNormCache::new();
+        let t0 = Instant::now();
+        let w = scale_window();
+        let hist = scale_hist(&[10.0]);
+        let first = scale_value(&mut cache, &hist, &w, 0, t0, 0.0);
+        cache.target = Some(100.0);
+        let second = scale_value(&mut cache, &hist, &w, 0, t0, 0.0);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn size_filter_excludes_small_orders() {
+        let mut qtys = vec![1.0; 50];
+        qtys.push(10.0);
+        let hist = scale_hist(&qtys);
+        let w = scale_window();
+
+        let mut unfiltered = DepthNormCache::new();
+        let v = scale_value(&mut unfiltered, &hist, &w, 0, Instant::now(), 0.0);
+        assert!(v < 1.1, "unfiltered scale was {v}");
+
+        let mut filtered = DepthNormCache::new();
+        let v = scale_value(&mut filtered, &hist, &w, 0, Instant::now(), 5.0);
+        assert!(close(v, 10.0, 1e-4), "filtered scale was {v}");
     }
 }

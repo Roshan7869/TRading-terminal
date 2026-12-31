@@ -252,6 +252,8 @@ impl HeatmapShader {
         self.liquidity.clear();
         self.last_depth_level_count = 0;
         self.data_gen = 1;
+        // New data gets its own colour scale at once, not a slow move from the old one.
+        self.depth_norm = view::DepthNormCache::new();
         self.canvas_invalidation.mark_all();
         self.refresh_snapshot();
     }

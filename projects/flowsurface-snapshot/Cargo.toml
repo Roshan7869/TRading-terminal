@@ -85,6 +85,8 @@ indicator_engine.workspace = true
 
 [features]
 debug = ["iced/hot"]
+# Debug aid: writes the last bars of one live chart for parity checks. Off by default.
+parity-capture = []
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.2"

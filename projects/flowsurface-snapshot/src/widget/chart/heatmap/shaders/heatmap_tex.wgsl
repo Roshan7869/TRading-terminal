@@ -78,8 +78,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let alpha_min = params.depth.y;
     let alpha_max = params.depth.z;
 
-    let bid_t = clamp(bid_qty / max_depth, 0.0, 1.0);
-    let ask_t = clamp(ask_qty / max_depth, 0.0, 1.0);
+    let curve = max(params.depth.w, 1e-6);
+    let bid_t = pow(clamp(bid_qty / max_depth, 0.0, 1.0), curve);
+    let ask_t = pow(clamp(ask_qty / max_depth, 0.0, 1.0), curve);
 
     let bid_a = select(0.0, alpha_min + bid_t * (alpha_max - alpha_min), bid_qty > 0.0);
     let ask_a = select(0.0, alpha_min + ask_t * (alpha_max - alpha_min), ask_qty > 0.0);
