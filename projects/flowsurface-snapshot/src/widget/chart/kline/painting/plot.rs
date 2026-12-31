@@ -521,7 +521,7 @@ impl PlotRenderer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::widget::chart::kline) mod tests {
     use super::*;
     use crate::widget::chart::kline::{
         composition::{ChartComposition, PanelScaleMode},
@@ -582,7 +582,7 @@ mod tests {
         .expect("test panel layout tree")
     }
 
-    fn test_zone_series() -> KlineSeries {
+    pub(in crate::widget::chart::kline) fn test_zone_series() -> KlineSeries {
         let ticker_info = TickerInfo::new(
             Ticker::new("BTCUSDT", Exchange::BinanceLinear),
             1.0,
@@ -672,7 +672,11 @@ mod tests {
         series
     }
 
-    fn test_scene_for_series(series: &[KlineSeries], plot_width: f32, spacing_px: f32) -> Scene {
+    pub(in crate::widget::chart::kline) fn test_scene_for_series(
+        series: &[KlineSeries],
+        plot_width: f32,
+        spacing_px: f32,
+    ) -> Scene {
         test_scene_over(series, plot_width, spacing_px, 95.0, 110.0)
     }
 

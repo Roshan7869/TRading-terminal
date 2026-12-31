@@ -23,7 +23,7 @@ pub const MAX_DEMO_KLINE_QUEUE: usize = 64;
 pub const MAX_DEMO_FETCH_QUEUE: usize = 32;
 
 const DEMO_STEP_INTERVAL_MS: u64 = 250;
-const DEMO_MAX_HISTORY_BARS: u64 = 160;
+const DEMO_MAX_HISTORY_BARS: u64 = 1_000;
 /// Profile sources ask for short bars over many sessions, and ask again for
 /// whatever part of the range an answer leaves out.
 const DEMO_MAX_PROFILE_BARS: u64 = 50_000;

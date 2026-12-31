@@ -10,21 +10,27 @@ use std::fmt::{Display, Formatter};
 const MS_PER_MINUTE: i64 = 60_000;
 const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_DAY: i64 = 86_400_000;
+const MS_PER_WEEK: i64 = 7 * MS_PER_DAY;
 const NY_OPEN_MIN_OF_DAY: i64 = 9 * 60 + 30;
 const NY_CLOSE_MIN_OF_DAY: i64 = 16 * 60;
 /// Most days one `windows_overlapping` call scans. Keeps huge ranges cheap.
 const MAX_SCAN_DAYS: i64 = 3_660;
+/// Most weeks one `windows_overlapping` call returns for `SessionKind::Week`.
+const MAX_SCAN_WEEKS: i64 = MAX_SCAN_DAYS / 7 + 1;
 
 /// A market session that has a fixed local time window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SessionKind {
     NewYorkCash,
+    /// Monday 00:00 UTC to the next Monday 00:00 UTC.
+    Week,
 }
 
 impl Display for SessionKind {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NewYorkCash => formatter.write_str("New York session"),
+            Self::Week => formatter.write_str("Week"),
         }
     }
 }
@@ -54,6 +60,10 @@ pub fn session_containing(kind: SessionKind, utc: UnixMs) -> Option<SessionWindo
                 None
             }
         }
+        SessionKind::Week => {
+            let (start, end) = week_window_on_day(to_i64(utc).div_euclid(MS_PER_DAY));
+            window(start, end)
+        }
     }
 }
 
@@ -68,6 +78,13 @@ pub fn session_after(kind: SessionKind, start: UnixMs) -> Option<SessionWindow> 
                 .filter_map(new_york_cash_window_on_day)
                 .find(|&(window_start, _)| window_start > from_ms)
                 .and_then(|(window_start, window_end)| window(window_start, window_end))
+        }
+        SessionKind::Week => {
+            let (week_start, _) = week_window_on_day(to_i64(start).div_euclid(MS_PER_DAY));
+            window(
+                week_start.saturating_add(MS_PER_WEEK),
+                week_start.saturating_add(2 * MS_PER_WEEK),
+            )
         }
     }
 }
@@ -93,6 +110,16 @@ pub fn windows_overlapping(kind: SessionKind, start: UnixMs, end: UnixMs) -> Vec
                 .filter_map(new_york_cash_window_on_day)
                 .filter(|&(window_start, window_end)| window_start < to_ms && window_end > from_ms)
                 .filter_map(|(window_start, window_end)| window(window_start, window_end))
+                .collect()
+        }
+        SessionKind::Week => {
+            let from_ms = to_i64(start);
+            let to_ms = to_i64(end);
+            let (first_week, _) = week_window_on_day(from_ms.div_euclid(MS_PER_DAY));
+            (0..MAX_SCAN_WEEKS)
+                .map(|week| first_week.saturating_add(week.saturating_mul(MS_PER_WEEK)))
+                .take_while(|&week_start| week_start < to_ms)
+                .filter_map(|week_start| window(week_start, week_start.saturating_add(MS_PER_WEEK)))
                 .collect()
         }
     }
@@ -158,6 +185,14 @@ fn new_york_cash_window_on_day(day: i64) -> Option<(i64, i64)> {
         local_to_utc(NY_OPEN_MIN_OF_DAY),
         local_to_utc(NY_CLOSE_MIN_OF_DAY),
     ))
+}
+
+/// UTC start and end of the week (Monday to Monday) that holds a UTC day.
+fn week_window_on_day(day: i64) -> (i64, i64) {
+    // Monday is weekday 1, so `(weekday + 6) % 7` counts days since Monday.
+    let monday = day.saturating_sub((weekday(day) + 6) % 7);
+    let start = monday.saturating_mul(MS_PER_DAY);
+    (start, start.saturating_add(MS_PER_WEEK))
 }
 
 /// 0 = Sunday ... 6 = Saturday. 1970-01-01 was a Thursday (4).
@@ -385,6 +420,65 @@ mod tests {
     #[test]
     fn display_name_is_new_york_session() {
         assert_eq!(NY.to_string(), "New York session");
+        assert_eq!(SessionKind::Week.to_string(), "Week");
+    }
+
+    const WEEK: SessionKind = SessionKind::Week;
+
+    #[test]
+    fn week_runs_monday_to_monday_utc() {
+        let monday = utc(2024, 1, 15, 0, 0);
+        let next_monday = utc(2024, 1, 22, 0, 0);
+        // Monday 00:00 starts a week; Sunday 23:59 still belongs to the last one.
+        assert_eq!(
+            session_containing(WEEK, monday),
+            Some(window_of(monday, next_monday))
+        );
+        assert_eq!(
+            session_containing(WEEK, utc(2024, 1, 21, 23, 59)),
+            Some(window_of(monday, next_monday))
+        );
+        assert_eq!(
+            session_containing(WEEK, utc(2024, 1, 14, 23, 59)),
+            Some(window_of(utc(2024, 1, 8, 0, 0), monday))
+        );
+    }
+
+    #[test]
+    fn week_crosses_the_year_end() {
+        // 2024-12-30 is a Monday and 2025-01-06 the next one.
+        assert_eq!(
+            session_containing(WEEK, utc(2024, 12, 31, 12, 0)),
+            Some(window_of(utc(2024, 12, 30, 0, 0), utc(2025, 1, 6, 0, 0)))
+        );
+        assert_eq!(
+            session_after(WEEK, utc(2024, 12, 30, 0, 0)),
+            Some(window_of(utc(2025, 1, 6, 0, 0), utc(2025, 1, 13, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn week_session_after_is_the_next_week_even_from_its_own_start() {
+        assert_eq!(
+            session_after(WEEK, utc(2024, 1, 15, 0, 0)),
+            Some(window_of(utc(2024, 1, 22, 0, 0), utc(2024, 1, 29, 0, 0)))
+        );
+        assert_eq!(
+            session_after(WEEK, utc(2024, 1, 17, 9, 0)),
+            Some(window_of(utc(2024, 1, 22, 0, 0), utc(2024, 1, 29, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn week_overlapping_is_half_open() {
+        assert_eq!(
+            windows_overlapping(WEEK, utc(2024, 1, 15, 0, 0), utc(2024, 1, 22, 0, 0)),
+            vec![window_of(utc(2024, 1, 15, 0, 0), utc(2024, 1, 22, 0, 0))]
+        );
+        let windows = windows_overlapping(WEEK, utc(2024, 12, 31, 0, 0), utc(2025, 1, 14, 0, 0));
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].start, utc(2024, 12, 30, 0, 0));
+        assert_eq!(windows[2].end, utc(2025, 1, 20, 0, 0));
     }
 
     #[test]

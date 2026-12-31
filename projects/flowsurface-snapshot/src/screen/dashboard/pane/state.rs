@@ -1733,6 +1733,29 @@ impl State {
         }
     }
 
+    /// The templates of the live chart, or `None` when the pane holds no chart.
+    pub fn template_status(&self) -> Option<super::TemplateStatus> {
+        match &self.content {
+            Content::Kline {
+                chart: Some(chart), ..
+            } => Some(chart.template_status()),
+            _ => None,
+        }
+    }
+
+    /// Applies a template to the live chart and runs the same follow-up as a
+    /// study toggle: stream sync and any fetch it asks for.
+    pub fn apply_template(&mut self, template: super::ChartTemplate) -> Option<Effect> {
+        let Content::Kline {
+            chart: Some(chart), ..
+        } = &mut self.content
+        else {
+            return None;
+        };
+        let action = chart.apply_template(template);
+        self.finish_kline_action(action)
+    }
+
     /// Switch the footprint cluster kind (and make the footprint visible).
     /// No-op unless this pane holds a live chart.
     pub fn set_footprint_cluster(&mut self, kind: ClusterKind) -> bool {

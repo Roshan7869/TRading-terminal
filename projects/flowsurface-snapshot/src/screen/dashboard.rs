@@ -93,6 +93,7 @@ pub enum Message {
     RequestPalette,
     FitFootprint,
     SetFootprintCluster(ClusterKind),
+    ApplyTemplate(pane::ChartTemplate),
     OpenDemo,
     ToggleDrawer(DrawerKind),
     ReplayPlay,
@@ -977,6 +978,13 @@ impl Dashboard {
     }
 
     fn target_pane_mut(&mut self, main_window: window::Id) -> Option<&mut pane::State> {
+        let pane = self.target_pane_id(main_window)?;
+        self.panes.get_mut(pane)
+    }
+
+    /// The pane that footprint and template actions act on: the focused pane,
+    /// or the first pane.
+    fn target_pane_id(&self, main_window: window::Id) -> Option<pane_grid::Pane> {
         let focused_pane = self
             .focus
             .filter(|(window, _)| *window == main_window)
@@ -984,9 +992,9 @@ impl Dashboard {
         if let Some(pane) = focused_pane
             && self.panes.get(pane).is_some()
         {
-            return self.panes.get_mut(pane);
+            return Some(pane);
         }
-        self.panes.iter_mut().next().map(|(_, state)| state)
+        self.panes.iter().next().map(|(pane, _)| *pane)
     }
 }
 
@@ -1556,6 +1564,22 @@ impl Dashboard {
                 if let Some(state) = self.target_pane_mut(main_window.id) {
                     state.set_footprint_cluster(kind);
                 }
+            }
+            Message::ApplyTemplate(template) => {
+                let Some(pane) = self.target_pane_id(main_window.id) else {
+                    return (Task::none(), None);
+                };
+                let effect = self
+                    .panes
+                    .get_mut(pane)
+                    .and_then(|state| state.apply_template(template));
+                return self.dispatch_pane_effect(
+                    effect,
+                    main_window.id,
+                    main_window.id,
+                    pane,
+                    data_sources,
+                );
             }
             Message::OpenDemo => {
                 return (Task::none(), Some(Event::OpenDemoWorkspace));
@@ -2185,13 +2209,50 @@ impl Dashboard {
 
         let pane_grid = pane_grid.map(move |message| Message::Pane(main_window.id, message));
 
-        column![
+        let mut stack = column![
             self.workspace_top_row(main_window, workspace_name),
-            pane_grid,
-            self.workspace_drawer(main_window.id, intel, recording)
-        ]
-        .spacing(6)
-        .into()
+            pane_grid
+        ];
+        if let Some(templates) = self.template_strip(main_window.id) {
+            stack = stack.push(templates);
+        }
+        stack
+            .push(self.workspace_drawer(main_window.id, intel, recording))
+            .spacing(6)
+            .into()
+    }
+
+    /// One row of chart templates for the target pane. `None` when that pane
+    /// holds no kline chart.
+    fn template_strip(&self, main_window: window::Id) -> Option<Element<'_, Message>> {
+        let pane = self.target_pane_id(main_window)?;
+        let status = self.panes.get(pane)?.template_status()?;
+        let mut strip = row![text("Templates").size(crate::style::text_size::SMALL)]
+            .spacing(12)
+            .align_y(Alignment::Center);
+        for template in pane::ChartTemplate::ALL {
+            if status.is_available(template) {
+                strip = strip.push(
+                    iced::widget::radio(
+                        template.label(),
+                        template,
+                        status.active,
+                        Message::ApplyTemplate,
+                    )
+                    .size(12)
+                    .text_size(crate::style::text_size::SMALL),
+                );
+            } else {
+                strip = strip.push(
+                    text(template.label())
+                        .size(crate::style::text_size::SMALL)
+                        .style(|theme: &iced::Theme| iced::widget::text::Style {
+                            color: Some(theme.extended_palette().background.strong.text),
+                        }),
+                );
+            }
+        }
+        Some(strip.wrap().into())
     }
 
     /// Series of an open live time chart of `ticker` on `timeframe`.

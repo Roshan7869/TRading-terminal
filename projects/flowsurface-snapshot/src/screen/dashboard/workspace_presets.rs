@@ -6,6 +6,7 @@
 //! offline demo ticker through the same path a restored demo layout uses.
 
 use super::{Dashboard, demo::FeedSource, pane};
+use data::chart::kline::studies::ProfileDisplay;
 use data::{
     chart::{
         Basis,
@@ -397,7 +398,8 @@ fn session_profile_new_york() -> KlineStudy {
                     enabled: true,
                     ..NodeSettings::defaults()
                 })
-                .with_show_developing(true),
+                .with_show_developing(true)
+                .with_display(ProfileDisplay::ValueArea),
             width_percent,
             opacity_percent,
             visible,
@@ -1283,6 +1285,11 @@ mod tests {
         assert!(
             colors.show_developing,
             "session profile draws developing lines"
+        );
+        assert_eq!(
+            colors.display,
+            ProfileDisplay::ValueArea,
+            "session profile draws its value area"
         );
 
         // The study must still be active once the chart is built.
