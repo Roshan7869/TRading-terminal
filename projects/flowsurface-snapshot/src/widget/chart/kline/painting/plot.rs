@@ -13,86 +13,6 @@ use iced::keyboard;
 use iced::theme::palette::Extended;
 use rustc_hash::FxHashSet;
 
-// Explicitly enabled only in debug builds. The worker performs all filesystem I/O;
-// removing the snapshot file requests another capture on the next paint.
-#[cfg(debug_assertions)]
-fn capture_parity_snapshot(coordinates: ChartCoordinates<'_>) {
-    use std::sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    static PENDING: AtomicBool = AtomicBool::new(false);
-    type Snapshot = (Vec<exchange::Kline>, exchange::SizeUnit, u128);
-    static SENDER: OnceLock<Option<mpsc::SyncSender<Snapshot>>> = OnceLock::new();
-    let sender = SENDER.get_or_init(|| {
-        let path = std::path::PathBuf::from(std::env::var_os("FLOWSURFACE_PARITY_SNAPSHOT")?);
-        if !path.is_absolute() { return None; }
-        let (sender, receiver) = mpsc::sync_channel::<Snapshot>(1);
-        std::thread::spawn(move || loop {
-            if !path.exists() {
-                PENDING.store(true, Ordering::Relaxed);
-            }
-            if let Ok((bars, volume_unit, captured_ms)) = receiver.recv_timeout(Duration::from_secs(1)) {
-                use std::io::Write;
-                let tmp = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
-                let Ok(mut file) = std::fs::File::create_new(&tmp) else { continue };
-                let rows: Vec<_> = bars.iter().map(|bar| serde_json::json!({
-                    "time_ms": bar.time.as_u64(), "open_atoms": bar.open.units,
-                    "high_atoms": bar.high.units, "low_atoms": bar.low.units,
-                    "close_atoms": bar.close.units, "volume_atoms": bar.volume.total().units,
-                    "buy_available": bar.volume.buy_qty().is_some(),
-                    "sell_available": bar.volume.sell_qty().is_some()
-                })).collect();
-                let json = serde_json::json!({"symbol":"BTCUSDT", "exchange":"BybitLinear", "timeframe":"1m", "captured_ms":captured_ms, "volume_unit": format!("{:?}", volume_unit), "bars":rows});
-                let result = writeln!(file, "{json}").and_then(|_| file.flush());
-                drop(file);
-                if let Err(error) = result.and_then(|_| std::fs::hard_link(&tmp, &path)) {
-                    log::warn!("Parity snapshot failed: {error}");
-                }
-                let _ = std::fs::remove_file(tmp);
-            }
-        });
-        Some(sender)
-    });
-    let Some(sender) = sender else { return };
-    if !PENDING.load(Ordering::Relaxed)
-        || coordinates.basis != data::chart::Basis::Time(exchange::Timeframe::M1)
-    {
-        return;
-    }
-    let Some(series) = coordinates.series.first() else {
-        return;
-    };
-    if series.ticker_info.exchange() != exchange::adapter::Exchange::BybitLinear
-        || series.ticker_info.ticker.to_full_symbol_and_type().0 != "BTCUSDT"
-    {
-        return;
-    }
-    let count = series.point_count();
-    if count < 20 {
-        return;
-    }
-    let bars: Vec<_> = (count.saturating_sub(60)..count)
-        .filter_map(|index| series.point_at(index).map(|point| *point.kline))
-        .collect();
-    if sender
-        .try_send((
-            bars,
-            exchange::unit::qty::volume_size_unit(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        ))
-        .is_ok()
-    {
-        PENDING.store(false, Ordering::Relaxed);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrimaryPlotDetail {
     CandleOnly,
@@ -126,10 +46,6 @@ impl PlotRenderer<'_> {
         pixels: PixelGeometry,
         layer: CanvasLayer,
     ) {
-        #[cfg(debug_assertions)]
-        if layer == CanvasLayer::PlotUnderlay {
-            capture_parity_snapshot(self.coordinates);
-        }
         let context = LayerContext {
             scene,
             coordinates: self.coordinates,

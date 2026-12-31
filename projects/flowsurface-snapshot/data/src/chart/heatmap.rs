@@ -648,28 +648,9 @@ impl HistoricalDepth {
         grid_quantities
     }
 
-    pub fn max_qty_in_range_raw(
-        &self,
-        earliest: UnixMs,
-        latest: UnixMs,
-        highest: Price,
-        lowest: Price,
-    ) -> Qty {
-        let mut max_qty = Qty::ZERO;
-
-        for (_price, runs) in self.price_levels.range(lowest..=highest) {
-            for run in runs.iter() {
-                if run.until_time < earliest || run.start_time > latest {
-                    continue;
-                }
-                max_qty = max_qty.max(run.qty);
-            }
-        }
-
-        max_qty
-    }
-
-    pub fn max_depth_qty_in_range(
+    /// Calls `visit` with the qty of every run that overlaps the time and price window.
+    /// When `order_size_filter` is above 0, only runs whose order size passes the filter are visited.
+    pub fn for_each_qty_in_range(
         &self,
         earliest: UnixMs,
         latest: UnixMs,
@@ -677,8 +658,8 @@ impl HistoricalDepth {
         lowest: Price,
         market_type: MarketKind,
         order_size_filter: f32,
-    ) -> Qty {
-        let mut max_depth_qty = Qty::ZERO;
+        mut visit: impl FnMut(Qty),
+    ) {
         let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
 
         for (price, runs) in self.price_levels.range(lowest..=highest) {
@@ -687,15 +668,18 @@ impl HistoricalDepth {
                     continue;
                 }
 
-                let order_size = market_type.qty_in_quote_value(run.qty, *price, size_in_quote_ccy);
+                if order_size_filter > 0.0 {
+                    let order_size =
+                        market_type.qty_in_quote_value(run.qty, *price, size_in_quote_ccy);
 
-                if order_size as f32 > order_size_filter {
-                    max_depth_qty = max_depth_qty.max(run.qty);
+                    if order_size as f32 <= order_size_filter {
+                        continue;
+                    }
                 }
+
+                visit(run.qty);
             }
         }
-
-        max_depth_qty
     }
 }
 
@@ -934,6 +918,49 @@ mod tests {
             reconstructed.asks.get(&Price::from_f32(102.0)),
             Some(&Qty::from_f64(5.0))
         );
+    }
+
+    #[test]
+    fn for_each_qty_in_range_visits_overlapping_runs_and_applies_the_size_filter() {
+        let step = PriceStep::from(MinTicksize::new(0));
+        let mut depth = HistoricalDepth::new(MinQtySize::new(0), step, Basis::Time(Timeframe::M1));
+        let mut snapshot = Depth::default();
+        snapshot
+            .bids
+            .insert(Price::from_f32(100.0), Qty::from_f64(1.0));
+        snapshot
+            .bids
+            .insert(Price::from_f32(101.0), Qty::from_f64(10.0));
+        depth.insert_latest_depth(&snapshot, UnixMs::new(60_000));
+
+        let collect = |filter: f32| {
+            let mut seen = Vec::new();
+            depth.for_each_qty_in_range(
+                UnixMs::new(0),
+                UnixMs::new(120_000),
+                Price::from_f32(102.0),
+                Price::from_f32(99.0),
+                MarketKind::Spot,
+                filter,
+                |qty| seen.push(qty),
+            );
+            seen
+        };
+
+        assert_eq!(collect(0.0).len(), 2);
+        assert_eq!(collect(5.0), vec![Qty::from_f64(10.0)]);
+
+        let mut outside = 0;
+        depth.for_each_qty_in_range(
+            UnixMs::new(200_000),
+            UnixMs::new(300_000),
+            Price::from_f32(102.0),
+            Price::from_f32(99.0),
+            MarketKind::Spot,
+            0.0,
+            |_| outside += 1,
+        );
+        assert_eq!(outside, 0);
     }
 
     #[test]

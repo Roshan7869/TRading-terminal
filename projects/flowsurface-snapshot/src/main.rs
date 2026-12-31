@@ -9,6 +9,8 @@ mod logger;
 mod market_intel;
 mod modal;
 mod notify;
+#[cfg(feature = "parity-capture")]
+mod parity_capture;
 mod perf;
 mod recording;
 mod screen;
@@ -787,6 +789,7 @@ impl Flowsurface {
                         mode,
                         url,
                         auth_token,
+                        extra_ca_file,
                     }) => {
                         if let Some(ref url) = url
                             && let Some(ref token) = auth_token
@@ -799,6 +802,7 @@ impl Flowsurface {
                         self.network.set_wanted(data::Network {
                             server_url: url,
                             server_auth_token: auth_token,
+                            server_extra_ca_file: extra_ca_file,
                             trade_fetch_mode: mode,
                             ..self.network.wanted().clone()
                         });

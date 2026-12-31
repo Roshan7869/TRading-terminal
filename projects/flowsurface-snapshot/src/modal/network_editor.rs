@@ -10,6 +10,7 @@ use iced::{
     Element, Theme,
     widget::{button, checkbox, column, container, pick_list, radio, row, text, text_input},
 };
+use std::path::{Path, PathBuf};
 
 pub enum Action {
     ApplyProxy(Option<exchange::proxy::Proxy>),
@@ -17,6 +18,7 @@ pub enum Action {
         mode: fetcher::TradeFetchMode,
         url: Option<String>,
         auth_token: Option<String>,
+        extra_ca_file: Option<PathBuf>,
     },
     Exit,
 }
@@ -57,6 +59,7 @@ impl NetworkEditor {
                 &wanted.trade_fetch_mode,
                 wanted.server_url.as_deref(),
                 wanted.server_auth_token.as_deref(),
+                wanted.server_extra_ca_file.as_deref(),
             ),
             confirm: ConfirmState::Idle,
             error: None,
@@ -97,6 +100,7 @@ impl NetworkEditor {
                 &wanted.trade_fetch_mode,
                 wanted.server_url.as_deref(),
                 wanted.server_auth_token.as_deref(),
+                wanted.server_extra_ca_file.as_deref(),
             )
             .map(Message::Fetch);
 
@@ -435,6 +439,7 @@ impl ProxyForm {
 struct FetchForm {
     server_url_input: String,
     server_auth_token_input: String,
+    server_extra_ca_input: String,
     expanded_server: bool,
     draft_active: bool,
     draft_tag: FetchModeTag,
@@ -452,6 +457,7 @@ pub enum FetchMsg {
     ToggleShowToken(bool),
     ServerUrlChanged(String),
     ServerAuthTokenChanged(String),
+    ServerExtraCaChanged(String),
     ToggleFetchTrades(bool),
     SelectFetchMode(FetchModeTag),
     ToggleServerConfig,
@@ -466,10 +472,14 @@ impl FetchForm {
         effective_mode: &fetcher::TradeFetchMode,
         effective_url: Option<&str>,
         effective_auth_token: Option<&str>,
+        effective_extra_ca: Option<&Path>,
     ) -> Self {
         Self {
             server_url_input: effective_url.unwrap_or("").to_string(),
             server_auth_token_input: effective_auth_token.unwrap_or("").to_string(),
+            server_extra_ca_input: effective_extra_ca
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
             expanded_server: false,
             draft_active: *effective_mode != fetcher::TradeFetchMode::Off,
             draft_tag: match effective_mode {
@@ -508,11 +518,22 @@ impl FetchForm {
         }
     }
 
+    /// The extra CA file path as typed, trimmed. Empty means no file.
+    fn trimmed_extra_ca(&self) -> Option<PathBuf> {
+        let path = self.server_extra_ca_input.trim();
+        if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        }
+    }
+
     fn server_config_pending(
         &self,
         effective_mode: &fetcher::TradeFetchMode,
         effective_url: Option<&str>,
         effective_auth: Option<&str>,
+        effective_extra_ca: Option<&Path>,
     ) -> bool {
         let draft_mode = self.build_mode();
         if draft_mode != *effective_mode {
@@ -521,6 +542,7 @@ impl FetchForm {
         if (draft_mode == fetcher::TradeFetchMode::Server
             && self.trimmed_url().as_deref() != effective_url)
             || self.trimmed_auth().as_deref() != effective_auth
+            || self.trimmed_extra_ca().as_deref() != effective_extra_ca
         {
             return true;
         }
@@ -533,6 +555,7 @@ impl FetchForm {
         effective_mode: &'a fetcher::TradeFetchMode,
         effective_url: Option<&'a str>,
         effective_auth: Option<&'a str>,
+        effective_extra_ca: Option<&'a Path>,
     ) -> Element<'a, FetchMsg> {
         let selected_tag = if self.draft_active {
             Some(self.draft_tag)
@@ -608,8 +631,24 @@ impl FetchForm {
                     .spacing(4)
                     .align_y(iced::Alignment::Center);
 
+                    let ca_file_input = row![
+                        iced::widget::space::horizontal(),
+                        text("CA file:"),
+                        tooltip(
+                            text_input("(optional) /path/ca.pem", &self.server_extra_ca_input)
+                                .on_input(FetchMsg::ServerExtraCaChanged)
+                                .width(160),
+                            Some(
+                                "PEM file for a server with its own certificate.\nA self-signed one must be made with CA:FALSE.",
+                            ),
+                            iced::widget::tooltip::Position::Top,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center);
+
                     Some(
-                        column![server_input, auth_token_input]
+                        column![server_input, auth_token_input, ca_file_input]
                             .align_x(iced::Alignment::End)
                             .spacing(6),
                     )
@@ -630,9 +669,15 @@ impl FetchForm {
         }
 
         // Pending = draft differs from the effective (applied) config
-        let pending = self.server_config_pending(effective_mode, effective_url, effective_auth);
+        let pending = self.server_config_pending(
+            effective_mode,
+            effective_url,
+            effective_auth,
+            effective_extra_ca,
+        );
         let draft_changed = pending;
         let has_server_config = effective_auth.is_some()
+            || effective_extra_ca.is_some()
             || (*effective_mode == fetcher::TradeFetchMode::Server && effective_url.is_some());
 
         let buttons: Element<'_, FetchMsg> = {
@@ -691,6 +736,10 @@ impl FetchForm {
                 self.server_auth_token_input = v;
                 *error = None;
             }
+            FetchMsg::ServerExtraCaChanged(v) => {
+                self.server_extra_ca_input = v;
+                *error = None;
+            }
             FetchMsg::ToggleFetchTrades(checked) => {
                 *error = None;
                 self.draft_active = checked;
@@ -722,12 +771,22 @@ impl FetchForm {
                 }
 
                 let mode = self.build_mode();
+                let extra_ca_file = self.trimmed_extra_ca();
+                if mode == fetcher::TradeFetchMode::Server
+                    && let Some(path) = &extra_ca_file
+                    && !(path.is_absolute() && path.is_file())
+                {
+                    *error = Some("CA file was not found.".to_string());
+                    return None;
+                }
+
                 let url = self.trimmed_url();
                 let auth_token = self.trimmed_auth();
                 return Some(Action::ApplyServerConfig {
                     mode,
                     url,
                     auth_token,
+                    extra_ca_file,
                 });
             }
             FetchMsg::Cancel => {
@@ -742,12 +801,14 @@ impl FetchForm {
                 *error = None;
                 self.server_url_input.clear();
                 self.server_auth_token_input.clear();
+                self.server_extra_ca_input.clear();
                 self.draft_active = false;
                 self.expanded_server = false;
                 return Some(Action::ApplyServerConfig {
                     mode: fetcher::TradeFetchMode::Off,
                     url: None,
                     auth_token: None,
+                    extra_ca_file: None,
                 });
             }
         }

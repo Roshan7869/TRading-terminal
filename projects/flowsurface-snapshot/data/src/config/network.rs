@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Combined network configuration.
 ///
@@ -11,6 +12,10 @@ pub struct Network {
     /// Stored in the system keychain, never persisted to JSON.
     #[serde(skip)]
     pub server_auth_token: Option<String>,
+    /// Extra root certificate (PEM file) trusted for the market-data server only.
+    /// `None` means the normal certificate store alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_extra_ca_file: Option<PathBuf>,
     pub trade_fetch_mode: TradeFetchMode,
 }
 
@@ -43,5 +48,47 @@ impl std::fmt::Display for TradeFetchMode {
             Self::Exchange => write!(f, "Exchange"),
             Self::Server => write!(f, "Server"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_json_without_extra_ca_loads_as_none() {
+        let json = r#"{"proxy":null,"server_url":"https://data.example","trade_fetch_mode":{"type":"Server"}}"#;
+        let network: Network = serde_json::from_str(json).expect("old config");
+        assert_eq!(network.server_extra_ca_file, None);
+        assert_eq!(network.trade_fetch_mode, TradeFetchMode::Server);
+    }
+
+    #[test]
+    fn for_persistence_keeps_extra_ca_file() {
+        let network = Network {
+            server_extra_ca_file: Some(PathBuf::from("/etc/flowsurface/ca.pem")),
+            ..Network::default()
+        };
+        assert_eq!(
+            network.for_persistence().server_extra_ca_file,
+            Some(PathBuf::from("/etc/flowsurface/ca.pem"))
+        );
+    }
+
+    #[test]
+    fn extra_ca_path_round_trips() {
+        let network = Network {
+            server_extra_ca_file: Some(PathBuf::from("/etc/flowsurface/ca.pem")),
+            ..Network::default()
+        };
+        let json = serde_json::to_string(&network).expect("serialize");
+        let loaded: Network = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(loaded.server_extra_ca_file, network.server_extra_ca_file);
+    }
+
+    #[test]
+    fn unset_extra_ca_is_not_written() {
+        let json = serde_json::to_string(&Network::default()).expect("serialize");
+        assert!(!json.contains("server_extra_ca_file"), "{json}");
     }
 }

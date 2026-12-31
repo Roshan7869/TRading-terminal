@@ -631,6 +631,12 @@ pub struct HeatmapIndicators {
     last_levels: Option<LevelBook>,
     /// The open multi-level bucket, keyed by its start.
     bucket_flow: Option<(UnixMs, BucketFlow)>,
+    /// Start of the bucket of the last ingested book.
+    open_bucket: Option<UnixMs>,
+    /// Set by an interrupt, until the next book arrives.
+    flow_interrupted: bool,
+    /// The bucket of the first book after a gap. Its flow is partial, so it has no value.
+    gapped_bucket: Option<UnixMs>,
     impact: PriceImpact,
     revision: u64,
 }
@@ -645,6 +651,9 @@ impl HeatmapIndicators {
             last_quotes: None,
             last_levels: None,
             bucket_flow: None,
+            open_bucket: None,
+            flow_interrupted: false,
+            gapped_bucket: None,
             impact: PriceImpact::default(),
         }
     }
@@ -765,6 +774,13 @@ impl HeatmapIndicators {
         {
             return;
         }
+        let time = timestamp.floor_to(interval);
+        if std::mem::take(&mut self.flow_interrupted) {
+            // The flow from the last book before the gap is missing from this bucket.
+            self.gapped_bucket = Some(time);
+        }
+        self.open_bucket = Some(time);
+
         self.ingest_level_flow(depth, timestamp, interval, tick_units);
         let quotes = BestQuotes::from_depth(depth);
         let previous = std::mem::replace(&mut self.last_quotes, quotes);
@@ -773,18 +789,21 @@ impl HeatmapIndicators {
         };
 
         let flow = quotes.imbalance_since(previous);
+        let gapped = self.gapped_bucket == Some(time);
         let sample = self.samples[HeatmapPanel::OrderFlowImbalance]
-            .entry(timestamp.floor_to(interval))
+            .entry(time)
             .or_insert(Sample {
                 timestamp,
                 value: None,
             });
-        let sum = match sample.value {
-            Some(IndicatorValue::OrderFlowImbalance(sum)) => sum,
-            _ => 0,
-        };
         sample.timestamp = timestamp;
-        sample.value = Some(IndicatorValue::OrderFlowImbalance(sum.saturating_add(flow)));
+        if !gapped {
+            let sum = match sample.value {
+                Some(IndicatorValue::OrderFlowImbalance(sum)) => sum,
+                _ => 0,
+            };
+            sample.value = Some(IndicatorValue::OrderFlowImbalance(sum.saturating_add(flow)));
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -805,7 +824,10 @@ impl HeatmapIndicators {
         let levels = self.config.ofi_levels;
         if self.bucket_flow.is_none_or(|(open, _)| open != time) {
             // Only closed buckets enter the regression.
-            if let Some((_, closed)) = self.bucket_flow.take() {
+            if let Some((opened, closed)) = self.bucket_flow.take()
+                && self.gapped_bucket != Some(opened)
+            {
+                // A gapped bucket has a partial flow, so the regression does not get it.
                 self.impact.push(
                     closed
                         .normalized(levels)
@@ -820,7 +842,8 @@ impl HeatmapIndicators {
             return;
         };
         flow.add(&previous, &book);
-        let value = Some(IndicatorValue::Ratio(flow.normalized(levels)));
+        let value = (self.gapped_bucket != Some(time))
+            .then(|| IndicatorValue::Ratio(flow.normalized(levels)));
         self.samples[HeatmapPanel::MultiLevelOfi].insert(time, Sample { timestamp, value });
         self.revision = self.revision.wrapping_add(1);
     }
@@ -847,7 +870,26 @@ impl HeatmapIndicators {
     }
 
     /// Forgets the last book, so no flow is measured across missing data.
+    /// The open bucket then has no flow value, because its flow is partial.
     pub fn interrupt_order_flow(&mut self) {
+        if self.last_quotes.is_some() || self.last_levels.is_some() {
+            self.flow_interrupted = true;
+            if let Some(open) = self.open_bucket {
+                for kind in [
+                    HeatmapPanel::OrderFlowImbalance,
+                    HeatmapPanel::MultiLevelOfi,
+                ] {
+                    let Some(mut newest) = self.samples[kind].last_entry() else {
+                        continue;
+                    };
+                    if *newest.key() == open && newest.get().value.is_some() {
+                        newest.get_mut().value = None;
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                }
+            }
+        }
+
         self.last_quotes = None;
         self.last_levels = None;
         self.bucket_flow = None;
@@ -1054,7 +1096,8 @@ mod order_flow_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(values, [Some(4.0), None, None, None]);
+        // The gap starts in bucket 1000, so its partial sum is not shown.
+        assert_eq!(values, [None, None, None, None]);
         let at = |time| {
             indicators.value_at(
                 HeatmapPanel::OrderFlowImbalance,
@@ -1063,8 +1106,80 @@ mod order_flow_tests {
                 100,
             )
         };
-        assert!(at(1_050).is_some());
+        assert!(at(1_050).is_none());
         assert!(at(1_150).is_none());
+    }
+
+    #[test]
+    fn flow_is_summed_per_bucket_from_book_to_book() {
+        let mut indicators =
+            HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
+        let tick = Price::min_tick_units(MinTicksize::new(0));
+        let push = |indicators: &mut HeatmapIndicators, time, bid, ask| {
+            indicators.ingest_order_flow(&book(bid, ask), UnixMs::new(time), INTERVAL, tick);
+        };
+        let value = |indicators: &HeatmapIndicators, time| match indicators.value_at(
+            HeatmapPanel::OrderFlowImbalance,
+            MinTicksize::new(0),
+            UnixMs::new(time),
+            100,
+        ) {
+            Some(IndicatorValues::OrderFlowImbalance(value)) => Some(value),
+            _ => None,
+        };
+
+        push(&mut indicators, 1_000, (100.0, 10.0), (100.1, 10.0));
+        push(&mut indicators, 1_100, (100.0, 15.0), (100.1, 10.0));
+        push(&mut indicators, 1_200, (100.1, 5.0), (100.2, 10.0));
+        assert_eq!(value(&indicators, 1_100), Some(5.0));
+        assert_eq!(value(&indicators, 1_200), Some(15.0));
+
+        let mut same_bucket =
+            HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
+        push(&mut same_bucket, 1_000, (100.0, 10.0), (100.1, 10.0));
+        push(&mut same_bucket, 1_010, (100.0, 15.0), (100.1, 10.0));
+        push(&mut same_bucket, 1_020, (100.1, 5.0), (100.2, 10.0));
+        assert_eq!(value(&same_bucket, 1_000), Some(20.0));
+    }
+
+    #[test]
+    fn a_gap_inside_a_bucket_leaves_that_bucket_without_a_value() {
+        let tick = Price::min_tick_units(MinTicksize::new(0));
+        let run = |interrupts: usize| {
+            let mut indicators =
+                HeatmapIndicators::new(HeatmapIndicatorConfig::default(), Venue::Binance);
+            let push = |indicators: &mut HeatmapIndicators, time, bid_qty| {
+                indicators.ingest_order_flow(
+                    &book((100.0, bid_qty), (101.0, 4.0)),
+                    UnixMs::new(time),
+                    INTERVAL,
+                    tick,
+                );
+            };
+            push(&mut indicators, 1_000, 5.0);
+            push(&mut indicators, 1_010, 6.0);
+            for _ in 0..interrupts {
+                indicators.interrupt_order_flow();
+            }
+            push(&mut indicators, 1_050, 9.0);
+            push(&mut indicators, 1_110, 12.0);
+            let value = |time| match indicators.value_at(
+                HeatmapPanel::OrderFlowImbalance,
+                MinTicksize::new(0),
+                UnixMs::new(time),
+                100,
+            ) {
+                Some(IndicatorValues::OrderFlowImbalance(value)) => Some(value),
+                _ => None,
+            };
+            (value(1_000), value(1_050), value(1_110))
+        };
+
+        // The gap started and ended in bucket 1000, so it stays gapped.
+        // Bucket 1100 starts after the gap and is normal: +3 from 9 to 12.
+        assert_eq!(run(1), (None, None, Some(3.0)));
+        // Two interrupts in a row are the same as one.
+        assert_eq!(run(2), run(1));
     }
 
     #[test]
@@ -1115,8 +1230,8 @@ mod liquidity_panel_tests {
         push(&mut indicators, 1_200, 50.0);
 
         let kind = HeatmapPanel::MultiLevelOfi;
-        // +2 over an average size of (3 + 1) / 2.
-        assert_eq!(at(&indicators, kind, 1_100), Some(1.0));
+        // Bucket 1100 holds the gap, so it has no value.
+        assert_eq!(at(&indicators, kind, 1_100), None);
         assert_eq!(at(&indicators, kind, 1_200), None);
         // Too few closed buckets for an impact estimate.
         assert_eq!(at(&indicators, HeatmapPanel::PriceImpact, 1_100), None);

@@ -2867,6 +2867,25 @@ impl Dashboard {
                 {
                     if pane_state.ingest_live_kline(stream, kline, meta, 0) {
                         accepted = true;
+                        #[cfg(feature = "parity-capture")]
+                        if let pane::Content::Kline {
+                            chart: Some(chart), ..
+                        } = &pane_state.content
+                            && !matches!(
+                                dispatch_source,
+                                Some(FeedSource::Demo | FeedSource::Replay | FeedSource::Paper)
+                            )
+                        {
+                            let captured_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            crate::parity_capture::offer_snapshot(
+                                chart.series(),
+                                chart.basis(),
+                                captured_ms,
+                            );
+                        }
                         if dispatch_source == Some(FeedSource::Demo) {
                             painted_demo_panes.push(pane_state.unique_id());
                         }
