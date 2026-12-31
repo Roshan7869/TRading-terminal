@@ -14,7 +14,7 @@ use crate::chart::kline::orderflow::ValueAreaCache;
 use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
 use crate::chart::kline::studies::analysis::base_amount;
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
-use crate::chart::kline::studies::big_trades::{BigTradesCache, ClusterSettings};
+use crate::chart::kline::studies::big_trades::{AutoStatus, BigTradesCache, BigTradesSetup};
 use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
     ProfilePeriod, ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
@@ -1992,26 +1992,30 @@ impl KlineSeries {
 
     /// Rebuilds the big-trade cache for `threshold`, or drops it when no study needs it.
     /// Linear in `raw_trades`, which is the cost the caller opts into off the live path.
-    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
-        let Some((threshold, cluster)) = settings else {
+    pub fn configure_big_trades(&mut self, setup: Option<BigTradesSetup>) {
+        let Some(setup) = setup else {
             self.big_trades_cache = None;
             return;
         };
         if self
             .big_trades_cache
             .as_ref()
-            .is_some_and(|cache| cache.matches(threshold, cluster))
+            .is_some_and(|cache| cache.matches(setup))
         {
             return;
         }
         self.big_trades_cache = Some(BigTradesCache::new(
-            threshold,
-            cluster,
+            setup,
             &self.raw_trades,
             self.raw_base,
             &self.ticker_info,
             self.basis(),
         ));
+    }
+
+    /// Learning progress of the automatic bubble limit, when the cache uses one.
+    pub fn big_trades_auto_status(&self) -> Option<AutoStatus> {
+        self.big_trades_cache.as_ref()?.auto_status()
     }
 
     /// Requires a time-based series; tick-series entries follow trade arrival order.
@@ -2677,6 +2681,14 @@ mod tests {
     use super::*;
     use exchange::{Ticker, Volume, adapter::Exchange, unit::MinTicksize};
 
+    fn fixed_setup(threshold: u64) -> BigTradesSetup {
+        BigTradesSetup {
+            cluster: crate::chart::kline::ClusterSettings::defaults(),
+            mode: crate::chart::kline::ThresholdMode::Fixed,
+            fixed: threshold,
+        }
+    }
+
     /// Tick series of 5-trade bars whose history is capped at `cap` bars.
     fn capped_tick_series(cap: usize) -> KlineSeries {
         let ticker_info = TickerInfo::new(
@@ -2815,7 +2827,7 @@ mod tests {
     fn a_big_trade_stays_on_its_own_bar_after_older_bars_are_dropped() {
         let mut series = capped_tick_series(100);
         // Notional is 10 or 1000 (base) and 10 or 1 (quote): the threshold of 5 splits both.
-        series.configure_big_trades(Some((5, ClusterSettings::defaults())));
+        series.configure_big_trades(Some(fixed_setup(5)));
         let tape: Vec<Trade> = (0..1_300u64)
             .map(|i| {
                 let qty = if i % 10 == 0 { 10.0 } else { 1.0 };
@@ -2846,7 +2858,7 @@ mod tests {
     #[test]
     fn preserved_raw_trades_rebase_to_ordinal_zero_on_a_new_tick_basis() {
         let mut series = capped_tick_series(3);
-        series.configure_big_trades(Some((3, ClusterSettings::defaults())));
+        series.configure_big_trades(Some(fixed_setup(3)));
         let tape = capped_tape(400);
         for chunk in tape.chunks(37) {
             series.insert_tick_trades(chunk);

@@ -1586,9 +1586,11 @@ fn study_cfg_view(
     study: KlineStudy,
     basis: data::chart::Basis,
     theme_accents: ThemeAccents,
+    auto_status: Option<data::chart::kline::AutoStatus>,
 ) -> (inspector::InspectorTab, Element<'static, Message>) {
     let content_for_tab = |tab| {
-        study::view(study, basis, theme_accents, tab).map(|content| content.map(Message::Study))
+        study::view(study, basis, theme_accents, tab, auto_status)
+            .map(|content| content.map(Message::Study))
     };
 
     inspector::tabbed_content(
@@ -1868,7 +1870,9 @@ impl SettingsTarget {
             ),
             SettingsTarget::Study(modal) => {
                 let study = context.studies.study(modal.study_id())?;
-                let (tab, content) = study_cfg_view(*modal, study, context.basis, theme_accents);
+                let auto_status = context.data.big_trades_auto_status();
+                let (tab, content) =
+                    study_cfg_view(*modal, study, context.basis, theme_accents, auto_status);
                 return Some((Some(tab), content.map(ChartMessage::Settings)));
             }
         };

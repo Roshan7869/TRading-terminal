@@ -1,3 +1,4 @@
+pub mod quantile_sketch;
 use chrono::{DateTime, Datelike, Timelike};
 use serde::{Deserialize, Deserializer};
 
