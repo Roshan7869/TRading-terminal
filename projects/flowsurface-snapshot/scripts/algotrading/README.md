@@ -254,9 +254,12 @@ open time `t` that is larger than the one before it, including after a restart.
   was down. A lock file (`<out file>.lock`) stops a second worker on the same file.
 - Stop with Ctrl-C or SIGTERM; the current step finishes first.
 
-The session line also carries `stoploss`, `minimal_roi`, `trailing_stop` and
-`not_modelled`. The worker itself applies none of ROI, trailing stop or custom
-callbacks; the signals are the raw entry and exit columns only.
+The session line also carries `stoploss`, `minimal_roi`, `trailing_stop`, `not_modelled`,
+and the trailing and ROI settings `trailing_stop_positive`, `trailing_stop_positive_offset`,
+`trailing_only_offset_is_reached` and `ignore_roi_if_entry_signal`. The worker itself applies
+none of ROI, trailing stop or custom callbacks; the signals are the raw entry and exit columns
+only. A worker that does not send the four settings cannot be approved for a strategy with
+`minimal_roi` or `trailing_stop`: restart it with this `live_worker.py`.
 
 **In the terminal.** Open a chart of the same Binance USDT perpetual, then the Paper
 orders drawer:
@@ -269,6 +272,11 @@ orders drawer:
 Entries are market orders with the strategy's `stoploss` as the stop. Show only, Remove
 or changed code stop new entries, but a position the strategy opened still closes on its
 exit signal. A position you also traded by hand is left alone.
+
+The take-profit (`minimal_roi`) and trailing stop are applied by the terminal, not the
+worker: while the app is open and the pair's chart is open, it checks them on the live
+price once a second and closes the position when one is reached. Research judges the same
+rules on candles, so the exit price in research can differ from the live one.
 
 ## Tests
 

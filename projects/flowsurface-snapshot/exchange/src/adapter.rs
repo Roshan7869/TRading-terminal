@@ -21,6 +21,7 @@ use std::{str::FromStr, sync::Arc};
 pub use client::{AdapterHandles, MAX_KLINE_STREAMS_PER_STREAM, MAX_TRADE_TICKERS_PER_STREAM};
 pub use hub::bybit::fetch::parse_bybit_kline_json;
 pub use proxy::Proxy;
+pub use ws::feed_counters;
 
 pub fn allowed_multipliers_for_min_tick(min_ticksize: crate::unit::MinTicksize) -> &'static [u16] {
     hub::hyperliquid::allowed_multipliers_for_min_tick(min_ticksize)

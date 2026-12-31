@@ -62,10 +62,18 @@ fn main() {
 
     std::thread::spawn(data::cleanup_old_market_data);
 
+    let soak = match perf::soak_plan_from_env(|key| std::env::var(key).ok()) {
+        Ok(plan) => plan.map(|plan| std::time::Duration::from_secs(plan.secs)),
+        Err(error) => {
+            logger::report_stderr(&error.to_string());
+            std::process::exit(64);
+        }
+    };
+
     let boot = data::load_boot_settings();
 
     let daemon = iced::daemon(
-        move || Flowsurface::new(boot),
+        move || Flowsurface::new(boot, soak),
         Flowsurface::update,
         Flowsurface::view,
     )
@@ -149,7 +157,7 @@ enum Message {
 }
 
 impl Flowsurface {
-    fn new(boot: data::BootSettings) -> (Self, Task<Message>) {
+    fn new(boot: data::BootSettings, soak: Option<std::time::Duration>) -> (Self, Task<Message>) {
         let saved_state = layout::load_saved_state();
 
         let (main_window_id, open_main_window) = {
@@ -186,7 +194,7 @@ impl Flowsurface {
             boot,
         );
         let network = Deferred::new(saved_state.network);
-        let perf = perf::Perf::new(perf::soak_from_env());
+        let perf = perf::Perf::new(soak);
         // A soak run ends without the normal shutdown, so it must not record.
         let recording = recording::RecordingControl::new(if perf.is_soak() {
             data::RecordingSettings::default()
@@ -375,7 +383,19 @@ impl Flowsurface {
             }
             Message::Tick(now) => {
                 if let perf::TickOutcome::SoakFinished(report) = self.perf.on_frame(now) {
-                    std::process::exit(perf::finish_soak(&report));
+                    let context = match self.layout_manager.active_dashboard() {
+                        Some(dashboard) => {
+                            dashboard.observe_run_context(report.feed_delivered_events.unwrap_or(0))
+                        }
+                        None => data::perf::RunContext {
+                            feed_source: "unknown".to_string(),
+                            pane_feed_sources: Vec::new(),
+                            pane_count: 0,
+                            scanner_open: false,
+                            feed_events_delivered: report.feed_delivered_events.unwrap_or(0),
+                        },
+                    };
+                    std::process::exit(perf::finish_soak(&report, &context));
                 }
 
                 let main_window_id = self.main_window.id;

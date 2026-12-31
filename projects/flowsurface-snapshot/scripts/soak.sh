@@ -1,43 +1,38 @@
 #!/usr/bin/env bash
-# Deterministic acceptance soak harness for flowsurface.
+# Soak harness for flowsurface: one demo run, evidence under <output-dir>/demo/.
 #
 # Usage:
-#   scripts/soak.sh [minutes]
-#   scripts/soak.sh [--minutes N] [--mode demo|replay|live-public]
-#                   [--matrix list] [--fixture path] [--output-dir path]
-#                   [--scripted] [--dry-run]
+#   scripts/soak.sh [minutes] [--mode demo] [--output-dir path] [--dry-run]
 #
-#   minutes          positive integer length per matrix cell (default 30)
+#   minutes          positive integer run length in minutes (default 30)
 #   FLOWSURFACE_BIN  optional path to an existing binary; skips the release build
 #
-# Modes keep evidence strictly separated under <output-dir>/<mode>/<config_id>/:
-#   demo         -> DEMO         (offline synthetic workspace)
-#   replay       -> Replay       (deterministic SHA-256-verified JSONL fixture)
-#   live-public  -> LivePublicFeed (public exchange feed; never mixed with demo/replay)
+# Only demo runs today: the app can only open the demo workspace. Other modes,
+# --matrix and --fixture exit 64 until the app can run them.
 #
-# Default matrix runs all 4 configurations with the scripted (non-interactive) driver:
-#   1pane-scanner-off, 1pane-scanner-on, multi-pane-scanner-off, multi-pane-scanner-on
+# The evidence class comes only from the app's report: run_context.feed_source
+# must be "demo", which makes the manifest DEMO. Any other value, or a report
+# without it, exits 67; the evidence folder is then renamed to <demo>-INVALID.
 #
-# Exit codes from the app are preserved (aggregated worst-case across the matrix):
+# Exit codes from the app are preserved:
 #   0  pass            every performance target was met
 #   1  target missed   at least one performance target was missed
 #   2  report failed   the perf report could not be written
 #   3  not enough data the run did not collect enough input or frames to judge
 #   other              the app crashed; its data dir is kept for the logs
-# A run that ends without a report (window closed early, failed start) is not a
-# result: the script exits with 65 and keeps the data dir.
-#
-# Script-level errors use 64 (bad usage), 65 (no report), and 66 (binary/fixture not found).
+# Script-level errors:
+#   64 bad usage, 65 no report (data dir kept), 66 binary not found,
+#   67 report does not match a demo run (evidence renamed to -INVALID).
 
 set -euo pipefail
 
 readonly EXIT_USAGE=64
 readonly EXIT_NO_REPORT=65
 readonly EXIT_NO_BINARY=66
+readonly EXIT_INVALID_EVIDENCE=67
 readonly REPORT_NAME="perf-report.json"
-readonly DEFAULT_MATRIX="1pane-scanner-off,1pane-scanner-on,multi-pane-scanner-off,multi-pane-scanner-on"
-readonly DEFAULT_FIXTURE="data/tests/fixtures/bybit_btcusdt_comparative.jsonl"
-readonly DEFAULT_SEED="20260101"
+readonly MODE="demo"
+readonly NOT_WIRED="is not wired to the app yet; only demo runs today"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -62,19 +57,15 @@ usage() {
 Usage: scripts/soak.sh [minutes] [options]
 
 Options:
-  --minutes N          Positive integer duration per matrix cell (default: 30)
-  --mode MODE          Evidence class: demo | replay | live-public (default: demo)
-  --matrix LIST        Comma-separated configs from:
-                         1pane-scanner-off,1pane-scanner-on,
-                         multi-pane-scanner-off,multi-pane-scanner-on
-                       (default: all 4 configs)
-  --fixture PATH       Replay JSONL fixture (default for replay mode:
-                         data/tests/fixtures/bybit_btcusdt_comparative.jsonl)
-  --output-dir PATH    Root directory for separated evidence artifacts
+  --minutes N          Positive integer run length in minutes (default: 30)
+  --mode demo          Evidence class; only demo runs today (default: demo)
+  --output-dir PATH    Root for evidence; the run is written to PATH/demo
                        (default: ./soak-evidence)
-  --scripted           Use deterministic non-interactive scripted driver (default)
-  --dry-run            Validate inputs, hash replay fixture, print matrix plan, exit 0
+  --dry-run            Validate inputs, print the plan, exit 0
   -h, --help           Show this help message
+
+Environment:
+  FLOWSURFACE_BIN      Existing binary to run; skips the release build
 EOF
 }
 
@@ -85,40 +76,6 @@ describe_exit_code() {
         2) echo "report failed: the perf report could not be written" ;;
         3) echo "not enough data: the run did not collect enough input or frames to judge" ;;
         *) echo "crash: the app exited with code $1" ;;
-    esac
-}
-
-exit_priority() {
-    case "$1" in
-        0) echo 0 ;;
-        3) echo 1 ;;
-        1) echo 2 ;;
-        2) echo 3 ;;
-        *) echo 4 ;;
-    esac
-}
-
-sha256_file() {
-    local file="$1"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -- "$file" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 -- "$file" | awk '{print $1}'
-    else
-        echo "error: neither sha256sum nor shasum is available to hash $file" >&2
-        exit "$EXIT_NO_BINARY"
-    fi
-}
-
-evidence_class_for_mode() {
-    case "$1" in
-        demo) echo "DEMO" ;;
-        replay) echo "Replay" ;;
-        live-public) echo "LivePublicFeed" ;;
-        *)
-            echo "error: invalid --mode '$1' (expected demo, replay, or live-public)" >&2
-            exit "$EXIT_USAGE"
-            ;;
     esac
 }
 
@@ -137,36 +94,49 @@ validate_positive_minutes() {
     echo "$((10#$raw))"
 }
 
-config_panes() {
-    case "$1" in
-        1pane-scanner-off|1pane-scanner-on) echo "1pane" ;;
-        multi-pane-scanner-off|multi-pane-scanner-on) echo "multi-pane" ;;
-        *)
-            echo "error: unknown matrix config '$1'" >&2
-            exit "$EXIT_USAGE"
-            ;;
-    esac
+# Prints run_context.feed_source from the report, or nothing when it is absent.
+read_feed_source() {
+    local value
+    value="$(sed -n 's/^[[:space:]]*"feed_source": "\([^"]*\)".*/\1/p' "$1" 2>/dev/null || true)"
+    printf '%s\n' "${value%%$'\n'*}"
 }
 
-config_scanner() {
-    case "$1" in
-        1pane-scanner-off|multi-pane-scanner-off) echo "off" ;;
-        1pane-scanner-on|multi-pane-scanner-on) echo "on" ;;
-        *)
-            echo "error: unknown matrix config '$1'" >&2
-            exit "$EXIT_USAGE"
-            ;;
-    esac
+write_manifest() {
+    local path="$1" feed_json="null"
+    if [ -n "$feed_source" ]; then
+        feed_json="\"$feed_source\""
+    fi
+    cat > "$path" <<EOF
+{
+  "evidence_class": "$evidence_class",
+  "mode": "$MODE",
+  "feed_source": $feed_json,
+  "soak_secs": $soak_secs,
+  "report_present": $report_present,
+  "app_exit_code": $code,
+  "exit_code": $final_code,
+  "status": "$status"
+}
+EOF
+}
+
+# Renames the evidence folder to <demo>-<suffix>, or <demo>-<suffix>-2, -3 ...
+# when that name is taken. Nothing is deleted.
+move_aside() {
+    local base="${EVIDENCE_DIR}-$1" n=2
+    local target="$base"
+    while [ -e "$target" ]; do
+        target="$base-$n"
+        n=$((n + 1))
+    done
+    mv -- "$EVIDENCE_DIR" "$target"
+    echo "Evidence renamed to $target" >&2
 }
 
 # ---- argument parsing -------------------------------------------------------
 
 minutes=""
-mode="demo"
-matrix_raw="$DEFAULT_MATRIX"
-fixture_arg=""
 output_dir="$CALLER_DIR/soak-evidence"
-driver="scripted"
 dry_run=0
 
 while [ $# -gt 0 ]; do
@@ -178,27 +148,20 @@ while [ $# -gt 0 ]; do
             ;;
         --mode)
             [ $# -ge 2 ] || { echo "error: --mode requires a value" >&2; exit "$EXIT_USAGE"; }
-            mode="$2"
+            if [ "$2" != "$MODE" ]; then
+                echo "error: mode '$2' $NOT_WIRED" >&2
+                exit "$EXIT_USAGE"
+            fi
             shift 2
             ;;
-        --matrix)
-            [ $# -ge 2 ] || { echo "error: --matrix requires a value" >&2; exit "$EXIT_USAGE"; }
-            matrix_raw="$2"
-            shift 2
-            ;;
-        --fixture)
-            [ $# -ge 2 ] || { echo "error: --fixture requires a value" >&2; exit "$EXIT_USAGE"; }
-            fixture_arg="$2"
-            shift 2
+        --matrix|--fixture)
+            echo "error: $1 $NOT_WIRED" >&2
+            exit "$EXIT_USAGE"
             ;;
         --output-dir)
             [ $# -ge 2 ] || { echo "error: --output-dir requires a value" >&2; exit "$EXIT_USAGE"; }
             output_dir="$2"
             shift 2
-            ;;
-        --scripted)
-            driver="scripted"
-            shift
             ;;
         --dry-run)
             dry_run=1
@@ -229,65 +192,20 @@ done
 minutes="${minutes:-30}"
 minutes="$(validate_positive_minutes "$minutes")"
 soak_secs=$((minutes * 60))
-evidence_class="$(evidence_class_for_mode "$mode")"
 
 case "$output_dir" in
     /*) ;;
     *) output_dir="$CALLER_DIR/$output_dir" ;;
 esac
-
-IFS=',' read -r -a MATRIX_CONFIGS <<< "$matrix_raw"
-if [ "${#MATRIX_CONFIGS[@]}" -eq 0 ]; then
-    echo "error: --matrix must contain at least one config" >&2
-    exit "$EXIT_USAGE"
-fi
-for cfg in "${MATRIX_CONFIGS[@]}"; do
-    _panes="$(config_panes "$cfg")"
-    _scanner="$(config_scanner "$cfg")"
-done
-
-fixture_abs=""
-fixture_sha256=""
-if [ "$mode" = "replay" ]; then
-    if [ -n "$fixture_arg" ]; then
-        case "$fixture_arg" in
-            /*) fixture_abs="$fixture_arg" ;;
-            *) fixture_abs="$CALLER_DIR/$fixture_arg" ;;
-        esac
-    else
-        fixture_abs="$PROJECT_DIR/$DEFAULT_FIXTURE"
-    fi
-    if [ ! -f "$fixture_abs" ]; then
-        echo "error: replay fixture not found: $fixture_abs" >&2
-        exit "$EXIT_NO_BINARY"
-    fi
-    fixture_sha256="$(sha256_file "$fixture_abs")"
-elif [ -n "$fixture_arg" ]; then
-    echo "error: --fixture is only valid with --mode replay (keeps DEMO, Replay, and LivePublicFeed evidence separate)" >&2
-    exit "$EXIT_USAGE"
-fi
-
-# Strictly separated root for this evidence class only.
-MODE_EVIDENCE_DIR="$output_dir/$mode"
+EVIDENCE_DIR="$output_dir/$MODE"
 
 # ---- dry-run plan -----------------------------------------------------------
 
 if [ "$dry_run" -eq 1 ]; then
     echo "Soak dry-run plan:"
-    echo "  evidence_class: $evidence_class"
-    echo "  mode:           $mode"
-    echo "  driver:         $driver (non-interactive deterministic)"
-    echo "  seed:           $DEFAULT_SEED"
-    echo "  minutes/cell:   $minutes (${soak_secs}s)"
-    echo "  evidence_dir:   $MODE_EVIDENCE_DIR"
-    if [ "$mode" = "replay" ]; then
-        echo "  fixture:        $fixture_abs"
-        echo "  fixture_sha256: $fixture_sha256"
-    fi
-    echo "  matrix (${#MATRIX_CONFIGS[@]} configs):"
-    for cfg in "${MATRIX_CONFIGS[@]}"; do
-        echo "    - $cfg (panes=$(config_panes "$cfg"), scanner=$(config_scanner "$cfg")) -> $MODE_EVIDENCE_DIR/$cfg/"
-    done
+    echo "  mode:           $MODE (evidence_class DEMO)"
+    echo "  minutes:        $minutes (${soak_secs}s)"
+    echo "  evidence_dir:   $EVIDENCE_DIR"
     exit 0
 fi
 
@@ -314,159 +232,76 @@ else
     fi
 fi
 
-# ---- run matrix -------------------------------------------------------------
+# ---- run --------------------------------------------------------------------
 
-mkdir -p -- "$MODE_EVIDENCE_DIR"
-
-worst_code=0
-worst_prio=0
-summary_entries=()
-
-for cfg in "${MATRIX_CONFIGS[@]}"; do
-    panes="$(config_panes "$cfg")"
-    scanner="$(config_scanner "$cfg")"
-    cell_dir="$MODE_EVIDENCE_DIR/$cfg"
-    mkdir -p -- "$cell_dir"
-
-    data_dir="$(mktemp -d "${TMPDIR:-/tmp}/flowsurface-soak-${mode}-${cfg}.XXXXXX")"
-    DATA_DIRS+=("$data_dir")
-
-    echo
-    echo "Soak cell: evidence=$evidence_class config=$cfg panes=$panes scanner=$scanner driver=$driver duration=${minutes}m (${soak_secs}s)"
-    echo "Data dir:  $data_dir"
-    echo "Evidence:  $cell_dir"
-    if [ "$mode" = "replay" ]; then
-        echo "Fixture:   $fixture_abs (sha256=$fixture_sha256)"
-    fi
-
-    code=0
-    if [ "$mode" = "replay" ]; then
-        FLOWSURFACE_DATA_PATH="$data_dir" \
-        FLOWSURFACE_SOAK_SECS="$soak_secs" \
-        FLOWSURFACE_SOAK_DRIVER="$driver" \
-        FLOWSURFACE_SOAK_MODE="$mode" \
-        FLOWSURFACE_SOAK_EVIDENCE_CLASS="$evidence_class" \
-        FLOWSURFACE_SOAK_CONFIG="$cfg" \
-        FLOWSURFACE_SOAK_PANES="$panes" \
-        FLOWSURFACE_SOAK_SCANNER="$scanner" \
-        FLOWSURFACE_SOAK_SEED="$DEFAULT_SEED" \
-        FLOWSURFACE_SOAK_FIXTURE="$fixture_abs" \
-        FLOWSURFACE_SOAK_FIXTURE_SHA256="$fixture_sha256" \
-            "$BIN" || code=$?
-    else
-        FLOWSURFACE_DATA_PATH="$data_dir" \
-        FLOWSURFACE_SOAK_SECS="$soak_secs" \
-        FLOWSURFACE_SOAK_DRIVER="$driver" \
-        FLOWSURFACE_SOAK_MODE="$mode" \
-        FLOWSURFACE_SOAK_EVIDENCE_CLASS="$evidence_class" \
-        FLOWSURFACE_SOAK_CONFIG="$cfg" \
-        FLOWSURFACE_SOAK_PANES="$panes" \
-        FLOWSURFACE_SOAK_SCANNER="$scanner" \
-        FLOWSURFACE_SOAK_SEED="$DEFAULT_SEED" \
-            "$BIN" || code=$?
-    fi
-
-    status_label="$(describe_exit_code "$code")"
-    report_copied="false"
-    report_src="$data_dir/$REPORT_NAME"
-
-    case "$code" in
-        0|1|3)
-            if [ -f "$report_src" ]; then
-                cp -- "$report_src" "$cell_dir/$REPORT_NAME"
-                report_copied="true"
-                # Keep top-level copy only for single-cell backwards compatibility.
-                if [ "${#MATRIX_CONFIGS[@]}" -eq 1 ]; then
-                    cp -- "$report_src" "$CALLER_DIR/$REPORT_NAME"
-                fi
-                echo "Perf report written to $cell_dir/$REPORT_NAME:"
-                cat -- "$cell_dir/$REPORT_NAME"
-                echo
-            else
-                KEEP_DATA=1
-                code="$EXIT_NO_REPORT"
-                status_label="incomplete run: app exited without writing $REPORT_NAME"
-                echo "Incomplete run for $cfg: no report written. Data kept at: $data_dir" >&2
-            fi
-            ;;
-        2)
-            KEEP_DATA=1
-            echo "Report write failed for $cfg (exit code 2). Data kept at: $data_dir" >&2
-            ;;
-        *)
-            KEEP_DATA=1
-            echo "The app crashed for $cfg with exit code $code. Data kept at: $data_dir" >&2
-            ;;
-    esac
-
-    if [ "$mode" = "replay" ]; then
-        fixture_json="\"$fixture_abs\""
-        fixture_sha_json="\"$fixture_sha256\""
-    else
-        fixture_json="null"
-        fixture_sha_json="null"
-    fi
-
-    manifest_path="$cell_dir/run-manifest.json"
-    cat > "$manifest_path" <<EOF
-{
-  "evidence_class": "$evidence_class",
-  "mode": "$mode",
-  "config_id": "$cfg",
-  "panes": "$panes",
-  "scanner": "$scanner",
-  "driver": "$driver",
-  "seed": $DEFAULT_SEED,
-  "soak_secs": $soak_secs,
-  "fixture_path": $fixture_json,
-  "fixture_sha256": $fixture_sha_json,
-  "report_present": $report_copied,
-  "exit_code": $code,
-  "status": "$status_label"
-}
-EOF
-    summary_entries+=("    {\"config_id\": \"$cfg\", \"panes\": \"$panes\", \"scanner\": \"$scanner\", \"exit_code\": $code, \"report_present\": $report_copied, \"manifest\": \"$manifest_path\"}")
-
-    echo "Cell $cfg exit code $code: $status_label"
-    prio="$(exit_priority "$code")"
-    if [ "$prio" -gt "$worst_prio" ]; then
-        worst_prio="$prio"
-        worst_code="$code"
-    fi
-done
-
-# ---- isolated per-mode matrix summary ---------------------------------------
-
-summary_path="$MODE_EVIDENCE_DIR/matrix-summary.json"
-{
-    echo "{"
-    echo "  \"evidence_class\": \"$evidence_class\","
-    echo "  \"mode\": \"$mode\","
-    echo "  \"driver\": \"$driver\","
-    echo "  \"seed\": $DEFAULT_SEED,"
-    echo "  \"soak_secs_per_cell\": $soak_secs,"
-    if [ "$mode" = "replay" ]; then
-        echo "  \"fixture_path\": \"$fixture_abs\","
-        echo "  \"fixture_sha256\": \"$fixture_sha256\","
-    else
-        echo "  \"fixture_path\": null,"
-        echo "  \"fixture_sha256\": null,"
-    fi
-    echo "  \"overall_exit_code\": $worst_code,"
-    echo "  \"cells\": ["
-    last_idx=$((${#summary_entries[@]} - 1))
-    for i in "${!summary_entries[@]}"; do
-        if [ "$i" -lt "$last_idx" ]; then
-            echo "${summary_entries[$i]},"
-        else
-            echo "${summary_entries[$i]}"
-        fi
-    done
-    echo "  ]"
-    echo "}"
-} > "$summary_path"
+# Evidence of an earlier run stays, but never next to this run's manifest.
+if [ -e "$EVIDENCE_DIR" ]; then
+    move_aside previous
+fi
+mkdir -p -- "$EVIDENCE_DIR"
+data_dir="$(mktemp -d "${TMPDIR:-/tmp}/flowsurface-soak-$MODE.XXXXXX")"
+DATA_DIRS+=("$data_dir")
 
 echo
-echo "Matrix summary ($evidence_class) written to $summary_path"
-echo "Overall exit code $worst_code: $(describe_exit_code "$worst_code")"
-exit "$worst_code"
+echo "Soak run: evidence=DEMO mode=$MODE duration=${minutes}m (${soak_secs}s)"
+echo "Data dir: $data_dir"
+echo "Evidence: $EVIDENCE_DIR"
+
+code=0
+FLOWSURFACE_DATA_PATH="$data_dir" \
+FLOWSURFACE_SOAK_SECS="$soak_secs" \
+FLOWSURFACE_SOAK_MODE="$MODE" \
+    "$BIN" || code=$?
+
+# ---- judge the evidence -----------------------------------------------------
+
+report_src="$data_dir/$REPORT_NAME"
+report_present="false"
+feed_source=""
+evidence_class="NONE"
+final_code="$code"
+status="$(describe_exit_code "$code")"
+
+case "$code" in
+    0|1|3)
+        if [ -f "$report_src" ]; then
+            report_present="true"
+            cp -- "$report_src" "$EVIDENCE_DIR/$REPORT_NAME"
+            feed_source="$(read_feed_source "$report_src")"
+            if [ "$feed_source" = "demo" ]; then
+                evidence_class="DEMO"
+                echo "Perf report written to $EVIDENCE_DIR/$REPORT_NAME:"
+                cat -- "$EVIDENCE_DIR/$REPORT_NAME"
+                echo
+            else
+                evidence_class="INVALID"
+                final_code="$EXIT_INVALID_EVIDENCE"
+                status="invalid: report feed_source is '${feed_source:-missing}', not demo"
+                KEEP_DATA=1
+                echo "error: $status" >&2
+            fi
+        else
+            KEEP_DATA=1
+            final_code="$EXIT_NO_REPORT"
+            status="incomplete run: app exited without writing $REPORT_NAME"
+            echo "Incomplete run: no report written. Data kept at: $data_dir" >&2
+        fi
+        ;;
+    2)
+        KEEP_DATA=1
+        echo "Report write failed (exit code 2). Data kept at: $data_dir" >&2
+        ;;
+    *)
+        KEEP_DATA=1
+        echo "The app crashed with exit code $code. Data kept at: $data_dir" >&2
+        ;;
+esac
+
+write_manifest "$EVIDENCE_DIR/run-manifest.json"
+
+if [ "$evidence_class" = "INVALID" ]; then
+    move_aside INVALID
+fi
+
+echo "Result $final_code: $status"
+exit "$final_code"

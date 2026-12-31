@@ -154,21 +154,84 @@ pub struct Report {
     pub memory_mib: Option<f64>,
     pub memory_peak_mib: Option<f64>,
     pub memory_growth_mib_per_hour: Option<f64>,
-    pub silent_dropped_events: u64,
+    /// `None` when no feed event was measured.
+    pub silent_dropped_events: Option<u64>,
+    pub feed_delivered_events: Option<u64>,
+    /// Shown for information only; not part of any outcome.
+    pub input_latency_dropped: u64,
     pub queue_high_waters: BTreeMap<String, QueueHighWater>,
     pub input_to_paint_outcome: Outcome,
     pub frame_rate_outcome: Outcome,
     pub silent_drops_outcome: Outcome,
     pub queue_high_water_outcome: Outcome,
     pub memory_outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<RunContext>,
+}
+
+/// What the run was fed with, read from the panes when the run ends.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunContext {
+    /// "demo", "replay", "live-public", "mixed" or "unknown".
+    pub feed_source: String,
+    pub pane_feed_sources: Vec<String>,
+    pub pane_count: usize,
+    pub scanner_open: bool,
+    pub feed_events_delivered: u64,
+}
+
+/// Feed source of a run from the sources of its panes. Any mix, or a pane
+/// with no source ("none"), gives "mixed"; no panes give "unknown".
+pub fn feed_source_of(pane_sources: &[&str]) -> &'static str {
+    let Some(first) = pane_sources.first() else {
+        return "unknown";
+    };
+    if pane_sources
+        .iter()
+        .any(|source| source != first || *source == "none")
+    {
+        return "mixed";
+    }
+    match *first {
+        "demo" => "demo",
+        "replay" => "replay",
+        "live-public" => "live-public",
+        _ => "unknown",
+    }
+}
+
+/// Outcome of the dropped-events check. Nothing delivered means nothing was
+/// measured, so it is never a pass.
+pub fn silent_drops_outcome(dropped: Option<u64>, delivered: Option<u64>, max: u64) -> Outcome {
+    match (dropped, delivered) {
+        (Some(dropped), Some(delivered)) if delivered > 0 => {
+            if dropped > max {
+                Outcome::Fail
+            } else {
+                Outcome::Pass
+            }
+        }
+        _ => Outcome::NotMeasured,
+    }
 }
 
 impl Report {
     pub fn outcome(&self) -> Outcome {
+        // A demo run has no exchange feed, so its drop check can never be
+        // measured; it is left out rather than failing every demo run.
+        let feed_check = match &self.run_context {
+            Some(context)
+                if context.feed_source == "demo"
+                    && self.silent_drops_outcome == Outcome::NotMeasured =>
+            {
+                Outcome::Pass
+            }
+            _ => self.silent_drops_outcome,
+        };
         let outcomes = [
             self.input_to_paint_outcome,
             self.frame_rate_outcome,
-            self.silent_drops_outcome,
+            feed_check,
             self.queue_high_water_outcome,
             self.memory_outcome,
         ];
@@ -194,7 +257,9 @@ pub struct PerfMonitor {
     update_time: DurationHistogram,
     memory: Vec<(Duration, u64)>,
     peak_memory_bytes: u64,
-    silent_dropped_events: u64,
+    feed_delivered: u64,
+    feed_dropped: u64,
+    input_latency_dropped: u64,
     queue_high_waters: BTreeMap<String, QueueHighWater>,
 }
 
@@ -223,8 +288,14 @@ impl PerfMonitor {
         self.memory.push((elapsed, bytes));
     }
 
-    pub fn record_silent_dropped_events(&mut self, count: u64) {
-        self.silent_dropped_events = self.silent_dropped_events.saturating_add(count);
+    /// Feed events delivered and dropped since the previous read.
+    pub fn record_feed_counts(&mut self, delivered: u64, dropped: u64) {
+        self.feed_delivered = self.feed_delivered.saturating_add(delivered);
+        self.feed_dropped = self.feed_dropped.saturating_add(dropped);
+    }
+
+    pub fn record_input_latency_dropped(&mut self, count: u64) {
+        self.input_latency_dropped = self.input_latency_dropped.saturating_add(count);
     }
 
     pub fn record_queue_depth(&mut self, name: impl Into<String>, depth: u64, capacity: u64) {
@@ -292,12 +363,12 @@ impl PerfMonitor {
             }
             _ => Outcome::NotMeasured,
         };
-        let silent_drops_outcome =
-            if self.silent_dropped_events <= self.targets.max_silent_dropped_events {
-                Outcome::Pass
-            } else {
-                Outcome::Fail
-            };
+        let silent_dropped_events = (self.feed_delivered > 0).then_some(self.feed_dropped);
+        let silent_drops_outcome = silent_drops_outcome(
+            silent_dropped_events,
+            Some(self.feed_delivered),
+            self.targets.max_silent_dropped_events,
+        );
         let queue_high_water_outcome = if self.queue_high_waters.is_empty() {
             Outcome::NotMeasured
         } else if self
@@ -331,13 +402,16 @@ impl PerfMonitor {
                 .map(|(_, bytes)| (*bytes as f64 / MIB * 10.0).round() / 10.0),
             memory_peak_mib,
             memory_growth_mib_per_hour: growth,
-            silent_dropped_events: self.silent_dropped_events,
+            silent_dropped_events,
+            feed_delivered_events: (self.feed_delivered > 0).then_some(self.feed_delivered),
+            input_latency_dropped: self.input_latency_dropped,
             queue_high_waters: self.queue_high_waters.clone(),
             input_to_paint_outcome,
             frame_rate_outcome,
             silent_drops_outcome,
             queue_high_water_outcome,
             memory_outcome,
+            run_context: None,
         }
     }
 }
@@ -470,6 +544,7 @@ mod tests {
 
     fn passing_monitor() -> PerfMonitor {
         let mut monitor = PerfMonitor::default();
+        monitor.record_feed_counts(1000, 0);
         for _ in 0..100 {
             monitor.record_input_to_paint(ms(20));
         }
@@ -493,7 +568,7 @@ mod tests {
         assert_eq!(report.memory_outcome, Outcome::Pass);
         assert_eq!(report.outcome(), Outcome::Pass);
         assert!(report.median_active_fps.unwrap() >= 30.0);
-        assert_eq!(report.silent_dropped_events, 0);
+        assert_eq!(report.silent_dropped_events, Some(0));
         assert_eq!(report.memory_peak_mib, Some(300.0));
     }
 
@@ -534,11 +609,108 @@ mod tests {
     #[test]
     fn silent_dropped_events_fail_outcome() {
         let mut monitor = PerfMonitor::default();
-        monitor.record_silent_dropped_events(1);
+        monitor.record_feed_counts(10, 1);
         let report = monitor.report(ms(0));
-        assert_eq!(report.silent_dropped_events, 1);
+        assert_eq!(report.silent_dropped_events, Some(1));
         assert_eq!(report.silent_drops_outcome, Outcome::Fail);
         assert_eq!(report.outcome(), Outcome::Fail);
+    }
+
+    #[test]
+    fn zero_delivered_is_not_measured() {
+        assert_eq!(
+            silent_drops_outcome(Some(0), Some(0), 0),
+            Outcome::NotMeasured
+        );
+    }
+
+    #[test]
+    fn no_feed_read_is_not_measured() {
+        let report = PerfMonitor::default().report(ms(0));
+        assert_eq!(report.silent_dropped_events, None);
+        assert_eq!(report.feed_delivered_events, None);
+        assert_eq!(report.silent_drops_outcome, Outcome::NotMeasured);
+    }
+
+    #[test]
+    fn input_latency_overflow_is_separate() {
+        let mut monitor = passing_monitor();
+        monitor.record_input_latency_dropped(5);
+        monitor.record_feed_counts(10, 0);
+        let report = monitor.report(ms(0));
+        assert_eq!(report.silent_dropped_events, Some(0));
+        assert_eq!(report.input_latency_dropped, 5);
+        assert_eq!(report.silent_drops_outcome, Outcome::Pass);
+        assert_eq!(report.outcome(), Outcome::Pass);
+    }
+
+    #[test]
+    fn edge_cases_of_the_drop_rule() {
+        assert_eq!(silent_drops_outcome(Some(0), Some(1), 0), Outcome::Pass);
+        assert_eq!(silent_drops_outcome(Some(1), Some(1), 0), Outcome::Fail);
+        assert_eq!(silent_drops_outcome(Some(1), Some(1), 1), Outcome::Pass);
+        assert_eq!(silent_drops_outcome(None, Some(5), 0), Outcome::NotMeasured);
+        assert_eq!(silent_drops_outcome(Some(0), None, 0), Outcome::NotMeasured);
+    }
+
+    #[test]
+    fn demo_run_with_no_feed_events_and_other_checks_passing_is_pass() {
+        let mut monitor = passing_monitor();
+        monitor.feed_delivered = 0;
+        monitor.feed_dropped = 0;
+        let mut report = monitor.report(ms(0));
+        assert_eq!(report.silent_drops_outcome, Outcome::NotMeasured);
+        report.run_context = Some(demo_context());
+        assert_eq!(report.outcome(), Outcome::Pass);
+    }
+
+    #[test]
+    fn missing_context_keeps_unmeasured_drops_as_not_measured() {
+        let mut monitor = passing_monitor();
+        monitor.feed_delivered = 0;
+        monitor.feed_dropped = 0;
+        let report = monitor.report(ms(0));
+        assert_eq!(report.outcome(), Outcome::NotMeasured);
+    }
+
+    #[test]
+    fn demo_context_does_not_hide_a_drop_failure() {
+        let mut monitor = PerfMonitor::default();
+        monitor.record_feed_counts(10, 1);
+        let mut report = monitor.report(ms(0));
+        report.run_context = Some(demo_context());
+        assert_eq!(report.outcome(), Outcome::Fail);
+    }
+
+    #[test]
+    fn feed_source_of_mixed_and_unknown_sources() {
+        assert_eq!(feed_source_of(&["demo", "demo"]), "demo");
+        assert_eq!(feed_source_of(&["demo", "replay"]), "mixed");
+        assert_eq!(feed_source_of(&["demo", "none"]), "mixed");
+        assert_eq!(feed_source_of(&["none"]), "mixed");
+        assert_eq!(feed_source_of(&[]), "unknown");
+    }
+
+    #[test]
+    fn report_without_context_has_no_run_context_key() {
+        let report = passing_monitor().report(ms(0));
+        let json = serde_json::to_value(&report).expect("json");
+        assert!(json.get("run_context").is_none());
+        assert_eq!(json["silent_dropped_events"], 0);
+        let mut with_context = report.clone();
+        with_context.run_context = Some(demo_context());
+        let json = serde_json::to_value(&with_context).expect("json");
+        assert_eq!(json["run_context"]["feed_source"], "demo");
+    }
+
+    fn demo_context() -> RunContext {
+        RunContext {
+            feed_source: feed_source_of(&["demo"]).to_string(),
+            pane_feed_sources: vec!["demo".to_string()],
+            pane_count: 1,
+            scanner_open: false,
+            feed_events_delivered: 0,
+        }
     }
 
     #[test]

@@ -3047,6 +3047,34 @@ impl Dashboard {
             .any(|state| state.feed_source().is_demo())
     }
 
+    /// What the run was fed with, read from all panes. Panes with no feed
+    /// source of their own are left out, so they do not make a run "mixed".
+    pub fn observe_run_context(&self, feed_events_delivered: u64) -> data::perf::RunContext {
+        let states: Vec<&pane::State> = self.iter_all_pane_states().collect();
+        let pane_feed_sources: Vec<String> = states
+            .iter()
+            .filter_map(|state| match state.feed_source() {
+                FeedSource::None => None,
+                FeedSource::Demo => Some("demo"),
+                FeedSource::Replay => Some("replay"),
+                FeedSource::Paper => Some("paper"),
+                FeedSource::Live { .. } => Some("live-public"),
+            })
+            .map(str::to_string)
+            .collect();
+        let sources: Vec<&str> = pane_feed_sources.iter().map(String::as_str).collect();
+        let feed_source = data::perf::feed_source_of(&sources).to_string();
+        data::perf::RunContext {
+            feed_source,
+            pane_feed_sources,
+            pane_count: states.len(),
+            scanner_open: states
+                .iter()
+                .any(|state| state.content.kind() == ContentKind::Scanner),
+            feed_events_delivered,
+        }
+    }
+
     pub fn demo_queue_stats(&self) -> demo::DemoQueueStats {
         self.demo.stats()
     }

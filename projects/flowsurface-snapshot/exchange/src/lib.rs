@@ -7,7 +7,7 @@ pub mod options;
 mod serde_util;
 pub mod unit;
 
-pub use adapter::{Event, proxy};
+pub use adapter::{Event, feed_counters, proxy};
 use adapter::{Exchange, MarketKind};
 
 use unit::price::de_price_from_number;

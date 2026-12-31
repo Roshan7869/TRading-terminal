@@ -7,9 +7,10 @@
 //! that earlier frame: the result can be up to one frame too long, and leaves
 //! out only the input device, the window system and the display itself.
 
-use data::perf::{Outcome, PerfMonitor, Report, resident_memory_bytes};
+use data::perf::{Outcome, PerfMonitor, Report, RunContext, resident_memory_bytes};
 use iced::{Event, Subscription, event, keyboard, mouse, window};
 use std::{
+    fmt,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -22,6 +23,7 @@ const MEMORY_INTERVAL: Duration = Duration::from_secs(10);
 pub const LATENCY_QUEUE_CAPACITY: usize = 4096;
 
 pub const SOAK_ENV: &str = "FLOWSURFACE_SOAK_SECS";
+pub const SOAK_MODE_ENV: &str = "FLOWSURFACE_SOAK_MODE";
 pub const SOAK_REPORT_FILE: &str = "perf-report.json";
 
 /// Shared with the subscription filter instead of using messages: a message
@@ -111,6 +113,9 @@ pub struct Perf {
     last_log: Instant,
     last_memory: Option<Instant>,
     soak: Option<Duration>,
+    /// Feed counters as last read, and when they were read.
+    feed_last: (u64, u64),
+    feed_read_at: Option<Instant>,
 }
 
 impl Perf {
@@ -123,6 +128,8 @@ impl Perf {
             last_log: now,
             last_memory: None,
             soak,
+            feed_last: (0, 0),
+            feed_read_at: None,
         }
     }
 
@@ -135,8 +142,8 @@ impl Perf {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn record_silent_dropped_events(&mut self, count: u64) {
-        self.monitor.record_silent_dropped_events(count);
+    pub fn record_feed_counts(&mut self, delivered: u64, dropped: u64) {
+        self.monitor.record_feed_counts(delivered, dropped);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -160,14 +167,15 @@ impl Perf {
                 self.monitor.record_input_to_paint(latency);
             }
             self.monitor.record_queue_depth(
-                "input_latency_events",
+                "input_latency_drained_per_frame",
                 drained,
                 LATENCY_QUEUE_CAPACITY as u64,
             );
             if dropped > 0 {
-                self.monitor.record_silent_dropped_events(dropped);
+                self.monitor.record_input_latency_dropped(dropped);
             }
         }
+        self.read_feed(now);
         if let Some(previous) = self.last_frame.replace(frame_start)
             && frame_start > previous
         {
@@ -194,11 +202,33 @@ impl Perf {
         match self.soak {
             Some(length) if elapsed >= length => {
                 self.soak = None;
+                self.take_feed_counts(now);
                 TickOutcome::SoakFinished(self.monitor.report(elapsed))
             }
             _ => TickOutcome::Continue,
         }
     }
+
+    /// Reads the feed counters at most once per second.
+    fn read_feed(&mut self, now: Instant) {
+        if feed_read_due(self.feed_read_at, now) {
+            self.take_feed_counts(now);
+        }
+    }
+
+    fn take_feed_counts(&mut self, now: Instant) {
+        let (delivered, dropped) = exchange::feed_counters();
+        self.monitor.record_feed_counts(
+            delivered.saturating_sub(self.feed_last.0),
+            dropped.saturating_sub(self.feed_last.1),
+        );
+        self.feed_last = (delivered, dropped);
+        self.feed_read_at = Some(now);
+    }
+}
+
+fn feed_read_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
 }
 
 fn log_report(report: &Report) {
@@ -208,21 +238,55 @@ fn log_report(report: &Report) {
     }
 }
 
-/// Length of the requested soak run, if `FLOWSURFACE_SOAK_SECS` is set.
-pub fn soak_from_env() -> Option<Duration> {
-    let raw = std::env::var(SOAK_ENV).ok()?;
-    match raw.trim().parse::<u64>() {
-        Ok(secs) if secs > 0 => Some(Duration::from_secs(secs)),
-        _ => {
-            log::warn!("{SOAK_ENV}={raw} ignored: expected a number of seconds above 0");
-            None
+/// The soak settings the app was started with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoakPlan {
+    pub secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoakPlanError {
+    InvalidSecs(String),
+    UnsupportedMode(String),
+}
+
+impl fmt::Display for SoakPlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSecs(raw) => {
+                write!(f, "{SOAK_ENV}={raw}: expected a number of seconds above 0")
+            }
+            Self::UnsupportedMode(mode) => write!(
+                f,
+                "{SOAK_MODE_ENV}={mode}: not wired to the app yet; only the demo workspace can run"
+            ),
         }
     }
 }
 
+/// Reads the soak settings. `Ok(None)` when no soak run is requested.
+pub fn soak_plan_from_env(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<SoakPlan>, SoakPlanError> {
+    let Some(raw) = lookup(SOAK_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let secs = match raw.trim().parse::<u64>() {
+        Ok(secs) if secs > 0 => secs,
+        _ => return Err(SoakPlanError::InvalidSecs(raw)),
+    };
+    let mode = lookup(SOAK_MODE_ENV).unwrap_or_default();
+    match mode.trim() {
+        "" | "demo" => Ok(Some(SoakPlan { secs })),
+        other => Err(SoakPlanError::UnsupportedMode(other.to_string())),
+    }
+}
+
 /// Writes the report next to the other app data and returns the exit code.
-pub fn finish_soak(report: &Report) -> i32 {
-    let written = serde_json::to_string_pretty(report)
+pub fn finish_soak(report: &Report, context: &RunContext) -> i32 {
+    let mut report = report.clone();
+    report.run_context = Some(context.clone());
+    let written = serde_json::to_string_pretty(&report)
         .map_err(std::io::Error::other)
         .and_then(|json| data::write_json_to_file(&json, SOAK_REPORT_FILE));
     if let Err(err) = written {
@@ -301,12 +365,73 @@ mod tests {
     fn perf_forwards_queue_and_drop_metrics_to_report() {
         let mut perf = Perf::new(None);
         perf.record_queue_depth("ws_ingest", 4, 64);
-        perf.record_silent_dropped_events(2);
+        perf.record_feed_counts(1, 2);
 
         let report = perf.report(Duration::from_secs(1));
-        assert_eq!(report.silent_dropped_events, 2);
+        assert_eq!(report.silent_dropped_events, Some(2));
         assert_eq!(report.silent_drops_outcome, Outcome::Fail);
         assert_eq!(report.queue_high_water_outcome, Outcome::Pass);
         assert_eq!(report.outcome(), Outcome::Fail);
+    }
+
+    #[test]
+    fn feed_is_read_once_per_second() {
+        let start = Instant::now();
+        assert!(feed_read_due(None, start));
+        assert!(!feed_read_due(
+            Some(start),
+            start + Duration::from_millis(999)
+        ));
+        assert!(feed_read_due(Some(start), start + Duration::from_secs(1)));
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key| map.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn unset_or_empty_secs_is_no_soak_run() {
+        assert_eq!(soak_plan_from_env(env(&[])), Ok(None));
+        assert_eq!(soak_plan_from_env(env(&[(SOAK_ENV, "  ")])), Ok(None));
+    }
+
+    #[test]
+    fn zero_or_non_numeric_secs_is_refused() {
+        assert!(matches!(
+            soak_plan_from_env(env(&[(SOAK_ENV, "0")])),
+            Err(SoakPlanError::InvalidSecs(_))
+        ));
+        assert!(matches!(
+            soak_plan_from_env(env(&[(SOAK_ENV, "ten")])),
+            Err(SoakPlanError::InvalidSecs(_))
+        ));
+    }
+
+    #[test]
+    fn demo_or_missing_mode_is_accepted() {
+        let plan = Ok(Some(SoakPlan { secs: 60 }));
+        assert_eq!(soak_plan_from_env(env(&[(SOAK_ENV, "60")])), plan);
+        assert_eq!(
+            soak_plan_from_env(env(&[(SOAK_ENV, "60"), (SOAK_MODE_ENV, "demo")])),
+            plan
+        );
+    }
+
+    #[test]
+    fn other_modes_are_refused_with_the_demo_only_message() {
+        let result = soak_plan_from_env(env(&[(SOAK_ENV, "60"), (SOAK_MODE_ENV, "replay")]));
+        let Err(error) = result else {
+            panic!("replay must be refused");
+        };
+        assert!(matches!(error, SoakPlanError::UnsupportedMode(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("only the demo workspace can run")
+        );
     }
 }

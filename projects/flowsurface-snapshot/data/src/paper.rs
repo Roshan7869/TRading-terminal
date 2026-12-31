@@ -1203,6 +1203,16 @@ pub struct PaperPosition {
     pub source_ledger_events: Vec<u64>,
 }
 
+/// The open episode of one instrument's position: when it opened, its average
+/// entry, and the highest and lowest prices seen since it opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenPositionRange {
+    pub opened_at: UnixMs,
+    pub avg_entry: Price,
+    pub high: Price,
+    pub low: Price,
+}
+
 /// Fee entry derived solely from [`PaperLedger`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperFeeEntry {
@@ -5776,6 +5786,30 @@ impl PaperEngine {
             .positions()?
             .into_iter()
             .find(|p| p.instrument == instrument))
+    }
+
+    /// The range of the open episode on `instrument`. Kept in the journal, so it
+    /// survives a restart. `None` when there is no open position or no range yet.
+    pub fn open_position_range(&self, instrument: InstrumentId) -> Option<OpenPositionRange> {
+        let episode = *self.cache.open_episodes.get(&instrument)?;
+        let opened_at = self
+            .ledger
+            .entries
+            .get(usize::try_from(episode).ok()?)?
+            .timestamp;
+        let avg_entry = self
+            .cache
+            .positions
+            .iter()
+            .find(|p| p.instrument == instrument)?
+            .avg_entry_price?;
+        let range = self.companion.excursions.get(&episode)?;
+        Some(OpenPositionRange {
+            opened_at,
+            avg_entry,
+            high: range.high,
+            low: range.low,
+        })
     }
 
     pub fn fee_entries(&self) -> Result<Vec<PaperFeeEntry>, PaperError> {
