@@ -3,6 +3,7 @@ mod fetch;
 mod history;
 mod indicator_browser;
 mod layout;
+pub(in crate::screen::dashboard::pane) mod liquidity;
 mod presentation;
 mod print_jump;
 mod profile;
@@ -33,7 +34,8 @@ use drawing::{DrawingMessage, DrawingState, DrawingTools, DrawingUpdate};
 use fetch::FetchCoordinator;
 use layout::{IndicatorRebuildReason, IndicatorState};
 use settings::{InspectorEffect, InspectorState, SettingsContext};
-use studies::{StudyChange, StudyCommand, StudySnapshot, StudyState};
+pub(crate) use studies::StudyCommand;
+use studies::{StudyChange, StudySnapshot, StudyState};
 use updates::DataUpdateEffect;
 use viewport::{FootprintFitInputs, FootprintStatus, ViewportState};
 
@@ -67,7 +69,8 @@ use data::snapshot::ChartSnapshot;
 use data::paper::PaperChartMarker;
 use data::research::trade_marks::TradeMarks;
 use exchange::adapter::StreamKind;
-use exchange::unit::{Price, Qty};
+use exchange::depth::Depth;
+use exchange::unit::{Price, PriceStep, Qty};
 use exchange::{InstrumentId, TickMultiplier, TickerInfo, Timeframe, UnixMs};
 
 use std::sync::Arc;
@@ -146,6 +149,9 @@ pub struct KlineChart {
     /// Research trades the dashboard asked this chart to show. Drawn only while
     /// the chart's market and timeframe match them (see `accepts_research_trade_marks`).
     research_trade_marks: Option<Arc<TradeMarks>>,
+    /// Order book grid behind the liquidity heatmap. Present while the study is on and
+    /// the chart is on a time basis.
+    liquidity: Option<liquidity::LiquidityLayer>,
 }
 
 /// Canvas band marking the selected scanner zone at its exact
@@ -475,6 +481,7 @@ impl KlineChart {
             replay_worker_scan: None,
             print_mark: None,
             research_trade_marks: None,
+            liquidity: None,
             snapshot: Arc::new(ChartSnapshot {
                 base_instrument: base_ticker.instrument_id(),
                 series_instruments: Vec::new(),
@@ -512,6 +519,112 @@ impl KlineChart {
         chart.refresh_indicator_presentation();
         chart.refresh_snapshot();
         chart
+    }
+
+    /// Settings of the liquidity study while it is on and the chart is on a time basis.
+    fn liquidity_settings(&self) -> Option<data::chart::kline::LiquidityConfig> {
+        if !self.basis.is_time() {
+            return None;
+        }
+        self.studies.active_liquidity()?.liquidity()
+    }
+
+    /// The heatmap to paint: only while the study is shown on a time basis.
+    fn liquidity_paint(&self) -> Option<crate::widget::chart::kline::studies::LiquidityPaint<'_>> {
+        let Basis::Time(timeframe) = self.basis else {
+            return None;
+        };
+        let study = self.studies.active_liquidity()?;
+        if !study.visible() {
+            return None;
+        }
+        let config = study.liquidity()?;
+        let layer = self.liquidity.as_ref()?;
+        Some(crate::widget::chart::kline::studies::LiquidityPaint {
+            source: layer,
+            opacity_percent: config.opacity_percent,
+            contrast: config.contrast,
+            timeframe,
+        })
+    }
+
+    /// Creates, updates or drops the liquidity layer to match the studies and basis.
+    fn sync_liquidity_layer(&mut self) {
+        let (Some(config), Basis::Time(timeframe)) = (self.liquidity_settings(), self.basis) else {
+            self.liquidity = None;
+            return;
+        };
+        match self.liquidity.as_mut() {
+            Some(layer) => layer.set_range_bps(config.range_bps),
+            None => {
+                let min_tick = PriceStep::from(self.data.base_ticker().min_ticksize);
+                self.liquidity = Some(liquidity::LiquidityLayer::new(
+                    timeframe.to_milliseconds(),
+                    min_tick,
+                    config.range_bps,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn has_liquidity_layer(&self) -> bool {
+        self.liquidity.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn liquidity_column_count(&self) -> Option<usize> {
+        self.liquidity.as_ref().map(|layer| layer.column_count())
+    }
+
+    /// Applies one live book to the liquidity layer. `None` when there is no layer.
+    pub(super) fn ingest_liquidity_book(
+        &mut self,
+        depth: &Depth,
+        time: UnixMs,
+        meta: liquidity::BookMeta,
+    ) -> Option<liquidity::BookOutcome> {
+        let layer = self.liquidity.as_mut()?;
+        let outcome = layer.ingest_live(depth, time, meta, Instant::now());
+        if outcome.redraw {
+            self.render_invalidation.invalidate();
+        }
+        Some(outcome)
+    }
+
+    pub(super) fn ingest_replay_book(&mut self, depth: Option<&Depth>, as_of: UnixMs) {
+        if let Some(layer) = self.liquidity.as_mut() {
+            layer.ingest_replay(depth, as_of);
+        }
+    }
+
+    /// Takes the layer out so a rebuild of the chart keeps it.
+    pub(super) fn take_liquidity_layer(&mut self) -> Option<liquidity::LiquidityLayer> {
+        self.liquidity.take()
+    }
+
+    pub(super) fn restore_liquidity_layer(&mut self, layer: Option<liquidity::LiquidityLayer>) {
+        if layer.is_some() {
+            self.liquidity = layer;
+        }
+    }
+
+    pub(super) fn clear_liquidity(&mut self) {
+        if let Some(layer) = self.liquidity.as_mut() {
+            layer.clear();
+        }
+    }
+
+    /// The depth stream dropped. `None` means every stream.
+    pub(super) fn mark_liquidity_disconnected(&mut self, stream: Option<&StreamKind>) {
+        let base = self.data.base_ticker();
+        let affects_chart = match stream {
+            None => true,
+            Some(StreamKind::Depth { ticker_info, .. }) => *ticker_info == base,
+            Some(_) => false,
+        };
+        if affects_chart && let Some(layer) = self.liquidity.as_mut() {
+            layer.mark_disconnected();
+        }
     }
 
     fn refresh_snapshot(&mut self) {
@@ -1153,6 +1266,8 @@ impl KlineChart {
         self.drawings = DrawingState::default();
         self.drawings.tools.set_basis(self.basis);
         self.studies.reset_runtime(self.basis);
+        self.liquidity = None;
+        self.sync_liquidity_layer();
         self.fetch = FetchCoordinator::new(&[base_ticker]);
         self.analytics_paused = false;
         self.indicator_evaluations = 0;
@@ -1175,6 +1290,7 @@ impl KlineChart {
         let mut chart = Self::new(basis, tickers);
         chart.apply_persisted_config(config);
         chart.viewport.reset_autoscale();
+        chart.sync_liquidity_layer();
         chart
     }
 
@@ -1528,7 +1644,8 @@ impl KlineChart {
                 .with_candlestick_config(self.options.candlestick)
                 .with_footprint_config(self.options.footprint)
                 .with_trade_data_enabled(trade_data_enabled)
-                .with_research_trade_marks(self.research_trade_marks_for_view());
+                .with_research_trade_marks(self.research_trade_marks_for_view())
+                .with_liquidity(self.liquidity_paint());
                 let chart = self
                     .studies
                     .configure_widget(
@@ -2514,6 +2631,8 @@ impl KlineChart {
         );
         self.basis = basis;
         self.studies.set_basis(basis);
+        self.liquidity = None;
+        self.sync_liquidity_layer();
 
         self.data.reset_for_basis(self.basis, preserve_raw_trades);
         self.sync_tick_drawing_sequence();
@@ -2959,6 +3078,7 @@ impl KlineChart {
         let change = self
             .studies
             .apply(command, self.basis, self.trade_data_enabled());
+        self.sync_liquidity_layer();
         let policy = match change {
             StudyChange::Unchanged => return None,
             StudyChange::Visual => UpdatePolicy::Redraw,
@@ -2994,6 +3114,7 @@ impl KlineChart {
 
         self.options = settings.options;
         self.studies.restore_snapshot(settings.studies);
+        self.sync_liquidity_layer();
 
         self.reconcile_indicator_layout(true);
         self.sync_tick_drawing_sequence();
@@ -3252,6 +3373,22 @@ impl KlineChart {
                 }));
 
                 streams.extend(self.studies.additional_streams(self.basis, &self.data));
+                if self.liquidity_settings().is_some() {
+                    let ticker_info = self.data.base_ticker();
+                    // Same setup as a new ladder, so both share one depth subscription.
+                    let ladder = data::layout::pane::PaneSetup::new(
+                        data::layout::pane::ContentKind::Ladder,
+                        ticker_info,
+                        None,
+                        None,
+                        None,
+                    );
+                    streams.push(StreamKind::Depth {
+                        ticker_info,
+                        depth_aggr: ladder.depth_aggr,
+                        push_freq: ladder.push_freq,
+                    });
+                }
                 streams
             }
             Basis::Tick(_) | Basis::Bar(_) => vec![StreamKind::Trades {
@@ -3446,7 +3583,179 @@ mod tests {
     use super::*;
     use crate::screen::dashboard::demo::demo_ticker;
     use crate::screen::dashboard::preset::orderflow_kline_config;
+    use data::aggr::TickCount;
     use exchange::Timeframe;
+
+    fn liquidity_study(visible: bool, opacity_percent: u8, range_bps: u16) -> KlineStudy {
+        KlineStudy::Liquidity {
+            visible,
+            opacity_percent,
+            range_bps,
+            contrast: data::chart::kline::HeatContrast::Auto,
+        }
+    }
+
+    fn study_command(chart: &mut KlineChart, command: StudyCommand) {
+        let _ = chart.apply_command(ChartCommand::Study(command));
+    }
+
+    /// A fine tick, so a 1% range and a 5% range land on different row steps.
+    fn fine_tick_ticker() -> exchange::TickerInfo {
+        exchange::TickerInfo::new(
+            exchange::Ticker::new("BTCUSDT", exchange::adapter::Exchange::BinanceLinear),
+            0.0001,
+            0.001,
+            None,
+        )
+    }
+
+    fn liquidity_book(mid: f64) -> exchange::depth::Depth {
+        exchange::depth::Depth {
+            bids: [(Price::from_f64(mid - 0.01), Qty::from_f64(2.0))]
+                .into_iter()
+                .collect(),
+            asks: [(Price::from_f64(mid + 0.01), Qty::from_f64(3.0))]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Feeds books five seconds apart from `start_ms`, which stay inside the live hold limit.
+    fn feed_liquidity(chart: &mut KlineChart, books: u64, first_seq: u64, start_ms: u64) {
+        for i in 0..books {
+            let meta = liquidity::BookMeta {
+                coverage: exchange::UpdateCoverage::Complete,
+                sequence: Some(first_seq + i),
+                prev_sequence: (i > 0 || first_seq > 1).then(|| first_seq + i - 1),
+            };
+            let outcome = chart
+                .ingest_liquidity_book(
+                    &liquidity_book(100.0),
+                    UnixMs::new(start_ms + i * 5_000),
+                    meta,
+                )
+                .expect("liquidity layer");
+            assert!(outcome.accepted, "book {i}");
+        }
+    }
+
+    fn depth_streams(chart: &KlineChart) -> usize {
+        chart
+            .desired_streams()
+            .iter()
+            .filter(|stream| matches!(stream, StreamKind::Depth { .. }))
+            .count()
+    }
+
+    #[test]
+    fn liquidity_depth_is_wanted_once_on_a_time_chart_while_the_study_is_on() {
+        let ticker = fine_tick_ticker();
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[ticker]);
+        assert_eq!(depth_streams(&chart), 0);
+
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(liquidity_study(true, 55, 100)),
+        );
+        assert_eq!(depth_streams(&chart), 1);
+        // A hidden study still collects, so its depth stays wanted.
+        study_command(
+            &mut chart,
+            StudyCommand::ToggleVisibility(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert_eq!(depth_streams(&chart), 1);
+        study_command(
+            &mut chart,
+            StudyCommand::Remove(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert_eq!(depth_streams(&chart), 0);
+
+        let mut tick_chart = KlineChart::new(Basis::Tick(TickCount(50)), &[ticker]);
+        study_command(
+            &mut tick_chart,
+            StudyCommand::Toggle(liquidity_study(true, 55, 100)),
+        );
+        assert_eq!(depth_streams(&tick_chart), 0);
+        assert!(!tick_chart.has_liquidity_layer());
+    }
+
+    #[test]
+    fn liquidity_layer_lives_with_the_study_and_hidden_still_collects() {
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[fine_tick_ticker()]);
+        assert!(!chart.has_liquidity_layer());
+
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(liquidity_study(true, 55, 100)),
+        );
+        assert!(chart.has_liquidity_layer());
+        assert!(chart.liquidity_paint().is_some());
+        feed_liquidity(&mut chart, 30, 1, 0);
+        let shown = chart.liquidity_column_count().expect("layer");
+        assert!(shown >= 2, "columns {shown}");
+
+        // Hidden: nothing is painted, but books keep arriving into the grid.
+        study_command(
+            &mut chart,
+            StudyCommand::ToggleVisibility(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(chart.liquidity_paint().is_none());
+        feed_liquidity(&mut chart, 30, 31, 150_000);
+        assert!(chart.liquidity_column_count().expect("layer") > shown);
+
+        // Removing the study drops the layer, and later books go nowhere.
+        study_command(
+            &mut chart,
+            StudyCommand::Remove(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(!chart.has_liquidity_layer());
+        assert!(
+            chart
+                .ingest_liquidity_book(
+                    &liquidity_book(100.0),
+                    UnixMs::new(400_000),
+                    liquidity::BookMeta {
+                        coverage: exchange::UpdateCoverage::Snapshot,
+                        sequence: Some(99),
+                        prev_sequence: None,
+                    },
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn liquidity_range_and_look_changes_keep_the_data_only_when_the_step_holds() {
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[fine_tick_ticker()]);
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(liquidity_study(true, 55, 100)),
+        );
+        feed_liquidity(&mut chart, 30, 1, 0);
+        let columns = chart.liquidity_column_count().expect("layer");
+        assert!(columns >= 2);
+
+        // Opacity and contrast only change the drawing.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![liquidity_study(true, 80, 100)]),
+        );
+        assert_eq!(chart.liquidity_column_count(), Some(columns));
+
+        // A 1% to 1.1% range keeps the row step, so the columns stay.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![liquidity_study(true, 80, 110)]),
+        );
+        assert_eq!(chart.liquidity_column_count(), Some(columns));
+
+        // A 5% range needs a coarser row step, so the old columns are dropped.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![liquidity_study(true, 80, 500)]),
+        );
+        assert_eq!(chart.liquidity_column_count(), Some(0));
+    }
 
     fn orderflow_chart() -> KlineChart {
         let ticker = demo_ticker();

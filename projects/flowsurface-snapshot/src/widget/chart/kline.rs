@@ -92,7 +92,8 @@ pub const MIN_FULL_CACHE_REFRESH_INTERVAL: Duration = Duration::from_micros(33_3
 ///
 /// Keep plot, widget, and legend passes separate because `iced_wgpu` renders
 /// quads before meshes and text within each renderer layer.
-const PAINT_ORDER: [PaintStep; 15] = [
+const PAINT_ORDER: [PaintStep; 16] = [
+    PaintStep::Canvas(CanvasLayer::LiquidityHeat),
     PaintStep::Canvas(CanvasLayer::PlotUnderlay),
     PaintStep::Canvas(CanvasLayer::StudyUnderlay),
     PaintStep::Canvas(CanvasLayer::SeriesPlots),
@@ -280,6 +281,7 @@ pub struct KlineWidget<'a> {
     theme: &'a ThemeState,
     should_capture_escape: bool,
     trade_marks: Option<&'a TradeMarks>,
+    liquidity: Option<studies::LiquidityPaint<'a>>,
 }
 
 impl<'a> KlineWidget<'a> {
@@ -326,11 +328,18 @@ impl<'a> KlineWidget<'a> {
             theme,
             should_capture_escape: false,
             trade_marks: None,
+            liquidity: None,
         }
     }
 
     pub fn with_study_legend(mut self, legend: chrome::StudiesLegend) -> Self {
         self.study_legend = Some(legend);
+        self
+    }
+
+    /// Sets the liquidity heatmap. `with_version` folds in its version, so call this first.
+    pub fn with_liquidity(mut self, liquidity: Option<studies::LiquidityPaint<'a>>) -> Self {
+        self.liquidity = liquidity;
         self
     }
 
@@ -420,6 +429,9 @@ impl<'a> KlineWidget<'a> {
 
     pub fn with_version(mut self, rev: u64) -> Self {
         self.version = rev;
+        if let Some(liquidity) = &self.liquidity {
+            self.version = self.version.rotate_left(17) ^ liquidity.source.version();
+        }
         self
     }
 
@@ -606,7 +618,8 @@ impl<'a> KlineWidget<'a> {
                 continue;
             }
             let placement = match layer {
-                CanvasLayer::PlotUnderlay
+                CanvasLayer::LiquidityHeat
+                | CanvasLayer::PlotUnderlay
                 | CanvasLayer::StudyUnderlay
                 | CanvasLayer::SeriesPlots
                 | CanvasLayer::PriceBars => LayerPlacement::Plot(scene.plot_rect()),
@@ -621,6 +634,22 @@ impl<'a> KlineWidget<'a> {
             );
             let mut inputs = PaintInputs::default();
             match layer {
+                CanvasLayer::LiquidityHeat => {
+                    if let Some(liquidity) = self.liquidity {
+                        let footprint_text = self.footprint.visible
+                            && self.trade_data_enabled
+                            && scene.logical_bar_spacing()
+                                >= footprint::FOOTPRINT_MIN_COLUMN_WIDTH_PX;
+                        studies::fill_liquidity(
+                            &liquidity,
+                            &mut inputs,
+                            scene,
+                            palette,
+                            pixels,
+                            footprint_text,
+                        );
+                    }
+                }
                 CanvasLayer::PlotUnderlay
                 | CanvasLayer::StudyUnderlay
                 | CanvasLayer::SeriesPlots
@@ -2671,5 +2700,24 @@ where
 {
     fn from(chart: KlineWidget<'a>) -> Self {
         Self::new(chart)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liquidity_heat_is_painted_first_so_everything_else_sits_on_it() {
+        assert_eq!(
+            PAINT_ORDER[0],
+            PaintStep::Canvas(CanvasLayer::LiquidityHeat)
+        );
+        assert_eq!(PAINT_ORDER[1], PaintStep::Canvas(CanvasLayer::PlotUnderlay));
+        let heat_steps = PAINT_ORDER
+            .iter()
+            .filter(|step| **step == PaintStep::Canvas(CanvasLayer::LiquidityHeat))
+            .count();
+        assert_eq!(heat_steps, 1);
     }
 }

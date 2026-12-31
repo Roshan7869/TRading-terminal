@@ -14,6 +14,8 @@ use std::time::Instant;
 /// Separately cached canvas content, not a one-to-one mapping to GPU render passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub(super) enum CanvasLayer {
+    /// Liquidity heatmap, painted under everything else in the primary plot.
+    LiquidityHeat,
     /// Indicator fills, tables, bars, annotations, and studies painted before series lines.
     PlotUnderlay,
     /// Study content below series lines, such as TPO profiles and letters.
@@ -293,6 +295,46 @@ impl PaintInputs {
         paint(&mut inputs);
         self.operations
             .push(PaintOperation::Clip { bounds, inputs });
+    }
+
+    /// Solid rectangles in paint order, including those inside clips.
+    #[cfg(test)]
+    pub(super) fn solid_rectangles(&self) -> Vec<(Point, Size, iced::Color)> {
+        let mut out = Vec::new();
+        self.collect_solid_rectangles(&mut out);
+        out
+    }
+
+    #[cfg(test)]
+    fn collect_solid_rectangles(&self, out: &mut Vec<(Point, Size, iced::Color)>) {
+        for operation in &self.operations {
+            match operation {
+                PaintOperation::Rectangle {
+                    position,
+                    size,
+                    fill,
+                } => {
+                    if let canvas::Style::Solid(color) = fill.0.style {
+                        out.push((*position, *size, color));
+                    }
+                }
+                PaintOperation::Clip { inputs, .. } => inputs.collect_solid_rectangles(out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Number of stroked paths, including those inside clips.
+    #[cfg(test)]
+    pub(super) fn stroke_count(&self) -> usize {
+        self.operations
+            .iter()
+            .map(|operation| match operation {
+                PaintOperation::Stroke { .. } => 1,
+                PaintOperation::Clip { inputs, .. } => inputs.stroke_count(),
+                _ => 0,
+            })
+            .sum()
     }
 
     pub(super) fn replay(&self, frame: &mut canvas::Frame) {

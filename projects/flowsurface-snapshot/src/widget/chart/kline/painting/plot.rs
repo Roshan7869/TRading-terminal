@@ -545,6 +545,12 @@ mod tests {
     use iced::advanced::layout::Node;
     use iced::{Point, Size};
 
+    use crate::widget::chart::kline::studies::{LiquidityPaint, LiquiditySource, fill_liquidity};
+    use data::chart::kline::{
+        HeatContrast, LiquidityQuery, LiquidityRect, LiquiditySide, LiquidityView, UnknownRange,
+    };
+    use std::sync::Arc;
+
     fn test_layout_tree(plot_width: f32, plot_height: f32) -> PanelLayoutTree {
         let y_axis_width = 60.0;
         let x_axis_height = 24.0;
@@ -997,5 +1003,130 @@ mod tests {
             disabled, control,
             "disabled-trade-data paint must match the no-zones control"
         );
+    }
+
+    struct FixedLiquidity(Arc<LiquidityView>);
+
+    impl LiquiditySource for FixedLiquidity {
+        fn version(&self) -> u64 {
+            1
+        }
+
+        fn row_step(&self) -> Option<PriceStep> {
+            Some(PriceStep { units: 1 })
+        }
+
+        fn view(&self, _query: LiquidityQuery) -> Arc<LiquidityView> {
+            self.0.clone()
+        }
+    }
+
+    fn liquidity_rect(start: u64, end: u64, shade: u8) -> LiquidityRect {
+        LiquidityRect {
+            start: UnixMs::new(start),
+            end: UnixMs::new(end),
+            low: Price::from_f64(100.0),
+            high: Price::from_f64(101.0),
+            side: LiquiditySide::Bid,
+            shade,
+        }
+    }
+
+    fn paint_liquidity(view: LiquidityView, scene: &Scene, footprint_text: bool) -> PaintInputs {
+        let source = FixedLiquidity(Arc::new(view));
+        let paint = LiquidityPaint {
+            source: &source,
+            opacity_percent: 55,
+            contrast: HeatContrast::Auto,
+            timeframe: Timeframe::M1,
+        };
+        let palette = *iced::Theme::Dark.extended_palette();
+        let pixels = PixelGeometry::new(PixelRatio::default(), Point::ORIGIN);
+        let mut inputs = PaintInputs::default();
+        fill_liquidity(&paint, &mut inputs, scene, &palette, pixels, footprint_text);
+        inputs
+    }
+
+    #[test]
+    fn liquidity_quarter_columns_fill_their_bar_slot_edge_to_edge() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_for_series(&series, 400.0, 40.0);
+        let bar_start = 60_000;
+        let quarters = (0..4)
+            .map(|q| liquidity_rect(bar_start + q * 15_000, bar_start + (q + 1) * 15_000, 15))
+            .collect();
+        let view = LiquidityView {
+            rects: quarters,
+            unknown: Vec::new(),
+        };
+        let inputs = paint_liquidity(view, &scene, false);
+        let rects = inputs.solid_rectangles();
+        assert_eq!(rects.len(), 4, "{rects:?}");
+
+        let unit = scene
+            .x_unit_for_time(UnixMs::new(bar_start))
+            .expect("bar on the axis") as f32;
+        let slot_left = scene.map_x_plot_f32(unit - 0.5);
+        let slot_right = scene.map_x_plot_f32(unit + 0.5);
+        let (first, last) = (rects[0].0.x, rects[3].0.x + rects[3].1.width);
+        assert!(
+            (first - slot_left).abs() <= 1.0,
+            "left {first} vs {slot_left}"
+        );
+        assert!(
+            (last - slot_right).abs() <= 1.0,
+            "right {last} vs {slot_right}"
+        );
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].0.x + pair[0].1.width, pair[1].0.x, "{rects:?}");
+        }
+    }
+
+    #[test]
+    fn liquidity_opacity_is_capped_at_a_quarter_while_footprint_text_shows() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_for_series(&series, 400.0, 40.0);
+        let view = || LiquidityView {
+            rects: vec![liquidity_rect(60_000, 120_000, 15)],
+            unknown: Vec::new(),
+        };
+        let palette = *iced::Theme::Dark.extended_palette();
+
+        let plain = paint_liquidity(view(), &scene, false).solid_rectangles();
+        assert_eq!(plain.len(), 1);
+        let bid = palette.success.base.color;
+        assert_eq!(
+            (plain[0].2.r, plain[0].2.g, plain[0].2.b),
+            (bid.r, bid.g, bid.b)
+        );
+        assert!((plain[0].2.a - 0.55).abs() < 1e-4, "alpha {}", plain[0].2.a);
+
+        let with_text = paint_liquidity(view(), &scene, true).solid_rectangles();
+        assert_eq!(with_text.len(), 1);
+        assert!(
+            (with_text[0].2.a - 0.25).abs() < 1e-4,
+            "alpha {}",
+            with_text[0].2.a
+        );
+    }
+
+    #[test]
+    fn liquidity_draws_nothing_for_an_empty_view_and_hatches_unknown_time() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_for_series(&series, 400.0, 40.0);
+
+        let empty = paint_liquidity(LiquidityView::default(), &scene, false);
+        assert_eq!(empty, PaintInputs::default());
+
+        let unknown = LiquidityView {
+            rects: Vec::new(),
+            unknown: vec![UnknownRange {
+                start: UnixMs::new(60_000),
+                end: UnixMs::new(120_000),
+            }],
+        };
+        let hatched = paint_liquidity(unknown, &scene, false);
+        assert!(hatched.solid_rectangles().is_empty());
+        assert!(hatched.stroke_count() >= 1);
     }
 }

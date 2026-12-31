@@ -144,6 +144,7 @@ impl VolumeProfileColorConfig {
         let specs = match source {
             StudyDataSource::Kline => &KLINE_VOLUME_PROFILE_COLOR_SPECS,
             StudyDataSource::Trades => &VOLUME_PROFILE_COLOR_SPECS,
+            StudyDataSource::OrderBook => return &[],
         };
         match schedule {
             VolumeProfileSchedule::VisibleRange => &specs[..2],

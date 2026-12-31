@@ -434,6 +434,7 @@ impl<'a> VolumeProfileObject<'a> {
                 StudyDataSource::Trades => {
                     base_series.trade_price_distribution(earliest, latest, tick_size)
                 }
+                StudyDataSource::OrderBook => None,
             };
             profile.map(|profile| (profile, colors, width_ratio, opacity_ratio, opacity_scale))
         });
@@ -468,6 +469,7 @@ impl<'a> VolumeProfileObject<'a> {
                         StudyDataSource::Trades => base_series.recurring_trade_price_distributions(
                             period, tick_size, earliest, latest,
                         ),
+                        StudyDataSource::OrderBook => Vec::new(),
                     };
                     profiles.into_iter().map(move |profile| {
                         (profile, colors, width_ratio, opacity_ratio, opacity_scale)
