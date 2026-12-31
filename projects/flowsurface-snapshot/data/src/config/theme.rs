@@ -308,12 +308,12 @@ pub fn default_theme() -> Custom {
     Custom::new(
         "Flowsurface".to_string(),
         Palette {
-            background: Color::from_rgb8(24, 22, 22),
-            text: Color::from_rgb8(197, 201, 197),
-            primary: Color::from_rgb8(169, 174, 191),
-            success: Color::from_rgb8(81, 205, 160),
-            danger: Color::from_rgb8(192, 80, 77),
-            warning: Color::from_rgb8(238, 216, 139),
+            background: Color::from_rgb8(0, 0, 0),
+            text: Color::from_rgb8(225, 225, 230),
+            primary: Color::from_rgb8(150, 120, 255),
+            success: Color::from_rgb8(34, 186, 88),
+            danger: Color::from_rgb8(160, 88, 240),
+            warning: Color::from_rgb8(214, 116, 40),
         },
     )
 }

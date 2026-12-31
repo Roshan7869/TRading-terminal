@@ -1,6 +1,7 @@
 use crate::widget::chart::kline::TEXT_SIZE;
 use crate::widget::chart::kline::composition::{BarMode, HistogramMode};
 use crate::widget::chart::kline::composition::{MarkKind, PanelValueId};
+use crate::widget::chart::kline::footprint::contrast_text_color;
 use crate::widget::chart::kline::painting::{PaintInputs, PixelGeometry};
 use crate::widget::chart::kline::presentation::IndicatorView;
 use crate::widget::chart::kline::presentation::{IndicatorBarValues, ResolvedIndicatorLayer};
@@ -26,7 +27,6 @@ use std::collections::BTreeMap;
 const TABLE_TEXT_MIN_COLUMN_WIDTH_PX: f32 = 48.0;
 const TABLE_TEXT_MIN_ROW_HEIGHT_PX: f32 = 9.0;
 const TABLE_TEXT_MIN_SIZE_PX: f32 = 8.0;
-const TABLE_CELL_INSET_PX: f32 = 1.0;
 
 const INDICATOR_MARKER_TEXT_SIZE_PX: f32 = 8.0;
 
@@ -1518,7 +1518,8 @@ impl MarkRenderer<'_> {
                 format!("{value:.0}")
             }
             (OutputValue::Number(value), TableColumnFormat::Percent) if value.is_finite() => {
-                format!("{value:+.1}%")
+                let text = format!("{value:.0}");
+                if text == "-0" { "0".to_owned() } else { text }
             }
             (OutputValue::Boolean(true), TableColumnFormat::Boolean) => "✓".to_owned(),
             (OutputValue::Boolean(false), TableColumnFormat::Boolean) => String::new(),
@@ -1543,13 +1544,9 @@ impl MarkRenderer<'_> {
         ))
     }
 
-    fn table_value_alpha(value: f64, max_abs_value: f64) -> f32 {
-        let relative = if max_abs_value > f64::EPSILON {
-            (value.abs() / max_abs_value).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (0.1 + relative * 0.7) as f32
+    /// Cell fill strength of a value relative to the largest one in its row.
+    fn table_value_alpha(relative: f64) -> f32 {
+        (0.25 + relative.clamp(0.0, 1.0) * 0.75) as f32
     }
 
     pub fn fill_table_panel(&self, frame: &mut PaintInputs, indicator_panel: &IndicatorPanelScene) {
@@ -1585,21 +1582,13 @@ impl MarkRenderer<'_> {
         let text_size = row_height
             .min(column_width / 8.0)
             .clamp(TABLE_TEXT_MIN_SIZE_PX, TEXT_SIZE);
-        let cell_width = (column_width - TABLE_CELL_INSET_PX * 2.0).max(1.0);
-        let separator_color = palette.background.strong.color.scale_alpha(0.35);
+        let one_px = self.pixels.logical_width_from_physical(1);
+        let cell_width = (column_width - one_px).max(1.0);
+        let cell_height = (row_height - one_px).max(1.0);
         frame.with_clip(panel_plot, |frame| {
             for (row, column) in columns.iter().enumerate() {
                 let row_top = panel_plot.y + row as f32 * row_height;
                 let row_center = row_top + row_height * 0.5;
-                frame.stroke(
-                    &canvas::Path::line(
-                        Point::new(panel_plot.x, row_top),
-                        Point::new(panel_plot.x + panel_plot.width, row_top),
-                    ),
-                    canvas::Stroke::default()
-                        .with_width(1.0)
-                        .with_color(separator_color),
-                );
                 let mut values = Vec::new();
                 scene.for_each_bar(
                     self.indicators.series,
@@ -1627,60 +1616,51 @@ impl MarkRenderer<'_> {
                         }
                     },
                 );
-                if show_text {
-                    for (x, value) in values {
-                        let content = Self::format_table_value(value, column.format);
-                        if content.is_empty() {
-                            continue;
+                let max_abs_value = values
+                    .iter()
+                    .filter_map(|(_, value)| match value {
+                        OutputValue::Number(value) if value.is_finite() => Some(value.abs()),
+                        OutputValue::Boolean(_) | OutputValue::Number(_) => None,
+                    })
+                    .fold(0.0, f64::max);
+                for (x, value) in values {
+                    let relative = match value {
+                        OutputValue::Number(value) if value.is_finite() => {
+                            if max_abs_value > f64::EPSILON {
+                                value.abs() / max_abs_value
+                            } else {
+                                0.0
+                            }
                         }
-                        let Some(color) = self.table_value_color(&column.color, value, value_id)
-                        else {
-                            continue;
-                        };
-                        frame.fill_text(canvas::Text {
-                            content,
-                            position: Point::new(x, row_center),
-                            color,
-                            size: text_size.into(),
-                            align_x: iced::Alignment::Center.into(),
-                            align_y: iced::Alignment::Center.into(),
-                            font: style::AZERET_MONO,
-                            ..Default::default()
-                        });
+                        OutputValue::Number(_) | OutputValue::Boolean(false) => continue,
+                        OutputValue::Boolean(true) => 0.85,
+                    };
+                    let Some(color) = self.table_value_color(&column.color, value, value_id) else {
+                        continue;
+                    };
+                    let cell_color = color.scale_alpha(Self::table_value_alpha(relative));
+                    frame.fill_rectangle(
+                        Point::new(x - cell_width * 0.5, row_center - cell_height * 0.5),
+                        Size::new(cell_width, cell_height),
+                        cell_color,
+                    );
+                    if !show_text {
+                        continue;
                     }
-                } else {
-                    let max_abs_value = values
-                        .iter()
-                        .filter_map(|(_, value)| match value {
-                            OutputValue::Number(value) if value.is_finite() => Some(value.abs()),
-                            OutputValue::Boolean(_) => None,
-                            OutputValue::Number(_) => None,
-                        })
-                        .fold(0.0, f64::max);
-                    for (x, value) in values {
-                        let (alpha, color_value) = match value {
-                            OutputValue::Number(value) if value.is_finite() => (
-                                Self::table_value_alpha(value, max_abs_value),
-                                OutputValue::Number(value),
-                            ),
-                            OutputValue::Number(_) => continue,
-                            OutputValue::Boolean(true) => (0.85, OutputValue::Boolean(true)),
-                            OutputValue::Boolean(false) => continue,
-                        };
-                        let Some(color) =
-                            self.table_value_color(&column.color, color_value, value_id)
-                        else {
-                            continue;
-                        };
-                        frame.fill_rectangle(
-                            Point::new(x - cell_width * 0.5, row_top + TABLE_CELL_INSET_PX),
-                            Size::new(
-                                cell_width,
-                                (row_height - TABLE_CELL_INSET_PX * 2.0).max(1.0),
-                            ),
-                            color.scale_alpha(alpha),
-                        );
+                    let content = Self::format_table_value(value, column.format);
+                    if content.is_empty() {
+                        continue;
                     }
+                    frame.fill_text(canvas::Text {
+                        content,
+                        position: Point::new(x, row_center),
+                        color: contrast_text_color(cell_color, palette),
+                        size: text_size.into(),
+                        align_x: iced::Alignment::Center.into(),
+                        align_y: iced::Alignment::Center.into(),
+                        font: style::AZERET_MONO,
+                        ..Default::default()
+                    });
                 }
             }
         });
@@ -2101,4 +2081,28 @@ pub fn candlestick_widths(bar_spacing: f32, pixels: PixelGeometry) -> (i32, i32)
     let wick_width = (pixel_ratio.floor() as i32).max(1).min(body_width);
 
     (body_width.max(1), wick_width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_table_values_have_no_decimals_sign_or_negative_zero() {
+        let percent = |value| {
+            MarkRenderer::format_table_value(OutputValue::Number(value), TableColumnFormat::Percent)
+        };
+
+        assert_eq!(percent(12.6), "13");
+        assert_eq!(percent(-3.4), "-3");
+        assert_eq!(percent(0.3), "0");
+        assert_eq!(percent(-0.3), "0");
+    }
+
+    #[test]
+    fn table_cell_fill_strength_runs_from_quarter_to_full() {
+        assert_eq!(MarkRenderer::table_value_alpha(0.0), 0.25);
+        assert_eq!(MarkRenderer::table_value_alpha(1.0), 1.0);
+        assert_eq!(MarkRenderer::table_value_alpha(2.0), 1.0);
+    }
 }

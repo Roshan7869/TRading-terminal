@@ -48,22 +48,12 @@ pub(super) enum StudyAvailability {
     SourceConflict(StudyDataSource),
 }
 
+#[derive(Default)]
 pub(super) struct StudyState {
     profiles: ProfileState,
     active: Vec<KlineStudyId>,
     configs: Vec<KlineStudy>,
     legend_expanded: bool,
-}
-
-impl Default for StudyState {
-    fn default() -> Self {
-        Self {
-            profiles: ProfileState::default(),
-            active: Vec::new(),
-            configs: Vec::new(),
-            legend_expanded: true,
-        }
-    }
 }
 
 impl StudyState {

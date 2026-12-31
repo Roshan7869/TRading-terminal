@@ -7,6 +7,11 @@ pub const HOUR_MS: u64 = 3_600_000;
 const LOOKBACK_HOURS: u64 = 24;
 const MIN_COVERED_HOURS: f64 = 2.0;
 const MIN_SAMPLES: u64 = 1_000;
+/// While learning, a first estimate is made from this much data and renewed
+/// every `ESTIMATE_STEP_MS`, so bubbles do not wait for hours of trades.
+const ESTIMATE_COVERED_HOURS: f64 = 5.0 / 60.0;
+const ESTIMATE_SAMPLES: u64 = 100;
+const ESTIMATE_STEP_MS: u64 = 5 * 60_000;
 /// A silence longer than this counts as this much coverage, so a quiet feed
 /// does not look covered.
 const COVERAGE_GAP_CAP_MS: u64 = 60_000;
@@ -80,6 +85,8 @@ pub struct AutoThreshold {
     last_seen: Option<UnixMs>,
     /// Keyed by hour start; `None` while learning.
     frozen: BTreeMap<u64, Option<f64>>,
+    /// First estimates while learning, keyed by the start of their step.
+    estimates: BTreeMap<u64, Option<f64>>,
 }
 
 fn hour_of(time: UnixMs) -> u64 {
@@ -94,6 +101,7 @@ impl AutoThreshold {
             hours: BTreeMap::new(),
             last_seen: None,
             frozen: BTreeMap::new(),
+            estimates: BTreeMap::new(),
         }
     }
 
@@ -145,14 +153,32 @@ impl AutoThreshold {
         }
     }
 
-    /// The limit for the hour of `time`, or `None` while learning. The first call
-    /// for an hour decides it; later calls return the same value.
+    /// The limit for the hour of `time`. While learning it is a first estimate,
+    /// or `None` with too little data for one. The first call for an hour (or
+    /// for an estimate's step) decides it; later calls return the same value.
     pub fn limit_at(&mut self, time: UnixMs, level: AutoLevel) -> Option<f64> {
+        self.hour_limit(time, level)
+            .or_else(|| self.estimate_at(time, level))
+    }
+
+    fn estimate_at(&mut self, time: UnixMs, level: AutoLevel) -> Option<f64> {
+        let step = time.as_u64() / ESTIMATE_STEP_MS * ESTIMATE_STEP_MS;
+        if let Some(value) = self.estimates.get(&step) {
+            return *value;
+        }
+        let value = self.limit_from(hour_of(time) + HOUR_MS, level, |covered, samples| {
+            covered >= ESTIMATE_COVERED_HOURS && samples >= ESTIMATE_SAMPLES
+        });
+        self.estimates.insert(step, value);
+        value
+    }
+
+    fn hour_limit(&mut self, time: UnixMs, level: AutoLevel) -> Option<f64> {
         let hour = hour_of(time);
         if let Some(value) = self.frozen.get(&hour) {
             return *value;
         }
-        let value = self.learned_limit(hour, level);
+        let value = self.limit_from(hour, level, is_ready);
         let newest = self.last_seen.map_or(hour, hour_of);
         self.prune(newest);
         self.frozen.insert(hour, value);
@@ -162,6 +188,7 @@ impl AutoThreshold {
     pub fn reset(&mut self) {
         self.hours.clear();
         self.frozen.clear();
+        self.estimates.clear();
         self.last_seen = None;
     }
 
@@ -180,9 +207,15 @@ impl AutoThreshold {
         self.hours.range(first..hour)
     }
 
-    fn learned_limit(&self, hour: u64, level: AutoLevel) -> Option<f64> {
+    /// The limit from the hours before `hour`, if `enough` says they will do.
+    fn limit_from(
+        &self,
+        hour: u64,
+        level: AutoLevel,
+        enough: impl Fn(f64, u64) -> bool,
+    ) -> Option<f64> {
         let (covered_hours, samples) = self.window_totals(hour);
-        if !is_ready(covered_hours, samples) {
+        if !enough(covered_hours, samples) {
             return None;
         }
         let mut merged = QuantileSketch::new(DEFAULT_ALPHA);
@@ -201,6 +234,7 @@ impl AutoThreshold {
         let oldest_needed = newest.saturating_sub((LOOKBACK_HOURS + 1) * HOUR_MS);
         self.hours = self.hours.split_off(&oldest_needed);
         self.frozen = self.frozen.split_off(&oldest_needed);
+        self.estimates = self.estimates.split_off(&oldest_needed);
     }
 }
 
@@ -257,7 +291,28 @@ mod tests {
         };
         assert!((covered_hours - 1.9).abs() < 0.01);
         assert_eq!(samples, 2_000);
-        assert_eq!(short.limit_at(at(2, 0), MEDIUM), None);
+        // Enough for a first estimate: 1.9 hours want the 38th largest.
+        let estimate = short.limit_at(at(2, 0), MEDIUM).unwrap();
+        assert!((estimate - 101_962.0).abs() <= 1_020.0, "{estimate}");
+    }
+
+    #[test]
+    fn a_first_estimate_needs_five_minutes_and_holds_for_its_step() {
+        let mut auto = AutoThreshold::new(FLOOR);
+        cover(&mut auto, at(0, 0), at(0, 4 * 60_000));
+        for n in 0..200 {
+            auto.insert_sample(at(0, n * 1_000), 50_000.0 + n as f64);
+        }
+        assert_eq!(auto.limit_at(at(0, 4 * 60_000), MEDIUM), None);
+
+        cover(&mut auto, at(0, 4 * 60_000), at(0, 10 * 60_000));
+        let first = auto.limit_at(at(0, 10 * 60_000), MEDIUM);
+        assert!(first.is_some());
+        for n in 0..50 {
+            auto.insert_sample(at(0, 600_000 + n * 1_000), 1.0e9);
+        }
+        assert_eq!(auto.limit_at(at(0, 12 * 60_000), MEDIUM), first);
+        assert!(auto.limit_at(at(0, 15 * 60_000), MEDIUM) > first);
     }
 
     #[test]

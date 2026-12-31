@@ -70,10 +70,18 @@ pub fn trade_fetch_mode() -> TradeFetchMode {
         .unwrap_or(TradeFetchMode::Off)
 }
 
-/// Returns `true` when a trade-fetch source (server or exchange API) is
-/// active.
-pub fn is_trade_fetch_enabled() -> bool {
-    trade_fetch_mode() != TradeFetchMode::Off
+/// Returns `true` when trade history can be fetched for this exchange: from
+/// the server, or from the venue's own API only where it offers history.
+pub fn is_trade_fetch_enabled(exchange: exchange::adapter::Exchange) -> bool {
+    trade_fetch_enabled_for(&trade_fetch_mode(), exchange)
+}
+
+fn trade_fetch_enabled_for(mode: &TradeFetchMode, exchange: exchange::adapter::Exchange) -> bool {
+    match mode {
+        TradeFetchMode::Off => false,
+        TradeFetchMode::Server => true,
+        TradeFetchMode::Exchange => exchange.has_trade_history(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1039,6 +1047,32 @@ pub(crate) async fn recover_closed_klines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exchange::adapter::Exchange;
+
+    #[test]
+    fn exchange_history_is_only_requested_where_the_venue_has_it() {
+        let exchange = TradeFetchMode::Exchange;
+        assert!(trade_fetch_enabled_for(&exchange, Exchange::BinanceLinear));
+        assert!(trade_fetch_enabled_for(&exchange, Exchange::BybitSpot));
+        assert!(trade_fetch_enabled_for(&exchange, Exchange::OkexInverse));
+        assert!(!trade_fetch_enabled_for(
+            &exchange,
+            Exchange::HyperliquidLinear
+        ));
+        assert!(!trade_fetch_enabled_for(&exchange, Exchange::MexcLinear));
+    }
+
+    #[test]
+    fn server_and_off_modes_ignore_the_venue() {
+        assert!(trade_fetch_enabled_for(
+            &TradeFetchMode::Server,
+            Exchange::MexcLinear
+        ));
+        assert!(!trade_fetch_enabled_for(
+            &TradeFetchMode::Off,
+            Exchange::BinanceLinear
+        ));
+    }
 
     fn candle(ms: u64) -> Kline {
         use exchange::unit::{Price, Qty};

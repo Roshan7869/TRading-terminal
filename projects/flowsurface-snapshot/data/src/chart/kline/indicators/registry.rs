@@ -699,6 +699,21 @@ mod tests {
     }
 
     #[test]
+    fn bar_statistics_and_delta_candles_are_bundled() {
+        let registrations = super::super::language::repository_registrations();
+        for id in ["core.bar-statistics", "core.delta-candles"] {
+            let registration = registrations
+                .iter()
+                .find(|registration| registration.id.id() == id)
+                .unwrap_or_else(|| panic!("{id} should be bundled"));
+            assert_eq!(
+                registration.origin,
+                super::super::language::PackageOrigin::Bundled
+            );
+        }
+    }
+
+    #[test]
     fn bundled_wins_and_installed_sources_keep_first_registration() {
         let registrations = super::super::language::repository_registrations();
         let core = registrations

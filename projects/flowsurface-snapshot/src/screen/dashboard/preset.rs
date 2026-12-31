@@ -13,10 +13,10 @@ use super::{Dashboard, demo::FeedSource, pane};
 use data::{
     chart::kline::{
         AxisBinding, BarMode, ChartOptions, ChartSettings, Config as KlineConfig, FootprintConfig,
-        FootprintImbalanceConfig, FootprintPocConfig, HistogramMode, IndicatorId,
-        IndicatorInstance, IndicatorInstanceId, IndicatorOutputRef, KlineStudy, KlineStudyId,
-        LayerConfig, LayerDataKind, LayerSource, LegendVisibility, MarkKind, OrderFlowSignalConfig,
-        PanelConfig, PanelScaleMode, SettingsSnapshot, StudyDataSource, ValuePrecision,
+        FootprintImbalanceConfig, FootprintPocConfig, IndicatorId, IndicatorInstance,
+        IndicatorInstanceId, IndicatorOutputRef, KlineStudy, KlineStudyId, LayerConfig,
+        LayerDataKind, LayerSource, LegendVisibility, MarkKind, PanelConfig, PanelScaleMode,
+        SettingsSnapshot, StudyDataSource, ValuePrecision,
         composition::{ChartComposition, PanelId},
         panel_config_from_spec,
     },
@@ -121,8 +121,8 @@ impl WorkspacePreset {
 fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<pane::State> {
     let right_column = if feed_source == FeedSource::Demo {
         Configuration::Split {
-            axis: pane_grid::Axis::Vertical,
-            ratio: 0.34,
+            axis: pane_grid::Axis::Horizontal,
+            ratio: 0.4,
             a: Box::new(Configuration::Pane(pane::State::from_config(
                 pane::Content::Ladder(None),
                 Vec::new(),
@@ -131,8 +131,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
                 feed_source,
             ))),
             b: Box::new(Configuration::Split {
-                axis: pane_grid::Axis::Vertical,
-                ratio: 0.5,
+                axis: pane_grid::Axis::Horizontal,
+                ratio: 0.55,
                 a: Box::new(Configuration::Pane(pane::State::from_config(
                     pane::Content::TimeAndSales(None),
                     Vec::new(),
@@ -151,8 +151,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
         }
     } else {
         Configuration::Split {
-            axis: pane_grid::Axis::Vertical,
-            ratio: 0.5,
+            axis: pane_grid::Axis::Horizontal,
+            ratio: 0.55,
             a: Box::new(Configuration::Pane(pane::State::from_config(
                 pane::Content::Ladder(None),
                 Vec::new(),
@@ -170,8 +170,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
         }
     };
     Configuration::Split {
-        axis: pane_grid::Axis::Horizontal,
-        ratio: 0.68,
+        axis: pane_grid::Axis::Vertical,
+        ratio: 0.76,
         a: Box::new(Configuration::Pane(pane::State::from_config(
             pane::Content::Kline {
                 chart: None,
@@ -212,20 +212,35 @@ fn indicator_layer(
 /// Persisted chart config for the Orderflow pane: Bid x Ask footprint with
 /// POC and naked POC lines, diagonal imbalance markers, always-visible bar
 /// statistics, the visible-range trade volume profile on the price axis,
-/// a volume sub-panel, and cumulative volume delta in its own panel below
-/// the footprint. Trade data is on.
+/// a bar statistics table, delta candles and cumulative volume delta in
+/// their own panels below the footprint. Trade data is on.
 pub fn orderflow_kline_config() -> Box<KlineConfig> {
-    let volume_kind = IndicatorId::parse("core.volume").expect("static ID is valid");
+    let bar_statistics_kind =
+        IndicatorId::parse("core.bar-statistics").expect("static ID is valid");
+    let delta_candles_kind = IndicatorId::parse("core.delta-candles").expect("static ID is valid");
     let cvd_kind = IndicatorId::parse("core.cumulative-volume-delta").expect("static ID is valid");
-    let volume_id = IndicatorInstanceId::default_for(&volume_kind);
+    let bar_statistics_id = IndicatorInstanceId::default_for(&bar_statistics_kind);
+    let delta_candles_id = IndicatorInstanceId::default_for(&delta_candles_kind);
     let cvd_id = IndicatorInstanceId::default_for(&cvd_kind);
 
     // Prefer the composition built from the registered indicator recipes;
-    // fall back to hand-built panels with the same instance/channel
-    // bindings when the catalog is not installed (e.g. in unit tests).
+    // fall back to a hand-built CVD panel with the same instance/channel
+    // binding when the catalog is not installed (e.g. in unit tests).
     let mut composition = ChartComposition::prototype_kline();
-    let volume_added = composition.add_indicator(volume_id, volume_kind.clone());
-    let cvd_added = composition.add_indicator(cvd_id, cvd_kind.clone());
+    let mut instances = Vec::new();
+    let mut add = |id: IndicatorInstanceId, kind: IndicatorId| {
+        let added = composition.add_indicator(id, kind.clone());
+        if added {
+            instances.push(IndicatorInstance::new(id, kind));
+        }
+        added
+    };
+    let bar_statistics_added = add(bar_statistics_id, bar_statistics_kind);
+    let delta_candles_added = add(delta_candles_id, delta_candles_kind);
+    let cvd_added = add(cvd_id, cvd_kind.clone());
+    if !cvd_added {
+        instances.push(IndicatorInstance::new(cvd_id, cvd_kind));
+    }
     let mut panels: Vec<PanelConfig> = composition
         .panels
         .iter()
@@ -233,30 +248,6 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
         .collect();
     let mut splits = composition.splits.clone();
 
-    if !volume_added {
-        let volume_panel = PanelConfig {
-            id: PanelId::Aux(uuid::Uuid::from_u64_pair(
-                0x9e37_79b9_7f4a_7c15,
-                0x0000_0000_0000_0001,
-            )),
-            presentation: data::chart::kline::PanelPresentation::Plot,
-            title: Some("Volume".to_owned()),
-            value_precision: Some(ValuePrecision::BaseTickerMinQty),
-            base_layer: Some(2),
-            preferred_scale: PanelScaleMode::FitVisibleIncludeZero,
-            layers: vec![indicator_layer(
-                2,
-                "Volume",
-                volume_id,
-                "value",
-                LayerDataKind::Histogram,
-                MarkKind::Bar(BarMode::Histogram(HistogramMode::Plain)),
-                AxisBinding::Primary,
-            )],
-            ..PanelConfig::default()
-        };
-        panels.insert(1.min(panels.len()), volume_panel);
-    }
     if !cvd_added {
         panels.push(PanelConfig {
             id: PanelId::Aux(uuid::Uuid::from_u64_pair(
@@ -291,7 +282,12 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
             ..PanelConfig::default()
         });
     }
-    if splits.len() + 1 != panels.len() {
+    if bar_statistics_added
+        && delta_candles_added
+        && panels.len() == super::workspace_presets::FOOTPRINT_SPLITS.len() + 1
+    {
+        splits = super::workspace_presets::FOOTPRINT_SPLITS.to_vec();
+    } else if splits.len() + 1 != panels.len() {
         splits = match panels.len() {
             3 => vec![0.70, 0.85],
             count => (1..count)
@@ -307,6 +303,13 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
             study.id() == KlineStudyId::VolumeProfileVisibleRange(StudyDataSource::Trades)
         })
         .expect("visible-range trade volume profile default exists");
+    // Liquidity (heatmap, walls, icebergs) and big trades are on from the
+    // start, so the first chart shows the whole order flow.
+    let studies = vec![
+        profile_study,
+        super::workspace_presets::liquidity_study(),
+        super::workspace_presets::auto_big_trades(),
+    ];
 
     Box::new(KlineConfig {
         settings: SettingsSnapshot {
@@ -320,20 +323,13 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
                             .with_show_poc(true)
                             .with_show_npoc(true),
                     )
-                    .with_imbalance(FootprintImbalanceConfig::default().with_show(true))
-                    .with_signals(OrderFlowSignalConfig {
-                        show: true,
-                        ..Default::default()
-                    }),
+                    .with_imbalance(FootprintImbalanceConfig::default().with_show(true)),
             },
             panels,
             splits,
-            active_studies: vec![profile_study.id()],
-            study_configs: vec![profile_study],
-            indicator_instances: vec![
-                IndicatorInstance::new(volume_id, volume_kind),
-                IndicatorInstance::new(cvd_id, cvd_kind),
-            ],
+            active_studies: studies.iter().map(|study| study.id()).collect(),
+            study_configs: studies,
+            indicator_instances: instances,
             ..Default::default()
         },
         ..Default::default()

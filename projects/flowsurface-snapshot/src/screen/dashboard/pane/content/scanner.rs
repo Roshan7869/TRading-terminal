@@ -260,6 +260,37 @@ pub struct RankedRow {
 }
 
 impl RankedRow {
+    /// The row as a trader reads it; `summary_line` holds the arithmetic.
+    pub fn headline(&self) -> String {
+        // "order-block Bullish Fresh origin@... confirmed@..." without its times.
+        let what = self.reason.as_deref().map_or_else(
+            || "zone".to_string(),
+            |reason| {
+                reason
+                    .split_whitespace()
+                    .take_while(|word| !word.contains('@'))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            },
+        );
+        let distance = self.distance_ticks.map_or_else(
+            || "distance unknown".to_string(),
+            |ticks| {
+                let away = ticks as f64 * self.min_ticksize.as_f64();
+                format!("{} away", data::util::abbr_large_numbers(away))
+            },
+        );
+        let stale = if self.stale { " · STALE" } else { "" };
+        format!(
+            "#{} {} {}  {} to {}\n{what} · {distance}{stale}",
+            self.rank,
+            self.instrument,
+            self.timeframe,
+            self.lower.to_string(self.min_ticksize),
+            self.upper.to_string(self.min_ticksize),
+        )
+    }
+
     /// The visible arithmetic: each observed contribution, plus the total
     /// they sum to. Missing pieces are marked excluded, not shown as 0.
     pub fn summary_line(&self) -> String {
@@ -1804,32 +1835,28 @@ impl Scanner {
             // click message stays bound to the same zone after any
             // later re-sort of `cached_ranked`.
             let row_count = self.cached_ranked.len();
-            for line in lines.iter().skip(1).take(2) {
-                items = items.push(text(line.clone()).size(crate::style::text_size::SMALL));
+            if row_count == 0 {
+                items = items.push(text("No zones yet").size(crate::style::text_size::SMALL));
             }
             for row_item in self.cached_ranked.iter() {
                 let selection = ZoneSelection::from_row(row_item);
                 let is_selected = self.is_zone_selected(&selection);
-                let label = Self::ranked_line(row_item, is_selected);
-                items = items.push(
-                    button(text(label).size(crate::style::text_size::SMALL))
+                items = items.push(iced::widget::tooltip(
+                    button(text(row_item.headline()).size(crate::style::text_size::SMALL))
                         .on_press(Message::RowSelected(selection))
                         .style(move |theme, status| {
                             crate::style::button::transparent(theme, status, is_selected)
                         }),
-                );
+                    iced::widget::container(
+                        text(Self::ranked_line(row_item, is_selected))
+                            .size(crate::style::text_size::SMALL),
+                    )
+                    .max_width(420)
+                    .style(crate::style::tooltip)
+                    .padding(8),
+                    iced::widget::tooltip::Position::Bottom,
+                ));
             }
-            for line in lines
-                .iter()
-                .skip(3 + row_count)
-                .take_while(|line| *line != "Alert rules")
-            {
-                items = items.push(text(line.clone()).size(crate::style::text_size::SMALL));
-                if line == "Seeded zones" {
-                    items = items.push(rule::horizontal(1.0));
-                }
-            }
-
             items = items.push(rule::horizontal(1.0));
             items = items.push(text("Alert rules").size(crate::style::text_size::SMALL));
             items =
@@ -2024,6 +2051,34 @@ mod tests {
             Some(6),
             coverage,
         )
+    }
+
+    #[test]
+    fn ranked_row_headline_has_no_origin_time() {
+        let now_ms = 100_000;
+        let mut near = zone("near", "BTCUSDT", 100.0, 110.0);
+        near.last_price = Some(Price::from_f64(111.2));
+        near.last_seen_ms = Some(UnixMs::new(now_ms - 2_000));
+        near.coverage = Some(UpdateCoverage::Complete);
+        near.reason = Some(
+            "order-block Bullish Fresh origin@1700000000000 confirmed@1700000060000 transitions=2"
+                .to_string(),
+        );
+
+        let mut scanner = Scanner::new(&[ticker_info("BTCUSDT")]);
+        scanner.seed_zone(near).unwrap();
+        let rows = scanner.ranked_rows(now_ms);
+        assert_eq!(rows.len(), 1);
+
+        let headline = rows[0].headline();
+        assert!(!headline.contains("origin@"), "{headline}");
+        assert!(!headline.contains("confirmed@"), "{headline}");
+        assert!(
+            headline.contains("order-block Bullish Fresh"),
+            "headline must keep the zone's kind and state: {headline}"
+        );
+        // The arithmetic stays in the tooltip line.
+        assert!(rows[0].summary_line().contains("total"));
     }
 
     #[test]

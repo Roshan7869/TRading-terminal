@@ -12,16 +12,57 @@ use data::chart::kline::footprint::ClusterKind;
 use data::chart::kline::poc::{NPoc, PocFillAt};
 use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::{
-    KlineStudy, ProfileDistribution, ProfilePeriod, RecurringKlineProfileIndex, StudyDataSource,
-    VolumeProfileColorConfig, VolumeProfileColorSlot, VolumeProfileSchedule,
+    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT, KlineStudy, ProfileDistribution, ProfilePeriod,
+    RecurringKlineProfileIndex, StudyDataSource, VolumeProfileColorConfig, VolumeProfileColorSlot,
+    VolumeProfileSchedule,
 };
 use data::config::theme::ACCENT_COUNT;
-use exchange::unit::{PriceStep, Qty};
+use exchange::unit::{Price, PriceStep, Qty};
 use exchange::{Kline, TickerInfo, UnixMs};
 use iced::theme::palette::Extended;
+use iced::widget::canvas::{self, LineDash};
 use iced::{Point, Size};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, sync::Arc};
+
+/// Shortest row a profile is drawn with.
+const PROFILE_ROW_MIN_PX: f32 = 6.0;
+
+/// What sets a session profile apart from the visible-range one.
+#[derive(Clone, Copy, Default)]
+struct SessionProfileLook {
+    /// Y of the value area high and low; bars outside it are dimmed.
+    value_area_y: Option<(f32, f32)>,
+    /// The newest session, whose POC no later session can have filled.
+    latest: bool,
+}
+
+/// A horizontal 1 px dotted line at `y` from `from_x` to `to_x`.
+fn draw_dotted_level(
+    frame: &mut PaintInputs,
+    y: f32,
+    from_x: f32,
+    to_x: f32,
+    color: iced::Color,
+    pixels: PixelGeometry,
+) {
+    if !y.is_finite() || !from_x.is_finite() || !to_x.is_finite() || to_x <= from_x {
+        return;
+    }
+    let stroke = canvas::Stroke {
+        width: pixels.quantized_stroke_width(1.0).0,
+        line_dash: LineDash {
+            segments: &[1.0, 2.0],
+            offset: 0,
+        },
+        ..Default::default()
+    }
+    .with_color(color);
+    frame.stroke(
+        &canvas::Path::line(Point::new(from_x, y), Point::new(to_x, y)),
+        stroke,
+    );
+}
 
 pub enum ProfileBarSource<'a> {
     Empty,
@@ -169,6 +210,7 @@ impl<'a> VolumeProfileObject<'a> {
         line_start: f32,
         naked_line_end: f32,
         grow_right: bool,
+        session: SessionProfileLook,
         pixels: PixelGeometry,
     ) {
         let tick_size = distribution.price_step;
@@ -197,6 +239,14 @@ impl<'a> VolumeProfileObject<'a> {
         )
         .scale_alpha(bar_alpha);
         let unknown_color = palette.background.strong.text.scale_alpha(bar_alpha);
+        let poc_fill = resolve_theme_color(
+            colors.color_for(VolumeProfileColorSlot::NakedPoc),
+            palette,
+            generated_accents,
+        );
+        let poc_y = distribution
+            .poc
+            .map(|poc| scene.map_primary_plot_with_anchor_f32(poc.price.to_f32_lossy(), anchor));
 
         let plot = *scene.primary_plot();
         let body_left = if grow_right {
@@ -209,22 +259,40 @@ impl<'a> VolumeProfileObject<'a> {
             && body_left + profile_width > plot.x
         {
             let profile_width = profile_width.max(min_row_height);
-            let rows =
-                footprint::coalesce_price_rows(scene, tick_size, anchor, pixels).then(|| {
-                    let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
-                    for level in &distribution.levels {
-                        rows.add(
-                            scene.map_primary_plot_with_anchor_f32(
-                                level.price.to_f32_lossy(),
-                                anchor,
-                            ),
-                            level.positive_qty,
-                            level.negative_qty,
-                            level.unknown_qty,
-                        );
-                    }
-                    rows
-                });
+            // Join rows until they are tall enough to read as a shape.
+            let row_step =
+                footprint::display_row_step(scene, tick_size, anchor, PROFILE_ROW_MIN_PX);
+            let mut joined: BTreeMap<Price, (Qty, Qty, Qty)> = BTreeMap::new();
+            if row_step != tick_size {
+                for level in &distribution.levels {
+                    let row = joined
+                        .entry(level.price.round_to_step(row_step))
+                        .or_default();
+                    row.0 += level.positive_qty;
+                    row.1 += level.negative_qty;
+                    row.2 += level.unknown_qty;
+                }
+            }
+            let rows = (joined.is_empty()
+                && footprint::coalesce_price_rows(scene, tick_size, anchor, pixels))
+            .then(|| {
+                let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
+                for level in &distribution.levels {
+                    rows.add(
+                        scene.map_primary_plot_with_anchor_f32(level.price.to_f32_lossy(), anchor),
+                        level.positive_qty,
+                        level.negative_qty,
+                        level.unknown_qty,
+                    );
+                }
+                rows
+            });
+            let max_qty = joined
+                .values()
+                .map(|row| (row.0 + row.1 + row.2).to_f64())
+                .reduce(f64::max)
+                .filter(|max| *max > 0.0)
+                .unwrap_or(max_qty);
             let max_qty = rows.as_ref().map_or(max_qty, |rows| {
                 let coalesced_max = rows.max_qty(ClusterKind::VolumeProfile).to_f64();
                 if coalesced_max > 0.0 {
@@ -238,6 +306,14 @@ impl<'a> VolumeProfileObject<'a> {
                     let row_height = row_height.max(min_row_height);
                     let row_top = y - row_height * 0.5;
                     let row_bottom = row_top + row_height;
+                    let is_poc_row =
+                        poc_y.is_some_and(|poc_y| (y - poc_y).abs() < row_height * 0.5);
+                    let outside_value_area = session
+                        .value_area_y
+                        .is_some_and(|(high, low)| y < high.min(low) || y > high.max(low));
+                    let dim = |color: iced::Color| {
+                        color.scale_alpha(if outside_value_area { 0.5 } else { 1.0 })
+                    };
                     if row_bottom < scene.primary_plot().y
                         || row_top > scene.primary_plot().y + scene.primary_plot().height
                     {
@@ -269,6 +345,14 @@ impl<'a> VolumeProfileObject<'a> {
                     if width_px <= 0 {
                         return;
                     }
+                    if is_poc_row {
+                        frame.fill_rectangle(
+                            Point::new(left_span.start, row_span.start),
+                            Size::new(left_span.size, row_span.size),
+                            poc_fill,
+                        );
+                        return;
+                    }
                     let [sell_px, buy_px, unknown_px] = footprint::split_pixels(
                         width_px,
                         [negative.units, positive.units, unknown.units],
@@ -276,9 +360,9 @@ impl<'a> VolumeProfileObject<'a> {
 
                     let mut x = left_span.start;
                     for (px, color) in [
-                        (sell_px, sell_color),
-                        (buy_px, buy_color),
-                        (unknown_px, unknown_color),
+                        (sell_px, dim(sell_color)),
+                        (buy_px, dim(buy_color)),
+                        (unknown_px, dim(unknown_color)),
                     ] {
                         if px <= 0 {
                             continue;
@@ -292,7 +376,17 @@ impl<'a> VolumeProfileObject<'a> {
                         x += width;
                     }
                 };
-            if let Some(rows) = rows {
+            if !joined.is_empty() {
+                for (price, (positive, negative, unknown)) in joined {
+                    draw_row(
+                        scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor),
+                        footprint::row_height(scene, price, row_step, anchor),
+                        positive,
+                        negative,
+                        unknown,
+                    );
+                }
+            } else if let Some(rows) = rows {
                 for (y, positive, negative, unknown) in rows.rows() {
                     draw_row(y, rows.bucket_height, positive, negative, unknown);
                 }
@@ -326,16 +420,14 @@ impl<'a> VolumeProfileObject<'a> {
         let Some(poc) = distribution.poc else {
             return;
         };
+        // The newest session has no later profile to fill its POC yet, so its POC
+        // still runs on as a naked line.
+        let naked = match poc.status {
+            NPoc::Naked => true,
+            NPoc::None => session.latest,
+            NPoc::Filled { .. } => false,
+        };
         let (line_end, line_color) = match poc.status {
-            NPoc::Naked if colors.show_poc || colors.show_npoc => (
-                naked_line_end,
-                resolve_theme_color(
-                    colors.color_for(VolumeProfileColorSlot::NakedPoc),
-                    palette,
-                    generated_accents,
-                )
-                .scale_alpha((0.7 * opacity_scale).min(1.0)),
-            ),
             NPoc::Filled {
                 at: PocFillAt::Time(at),
             } if colors.show_poc => (
@@ -352,16 +444,24 @@ impl<'a> VolumeProfileObject<'a> {
                 )
                 .scale_alpha((0.85 * opacity_scale).min(1.0)),
             ),
+            _ if naked && (colors.show_poc || colors.show_npoc) => (
+                naked_line_end,
+                resolve_theme_color(
+                    colors.color_for(VolumeProfileColorSlot::NakedPoc),
+                    palette,
+                    generated_accents,
+                )
+                .scale_alpha((0.7 * opacity_scale).min(1.0)),
+            ),
             _ => return,
         };
         if !line_start.is_finite() || !line_end.is_finite() {
             return;
         }
 
-        let poc_y = scene.map_primary_plot_with_anchor_f32(poc.price.to_f32_lossy(), anchor);
-        if !poc_y.is_finite() {
+        let Some(poc_y) = poc_y.filter(|y| y.is_finite()) else {
             return;
-        }
+        };
         let Some(line) = pixels.positive_x_span(line_start, line_end) else {
             return;
         };
@@ -464,15 +564,35 @@ impl<'a> VolumeProfileObject<'a> {
                         StudyDataSource::Kline => self
                             .recurring_profiles
                             .get(&period)
-                            .map(|index| index.visible_profiles(earliest, latest))
+                            .map(|index| {
+                                let mut profiles = index.visible_profiles(earliest, latest);
+                                // The newest session stays drawn even when it lies left of the view.
+                                if let Some(latest_profile) = index.latest_profile()
+                                    && !profiles
+                                        .iter()
+                                        .any(|profile| profile.start == latest_profile.start)
+                                {
+                                    profiles.push(latest_profile);
+                                }
+                                profiles
+                            })
                             .unwrap_or_default(),
                         StudyDataSource::Trades => base_series.recurring_trade_price_distributions(
                             period, tick_size, earliest, latest,
                         ),
                         StudyDataSource::OrderBook => Vec::new(),
                     };
+                    let newest_start = profiles.iter().map(|profile| profile.start).max();
                     profiles.into_iter().map(move |profile| {
-                        (profile, colors, width_ratio, opacity_ratio, opacity_scale)
+                        let is_latest = Some(profile.start) == newest_start;
+                        (
+                            profile,
+                            colors,
+                            width_ratio,
+                            opacity_ratio,
+                            opacity_scale,
+                            is_latest,
+                        )
                     })
                 },
             )
@@ -517,11 +637,20 @@ impl<'a> VolumeProfileObject<'a> {
                     primary_plot.x,
                     primary_plot.x + primary_plot.width,
                     false,
+                    SessionProfileLook::default(),
                     pixels,
                 );
             }
 
-            for (anchored_profile, colors, width_ratio, opacity_ratio, opacity_scale) in profiles {
+            let anchor = scene
+                .primary
+                .series_percent_anchors
+                .first()
+                .copied()
+                .flatten();
+            for (anchored_profile, colors, width_ratio, opacity_ratio, opacity_scale, is_latest) in
+                profiles
+            {
                 let Some(start_unit) = scene.x.axis.unit_from_time_f32(anchored_profile.start)
                 else {
                     continue;
@@ -540,6 +669,15 @@ impl<'a> VolumeProfileObject<'a> {
                     continue;
                 }
                 let profile_width = (segment_width * width_ratio).max(min_profile_width);
+                let value_area_y = anchored_profile
+                    .distribution
+                    .value_area(DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT)
+                    .map(|area| {
+                        (
+                            scene.map_primary_plot_with_anchor_f32(area.vah.to_f32_lossy(), anchor),
+                            scene.map_primary_plot_with_anchor_f32(area.val.to_f32_lossy(), anchor),
+                        )
+                    });
 
                 self.draw_profile_distribution(
                     frame,
@@ -555,8 +693,31 @@ impl<'a> VolumeProfileObject<'a> {
                     segment_left,
                     primary_plot.x + primary_plot.width,
                     true,
+                    SessionProfileLook {
+                        value_area_y,
+                        latest: is_latest,
+                    },
                     pixels,
                 );
+
+                if let Some((vah_y, val_y)) = value_area_y.filter(|_| is_latest) {
+                    let line_color = resolve_theme_color(
+                        colors.color_for(VolumeProfileColorSlot::FilledPoc),
+                        palette,
+                        generated_accents,
+                    )
+                    .scale_alpha(0.8);
+                    for y in [vah_y, val_y] {
+                        draw_dotted_level(
+                            frame,
+                            y,
+                            segment_left,
+                            primary_plot.x + primary_plot.width,
+                            line_color,
+                            pixels,
+                        );
+                    }
+                }
             }
 
             if let Some((points, colors)) = developing.as_ref() {

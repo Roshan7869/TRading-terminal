@@ -16,7 +16,7 @@ use std::fmt::{Display, Formatter};
 
 pub const DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL: Timeframe = Timeframe::M15;
 pub const MIN_RECURRING_VOLUME_PROFILE_BASIS_MULTIPLIER: u64 = 4;
-pub const DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT: u8 = 20;
+pub const DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT: u8 = 14;
 pub const DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT: u8 = 20;
 pub const DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT: u8 = 55;
 pub const MIN_VOLUME_PROFILE_OPACITY_PERCENT: u8 = 5;
@@ -122,11 +122,11 @@ impl Default for VolumeProfileColorConfig {
 impl VolumeProfileColorConfig {
     pub const fn defaults() -> Self {
         Self {
-            buy: ThemeColor::new(ThemeColorRole::Secondary, ThemeColorShade::Strong),
-            sell: ThemeColor::new(ThemeColorRole::Secondary, ThemeColorShade::Soft),
-            naked_poc: ThemeColor::new(ThemeColorRole::Warning, ThemeColorShade::Strong),
-            filled_poc: ThemeColor::new(ThemeColorRole::Neutral, ThemeColorShade::Strong),
-            show_poc: false,
+            buy: ThemeColor::new(ThemeColorRole::Neutral, ThemeColorShade::Strong),
+            sell: ThemeColor::new(ThemeColorRole::Neutral, ThemeColorShade::Base),
+            naked_poc: ThemeColor::new(ThemeColorRole::Danger, ThemeColorShade::Strong),
+            filled_poc: ThemeColor::new(ThemeColorRole::Warning, ThemeColorShade::Base),
+            show_poc: true,
             show_npoc: true,
             show_developing: false,
             nodes: NodeSettings::defaults(),
@@ -1599,6 +1599,22 @@ impl RecurringKlineProfileIndex {
         })
         .collect()
     }
+
+    /// The newest retained session with a distribution, wherever it lies. A
+    /// session left of the visible range is not in `visible_profiles`, but its
+    /// value area and newest POC still run into the view.
+    pub fn latest_profile(&self) -> Option<AnchoredProfileDistribution> {
+        self.profiles.iter().rev().find_map(|(&start, profile)| {
+            profile
+                .distribution
+                .clone()
+                .map(|distribution| AnchoredProfileDistribution {
+                    start,
+                    end: self.period.window_end(start),
+                    distribution,
+                })
+        })
+    }
 }
 
 /// Windows `(start, end)` to draw for a visible range, in time order.
@@ -2381,6 +2397,36 @@ mod period_tests {
         let profiles =
             index.visible_profiles(utc_ms(2024, 1, 16, 14, 0), utc_ms(2024, 1, 16, 15, 0));
         assert!(profiles.is_empty());
+    }
+
+    #[test]
+    fn latest_session_is_found_off_screen_with_its_newest_poc_status() {
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        index.update(&monday_bars());
+        // Tuesday 14:00 to 15:00 shows neither session, yet Monday is still the latest.
+        assert!(
+            index
+                .visible_profiles(utc_ms(2024, 1, 16, 14, 0), utc_ms(2024, 1, 16, 15, 0))
+                .is_empty()
+        );
+        let latest = index
+            .latest_profile()
+            .expect("monday session is the latest");
+        assert_eq!(latest.start, utc_ms(2024, 1, 15, 14, 30));
+        assert_eq!(latest.end, utc_ms(2024, 1, 15, 21, 0));
+        assert_eq!(total_volume(&latest), Qty::from_f64(10.0));
+        // With no later session the POC has no line yet: the view draws it as naked.
+        assert_eq!(
+            latest.distribution.poc.map(|poc| poc.status),
+            Some(NPoc::None)
+        );
+    }
+
+    #[test]
+    fn no_latest_session_without_a_distribution() {
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        index.update(&[bar(utc_ms(2024, 1, 13, 15, 0), 100.0, 5.0, 5.0)]);
+        assert!(index.latest_profile().is_none());
     }
 
     #[test]

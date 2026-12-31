@@ -390,7 +390,7 @@ fn big_trades_auto_notes<'a>(
     }) = status
     {
         notes = notes.push(crate::widget::text::body(format!(
-            "Learning: {covered_hours:.1} of 2 hours, {samples} of 1,000 trade groups. Fixed limit ${} is used until then.",
+            "Learning: {covered_hours:.1} of 2 hours, {samples} of 1,000 trade groups. Until then bubbles use a first estimate, or ${} with under 5 minutes of trades.",
             data::util::abbr_large_numbers(fixed as f64)
         )));
     }

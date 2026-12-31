@@ -82,6 +82,33 @@ pub fn abbr_large_numbers(value: f64) -> String {
     }
 }
 
+/// A quantity in at most four characters up to 999m, for narrow footprint
+/// cells: `5.5m`, `13m`, `358k`, `0.03`. A size too small to show is `~0`.
+pub fn abbr_compact(value: f64) -> String {
+    let abs = value.abs();
+    if abs == 0.0 || !abs.is_finite() {
+        return "0".to_string();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // The limits sit where rounding would reach the next unit.
+    let (scaled, unit) = match abs {
+        v if v >= 999_500_000.0 => (v / 1e9, "b"),
+        v if v >= 999_500.0 => (v / 1e6, "m"),
+        v if v >= 999.5 => (v / 1e3, "k"),
+        v => (v, ""),
+    };
+    let digits = match scaled {
+        v if v >= 9.95 => format!("{v:.0}"),
+        v if v >= 0.995 => {
+            let text = format!("{v:.1}");
+            text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+        }
+        v if v >= 0.005 => format!("{v:.2}"),
+        _ => return "~0".to_string(),
+    };
+    format!("{sign}{digits}{unit}")
+}
+
 pub fn format_with_commas(num: f64) -> String {
     if num == 0.0 {
         return "0".to_string();
@@ -257,5 +284,33 @@ pub fn relative_time_label(updated: chrono::DateTime<chrono::Utc>) -> String {
         60..=3_599 => format!("{} min ago", secs / 60),
         3_600..=86_399 => format!("{} h ago", secs / 3_600),
         _ => format!("{} d ago", secs / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::abbr_compact;
+
+    #[test]
+    fn compact_quantities_stay_within_four_characters() {
+        for (value, text) in [
+            (0.0, "0"),
+            (0.001, "~0"),
+            (0.034, "0.03"),
+            (0.999, "1"),
+            (5.0, "5"),
+            (9.96, "10"),
+            (164.0, "164"),
+            (999.6, "1k"),
+            (1_530.0, "1.5k"),
+            (358_300.0, "358k"),
+            (999_600.0, "1m"),
+            (5_460_000.0, "5.5m"),
+            (13_610_000.0, "14m"),
+            (999_600_000.0, "1b"),
+        ] {
+            assert_eq!(abbr_compact(value), text, "{value}");
+        }
+        assert_eq!(abbr_compact(-2_000.0), "-2k");
     }
 }

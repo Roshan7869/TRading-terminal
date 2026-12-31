@@ -2088,9 +2088,6 @@ impl Dashboard {
     ) -> Element<'a, Message> {
         let summary = self.workspace_summary(main_window.id);
         let can_edit = summary.can_edit_footprint;
-        let field = |label: &'static str, value: String| {
-            text(format!("{label}: {value}")).size(crate::style::text_size::SMALL)
-        };
         let cluster_button = |kind: ClusterKind, label: &'static str| {
             let is_selected = summary.cluster_kind == Some(kind);
             button(text(label).size(crate::style::text_size::SMALL))
@@ -2098,26 +2095,40 @@ impl Dashboard {
                 .on_press_maybe(can_edit.then_some(Message::SetFootprintCluster(kind)))
         };
 
-        // Compact two-row toolbar (iced rows do not wrap): identity and
-        // stream facts on the first row, footprint actions on the second.
-        let details = row![
-            field("Workspace", workspace.to_string()),
-            field("Venue / Instrument", summary.venue_instrument),
-            field("Interval", summary.interval),
-            field("Tick grouping", summary.tick_grouping),
-            field("Session", summary.session),
-            field("Source", summary.source),
-            field("Age", summary.age),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(8);
+        // One line: what is on screen, then the footprint actions. It wraps on
+        // a narrow window. Facts with nothing to say are left out.
+        let mut details = row![text(summary.venue_instrument).size(crate::style::text_size::BODY)]
+            .align_y(Alignment::Center)
+            .spacing(12);
+        for (label, value) in [
+            ("", summary.interval),
+            ("Row", summary.tick_grouping),
+            ("Session", summary.session),
+            ("", summary.source),
+            ("Age", summary.age),
+        ] {
+            if value != "—" {
+                details = details.push(
+                    text(format!("{label} {value}").trim().to_string())
+                        .size(crate::style::text_size::SMALL),
+                );
+            }
+        }
+        let details = details.push(
+            text(workspace.to_string())
+                .size(crate::style::text_size::SMALL)
+                .style(|theme: &iced::Theme| iced::widget::text::Style {
+                    color: Some(theme.extended_palette().secondary.strong.color),
+                }),
+        );
 
         let actions = row![
-            button(text("Fit footprint").size(crate::style::text_size::SMALL))
-                .on_press_maybe(can_edit.then_some(Message::FitFootprint)),
             cluster_button(ClusterKind::BidAsk, "Bid x Ask"),
             cluster_button(ClusterKind::DeltaProfile, "Delta"),
             cluster_button(ClusterKind::VolumeProfile, "Volume"),
+            button(text("Fit footprint").size(crate::style::text_size::SMALL))
+                .style(|theme, status| style::button::menu_body(theme, status, false))
+                .on_press_maybe(can_edit.then_some(Message::FitFootprint)),
             button(text("Open DEMO").size(crate::style::text_size::SMALL))
                 .style(move |theme, status| {
                     style::button::menu_body(theme, status, summary.feed_source.is_demo())
@@ -2127,7 +2138,11 @@ impl Dashboard {
         .align_y(Alignment::Center)
         .spacing(6);
 
-        let toolbar = column![details, actions].spacing(4).padding(4);
+        let toolbar = row![details, actions]
+            .align_y(Alignment::Center)
+            .spacing(24)
+            .padding(4)
+            .wrap();
 
         container(toolbar).style(style::pane_title_bar).into()
     }
@@ -3270,7 +3285,7 @@ impl Dashboard {
             if !state.feed_source().is_demo() {
                 continue;
             }
-            let mut pane_timeframe = exchange::Timeframe::M5;
+            let mut largest_kline_timeframe: Option<exchange::Timeframe> = None;
             max_demo_gen = max_demo_gen.max(state.subscription_generation.max(1));
             if demo_ticker.is_none() {
                 demo_ticker = state.stream_pair();
@@ -3284,7 +3299,11 @@ impl Dashboard {
                         } => {
                             demo_ticker = Some(*ticker_info);
                             demo_timeframes.insert(*timeframe);
-                            pane_timeframe = *timeframe;
+                            if largest_kline_timeframe.is_none_or(|current| {
+                                timeframe.to_milliseconds() > current.to_milliseconds()
+                            }) {
+                                largest_kline_timeframe = Some(*timeframe);
+                            }
                         }
                         StreamKind::Depth {
                             ticker_info,
@@ -3304,6 +3323,11 @@ impl Dashboard {
                 }
             }
 
+            // A chart's own basis wins over a helper stream on another timeframe.
+            let pane_timeframe = match state.basis() {
+                Some(data::chart::Basis::Time(timeframe)) => timeframe,
+                _ => largest_kline_timeframe.unwrap_or(exchange::Timeframe::M5),
+            };
             if matches!(
                 state.content.kind(),
                 ContentKind::CandlestickChart | ContentKind::Scanner
@@ -3331,13 +3355,13 @@ impl Dashboard {
             let _ = self.demo.enqueue_fetch(update);
         }
 
-        // One-time historical zone seed, queued after the startup kline
-        // fetches so the previous bar's bucket exists when its trades land
-        // in the same drain. Live successor bars are unchanged.
+        // One-time startup trade seed per footprint pane, queued after the
+        // startup kline fetches so the bars exist when its trades land in the
+        // same drain.
         for (pane_id, ticker_info, timeframe) in &zone_seed_candidates {
-            if let Some(update) =
-                self.demo
-                    .take_startup_zone_seed(*pane_id, *ticker_info, *timeframe)
+            if let Some(update) = self
+                .demo
+                .take_startup_trades(*pane_id, *ticker_info, *timeframe)
             {
                 let _ = self.demo.enqueue_fetch(update);
             }
@@ -6141,7 +6165,10 @@ mod tests {
         assert!(!summary.source.contains("DEMO"));
 
         // Stepping demo and ticking must NEVER populate disconnected live panes.
-        dash.step_demo(main, Instant::now());
+        // A 250 ms slot can hold no trades, so the DEMO takes a few steps to print some.
+        for _ in 0..8 {
+            dash.step_demo(main, Instant::now());
+        }
         let _ = dash.tick(Instant::now(), &ds, main);
 
         assert!(!tape_prices(&dash, main, demo_pane).is_empty());
@@ -8673,6 +8700,19 @@ mod tests {
 
         assert_eq!(manager.layouts.len(), 2);
         assert!(manager.layouts[0].dashboard.is_orderflow_preset());
+
+        // A 250 ms slot can hold no trades, so the DEMO takes a few steps before
+        // its ladder and tape print some.
+        let demo_index = manager
+            .layouts
+            .iter()
+            .position(|layout| layout.id.unique == demo_id)
+            .expect("demo layout is in the manager");
+        for _ in 0..8 {
+            manager.layouts[demo_index]
+                .dashboard
+                .step_demo(main, Instant::now());
+        }
 
         let demo_dash = manager.active_dashboard().expect("active demo dashboard");
         assert!(!demo_dash.is_orderflow_preset());

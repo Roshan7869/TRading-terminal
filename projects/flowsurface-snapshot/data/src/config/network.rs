@@ -16,6 +16,8 @@ pub struct Network {
     /// `None` means the normal certificate store alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_extra_ca_file: Option<PathBuf>,
+    /// Saved states from before this field existed load with the default.
+    #[serde(default)]
     pub trade_fetch_mode: TradeFetchMode,
 }
 
@@ -33,9 +35,9 @@ impl Network {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum TradeFetchMode {
-    #[default]
     Off,
-    /// Direct exchange API only (Binance spot/linear/inverse).
+    /// The venue's own history API, where it has one (Binance, Bybit and OKX).
+    #[default]
     Exchange,
     /// Remote Arrow IPC market-data server.
     Server,
@@ -54,6 +56,28 @@ impl std::fmt::Display for TradeFetchMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trade_history_defaults_to_the_exchange_api() {
+        assert_eq!(
+            Network::default().trade_fetch_mode,
+            TradeFetchMode::Exchange
+        );
+    }
+
+    #[test]
+    fn saved_off_still_loads_as_off() {
+        let json = r#"{"proxy":null,"server_url":null,"trade_fetch_mode":{"type":"Off"}}"#;
+        let network: Network = serde_json::from_str(json).expect("saved config");
+        assert_eq!(network.trade_fetch_mode, TradeFetchMode::Off);
+    }
+
+    #[test]
+    fn saved_state_without_trade_fetch_mode_uses_the_default() {
+        let json = r#"{"proxy":null,"server_url":null}"#;
+        let network: Network = serde_json::from_str(json).expect("config without the field");
+        assert_eq!(network.trade_fetch_mode, TradeFetchMode::Exchange);
+    }
 
     #[test]
     fn old_json_without_extra_ca_loads_as_none() {
