@@ -1,0 +1,19 @@
+language(1)
+indicator("Delta Candles", id = "core.delta-candles", sourceable = false, max_bars_back = 1,
+    description = "Bar delta drawn as a candle from zero to the net delta, with the intrabar delta extremes when trade order is known. Bars with unknown sides stay empty.")
+display(attachment = "panel")
+format(precision = "base_ticker_min_qty", axis_labels = "abbreviated", header_labels = "commas", scale = "fit_visible_include_zero")
+
+delta = select(chart.directional_volume_available, chart.buy_qty - chart.sell_qty, na)
+rising = coalesce(delta >= 0, false)
+falling = coalesce(delta < 0, false)
+up = math.max(delta, 0.0)
+down = math.min(delta, 0.0)
+high = math.max(coalesce(chart.delta_high, up), up)
+low = math.min(coalesce(chart.delta_low, down), down)
+
+plotcandle(select(rising, 0.0, na), select(rising, high, na), select(rising, low, na), select(rising, delta, na), id = "rising", title = "Rising delta", color_slot = "rising")
+plotcandle(select(falling, 0.0, na), select(falling, high, na), select(falling, low, na), select(falling, delta, na), id = "falling", title = "Falling delta", color_slot = "falling")
+
+style("rising", title = "Net buying", role = "success")
+style("falling", title = "Net selling", role = "danger")

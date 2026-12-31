@@ -14,10 +14,9 @@ use data::{
         kline::{
             AutoLevel, ChartOptions, ChartSettings, Config as KlineConfig, FootprintConfig,
             FootprintImbalanceConfig, FootprintPocConfig, IndicatorConfig, IndicatorId,
-            IndicatorInstance, IndicatorInstanceId, KlineStudy, LegendVisibility,
-            OrderFlowSignalConfig, PanelConfig, SettingsSnapshot, StudyDataSource, ThresholdMode,
-            VolumeProfileSchedule, composition::ChartComposition, panel_config_from_spec,
-            studies::analysis::NodeSettings,
+            IndicatorInstance, IndicatorInstanceId, KlineStudy, LegendVisibility, PanelConfig,
+            SettingsSnapshot, StudyDataSource, ThresholdMode, VolumeProfileSchedule,
+            composition::ChartComposition, panel_config_from_spec, studies::analysis::NodeSettings,
         },
     },
     layout::pane::{LinkGroup, Settings, VisualConfig},
@@ -62,7 +61,7 @@ impl WorkspaceTemplate {
             Self::Context => "4h, 1h and 15m charts with session profile, VWAP and 30m TPO",
             Self::Liquidity => "Large heatmap with walls and icebergs, ladder and tape",
             Self::Footprint => {
-                "5m bid x ask footprint with imbalance, signals, CVD, delta and auto big trades"
+                "5m bid x ask footprint with imbalance, bar statistics, delta candles, CVD and auto big trades"
             }
             Self::Auction => {
                 "5m footprint with New York session profile and nodes, liquidity walls, auto big trades, ladder and tape"
@@ -235,6 +234,9 @@ struct KlineSpec {
     options: ChartOptions,
     indicators: Vec<IndicatorSpec>,
     studies: Vec<KlineStudy>,
+    /// Cumulative panel boundaries, used when there is one per gap between
+    /// the panels; otherwise the splits follow the panel count.
+    splits: Option<Vec<f32>>,
 }
 
 /// Panels and splits come from the registered indicator recipes. An
@@ -263,8 +265,10 @@ fn kline_config(spec: KlineSpec) -> Box<KlineConfig> {
         .map(panel_config_from_spec)
         .collect();
     let mut splits = composition.splits.clone();
-    if splits.len() + 1 != panels.len() {
-        splits = even_splits(panels.len());
+    match spec.splits {
+        Some(explicit) if explicit.len() + 1 == panels.len() => splits = explicit,
+        _ if splits.len() + 1 != panels.len() => splits = even_splits(panels.len()),
+        _ => {}
     }
 
     let active_studies = spec.studies.iter().map(|study| study.id()).collect();
@@ -304,7 +308,7 @@ fn candle_options() -> ChartOptions {
 }
 
 /// Bid x ask footprint with trades on, the same options the Orderflow
-/// first-boot chart uses, with signal zones added.
+/// first-boot chart uses. Order-flow signals stay off until switched on.
 fn footprint_options() -> ChartOptions {
     ChartOptions {
         trade_data_requested: true,
@@ -315,12 +319,7 @@ fn footprint_options() -> ChartOptions {
                     .with_show_poc(true)
                     .with_show_npoc(true),
             )
-            .with_imbalance(FootprintImbalanceConfig::default().with_show(true))
-            .with_signals(OrderFlowSignalConfig {
-                show: true,
-                zones: true,
-                ..OrderFlowSignalConfig::default()
-            }),
+            .with_imbalance(FootprintImbalanceConfig::default().with_show(true)),
         ..ChartOptions::default()
     }
 }
@@ -430,6 +429,7 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: candle_options(),
             indicators: vec![indicator("core.order-blocks"), indicator("core.volume")],
+            splits: None,
             studies: Vec::new(),
         },
         feed,
@@ -439,6 +439,7 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: candle_options(),
             indicators: vec![indicator("core.key-levels"), indicator("core.volume")],
+            splits: None,
             studies: vec![session_profile_with_nodes()],
         },
         feed,
@@ -454,6 +455,7 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
                 ),
                 indicator("core.market-structure"),
             ],
+            splits: None,
             studies: Vec::new(),
         },
         feed,
@@ -463,6 +465,7 @@ fn context_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: candle_options(),
             indicators: Vec::new(),
+            splits: None,
             studies: vec![tpo_profile()],
         },
         feed,
@@ -520,13 +523,14 @@ fn liquidity_configuration(feed: FeedSource) -> Configuration<pane::State> {
 }
 
 /// 5m bid x ask footprint with imbalance, stacked imbalance zones, POC,
-/// statistics, order-flow signals and zones, CVD and delta panels. Ladder and
-/// tape sit in a narrow column on the right.
+/// bar statistics, delta candles
+/// and CVD panels. Ladder and tape sit in a narrow column on the right.
 fn footprint_configuration(feed: FeedSource) -> Configuration<pane::State> {
     let KlineSpec {
         options,
         indicators,
         mut studies,
+        splits,
     } = footprint_spec();
     studies.push(auto_big_trades());
     let chart = kline_pane(
@@ -535,14 +539,15 @@ fn footprint_configuration(feed: FeedSource) -> Configuration<pane::State> {
             options,
             indicators,
             studies,
+            splits,
         },
         feed,
     );
     footprint_column(chart, feed)
 }
 
-/// Big trades with an automatic limit (about 20 bubbles per hour) and the
-/// size written in each bubble.
+/// Big trades with an automatic limit (about 6 bubbles per hour), so only
+/// the few trades that matter cover the chart.
 pub(super) fn auto_big_trades() -> KlineStudy {
     match find_study(|study| study.big_trades().is_some()) {
         KlineStudy::BigTrades {
@@ -560,8 +565,8 @@ pub(super) fn auto_big_trades() -> KlineStudy {
             sell_color,
             visible,
             cluster,
-            mode: ThresholdMode::Auto(AutoLevel::Medium),
-            show_size_text: true,
+            mode: ThresholdMode::Auto(AutoLevel::Strong),
+            show_size_text: false,
         },
         other => other,
     }
@@ -570,11 +575,13 @@ pub(super) fn auto_big_trades() -> KlineStudy {
 /// 5m footprint with the New York session volume profile (nodes and developing
 /// lines). The chart is the footprint layout, with ladder and tape on the right.
 fn auction_configuration(feed: FeedSource) -> Configuration<pane::State> {
+    let footprint = footprint_spec();
     let chart = kline_pane(
         Timeframe::M5,
         KlineSpec {
             options: footprint_options(),
-            indicators: footprint_spec().indicators,
+            indicators: footprint.indicators,
+            splits: footprint.splits,
             studies: vec![
                 session_profile_new_york(),
                 liquidity_study(),
@@ -609,14 +616,19 @@ fn footprint_column(
     )
 }
 
+/// Cumulative panel boundaries of the footprint chart: price 64%, bar
+/// statistics 12%, delta candles 13%, cumulative volume delta 11%.
+pub(super) const FOOTPRINT_SPLITS: [f32; 3] = [0.64, 0.76, 0.89];
+
 fn footprint_spec() -> KlineSpec {
     KlineSpec {
         options: footprint_options(),
         indicators: vec![
-            indicator("core.volume"),
+            indicator("core.bar-statistics"),
+            indicator("core.delta-candles"),
             indicator("core.cumulative-volume-delta"),
-            indicator("core.volume-delta"),
         ],
+        splits: Some(FOOTPRINT_SPLITS.to_vec()),
         studies: vec![find_study(|study| {
             matches!(
                 study,
@@ -657,6 +669,7 @@ fn paper_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: candle_options(),
             indicators: vec![indicator("core.volume")],
+            splits: None,
             studies: Vec::new(),
         },
         feed,
@@ -1011,8 +1024,8 @@ mod tests {
             assert_eq!(big.len(), 1, "{}", template.name());
             assert!(big[0].visible());
             let bubbles = big[0].big_trades().expect("big trades");
-            assert_eq!(bubbles.mode, ThresholdMode::Auto(AutoLevel::Medium));
-            assert!(bubbles.show_size_text);
+            assert_eq!(bubbles.mode, ThresholdMode::Auto(AutoLevel::Strong));
+            assert!(!bubbles.show_size_text, "the numbers stay readable");
         }
         for template in [WorkspaceTemplate::Replay, WorkspaceTemplate::Paper] {
             let dash = template.dashboard(false);
@@ -1030,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn footprint_uses_five_minute_bid_ask_with_signals_zones_and_delta() {
+    fn footprint_uses_five_minute_bid_ask_with_bar_statistics_and_delta() {
         install_bundled_catalog_for_tests();
         let dash = WorkspaceTemplate::Footprint.dashboard(false);
         assert_eq!(kline_timeframes(&dash), vec![Timeframe::M5]);
@@ -1044,25 +1057,36 @@ mod tests {
         let options = config.settings.options;
         assert!(options.footprint.imbalance.show);
         assert!(options.footprint.poc.show_poc);
-        assert!(options.footprint.signals.show && options.footprint.signals.zones);
+        assert!(!options.footprint.signals.show, "signals start off");
         assert_eq!(
             options.legend_visibility,
             LegendVisibility::KeepLegendAndValuesVisible
         );
+        for id in [
+            "core.bar-statistics",
+            "core.delta-candles",
+            "core.cumulative-volume-delta",
+        ] {
+            assert!(
+                config
+                    .settings
+                    .indicator_instances
+                    .iter()
+                    .any(|instance| instance.kind.id() == id),
+                "footprint carries {id}"
+            );
+        }
         assert!(
-            config
+            !config
                 .settings
                 .indicator_instances
                 .iter()
-                .any(|instance| instance.kind.id() == "core.volume-delta")
+                .any(|instance| instance.kind.id() == "core.volume-delta"),
+            "footprint no longer carries the plain volume delta histogram"
         );
-        assert!(
-            config
-                .settings
-                .indicator_instances
-                .iter()
-                .any(|instance| instance.kind.id() == "core.cumulative-volume-delta")
-        );
+        // Price keeps 64% of the height; the table, delta candles and CVD share the rest.
+        assert_eq!(config.settings.panels.len(), 4);
+        assert_eq!(config.settings.splits, FOOTPRINT_SPLITS.to_vec());
     }
 
     #[test]
@@ -1138,6 +1162,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn auction_five_minute_demo_chart_gets_trades_in_its_recent_bars() {
+        install_bundled_catalog_for_tests();
+        let mut dash = WorkspaceTemplate::Auction.dashboard(true);
+        dash.step_demo(window::Id::unique(), std::time::Instant::now());
+        let state = dash
+            .panes
+            .iter()
+            .map(|(_, state)| state)
+            .find(|state| {
+                state.content.kind() == ContentKind::CandlestickChart
+                    && state.settings.selected_basis == Some(Basis::Time(Timeframe::M5))
+            })
+            .expect("auction chart");
+        let pane::Content::Kline {
+            chart: Some(chart), ..
+        } = &state.content
+        else {
+            panic!("auction chart must be initialized");
+        };
+        let points: Vec<_> = chart
+            .series()
+            .first()
+            .expect("base series")
+            .points()
+            .collect();
+        // The 5m chart has a 1m helper stream; its seed must still span hours of 5m bars.
+        let with_trades = points
+            .iter()
+            .rev()
+            .take(12)
+            .filter(|point| point.bar_delta_summary().event_count > 0)
+            .count();
+        assert!(
+            with_trades >= 10,
+            "only {with_trades} of the last 12 five-minute bars have footprint trades"
+        );
     }
 
     #[test]

@@ -1426,6 +1426,18 @@ impl<'a> LegendView<'a> {
             } else {
                 self.indicator_panel_index(scene, row.value_id)
             };
+            // A table's cells fill its panel and its rows are named on the axis,
+            // so its title shows only under the cursor or to carry a marker.
+            let is_table = panel_index
+                .and_then(|index| self.coordinates.composition.panels.get(index))
+                .is_some_and(|panel| panel.presentation == composition::PanelPresentation::Table);
+            if is_table
+                && !show_buttons
+                && row.visible
+                && self.indicator_marker(row.value_id).is_none()
+            {
+                continue;
+            }
             let prepared = readouts.iter_mut().find(|readout| {
                 Some(readout.panel_index) == panel_index && readout.value_id == row.value_id
             });

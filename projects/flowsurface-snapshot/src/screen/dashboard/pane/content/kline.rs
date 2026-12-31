@@ -2161,9 +2161,8 @@ impl KlineChart {
                         |value: f64| data::util::abbr_large_numbers(value).chars().count();
                     let chars = match self.options.footprint.cluster_kind {
                         ClusterKind::BidAsk => {
-                            let sell_chars = if sell > 0.0 { formatted(sell) } else { 0 };
-                            let buy_chars = if buy > 0.0 { formatted(buy) } else { 0 };
-                            sell_chars.max(buy_chars)
+                            let compact = |value| data::util::abbr_compact(value).chars().count();
+                            compact(sell).max(compact(buy))
                         }
                         ClusterKind::VolumeProfile => {
                             let total = sell + buy;
@@ -2595,7 +2594,9 @@ impl KlineChart {
             series: self.data.series(),
             open_interest_required: data_requirements.open_interest,
             trade_data_required: data_requirements.trades,
-            trade_fetch_enabled: crate::connector::fetcher::is_trade_fetch_enabled(),
+            trade_fetch_enabled: crate::connector::fetcher::is_trade_fetch_enabled(
+                base_ticker.exchange(),
+            ),
             visible_points,
             history_requirement,
             now: UnixMs::now(),
@@ -4731,9 +4732,9 @@ mod tests {
             visible_range_ticks: 10.0,
             max_label_chars: 6,
         };
-        // row_height 8 is lifted to the 14px readable row -> text size 12;
-        // cluster = 4 + 6*0.64*12 = 50.08; spacing = 2*50.08 + 9 + 12 + 4 = 125.16.
-        assert_spacing(&measured, expected_spacing(6, 12.0));
+        // row_height 8 is lifted to the 14px readable row -> text size 11;
+        // cluster = 4 + 6*0.64*11 = 46.24; spacing = 2*46.24 + 9 + 12 + 4 = 117.48.
+        assert_spacing(&measured, expected_spacing(6, 11.0));
 
         let unmeasured = FootprintFitInputs {
             row_height_px: 0.0,
@@ -4766,11 +4767,11 @@ mod tests {
             "row height {} must be 400px / 8 ticks",
             inputs.row_height_px
         );
-        // Row height 50 -> text size clamped to 12.
-        assert_spacing(&inputs, expected_spacing(inputs.max_label_chars, 12.0));
+        // Row height 50 -> text size clamped to 11.
+        assert_spacing(&inputs, expected_spacing(inputs.max_label_chars, 11.0));
         assert!(
             (chart.viewport.horizontal_world.spacing()
-                - expected_spacing(inputs.max_label_chars, 12.0))
+                - expected_spacing(inputs.max_label_chars, 11.0))
             .abs()
                 < 0.01,
             "initial fit spacing {}",
@@ -4780,7 +4781,7 @@ mod tests {
         // Explicit Fit uses the visible range on screen at click time:
         // zoom the primary Y viewport to 1000..=1010 (10 currency units
         // = 4 chart ticks) in a 32px-high plot -> row height 8, lifted to the
-        // 14px readable row -> text 12.
+        // 14px readable row -> text 11.
         send_size(&mut chart, 1000.0, 32.0);
         let panel_id = chart
             .indicators
@@ -4817,7 +4818,7 @@ mod tests {
         chart.fit_footprint();
         assert!(
             (chart.viewport.horizontal_world.spacing()
-                - expected_spacing(inputs.max_label_chars, 12.0))
+                - expected_spacing(inputs.max_label_chars, 11.0))
             .abs()
                 < 0.01,
             "explicit fit spacing {} must use measured row height",

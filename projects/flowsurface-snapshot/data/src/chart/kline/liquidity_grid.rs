@@ -461,6 +461,15 @@ impl LiquidityGrid {
         }
 
         flush_unknown(&mut unknown_run, &mut view.unknown);
+        // Time before the first book was never recorded, which is no gap.
+        let first_column_ms = plan.first.max(0) as u64 * column_ms;
+        if view
+            .unknown
+            .first()
+            .is_some_and(|range| range.start.as_u64() <= first_column_ms)
+        {
+            view.unknown.remove(0);
+        }
         for (rg, rect) in open_rects {
             finished.push(rect_to_view(rg, &rect, &plan, step));
         }
@@ -941,6 +950,17 @@ mod tests {
                 end: UnixMs::new(50_000),
             }]
         );
+    }
+
+    #[test]
+    fn time_before_the_first_book_is_no_gap() {
+        let mut g = grid();
+        // The first book comes late in its column, so most of it is unseen.
+        for t in [900, 1_900, 2_900] {
+            assert!(g.record(&normal_book(10.0), UnixMs::new(t), HOLD));
+        }
+        let view = g.view(query(0, 3_000));
+        assert!(view.unknown.is_empty(), "unknown: {:?}", view.unknown);
     }
 
     #[test]

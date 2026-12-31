@@ -56,11 +56,11 @@ pub(super) const fn default_big_trades_radius_scale() -> Option<i32> {
 }
 
 pub(super) const fn default_big_trades_buy_color() -> ThemeColor {
-    ThemeColor::new(ThemeColorRole::Success, ThemeColorShade::Soft)
+    ThemeColor::new(ThemeColorRole::Success, ThemeColorShade::Base)
 }
 
 pub(super) const fn default_big_trades_sell_color() -> ThemeColor {
-    ThemeColor::new(ThemeColorRole::Danger, ThemeColorShade::Soft)
+    ThemeColor::new(ThemeColorRole::Danger, ThemeColorShade::Base)
 }
 
 pub fn big_trades_threshold_at_step(step: usize) -> u64 {

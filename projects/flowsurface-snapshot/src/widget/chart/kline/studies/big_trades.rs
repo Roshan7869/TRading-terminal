@@ -22,12 +22,15 @@ use iced::widget::canvas;
 const MAX_BUBBLES: usize = 2_048;
 const MIN_ROW_PX: f32 = 16.0;
 const MIN_COLUMN_PX: f32 = 16.0;
-const MAX_RADIUS_PX: f32 = 24.0;
+const MAX_RADIUS_PX: f32 = 52.0;
 const MIN_RADIUS_PX: f32 = 3.0;
 const PIE_STEPS_PER_TURN: f32 = 32.0;
-const SIZE_TEXT_MIN_RADIUS_PX: f32 = 9.0;
+const SIZE_TEXT_MIN_RADIUS_PX: f32 = 14.0;
 const SIZE_TEXT_MAX_PX: f32 = 11.0;
 const SIZE_TEXT_MIN_PX: f32 = 7.0;
+/// Bubbles are see-through so the candles and the other bubbles stay visible.
+const BUBBLE_FILL_ALPHA: f32 = 0.12;
+const FULL_SIZE_LIMITS: f64 = 8.0;
 /// Width budget of the size label, as a multiple of the radius.
 const SIZE_TEXT_FIT: f32 = 1.7;
 
@@ -39,7 +42,7 @@ struct Cell {
     notional: f64,
     /// Notional by aggressor side: buy, sell, unknown.
     sides: [f64; SIDES],
-    /// Bubbles merged into this one, shown as rings.
+    /// Bubbles merged into this one.
     count: u32,
     trades: u32,
     qty: i64,
@@ -99,7 +102,6 @@ struct Bubble {
     /// clustering.
     slot: usize,
     sides: [f64; SIDES],
-    rings: u32,
     trades: u32,
     qty: Qty,
     notional: f64,
@@ -171,14 +173,23 @@ fn size_text_px(radius: f32, label_chars: usize) -> Option<f32> {
     (size >= SIZE_TEXT_MIN_PX).then_some(size)
 }
 
-/// Black or white, whichever reads better on `fill`.
-fn label_color(fill: iced::Color) -> iced::Color {
-    let luminance = 0.2126 * fill.r + 0.7152 * fill.g + 0.0722 * fill.b;
-    if luminance < 0.5 {
-        iced::Color::WHITE
+/// Largest bubble radius the cell fits: wide cells and tall cells both count.
+fn max_bubble_radius(cell_width_px: f32, cell_height_px: f32) -> f32 {
+    (0.75 * cell_width_px)
+        .max(0.5 * cell_height_px)
+        .clamp(MIN_RADIUS_PX, MAX_RADIUS_PX)
+}
+
+/// Size of a bubble from 0 to 1. A trade at the limit is small and one of
+/// `FULL_SIZE_LIMITS` times the limit is full size; without a limit the
+/// largest bubble in view is the measure.
+fn bubble_scale(notional: f64, limit: f64, max_notional: f64) -> f32 {
+    let full = if limit > 0.0 {
+        limit * FULL_SIZE_LIMITS
     } else {
-        iced::Color::BLACK
-    }
+        max_notional
+    };
+    (notional / full).sqrt().clamp(0.0, 1.0) as f32
 }
 
 /// Outline of the share `from..to` (fractions of a turn) of a circle.
@@ -361,9 +372,7 @@ impl BigTradesObject {
             .unwrap_or(tick_size);
         let cell_width_px = bar_spacing * col_merge as f32;
         let cell_height_px = row_height(scene, low, row_step, anchor);
-        let max_radius = (0.25 * cell_width_px)
-            .min(0.5 * cell_height_px)
-            .clamp(MIN_RADIUS_PX, MAX_RADIUS_PX);
+        let max_radius = max_bubble_radius(cell_width_px, cell_height_px);
         let static_radius = (0.5 * row_height(scene, low, tick_size, anchor)).max(MIN_RADIUS_PX);
 
         let mut groups = rustc_hash::FxHashMap::<(i64, i64, usize), Cell>::default();
@@ -470,18 +479,20 @@ impl BigTradesObject {
                 }
                 let y = y.clamp(plot.y, plot.y + plot.height);
                 let radius = if let Some(scale) = self.config.radius_scale {
-                    let normalized = (cell.notional / max_notional).sqrt().clamp(0.0, 1.0) as f32;
-                    max_radius * (0.4 + 0.6 * normalized) * (scale.clamp(10, 200) as f32 / 100.0)
+                    let normalized = bubble_scale(cell.notional, entry.limit, max_notional);
+                    max_radius * (0.22 + 0.78 * normalized) * (scale.clamp(10, 200) as f32 / 100.0)
                 } else {
                     static_radius
                 };
-                let two_sided = cell.sides[0] > 0.0 && cell.sides[1] > 0.0;
-                let side_offset = match slot {
-                    _ if clustered && two_sided => 0.0,
-                    2 => 0.0,
-                    _ if clustered && cell.sides[1] > 0.0 => -radius,
-                    1 => -radius,
-                    _ => radius,
+                // Clustered bubbles stay on their cell's centre line.
+                let side_offset = if clustered {
+                    0.0
+                } else {
+                    match slot {
+                        2 => 0.0,
+                        1 => -radius,
+                        _ => radius,
+                    }
                 };
                 let (time, last_time) = cell.span?;
                 Some(Bubble {
@@ -489,7 +500,6 @@ impl BigTradesObject {
                     radius,
                     slot,
                     sides: cell.sides,
-                    rings: cell.count,
                     trades: cell.trades,
                     qty: Qty::from_units(cell.qty),
                     notional: cell.notional,
@@ -520,6 +530,7 @@ impl BigTradesObject {
         let sell_color = resolve_theme_color(self.config.sell_color, palette, generated_accents);
         let unknown_color = palette.secondary.base.color;
         let stroke_width = pixels.quantized_stroke_width(1.0).0;
+        let outline_width = pixels.quantized_stroke_width(1.5).0;
         let stroke = |color| {
             canvas::Stroke::default()
                 .with_color(color)
@@ -543,34 +554,33 @@ impl BigTradesObject {
                     _ => buy_color,
                 };
                 let two_sided = clustered && buy > 0.0 && sell > 0.0;
+                let outline = if two_sided {
+                    if buy >= sell { buy_color } else { sell_color }
+                } else {
+                    color
+                };
                 if two_sided {
                     let split = (buy / (buy + sell)) as f32;
                     frame.fill(
                         &wedge(center, radius, 0.0, split),
-                        buy_color.scale_alpha(0.8),
+                        buy_color.scale_alpha(BUBBLE_FILL_ALPHA),
                     );
                     frame.fill(
                         &wedge(center, radius, split, 1.0),
-                        sell_color.scale_alpha(0.8),
+                        sell_color.scale_alpha(BUBBLE_FILL_ALPHA),
                     );
                 } else {
                     frame.fill(
                         &canvas::Path::circle(center, radius),
-                        color.scale_alpha(0.8),
+                        color.scale_alpha(BUBBLE_FILL_ALPHA),
                     );
                 }
-                if clustered {
-                    frame.stroke(
-                        &canvas::Path::circle(center, radius),
-                        stroke(palette.background.base.text),
-                    );
-                }
-                for ring in 1..bubble.rings.min(3) {
-                    frame.stroke(
-                        &canvas::Path::circle(center, radius + 2.0 * ring as f32),
-                        stroke(color),
-                    );
-                }
+                frame.stroke(
+                    &canvas::Path::circle(center, radius),
+                    canvas::Stroke::default()
+                        .with_color(outline)
+                        .with_width(outline_width),
+                );
                 if bubble.burst {
                     frame.stroke(
                         &canvas::Path::circle(center, radius + 6.0),
@@ -580,15 +590,10 @@ impl BigTradesObject {
                 if self.config.show_size_text {
                     let content = data::util::abbr_large_numbers(notional);
                     if let Some(size) = size_text_px(radius, content.chars().count()) {
-                        let on = match (two_sided, buy >= sell) {
-                            (true, true) => buy_color,
-                            (true, false) => sell_color,
-                            (false, _) => color,
-                        };
                         frame.fill_text(canvas::Text {
                             content,
                             position: center,
-                            color: label_color(on),
+                            color: palette.background.base.text,
                             size: size.into(),
                             align_x: iced::Alignment::Center.into(),
                             align_y: iced::Alignment::Center.into(),
@@ -620,8 +625,27 @@ mod tests {
     }
 
     #[test]
-    fn label_is_black_on_light_fills_and_white_on_dark() {
-        assert_eq!(label_color(iced::Color::WHITE), iced::Color::BLACK);
-        assert_eq!(label_color(iced::Color::BLACK), iced::Color::WHITE);
+    fn size_text_starts_at_radius_fourteen() {
+        assert_eq!(size_text_px(13.9, 1), None);
+        assert_eq!(size_text_px(14.0, 1), Some(SIZE_TEXT_MAX_PX));
+    }
+
+    #[test]
+    fn bubble_size_grows_from_the_limit() {
+        let at_limit = bubble_scale(100.0, 100.0, 100.0);
+        assert!(at_limit < 0.4, "one trade at the limit is not full size");
+        assert!(bubble_scale(300.0, 100.0, 300.0) > at_limit);
+        assert_eq!(bubble_scale(900.0, 100.0, 900.0), 1.0);
+        assert_eq!(bubble_scale(50.0, 0.0, 50.0), 1.0);
+    }
+
+    #[test]
+    fn max_radius_follows_the_wider_of_column_and_row_budgets() {
+        // Three quarters of a wide column, half of a tall row.
+        assert_eq!(max_bubble_radius(40.0, 20.0), 30.0);
+        assert_eq!(max_bubble_radius(20.0, 80.0), 40.0);
+        // Caps at the largest bubble and floors at the smallest.
+        assert_eq!(max_bubble_radius(400.0, 400.0), MAX_RADIUS_PX);
+        assert_eq!(max_bubble_radius(1.0, 1.0), MIN_RADIUS_PX);
     }
 }

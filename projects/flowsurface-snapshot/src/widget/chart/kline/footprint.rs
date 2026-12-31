@@ -18,7 +18,7 @@ use data::chart::kline::{
 };
 use data::config::theme::ACCENT_COUNT;
 use data::config::theme::{composite_color, contrast_ratio};
-use data::util::abbr_large_numbers;
+use data::util::{abbr_compact, abbr_large_numbers};
 use exchange::UnixMs;
 use exchange::unit::{Price, PriceStep, Qty};
 use iced::theme::palette::Extended;
@@ -669,6 +669,30 @@ impl FootprintLane {
     fn right(self) -> f32 {
         self.left + self.width
     }
+
+    fn center(self) -> f32 {
+        self.left + self.width * 0.5
+    }
+}
+
+/// Shared scale of the bid/ask delta boxes drawn beside the numbers.
+#[derive(Clone, Copy, Debug)]
+struct BidAskDeltaScale {
+    max_abs_delta: f64,
+    min_box_width: f32,
+    outline_width: f32,
+}
+
+/// Width fraction of a bid/ask delta box and whether it marks a buy surplus.
+/// `None` when the row is balanced or no row has a delta to scale by.
+fn delta_box(sell_qty: f64, buy_qty: f64, max_abs_delta: f64) -> Option<(f32, bool)> {
+    let delta = buy_qty - sell_qty;
+    if delta == 0.0 || max_abs_delta <= 0.0 {
+        return None;
+    }
+
+    let ratio = (delta.abs() / max_abs_delta).clamp(0.0, 1.0) as f32;
+    Some((ratio, delta > 0.0))
 }
 
 /// Width of the candle beside the footprint rows, and the gap between them.
@@ -876,17 +900,10 @@ fn footprint_text_content_lengths(
     let formatted_length = |quantity| abbr_large_numbers(quantity).chars().count();
 
     match cluster_kind {
+        // Both sides are always written, an empty side as "0".
         ClusterKind::BidAsk => [
-            if sell_qty > 0.0 {
-                formatted_length(sell_qty)
-            } else {
-                0
-            },
-            if buy_qty > 0.0 {
-                formatted_length(buy_qty)
-            } else {
-                0
-            },
+            abbr_compact(sell_qty).chars().count(),
+            abbr_compact(buy_qty).chars().count(),
         ],
         ClusterKind::VolumeProfile => {
             let total_qty = sell_qty + buy_qty + unknown_qty;
@@ -906,7 +923,10 @@ fn footprint_text_content_lengths(
     }
 }
 
-fn draw_footprint_bid_ask_row(
+/// Bid/ask cells with numbers: a black row, a box whose length is the
+/// row's delta, and both sides always written. A side the imbalance marks
+/// takes its bright highlight colour.
+fn draw_footprint_bid_ask_numbers(
     frame: &mut PaintInputs,
     layout: FootprintColumnLayout,
     y: f32,
@@ -914,74 +934,72 @@ fn draw_footprint_bid_ask_row(
     min_row_height: f32,
     sell_qty: f64,
     buy_qty: f64,
-    max_side_qty: f64,
-    text_mode: FootprintTextMode,
+    text_size: f32,
+    sides: Option<ImbalanceSides>,
+    delta_scale: BidAskDeltaScale,
     palette: &Extended,
 ) {
     let row_height = row_height.max(min_row_height);
     let row_top = y - row_height * 0.5;
     let cell_height = (row_height - min_row_height).max(min_row_height);
-    let text_size = text_mode.size();
-    let sell_text = (sell_qty > 0.0 && text_size.is_some()).then(|| abbr_large_numbers(sell_qty));
-    let buy_text = (buy_qty > 0.0 && text_size.is_some()).then(|| abbr_large_numbers(buy_qty));
-    let text_y = y + text_size.unwrap_or_default() * 0.08;
-    let sell_ratio = (sell_qty / max_side_qty).clamp(0.0, 1.0) as f32;
-    let buy_ratio = (buy_qty / max_side_qty).clamp(0.0, 1.0) as f32;
-    // With numbers, a whole cell is shaded by its size, so the figures read as
-    // a table. Without them, the length of a bar tells more.
-    let shaded = text_size.is_some();
-    let cell = |full: f32, ratio: f32| {
-        if shaded {
-            (full, 0.10 + 0.55 * ratio)
+    let profile = layout.profile_cluster;
+
+    frame.fill_rectangle(
+        Point::new(profile.left, row_top),
+        Size::new(profile.width, cell_height),
+        palette.background.base.color,
+    );
+    if let Some((ratio, is_buy)) = delta_box(sell_qty, buy_qty, delta_scale.max_abs_delta) {
+        let width = (profile.width * ratio)
+            .max(delta_scale.min_box_width)
+            .min(profile.width);
+        let side = if is_buy {
+            palette.success.base.color
         } else {
-            ((full * ratio).max(min_row_height).min(full), 1.0)
+            palette.danger.base.color
+        };
+        frame.fill_rectangle(
+            Point::new(profile.left, row_top),
+            Size::new(width, cell_height),
+            side.scale_alpha(0.12 + 0.58 * ratio),
+        );
+        frame.stroke_rectangle(
+            Point::new(profile.left, row_top),
+            Size::new(width, cell_height),
+            canvas::Stroke::default()
+                .with_color(side.scale_alpha(0.35 + 0.45 * ratio))
+                .with_width(delta_scale.outline_width),
+        );
+    }
+
+    let (buy_highlight, sell_highlight) = style::flow_highlight(palette);
+    let text_color = |marked: bool, highlight: iced::Color| {
+        if marked {
+            highlight
+        } else {
+            palette.background.base.text
         }
     };
+    let sell_marked = sides.is_some_and(|sides| sides.sell);
+    let buy_marked = sides.is_some_and(|sides| sides.buy);
+    let text_y = y + text_size * 0.08;
 
-    if sell_qty > 0.0 && layout.sell_cluster.width > 0.0 {
-        let (width, bar_alpha) = cell(layout.sell_cluster.width, sell_ratio);
-        frame.fill_rectangle(
-            Point::new(layout.sell_cluster.right() - width, row_top),
-            Size::new(width, cell_height),
-            palette.danger.base.color.scale_alpha(bar_alpha),
-        );
-    }
-    if buy_qty > 0.0 && layout.buy_cluster.width > 0.0 {
-        let (width, bar_alpha) = cell(layout.buy_cluster.width, buy_ratio);
-        frame.fill_rectangle(
-            Point::new(layout.buy_cluster.left, row_top),
-            Size::new(width, cell_height),
-            palette.success.base.color.scale_alpha(bar_alpha),
-        );
-    }
-
-    let text_color = palette.background.weakest.text;
-    if let (Some(content), Some(text_size)) = (sell_text, text_size) {
-        draw_footprint_text(
-            frame,
-            content,
-            Point::new(
-                layout.sell_cluster.right() - FOOTPRINT_TEXT_HORIZONTAL_INSET_PX,
-                text_y,
-            ),
-            text_size,
-            text_color,
-            iced::Alignment::End,
-        );
-    }
-    if let (Some(content), Some(text_size)) = (buy_text, text_size) {
-        draw_footprint_text(
-            frame,
-            content,
-            Point::new(
-                layout.buy_cluster.left + FOOTPRINT_TEXT_HORIZONTAL_INSET_PX,
-                text_y,
-            ),
-            text_size,
-            text_color,
-            iced::Alignment::Start,
-        );
-    }
+    draw_footprint_text(
+        frame,
+        abbr_compact(sell_qty),
+        Point::new(layout.sell_cluster.center(), text_y),
+        text_size,
+        text_color(sell_marked, sell_highlight),
+        iced::Alignment::Center,
+    );
+    draw_footprint_text(
+        frame,
+        abbr_compact(buy_qty),
+        Point::new(layout.buy_cluster.center(), text_y),
+        text_size,
+        text_color(buy_marked, buy_highlight),
+        iced::Alignment::Center,
+    );
 }
 
 fn draw_footprint_cluster_row(
@@ -998,20 +1016,30 @@ fn draw_footprint_cluster_row(
     text_mode: FootprintTextMode,
     palette: &Extended,
     imbalance: Option<FootprintImbalance<'_>>,
+    delta_scale: BidAskDeltaScale,
 ) {
+    let sides = imbalance
+        .as_ref()
+        .map(|imbalance| imbalance.sides(sell_qty, buy_qty));
     match cluster_kind {
-        ClusterKind::BidAsk => draw_footprint_bid_ask_row(
-            frame,
-            layout,
-            y,
-            row_height,
-            min_row_height,
-            sell_qty,
-            buy_qty,
-            max_cluster_qty,
-            text_mode,
-            palette,
-        ),
+        ClusterKind::BidAsk => {
+            // Too narrow for numbers: the overlay draws plain candles instead.
+            if let Some(text_size) = text_mode.size() {
+                draw_footprint_bid_ask_numbers(
+                    frame,
+                    layout,
+                    y,
+                    row_height,
+                    min_row_height,
+                    sell_qty,
+                    buy_qty,
+                    text_size,
+                    sides,
+                    delta_scale,
+                    palette,
+                );
+            }
+        }
         ClusterKind::VolumeProfile => draw_footprint_volume_profile_row(
             frame,
             layout,
@@ -1052,11 +1080,10 @@ fn draw_footprint_cluster_row(
         ),
     }
 
-    let Some(imbalance) = imbalance else {
+    let (Some(imbalance), Some(sides)) = (imbalance, sides) else {
         return;
     };
-    let sides = imbalance.sides(sell_qty, buy_qty);
-    if !sides.sell && !sides.buy {
+    if (!sides.sell && !sides.buy) || cluster_kind == ClusterKind::BidAsk {
         return;
     }
 
@@ -1381,6 +1408,19 @@ fn footprint_volume_alpha(qty: f64, max_qty: f64) -> f32 {
         (qty / max_qty).clamp(0.0, 1.0) as f32
     } else {
         0.0
+    }
+}
+
+/// Black or white, whichever reads better on `cell_color` composited over the
+/// background.
+pub(crate) fn contrast_text_color(cell_color: iced::Color, palette: &Extended) -> iced::Color {
+    let cell_background = composite_color(cell_color, palette.background.base.color);
+    let (black, white) = (iced::Color::BLACK, iced::Color::WHITE);
+
+    if contrast_ratio(cell_background, black) > contrast_ratio(cell_background, white) {
+        black
+    } else {
+        white
     }
 }
 
@@ -2009,6 +2049,12 @@ impl FootprintRenderer<'_> {
             .max()
             .unwrap_or_default()
             .to_f64();
+        let max_abs_delta = rows_by_bar
+            .values()
+            .map(|rows| rows.max_cluster_qty(ClusterKind::DeltaProfile, highest, lowest))
+            .max()
+            .unwrap_or_default()
+            .to_f64();
 
         let primary_plot = *scene.primary_plot();
         let footprint_width =
@@ -2059,12 +2105,22 @@ impl FootprintRenderer<'_> {
                 }
             }
         }
+        // Bid/ask numbers carry the imbalance in their colour and need no lanes.
+        let bid_ask = self.footprint.cluster_kind == ClusterKind::BidAsk;
+        let reserve_marker_lanes = imbalance.is_some() && !bid_ask;
         let text_mode = resolve_footprint_text_mode(
             footprint_width,
-            imbalance.is_some(),
+            reserve_marker_lanes,
             minimum_row_height,
             maximum_content_chars,
         );
+        // Bid/ask rows are nothing without their numbers, so a chart zoomed
+        // out past them shows ordinary candles.
+        if bid_ask && text_mode.size().is_none() {
+            rows_by_bar.clear();
+        }
+        let min_delta_box_width = pixels.logical_width_from_physical(3);
+        let delta_outline_width = pixels.quantized_stroke_width(1.0).0;
         let draw_candlesticks = self.candlestick.visible
             && matches!(scene.primary.mark, MarkKind::Candle | MarkKind::Bar(_));
 
@@ -2125,7 +2181,7 @@ impl FootprintRenderer<'_> {
                     let rows = rows_by_bar.get(&index);
                     let x_center = scene.map_x_plot(x_unit);
                     let layout = if rows.is_some() {
-                        FootprintColumnLayout::new(x_center, footprint_width, imbalance.is_some())
+                        FootprintColumnLayout::new(x_center, footprint_width, reserve_marker_lanes)
                     } else {
                         FootprintColumnLayout::plain_candle(x_center, footprint_width)
                     };
@@ -2135,6 +2191,14 @@ impl FootprintRenderer<'_> {
                             max_cluster_qty,
                             footprint.max_cluster_qty_all(self.footprint.cluster_kind),
                         );
+                        let delta_scale = BidAskDeltaScale {
+                            max_abs_delta: self.footprint.cluster_scaling.effective_qty(
+                                max_abs_delta,
+                                footprint.max_cluster_qty_all(ClusterKind::DeltaProfile),
+                            ),
+                            min_box_width: min_delta_box_width,
+                            outline_width: delta_outline_width,
+                        };
                         let min_imbalance_volume = self.footprint.imbalance.min_volume(
                             point.bar_delta_summary().total_qty.to_f64()
                                 / footprint.trades.len().max(1) as f64,
@@ -2176,6 +2240,7 @@ impl FootprintRenderer<'_> {
                                         color,
                                     )
                                 }),
+                                delta_scale,
                             );
                         }
                     }
@@ -3811,5 +3876,23 @@ mod tests {
         let emitted: Vec<_> = rows.rows().collect();
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].3, Qty::from_f64(5.0));
+    }
+
+    #[test]
+    fn delta_box_scales_by_imbalance_and_points_to_the_larger_side() {
+        assert_eq!(delta_box(10.0, 10.0, 50.0), None);
+        assert_eq!(delta_box(0.0, 0.0, 50.0), None);
+        assert_eq!(delta_box(0.0, 5.0, 0.0), None);
+
+        assert_eq!(delta_box(10.0, 35.0, 50.0), Some((0.5, true)));
+        assert_eq!(delta_box(35.0, 10.0, 50.0), Some((0.5, false)));
+        assert_eq!(delta_box(0.0, 80.0, 50.0), Some((1.0, true)));
+    }
+
+    #[test]
+    fn bid_ask_zero_side_is_counted_as_one_character() {
+        let [sell, buy] = footprint_text_content_lengths(ClusterKind::BidAsk, 0.0, 0.0, 0.0);
+        assert_eq!((sell, buy), (1, 1));
+        assert_eq!(abbr_compact(0.0), "0");
     }
 }

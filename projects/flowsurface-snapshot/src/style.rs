@@ -7,6 +7,34 @@ use iced::widget::pane_grid::{Highlight, Line};
 use iced::widget::scrollable::{AutoScroll, Rail, Scroller};
 use iced::{Border, Color, Font, Renderer, Shadow, Theme, widget};
 
+/// Bright buy and sell colours for the few numbers that must stand out.
+pub fn flow_highlight(palette: &Extended) -> (Color, Color) {
+    let buy = mix_color(
+        palette.success.base.color,
+        Color::from_rgb8(120, 255, 215),
+        0.55,
+    );
+    let sell = mix_color(
+        palette.danger.base.color,
+        Color::from_rgb8(255, 0, 230),
+        0.75,
+    );
+
+    (buy, sell)
+}
+
+/// Linear per-channel mix of `from` towards `to`; the result is opaque.
+fn mix_color(from: Color, to: Color, amount: f32) -> Color {
+    let lerp = |a: f32, b: f32| a + (b - a) * amount;
+
+    Color {
+        r: lerp(from.r, to.r),
+        g: lerp(from.g, to.g),
+        b: lerp(from.b, to.b),
+        a: 1.0,
+    }
+}
+
 pub const ICONS_BYTES: &[u8] = include_bytes!(".././assets/fonts/icons.ttf");
 pub const ICONS_FONT: Font = Font::with_name("icons");
 
@@ -1070,4 +1098,22 @@ pub fn dashed_line_from_palette(palette: &'_ Extended) -> Stroke<'_> {
             .color
             .scale_alpha(if palette.is_dark { 0.8 } else { 1.0 }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_highlight_differs_from_base_colours() {
+        let theme = Theme::Custom(data::config::theme::default_theme().into());
+        let palette = theme.extended_palette();
+
+        let (buy, sell) = flow_highlight(palette);
+
+        assert_ne!(buy, palette.success.base.color);
+        assert_ne!(sell, palette.danger.base.color);
+        assert_eq!(buy.a, 1.0);
+        assert_eq!(sell.a, 1.0);
+    }
 }

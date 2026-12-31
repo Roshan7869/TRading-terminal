@@ -20,7 +20,7 @@ const MIN_CELL_HEIGHT_PX: f64 = 2.0;
 const FOOTPRINT_TEXT_MAX_ALPHA: f32 = 0.25;
 const HATCH_SPACING_PX: f32 = 8.0;
 const HATCH_MAX_LINES: f32 = 400.0;
-const HATCH_ALPHA: f32 = 0.18;
+const HATCH_ALPHA: f32 = 0.08;
 
 /// The grid behind the layer. Implemented by the pane's liquidity layer.
 pub trait LiquiditySource {

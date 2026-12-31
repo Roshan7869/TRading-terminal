@@ -1,0 +1,20 @@
+language(1)
+indicator("Bar Statistics", id = "core.bar-statistics", sourceable = false, max_bars_back = 1,
+    description = "Total volume of each bar, aggressive buying minus selling, and that delta as a share of the volume. Bars with unknown sides stay empty.")
+display(view = "table")
+has_directional_volume = chart.directional_volume_available
+buy = select(has_directional_volume, chart.buy_qty, na)
+sell = select(has_directional_volume, chart.sell_qty, na)
+total = buy + sell
+delta = buy - sell
+delta_pct = select(total == 0, 0, delta / total * 100)
+plot(total, id = "bar_statistics.total", title = "Total", precision = "instrument", overlay = false, layer = false)
+plot(delta, id = "bar_statistics.delta", title = "Delta", precision = "instrument", overlay = false, layer = false)
+plot(delta_pct, id = "bar_statistics.delta_pct", title = "Delta %", precision = "instrument", overlay = false, layer = false)
+
+style("positive", title = "Net buying", role = "success")
+style("negative", title = "Net selling", role = "danger")
+style("volume", title = "Total volume", role = "warning")
+column(title = "V", source = "bar_statistics.total", color_slot = "volume")
+column(title = "Δ V", source = "bar_statistics.delta", color_mode = "signed", positive_color_slot = "positive", negative_color_slot = "negative")
+column(title = "Δ %", source = "bar_statistics.delta_pct", format = "percent", color_mode = "signed", positive_color_slot = "positive", negative_color_slot = "negative")

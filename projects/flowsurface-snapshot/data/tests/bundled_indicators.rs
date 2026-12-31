@@ -68,6 +68,17 @@ fn run_with_flow(
     flow: &[Option<(f64, f64)>],
     config: IndicatorConfig,
 ) -> Vec<FrameOutput> {
+    run_with_extremes(name, bars, flow, &[], config)
+}
+
+/// `extremes` holds each bar's intrabar delta high and low, when the trade order is known.
+fn run_with_extremes(
+    name: &str,
+    bars: &[Bar],
+    flow: &[Option<(f64, f64)>],
+    extremes: &[Option<(f64, f64)>],
+    config: IndicatorConfig,
+) -> Vec<FrameOutput> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("indicators/sources")
         .join(name);
@@ -106,6 +117,8 @@ fn run_with_flow(
                             .copied()
                             .flatten()
                             .map_or(0.0, |flow| flow.1),
+                        delta_high: extremes.get(index).copied().flatten().map(|pair| pair.0),
+                        delta_low: extremes.get(index).copied().flatten().map(|pair| pair.1),
                         ..Default::default()
                     },
                     open_interest: None,
@@ -617,6 +630,164 @@ fn delta_z_score_uses_a_full_window() {
         })
         .collect();
     assert_series(&series(&outputs, "value"), &expected, "z-score");
+}
+
+#[test]
+fn bar_statistics_reports_total_delta_and_share() {
+    let mut flow = flow(12, 4);
+    // A bar with traded volume that nets to zero.
+    flow[7] = Some((0.0, 0.0));
+    let outputs = run_with_flow(
+        "bar-statistics.ind",
+        &wave(12),
+        &flow,
+        IndicatorConfig::default(),
+    );
+    let total: Vec<_> = flow
+        .iter()
+        .map(|flow| flow.map(|(buy, sell)| buy + sell))
+        .collect();
+    let delta: Vec<_> = flow
+        .iter()
+        .map(|flow| flow.map(|(buy, sell)| buy - sell))
+        .collect();
+    let share: Vec<_> = flow
+        .iter()
+        .map(|flow| {
+            flow.map(|(buy, sell)| {
+                let total = buy + sell;
+                if total == 0.0 {
+                    0.0
+                } else {
+                    (buy - sell) / total * 100.0
+                }
+            })
+        })
+        .collect();
+    assert_series(&series(&outputs, "bar_statistics.total"), &total, "total");
+    assert_series(&series(&outputs, "bar_statistics.delta"), &delta, "delta");
+    assert_series(
+        &series(&outputs, "bar_statistics.delta_pct"),
+        &share,
+        "share",
+    );
+    assert_eq!(number(&outputs[7], "bar_statistics.delta_pct"), Some(0.0));
+}
+
+#[test]
+fn bar_statistics_stay_empty_without_trade_data() {
+    let outputs = run_with_flow(
+        "bar-statistics.ind",
+        &wave(6),
+        &[None; 6],
+        IndicatorConfig::default(),
+    );
+    for id in [
+        "bar_statistics.total",
+        "bar_statistics.delta",
+        "bar_statistics.delta_pct",
+    ] {
+        assert!(series(&outputs, id).iter().all(Option::is_none), "{id}");
+    }
+}
+
+/// The candle `id` drew on this bar as (open, high, low, close), if it had values.
+fn drawn_candle(output: &FrameOutput, id: &str) -> Option<(f64, f64, f64, f64)> {
+    let ohlc = output.ohlc.iter().find(|ohlc| ohlc.id == id)?;
+    Some((ohlc.open?, ohlc.high?, ohlc.low?, ohlc.close?))
+}
+
+#[test]
+fn delta_candles_run_from_zero_to_the_net_delta() {
+    let flow = flow(12, 5);
+    // Intrabar extremes on most bars; bar 2 reports values outside the net range, bar 0 none.
+    let extremes: Vec<_> = flow
+        .iter()
+        .enumerate()
+        .map(|(index, flow)| {
+            let (buy, sell) = (*flow)?;
+            let delta = buy - sell;
+            match index {
+                0 => None,
+                2 => Some((-100.0, 100.0)),
+                _ => Some((delta.max(0.0) + 3.0, delta.min(0.0) - 3.0)),
+            }
+        })
+        .collect();
+    let outputs = run_with_extremes(
+        "delta-candles.ind",
+        &wave(12),
+        &flow,
+        &extremes,
+        IndicatorConfig::default(),
+    );
+
+    let mut rising_seen = false;
+    let mut falling_seen = false;
+    for (index, flow) in flow.iter().enumerate() {
+        let output = &outputs[index];
+        let Some((buy, sell)) = *flow else {
+            assert_eq!(
+                drawn_candle(output, "rising"),
+                None,
+                "rising at bar {index}"
+            );
+            assert_eq!(
+                drawn_candle(output, "falling"),
+                None,
+                "falling at bar {index}"
+            );
+            continue;
+        };
+        let delta = buy - sell;
+        let up = delta.max(0.0);
+        let down = delta.min(0.0);
+        let (high, low) = match extremes[index] {
+            Some((high, low)) => (high.max(up), low.min(down)),
+            None => (up, down),
+        };
+        let expected = Some((0.0, high, low, delta));
+        if delta >= 0.0 {
+            rising_seen = true;
+            assert_eq!(
+                drawn_candle(output, "rising"),
+                expected,
+                "rising at bar {index}"
+            );
+            assert_eq!(
+                drawn_candle(output, "falling"),
+                None,
+                "falling at bar {index}"
+            );
+        } else {
+            falling_seen = true;
+            assert_eq!(
+                drawn_candle(output, "falling"),
+                expected,
+                "falling at bar {index}"
+            );
+            assert_eq!(
+                drawn_candle(output, "rising"),
+                None,
+                "rising at bar {index}"
+            );
+        }
+    }
+    assert!(rising_seen && falling_seen);
+}
+
+#[test]
+fn delta_candles_stay_empty_without_trade_data() {
+    let outputs = run_with_flow(
+        "delta-candles.ind",
+        &wave(6),
+        &[None; 6],
+        IndicatorConfig::default(),
+    );
+    for output in &outputs {
+        assert_eq!(drawn_candle(output, "rising"), None);
+        assert_eq!(drawn_candle(output, "falling"), None);
+    }
 }
 
 fn input(name: &str, value: InputValue) -> IndicatorConfig {

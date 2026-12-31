@@ -3285,7 +3285,7 @@ impl Dashboard {
             if !state.feed_source().is_demo() {
                 continue;
             }
-            let mut pane_timeframe = exchange::Timeframe::M5;
+            let mut largest_kline_timeframe: Option<exchange::Timeframe> = None;
             max_demo_gen = max_demo_gen.max(state.subscription_generation.max(1));
             if demo_ticker.is_none() {
                 demo_ticker = state.stream_pair();
@@ -3299,7 +3299,11 @@ impl Dashboard {
                         } => {
                             demo_ticker = Some(*ticker_info);
                             demo_timeframes.insert(*timeframe);
-                            pane_timeframe = *timeframe;
+                            if largest_kline_timeframe.is_none_or(|current| {
+                                timeframe.to_milliseconds() > current.to_milliseconds()
+                            }) {
+                                largest_kline_timeframe = Some(*timeframe);
+                            }
                         }
                         StreamKind::Depth {
                             ticker_info,
@@ -3319,6 +3323,11 @@ impl Dashboard {
                 }
             }
 
+            // A chart's own basis wins over a helper stream on another timeframe.
+            let pane_timeframe = match state.basis() {
+                Some(data::chart::Basis::Time(timeframe)) => timeframe,
+                _ => largest_kline_timeframe.unwrap_or(exchange::Timeframe::M5),
+            };
             if matches!(
                 state.content.kind(),
                 ContentKind::CandlestickChart | ContentKind::Scanner
