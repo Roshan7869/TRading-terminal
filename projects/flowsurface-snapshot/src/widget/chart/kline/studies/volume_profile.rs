@@ -12,12 +12,12 @@ use data::chart::kline::footprint::ClusterKind;
 use data::chart::kline::poc::{NPoc, PocFillAt};
 use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::{
-    KlineStudy, ProfileDistribution, RecurringKlineProfileIndex, StudyDataSource,
+    KlineStudy, ProfileDistribution, ProfilePeriod, RecurringKlineProfileIndex, StudyDataSource,
     VolumeProfileColorConfig, VolumeProfileColorSlot, VolumeProfileSchedule,
 };
 use data::config::theme::ACCENT_COUNT;
 use exchange::unit::{PriceStep, Qty};
-use exchange::{Kline, TickerInfo, Timeframe, UnixMs};
+use exchange::{Kline, TickerInfo, UnixMs};
 use iced::theme::palette::Extended;
 use iced::{Point, Size};
 use std::collections::BTreeMap;
@@ -120,7 +120,7 @@ impl VolumeProfileState {
 pub struct VolumeProfileObject<'a> {
     studies: Vec<KlineStudy>,
     profile_bars: ProfileBarSource<'a>,
-    recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
+    recurring_profiles: &'a BTreeMap<ProfilePeriod, RecurringKlineProfileIndex>,
     analysis: &'a AnalysisCache,
 }
 
@@ -128,7 +128,7 @@ impl<'a> VolumeProfileObject<'a> {
     pub fn new(
         studies: Vec<KlineStudy>,
         profile_bars: ProfileBarSource<'a>,
-        recurring_profiles: &'a BTreeMap<Timeframe, RecurringKlineProfileIndex>,
+        recurring_profiles: &'a BTreeMap<ProfilePeriod, RecurringKlineProfileIndex>,
         analysis: &'a AnalysisCache,
     ) -> Self {
         Self {
@@ -442,17 +442,13 @@ impl<'a> VolumeProfileObject<'a> {
             .iter()
             .filter(|study| study.visible())
             .filter_map(|study| {
-                let VolumeProfileSchedule::Recurring { interval } =
-                    study.volume_profile_schedule()?
-                else {
-                    return None;
-                };
+                let period = study.recurring_profile_period()?;
                 if !study.is_interval_available(context.coordinates.basis) {
                     return None;
                 }
                 Some((
                     study.source(),
-                    interval,
+                    period,
                     study.volume_profile_colors()?,
                     study.volume_profile_width_ratio()?,
                     study.volume_profile_opacity_ratio()?,
@@ -462,23 +458,15 @@ impl<'a> VolumeProfileObject<'a> {
             });
         let profiles = recurring_intervals
             .flat_map(
-                |(
-                    source,
-                    interval,
-                    colors,
-                    width_ratio,
-                    opacity_ratio,
-                    opacity_scale,
-                    tick_size,
-                )| {
+                |(source, period, colors, width_ratio, opacity_ratio, opacity_scale, tick_size)| {
                     let profiles = match source {
                         StudyDataSource::Kline => self
                             .recurring_profiles
-                            .get(&interval)
+                            .get(&period)
                             .map(|index| index.visible_profiles(earliest, latest))
                             .unwrap_or_default(),
                         StudyDataSource::Trades => base_series.recurring_trade_price_distributions(
-                            interval, tick_size, earliest, latest,
+                            period, tick_size, earliest, latest,
                         ),
                     };
                     profiles.into_iter().map(move |profile| {
@@ -492,11 +480,7 @@ impl<'a> VolumeProfileObject<'a> {
             .iter()
             .filter(|study| study.visible())
             .find_map(|study| {
-                let VolumeProfileSchedule::Recurring { interval } =
-                    study.volume_profile_schedule()?
-                else {
-                    return None;
-                };
+                let period = study.recurring_profile_period()?;
                 let colors = study.volume_profile_colors()?;
                 if !colors.show_developing
                     || !study.is_interval_available(context.coordinates.basis)
@@ -504,14 +488,8 @@ impl<'a> VolumeProfileObject<'a> {
                     return None;
                 }
                 let use_trades = study.source() == StudyDataSource::Trades;
-                current_period_developing(
-                    self.analysis,
-                    base_series,
-                    interval,
-                    tick_size,
-                    use_trades,
-                )
-                .map(|points| (points, colors))
+                current_period_developing(self.analysis, base_series, period, tick_size, use_trades)
+                    .map(|points| (points, colors))
             });
         if visible_profile.is_none() && profiles.is_empty() && developing.is_none() {
             return;

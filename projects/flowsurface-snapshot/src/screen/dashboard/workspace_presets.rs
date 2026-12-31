@@ -31,15 +31,17 @@ pub enum WorkspaceTemplate {
     Context,
     Liquidity,
     Footprint,
+    Auction,
     Replay,
     Paper,
 }
 
 impl WorkspaceTemplate {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Context,
         Self::Liquidity,
         Self::Footprint,
+        Self::Auction,
         Self::Replay,
         Self::Paper,
     ];
@@ -49,6 +51,7 @@ impl WorkspaceTemplate {
             Self::Context => "Context",
             Self::Liquidity => "Liquidity",
             Self::Footprint => "Footprint",
+            Self::Auction => "Auction",
             Self::Replay => "Replay",
             Self::Paper => "Paper",
         }
@@ -59,6 +62,9 @@ impl WorkspaceTemplate {
             Self::Context => "4h, 1h and 15m charts with session profile, VWAP and 30m TPO",
             Self::Liquidity => "Large heatmap with walls and icebergs, ladder and tape",
             Self::Footprint => "5m bid x ask footprint with imbalance, signals, CVD and delta",
+            Self::Auction => {
+                "5m footprint with New York session profile and nodes, ladder and tape"
+            }
             Self::Replay => "5m footprint, heatmap, ladder and tape with the replay drawer open",
             Self::Paper => {
                 "5m chart with volume, ladder and tape with the paper orders drawer open"
@@ -101,7 +107,7 @@ impl WorkspaceTemplate {
         match self {
             Self::Replay => Some(super::DrawerKind::Replay),
             Self::Paper => Some(super::DrawerKind::PaperOrders),
-            Self::Context | Self::Liquidity | Self::Footprint => None,
+            Self::Context | Self::Liquidity | Self::Footprint | Self::Auction => None,
         }
     }
 
@@ -110,6 +116,7 @@ impl WorkspaceTemplate {
             Self::Context => context_configuration(feed),
             Self::Liquidity => liquidity_configuration(feed),
             Self::Footprint => footprint_configuration(feed),
+            Self::Auction => auction_configuration(feed),
             Self::Replay => replay_configuration(feed),
             Self::Paper => paper_configuration(feed),
         }
@@ -360,6 +367,44 @@ fn session_profile_with_nodes() -> KlineStudy {
     }
 }
 
+/// New York session volume profile with high and low volume nodes and developing
+/// lines. It is the only profile study on the Auction chart: profile sources
+/// are exclusive per pane.
+fn session_profile_new_york() -> KlineStudy {
+    match find_study(|study| {
+        matches!(
+            study,
+            KlineStudy::VolumeProfile {
+                source: StudyDataSource::Kline,
+                schedule: VolumeProfileSchedule::Session(_),
+                ..
+            }
+        )
+    }) {
+        KlineStudy::VolumeProfile {
+            source,
+            schedule,
+            colors,
+            width_percent,
+            opacity_percent,
+            visible,
+        } => KlineStudy::VolumeProfile {
+            source,
+            schedule,
+            colors: colors
+                .with_nodes(NodeSettings {
+                    enabled: true,
+                    ..NodeSettings::defaults()
+                })
+                .with_show_developing(true),
+            width_percent,
+            opacity_percent,
+            visible,
+        },
+        other => other,
+    }
+}
+
 fn tpo_profile() -> KlineStudy {
     find_study(|study| {
         matches!(
@@ -476,7 +521,29 @@ fn liquidity_configuration(feed: FeedSource) -> Configuration<pane::State> {
 /// statistics, order-flow signals and zones, CVD and delta panels. Ladder and
 /// tape sit in a narrow column on the right.
 fn footprint_configuration(feed: FeedSource) -> Configuration<pane::State> {
-    let chart = kline_pane(Timeframe::M5, footprint_spec(), feed);
+    footprint_column(kline_pane(Timeframe::M5, footprint_spec(), feed), feed)
+}
+
+/// 5m footprint with the New York session volume profile (nodes and developing
+/// lines). The chart is the footprint layout, with ladder and tape on the right.
+fn auction_configuration(feed: FeedSource) -> Configuration<pane::State> {
+    let chart = kline_pane(
+        Timeframe::M5,
+        KlineSpec {
+            options: footprint_options(),
+            indicators: footprint_spec().indicators,
+            studies: vec![session_profile_new_york()],
+        },
+        feed,
+    );
+    footprint_column(chart, feed)
+}
+
+/// Chart on the left (78% of the width); ladder over tape on the right.
+fn footprint_column(
+    chart: Configuration<pane::State>,
+    feed: FeedSource,
+) -> Configuration<pane::State> {
     split(
         pane_grid::Axis::Vertical,
         0.78,
@@ -962,6 +1029,71 @@ mod tests {
                 template.name()
             );
         }
+    }
+
+    #[test]
+    fn auction_has_one_new_york_session_profile_on_its_five_minute_chart() {
+        install_bundled_catalog_for_tests();
+        let live = WorkspaceTemplate::Auction.dashboard(false);
+        assert_eq!(kline_timeframes(&live), vec![Timeframe::M5]);
+
+        let config = kline_config_of(&live, Timeframe::M5);
+        let profiles = config
+            .settings
+            .study_configs
+            .iter()
+            .filter(|study| matches!(study, KlineStudy::VolumeProfile { .. }))
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(profiles.len(), 1, "profile sources are exclusive per pane");
+        let KlineStudy::VolumeProfile {
+            source,
+            schedule,
+            colors,
+            ..
+        } = profiles[0]
+        else {
+            unreachable!("filtered to volume profiles");
+        };
+        assert_eq!(source, StudyDataSource::Kline);
+        assert_eq!(
+            schedule,
+            VolumeProfileSchedule::Session(data::session::SessionKind::NewYorkCash)
+        );
+        assert!(
+            colors.nodes.enabled,
+            "session profile shows HVN and LVN markers"
+        );
+        assert!(
+            colors.show_developing,
+            "session profile draws developing lines"
+        );
+
+        // The study must still be active once the chart is built.
+        let demo = WorkspaceTemplate::Auction.dashboard(true);
+        let chart = demo
+            .panes
+            .iter()
+            .find_map(|(_, state)| match &state.content {
+                pane::Content::Kline {
+                    chart: Some(chart), ..
+                } if chart.basis() == Basis::Time(Timeframe::M5) => Some(chart),
+                _ => None,
+            })
+            .expect("5m chart is built");
+        let active = chart
+            .studies()
+            .filter(|study| study.volume_profile_schedule().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            active.len(),
+            1,
+            "the session profile stays active on the chart"
+        );
+        assert!(matches!(
+            active[0].volume_profile_schedule(),
+            Some(VolumeProfileSchedule::Session(_))
+        ));
     }
 
     #[test]

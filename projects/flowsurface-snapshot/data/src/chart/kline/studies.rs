@@ -21,7 +21,7 @@ pub use volume_profile::{
     MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT,
     MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_RECURRING_VOLUME_PROFILE_BASIS_MULTIPLIER,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-    MIN_VOLUME_PROFILE_WIDTH_PERCENT, ProfileCoverage, ProfileGap, ProfileValueArea,
+    MIN_VOLUME_PROFILE_WIDTH_PERCENT, ProfileCoverage, ProfileGap, ProfilePeriod, ProfileValueArea,
     ScopedVolumeProfile, VolumeProfileAnchor, VolumeProfileColorConfig, VolumeProfileColorSlot,
     VolumeProfileColorSpec, VolumeProfileSchedule, VolumeProfileScope, VolumeProfileStatus,
     kline_profile_coverage, kline_session_volume_profile, kline_session_volume_profiles,
@@ -40,6 +40,7 @@ use self::volume_profile::default_volume_profile_width_percent;
 
 use crate::chart::Basis;
 use crate::config::theme::ThemeColor;
+use crate::session::SessionKind;
 use exchange::Timeframe;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -236,12 +237,13 @@ impl<'de> Deserialize<'de> for KlineStudy {
 pub enum KlineStudyId {
     VolumeProfileVisibleRange(StudyDataSource),
     VolumeProfileRecurring(StudyDataSource),
+    VolumeProfileSession(StudyDataSource),
     TpoProfile(StudyDataSource),
     BigTrades,
 }
 
 impl KlineStudy {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::VolumeProfile {
             source: StudyDataSource::Kline,
             schedule: VolumeProfileSchedule::VisibleRange,
@@ -271,6 +273,14 @@ impl KlineStudy {
             visible: true,
         },
         Self::VolumeProfile {
+            source: StudyDataSource::Kline,
+            schedule: VolumeProfileSchedule::Session(SessionKind::NewYorkCash),
+            colors: VolumeProfileColorConfig::defaults(),
+            width_percent: DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT,
+            opacity_percent: DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
+            visible: true,
+        },
+        Self::VolumeProfile {
             source: StudyDataSource::Trades,
             schedule: VolumeProfileSchedule::VisibleRange,
             colors: VolumeProfileColorConfig::defaults(),
@@ -293,6 +303,14 @@ impl KlineStudy {
             schedule: VolumeProfileSchedule::Recurring {
                 interval: DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL,
             },
+            colors: VolumeProfileColorConfig::defaults(),
+            width_percent: DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT,
+            opacity_percent: DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
+            visible: true,
+        },
+        Self::VolumeProfile {
+            source: StudyDataSource::Trades,
+            schedule: VolumeProfileSchedule::Session(SessionKind::NewYorkCash),
             colors: VolumeProfileColorConfig::defaults(),
             width_percent: DEFAULT_VOLUME_PROFILE_WIDTH_PERCENT,
             opacity_percent: DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
@@ -451,6 +469,11 @@ impl KlineStudy {
                 schedule: VolumeProfileSchedule::Recurring { .. },
                 ..
             } => KlineStudyId::VolumeProfileRecurring(source),
+            Self::VolumeProfile {
+                source,
+                schedule: VolumeProfileSchedule::Session(_),
+                ..
+            } => KlineStudyId::VolumeProfileSession(source),
             Self::TpoProfile { source, .. } => KlineStudyId::TpoProfile(source),
             Self::BigTrades { .. } => KlineStudyId::BigTrades,
         }
@@ -588,6 +611,15 @@ impl KlineStudy {
                     schedule: VolumeProfileSchedule::Recurring { .. },
                     ..
                 },
+            ) | (
+                Self::VolumeProfile {
+                    schedule: VolumeProfileSchedule::Session(_),
+                    ..
+                },
+                Self::VolumeProfile {
+                    schedule: VolumeProfileSchedule::Session(_),
+                    ..
+                },
             ) | (Self::TpoProfile { .. }, Self::TpoProfile { .. })
                 | (Self::BigTrades { .. }, Self::BigTrades { .. })
         )
@@ -616,6 +648,8 @@ impl KlineStudy {
                     visible,
                 }
             }),
+            // A session profile has no coarser fallback: it is unavailable on
+            // charts above 30 minutes.
             Self::VolumeProfile { .. } => None,
             Self::TpoProfile { .. } | Self::BigTrades { .. } => {
                 self.is_available(basis).then_some(self)
@@ -732,16 +766,16 @@ impl KlineStudy {
         }
     }
 
-    pub const fn recurring_profile_interval(self) -> Option<Timeframe> {
+    /// Profile grouping of a recurring or session volume profile. `None` for
+    /// other studies.
+    pub fn recurring_profile_period(self) -> Option<ProfilePeriod> {
         match self {
-            Self::VolumeProfile {
-                schedule: VolumeProfileSchedule::Recurring { interval },
-                ..
-            } => Some(interval),
-            Self::VolumeProfile {
-                schedule: VolumeProfileSchedule::VisibleRange,
-                ..
-            } => None,
+            Self::VolumeProfile { schedule, .. } => match schedule {
+                VolumeProfileSchedule::Recurring { .. } | VolumeProfileSchedule::Session(_) => {
+                    schedule.period()
+                }
+                VolumeProfileSchedule::VisibleRange => None,
+            },
             Self::TpoProfile { .. } | Self::BigTrades { .. } => None,
         }
     }
@@ -853,5 +887,93 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn recurring_volume_profile_saved_before_sessions_still_loads() {
+        let recurring = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| {
+                matches!(
+                    study,
+                    KlineStudy::VolumeProfile {
+                        source: StudyDataSource::Kline,
+                        schedule: VolumeProfileSchedule::Recurring { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("default recurring profile");
+        let saved = serde_json::to_string(&recurring).expect("serialize recurring profile");
+        let loaded: KlineStudy = serde_json::from_str(&saved).expect("recurring profile loads");
+        assert_eq!(loaded, recurring);
+        assert_eq!(
+            loaded.recurring_profile_period(),
+            Some(ProfilePeriod::Fixed(
+                DEFAULT_RECURRING_VOLUME_PROFILE_INTERVAL
+            ))
+        );
+    }
+
+    #[test]
+    fn session_volume_profile_round_trips_and_has_a_period() {
+        let session = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| {
+                matches!(
+                    study,
+                    KlineStudy::VolumeProfile {
+                        source: StudyDataSource::Kline,
+                        schedule: VolumeProfileSchedule::Session(_),
+                        ..
+                    }
+                )
+            })
+            .expect("default session profile");
+        let saved = serde_json::to_string(&session).expect("serialize session profile");
+        let loaded: KlineStudy = serde_json::from_str(&saved).expect("session profile loads");
+        assert_eq!(loaded, session);
+        assert_eq!(
+            loaded.recurring_profile_period(),
+            Some(ProfilePeriod::Session(SessionKind::NewYorkCash))
+        );
+        assert_eq!(
+            session.id(),
+            KlineStudyId::VolumeProfileSession(StudyDataSource::Kline)
+        );
+        assert!(!session.is_interval_available(Basis::Time(Timeframe::H1)));
+        assert_eq!(
+            session.normalized_for_basis(Basis::Time(Timeframe::H1)),
+            None
+        );
+        assert!(session.is_interval_available(Basis::Time(Timeframe::M5)));
+    }
+
+    #[test]
+    fn session_and_recurring_profiles_are_different_families() {
+        let session = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| {
+                matches!(
+                    study.volume_profile_schedule(),
+                    Some(VolumeProfileSchedule::Session(_))
+                )
+            })
+            .expect("session profile");
+        let recurring = KlineStudy::ALL
+            .iter()
+            .copied()
+            .find(|study| {
+                matches!(
+                    study.volume_profile_schedule(),
+                    Some(VolumeProfileSchedule::Recurring { .. })
+                ) && study.source() == session.source()
+            })
+            .expect("recurring profile");
+        assert!(session.same_family(session));
+        assert!(!session.same_family(recurring));
     }
 }

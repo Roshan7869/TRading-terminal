@@ -233,6 +233,36 @@ fn current_period_is_empty_without_bars_and_skips_bars_of_earlier_periods() {
     assert_eq!(current_period_first_index(&bars, 1_000), Some(1));
 }
 
+#[test]
+fn current_session_starts_at_the_first_bar_of_the_latest_session() {
+    // Monday 2024-01-15 (UTC): 14:25 is before the session, 14:30 opens it,
+    // 20:55 is the last bar inside it and 21:00 is after the close.
+    let (out_before, open, middle, last_in, after_close) = (
+        1_705_328_700_000,
+        1_705_329_000_000,
+        1_705_329_600_000,
+        1_705_352_100_000,
+        1_705_352_400_000,
+    );
+    let tuesday_open = 1_705_415_400_000;
+    let kind = crate::session::SessionKind::NewYorkCash;
+    let bars = Bars(vec![
+        bar(out_before, 100, 1, 1),
+        bar(open, 100, 1, 1),
+        bar(middle, 100, 1, 1),
+        bar(last_in, 100, 1, 1),
+    ]);
+    assert_eq!(current_session_first_index(&bars, kind), Some(1));
+
+    // A newest bar after the close is outside every session: no developing period.
+    let bars = Bars(vec![bar(open, 100, 1, 1), bar(after_close, 100, 1, 1)]);
+    assert_eq!(current_session_first_index(&bars, kind), None);
+
+    let bars = Bars(vec![bar(open, 100, 1, 1), bar(tuesday_open, 100, 1, 1)]);
+    assert_eq!(current_session_first_index(&bars, kind), Some(1));
+    assert_eq!(current_session_first_index(&Bars(Vec::new()), kind), None);
+}
+
 /// Bars whose volumes are quote value, as exchange klines report them by default.
 struct QuoteBars(Bars);
 

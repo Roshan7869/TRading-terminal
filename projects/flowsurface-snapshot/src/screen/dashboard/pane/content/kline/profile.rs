@@ -7,7 +7,7 @@ use data::chart::kline::{
     FetchRange, KlineStudy, TpoAnchor, TpoBoundaryEdits, TpoProfile, TpoProfileStatus,
 };
 use data::chart::kline::{
-    KlineData, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
+    KlineData, ProfilePeriod, RecurringKlineProfileIndex, StudyDataSource, VolumeProfileSchedule,
 };
 use exchange::adapter::Exchange;
 use exchange::unit::price::PriceStep;
@@ -38,7 +38,7 @@ pub(super) struct ProfilePlan {
     pub(super) kline_source_timeframe: Option<Timeframe>,
     kline_volume_profiles: Vec<VolumeProfileSchedule>,
     pub(super) tpo_study: Option<KlineStudy>,
-    pub(super) recurring_trade_profiles: Vec<(Timeframe, PriceStep)>,
+    pub(super) recurring_trade_profiles: Vec<(ProfilePeriod, PriceStep)>,
 }
 
 impl ProfilePlan {
@@ -92,23 +92,10 @@ impl ProfilePlan {
     ) -> Vec<(UnixMs, UnixMs)> {
         let mut windows = Vec::new();
         for schedule in &self.kline_volume_profiles {
-            match schedule {
-                VolumeProfileSchedule::VisibleRange => windows.push(visible_window),
-                VolumeProfileSchedule::Recurring { interval } => {
-                    let mut start = visible_window.0.floor_to(*interval);
-                    let end = visible_window
-                        .1
-                        .saturating_sub(1)
-                        .floor_to(*interval)
-                        .offset_by_timeframe(*interval, 1);
-                    while start < end {
-                        let next = start.offset_by_timeframe(*interval, 1);
-                        if next <= start {
-                            break;
-                        }
-                        windows.push((start, next));
-                        start = next;
-                    }
+            match schedule.period() {
+                None => windows.push(visible_window),
+                Some(period) => {
+                    windows.extend(period.windows_overlapping(visible_window.0, visible_window.1))
                 }
             }
         }
@@ -151,7 +138,7 @@ pub(super) struct ProfileState {
     source: ProfileKlineSource,
     tpo: TpoState,
     recurring_source: Option<RecurringProfileSource>,
-    recurring: BTreeMap<Timeframe, RecurringKlineProfileIndex>,
+    recurring: BTreeMap<ProfilePeriod, RecurringKlineProfileIndex>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,10 +159,7 @@ impl ProfileState {
         let intervals = plan
             .kline_volume_profiles
             .iter()
-            .filter_map(|schedule| match schedule {
-                VolumeProfileSchedule::Recurring { interval } => Some(*interval),
-                VolumeProfileSchedule::VisibleRange => None,
-            })
+            .filter_map(|schedule| schedule.period())
             .collect::<BTreeSet<_>>();
         let source = plan
             .kline_source_timeframe
@@ -215,14 +199,16 @@ impl ProfileState {
         } else {
             Vec::new()
         };
-        for interval in missing {
-            let mut index = RecurringKlineProfileIndex::new(interval, source.price_step);
+        for period in missing {
+            let mut index = RecurringKlineProfileIndex::new(period, source.price_step);
             index.upsert_bars(&bars);
-            self.recurring.insert(interval, index);
+            self.recurring.insert(period, index);
         }
     }
 
-    pub(super) fn recurring_profiles(&self) -> &BTreeMap<Timeframe, RecurringKlineProfileIndex> {
+    pub(super) fn recurring_profiles(
+        &self,
+    ) -> &BTreeMap<ProfilePeriod, RecurringKlineProfileIndex> {
         &self.recurring
     }
 
@@ -474,5 +460,97 @@ impl ProfileState {
 
     pub(super) fn restore_edits(&mut self, edits: TpoBoundaryEdits) {
         self.tpo.restore_edits(edits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use data::chart::Basis;
+    use data::chart::kline::ProfilePeriod;
+    use data::session::SessionKind;
+    use exchange::{TickMultiplier, Ticker, TickerInfo, adapter::Exchange};
+
+    fn ticker_info() -> TickerInfo {
+        TickerInfo::new(
+            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
+            1.0,
+            1.0,
+            None,
+        )
+    }
+
+    fn plan(schedules: Vec<VolumeProfileSchedule>) -> ProfilePlan {
+        ProfilePlan {
+            kline_source_timeframe: Some(Timeframe::M1),
+            kline_volume_profiles: schedules,
+            tpo_study: None,
+            recurring_trade_profiles: Vec::new(),
+        }
+    }
+
+    /// UTC time on a January 2024 day (19 is a Friday, 22 a Monday).
+    fn jan_2024(day: u64, hour: u64, minute: u64) -> UnixMs {
+        let jan_1_2024 = 19_723 * 86_400_000;
+        UnixMs::new(jan_1_2024 + (day - 1) * 86_400_000 + hour * 3_600_000 + minute * 60_000)
+    }
+
+    #[test]
+    fn session_fetch_windows_for_friday_to_monday_are_two_sessions() {
+        let plan = plan(vec![VolumeProfileSchedule::Session(
+            SessionKind::NewYorkCash,
+        )]);
+        let windows = plan.fetch_windows((jan_2024(19, 0, 0), jan_2024(22, 23, 0)), &[]);
+        assert_eq!(
+            windows,
+            vec![
+                (jan_2024(19, 14, 30), jan_2024(19, 21, 0)),
+                (jan_2024(22, 14, 30), jan_2024(22, 21, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn daily_fetch_windows_still_follow_the_interval_grid() {
+        let plan = plan(vec![VolumeProfileSchedule::Recurring {
+            interval: Timeframe::D1,
+        }]);
+        let windows = plan.fetch_windows((jan_2024(19, 5, 0), jan_2024(21, 5, 0)), &[]);
+        // Three daily windows that touch each other are merged into one fetch.
+        assert_eq!(windows, vec![(jan_2024(19, 0, 0), jan_2024(22, 0, 0))]);
+    }
+
+    #[test]
+    fn switching_daily_to_session_drops_the_daily_index() {
+        let info = ticker_info();
+        let basis = Basis::Time(Timeframe::M5);
+        let data = KlineData::new(info, TickMultiplier(1));
+        let mut state = ProfileState::default();
+
+        let daily = plan(vec![VolumeProfileSchedule::Recurring {
+            interval: Timeframe::D1,
+        }]);
+        state.configure_recurring_profiles(&daily, basis, &data);
+        assert_eq!(
+            state
+                .recurring_profiles()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![ProfilePeriod::Fixed(Timeframe::D1)]
+        );
+
+        let session = plan(vec![VolumeProfileSchedule::Session(
+            SessionKind::NewYorkCash,
+        )]);
+        state.configure_recurring_profiles(&session, basis, &data);
+        assert_eq!(
+            state
+                .recurring_profiles()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![ProfilePeriod::Session(SessionKind::NewYorkCash)]
+        );
     }
 }

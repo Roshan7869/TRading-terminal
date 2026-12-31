@@ -3,6 +3,7 @@ use crate::chart::Basis;
 use crate::chart::kline::poc::{NPoc, PocLineTracker, PocProfile, PointOfControl};
 use crate::chart::kline::studies::analysis::NodeSettings;
 use crate::config::theme::{ThemeColor, ThemeColorRole, ThemeColorShade};
+use crate::session::{self, SessionKind};
 use chrono::Datelike;
 use exchange::{
     Kline, Timeframe, UnixMs,
@@ -146,7 +147,7 @@ impl VolumeProfileColorConfig {
         };
         match schedule {
             VolumeProfileSchedule::VisibleRange => &specs[..2],
-            VolumeProfileSchedule::Recurring { .. } => specs,
+            VolumeProfileSchedule::Recurring { .. } | VolumeProfileSchedule::Session(_) => specs,
         }
     }
 
@@ -197,17 +198,102 @@ impl VolumeProfileColorConfig {
     }
 }
 
+/// Longest bar a New York session profile accepts (30 minutes). The session
+/// opens on a 30-minute edge, so only bars of 1 to 30 minutes fit.
+const SESSION_MAX_BASIS_MS: u64 = 30 * 60_000;
+
+/// Look-back for a session profile's POC lines. A session is under 24 hours.
+const SESSION_PROFILE_LOOKBACK_MS: u64 = 86_400_000;
+
+/// Groups bars into profiles. Not saved: the schedule is what gets saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProfilePeriod {
+    /// Fixed-length periods that start on a multiple of the timeframe.
+    Fixed(Timeframe),
+    /// The window of a market session. Bars outside it join no profile.
+    Session(SessionKind),
+}
+
+impl ProfilePeriod {
+    /// Window `(start, end)` that holds this bar time, or `None` when no
+    /// window holds it.
+    pub fn window_of(self, time: UnixMs) -> Option<(UnixMs, UnixMs)> {
+        match self {
+            Self::Fixed(interval) => {
+                let start = time.floor_to(interval);
+                Some((start, start.saturating_add(interval.to_milliseconds())))
+            }
+            Self::Session(kind) => {
+                session::session_containing(kind, time).map(|window| (window.start, window.end))
+            }
+        }
+    }
+
+    /// How far back a visible profile can start and still be drawn.
+    pub fn lookback_ms(self) -> u64 {
+        match self {
+            Self::Fixed(interval) => interval.to_milliseconds(),
+            Self::Session(_) => SESSION_PROFILE_LOOKBACK_MS,
+        }
+    }
+
+    /// End of the window that starts at `start`. For a session this is the
+    /// session close, not `start` plus an interval.
+    pub fn window_end(self, start: UnixMs) -> UnixMs {
+        self.window_of(start).map_or(start, |(_, end)| end)
+    }
+
+    /// Windows `(start, end)` that overlap the range `[start, end)`, in time order.
+    pub fn windows_overlapping(self, start: UnixMs, end: UnixMs) -> Vec<(UnixMs, UnixMs)> {
+        match self {
+            Self::Fixed(interval) => {
+                let mut windows = Vec::new();
+                let mut window_start = start.floor_to(interval);
+                let window_end = end
+                    .saturating_sub(1)
+                    .floor_to(interval)
+                    .offset_by_timeframe(interval, 1);
+                while window_start < window_end {
+                    let next = window_start.offset_by_timeframe(interval, 1);
+                    if next <= window_start {
+                        break;
+                    }
+                    windows.push((window_start, next));
+                    window_start = next;
+                }
+                windows
+            }
+            Self::Session(kind) => session::windows_overlapping(kind, start, end)
+                .into_iter()
+                .map(|window| (window.start, window.end))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VolumeProfileSchedule {
     VisibleRange,
     Recurring { interval: Timeframe },
+    Session(SessionKind),
 }
 
 impl VolumeProfileSchedule {
     pub(super) const fn default_opacity_percent(self) -> u8 {
         match self {
             Self::VisibleRange => DEFAULT_VISIBLE_VOLUME_PROFILE_OPACITY_PERCENT,
-            Self::Recurring { .. } => DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT,
+            Self::Recurring { .. } | Self::Session(_) => {
+                DEFAULT_RECURRING_VOLUME_PROFILE_OPACITY_PERCENT
+            }
+        }
+    }
+
+    /// The profile grouping for this schedule. `None` for a visible range profile.
+    pub fn period(self) -> Option<ProfilePeriod> {
+        match self {
+            Self::VisibleRange => None,
+            Self::Recurring { interval } => Some(ProfilePeriod::Fixed(interval)),
+            Self::Session(kind) => Some(ProfilePeriod::Session(kind)),
         }
     }
 
@@ -246,6 +332,8 @@ impl VolumeProfileSchedule {
                 Self::minimum_recurring_interval(basis).is_some()
             }
             (Self::Recurring { .. }, Basis::Tick(_) | Basis::Bar(_)) => false,
+            (Self::Session(_), Basis::Time(tf)) => tf.to_milliseconds() <= SESSION_MAX_BASIS_MS,
+            (Self::Session(_), Basis::Tick(_) | Basis::Bar(_)) => false,
         }
     }
 
@@ -258,6 +346,7 @@ impl VolumeProfileSchedule {
                 })
             }
             (Self::Recurring { .. }, Basis::Tick(_) | Basis::Bar(_)) => false,
+            (Self::Session(_), _) => self.is_available(basis),
         }
     }
 }
@@ -267,6 +356,7 @@ impl Display for VolumeProfileSchedule {
         match self {
             Self::VisibleRange => formatter.write_str("Visible Range"),
             Self::Recurring { interval } => write!(formatter, "Recurring {interval}"),
+            Self::Session(kind) => write!(formatter, "{kind}"),
         }
     }
 }
@@ -1296,7 +1386,7 @@ pub fn kline_volume_profile(
 
 pub fn recurring_kline_volume_profiles(
     bars: &[Kline],
-    interval: Timeframe,
+    period: ProfilePeriod,
     earliest: UnixMs,
     latest: UnixMs,
     tick_size: PriceStep,
@@ -1305,7 +1395,7 @@ pub fn recurring_kline_volume_profiles(
         return Vec::new();
     }
 
-    let mut index = RecurringKlineProfileIndex::new(interval, tick_size);
+    let mut index = RecurringKlineProfileIndex::new(period, tick_size);
     index.update(bars);
     index.visible_profiles(earliest, latest)
 }
@@ -1334,16 +1424,16 @@ impl PocProfile for KlineProfileSession {
 
 /// Retained candle sessions and their calculated volume distributions and POC lines.
 pub struct RecurringKlineProfileIndex {
-    interval: Timeframe,
+    period: ProfilePeriod,
     tick_size: PriceStep,
     profiles: BTreeMap<UnixMs, KlineProfileSession>,
     poc_lines: PocLineTracker,
 }
 
 impl RecurringKlineProfileIndex {
-    pub fn new(interval: Timeframe, tick_size: PriceStep) -> Self {
+    pub fn new(period: ProfilePeriod, tick_size: PriceStep) -> Self {
         Self {
-            interval,
+            period,
             tick_size,
             profiles: BTreeMap::new(),
             poc_lines: PocLineTracker::default(),
@@ -1358,10 +1448,17 @@ impl RecurringKlineProfileIndex {
             .count()
     }
 
+    /// Start of the window that holds this bar time, or `None` when no window holds it.
+    fn window_start(&self, time: UnixMs) -> Option<UnixMs> {
+        self.period.window_of(time).map(|(start, _)| start)
+    }
+
     /// Replaces a complete retained candle snapshot outside the live update path.
+    /// Bars outside every window are ignored, so they never cause a rebuild.
     pub fn update(&mut self, bars: &[Kline]) -> bool {
         let bars = bars
             .iter()
+            .filter(|bar| self.window_start(bar.time).is_some())
             .map(|bar| (bar.time, *bar))
             .collect::<BTreeMap<_, _>>();
         if self
@@ -1371,8 +1468,8 @@ impl RecurringKlineProfileIndex {
             .sum::<usize>()
             == bars.len()
             && bars.values().all(|bar| {
-                self.profiles
-                    .get(&bar.time.floor_to(self.interval))
+                self.window_start(bar.time)
+                    .and_then(|start| self.profiles.get(&start))
                     .and_then(|profile| profile.bars.get(&bar.time))
                     == Some(bar)
             })
@@ -1392,7 +1489,9 @@ impl RecurringKlineProfileIndex {
         let previous_latest = self.latest_profile_range();
         let mut changed = BTreeSet::new();
         for &bar in bars {
-            let start = bar.time.floor_to(self.interval);
+            let Some(start) = self.window_start(bar.time) else {
+                continue;
+            };
             let profile = self.profiles.entry(start).or_default();
             if profile.bars.get(&bar.time) == Some(&bar) {
                 continue;
@@ -1444,12 +1543,8 @@ impl RecurringKlineProfileIndex {
                 .get_mut(&start)
                 .expect("changed profile exists");
             let bars = profile.bars.values().copied().collect::<Vec<_>>();
-            profile.distribution = kline_volume_profile(
-                &bars,
-                start,
-                start.offset_by_timeframe(self.interval, 1),
-                self.tick_size,
-            );
+            profile.distribution =
+                kline_volume_profile(&bars, start, self.period.window_end(start), self.tick_size);
         }
         if changed.is_empty() && !removed {
             return false;
@@ -1483,24 +1578,56 @@ impl RecurringKlineProfileIndex {
             return Vec::new();
         }
 
-        let visible_starts =
-            self.poc_lines
-                .visible_starts(self.interval, earliest, latest, &self.profiles);
-
-        visible_starts
-            .into_iter()
-            .filter_map(|start| {
-                self.profiles
-                    .get(&start)
-                    .and_then(|profile| profile.distribution.clone())
-                    .map(|distribution| AnchoredProfileDistribution {
-                        start,
-                        end: start.offset_by_timeframe(self.interval, 1),
-                        distribution,
-                    })
-            })
-            .collect()
+        visible_period_windows(
+            self.period,
+            &self.poc_lines,
+            &self.profiles,
+            earliest,
+            latest,
+        )
+        .into_iter()
+        .filter_map(|(start, end)| {
+            self.profiles
+                .get(&start)
+                .and_then(|profile| profile.distribution.clone())
+                .map(|distribution| AnchoredProfileDistribution {
+                    start,
+                    end,
+                    distribution,
+                })
+        })
+        .collect()
     }
+}
+
+/// Windows `(start, end)` to draw for a visible range, in time order.
+///
+/// A session profile can start up to a day before the range (the look-back).
+/// That profile is kept only when it still overlaps the range, or when a
+/// visible POC line points at it.
+pub(crate) fn visible_period_windows(
+    period: ProfilePeriod,
+    poc_lines: &PocLineTracker,
+    profiles: &BTreeMap<UnixMs, impl PocProfile>,
+    earliest: UnixMs,
+    latest: UnixMs,
+) -> Vec<(UnixMs, UnixMs)> {
+    let starts = poc_lines.visible_starts(period.lookback_ms(), earliest, latest, profiles);
+    let poc_line_starts = match period {
+        ProfilePeriod::Fixed(_) => BTreeSet::new(),
+        ProfilePeriod::Session(_) => poc_lines.poc_line_starts(earliest, latest),
+    };
+    starts
+        .into_iter()
+        .filter_map(|start| {
+            let end = period.window_end(start);
+            let keep = match period {
+                ProfilePeriod::Fixed(_) => true,
+                ProfilePeriod::Session(_) => end > earliest || poc_line_starts.contains(&start),
+            };
+            keep.then_some((start, end))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2126,5 +2253,248 @@ mod tests {
         assert_eq!(unknown_only.sell_qty, Qty::ZERO);
         assert_eq!(delta.total_unknown_qty, Qty::from_f64(7.0));
         assert!(dist.value_area(70).is_some());
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+    use crate::session::SessionKind;
+    use exchange::Volume;
+
+    const NY: ProfilePeriod = ProfilePeriod::Session(SessionKind::NewYorkCash);
+
+    fn utc_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> UnixMs {
+        let date = chrono::NaiveDate::from_ymd_opt(year, month, day).expect("valid date");
+        let dt = date
+            .and_hms_opt(hour, min, 0)
+            .expect("valid time")
+            .and_utc();
+        UnixMs::from_millis(u64::try_from(dt.timestamp_millis()).expect("non-negative timestamp"))
+    }
+
+    fn bar(time: UnixMs, price: f64, buy: f64, sell: f64) -> Kline {
+        let p = Price::from_f64(price);
+        Kline {
+            time,
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            volume: Volume::BuySell(Qty::from_f64(buy), Qty::from_f64(sell)),
+        }
+    }
+
+    fn one_step() -> PriceStep {
+        PriceStep {
+            units: Price::from_f64(1.0).units,
+        }
+    }
+
+    /// Monday 2024-01-15 bars: 14:25 out, 14:30 in, 20:55 in, 21:00 out.
+    fn monday_bars() -> Vec<Kline> {
+        vec![
+            bar(utc_ms(2024, 1, 15, 14, 25), 99.0, 7.0, 0.0),
+            bar(utc_ms(2024, 1, 15, 14, 30), 100.0, 5.0, 0.0),
+            bar(utc_ms(2024, 1, 15, 20, 55), 101.0, 3.0, 2.0),
+            bar(utc_ms(2024, 1, 15, 21, 0), 200.0, 9.0, 0.0),
+        ]
+    }
+
+    fn total_volume(profile: &AnchoredProfileDistribution) -> Qty {
+        profile.distribution.total_volume()
+    }
+
+    #[test]
+    fn session_profile_takes_only_bars_inside_the_window() {
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        assert!(index.update(&monday_bars()));
+
+        let profiles =
+            index.visible_profiles(utc_ms(2024, 1, 15, 14, 0), utc_ms(2024, 1, 15, 22, 0));
+        assert_eq!(profiles.len(), 1);
+        let profile = &profiles[0];
+        assert_eq!(profile.start, utc_ms(2024, 1, 15, 14, 30));
+        assert_eq!(profile.end, utc_ms(2024, 1, 15, 21, 0));
+        // The 14:25 bar (7) and the 21:00 bar (9) are outside, so only 5 + 5 counts.
+        assert_eq!(total_volume(profile), Qty::from_f64(10.0));
+        assert!(
+            profile
+                .distribution
+                .price_range()
+                .is_some_and(|(_, high)| high < Price::from_f64(150.0))
+        );
+    }
+
+    #[test]
+    fn two_sessions_give_two_profiles_keyed_by_their_starts() {
+        let mut bars = monday_bars();
+        bars.extend([
+            bar(utc_ms(2024, 1, 16, 14, 30), 100.0, 4.0, 0.0),
+            bar(utc_ms(2024, 1, 16, 20, 55), 100.0, 0.0, 1.0),
+        ]);
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        index.update(&bars);
+        let profiles = index.visible_profiles(utc_ms(2024, 1, 15, 0, 0), utc_ms(2024, 1, 17, 0, 0));
+        let starts = profiles
+            .iter()
+            .map(|profile| profile.start)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            vec![utc_ms(2024, 1, 15, 14, 30), utc_ms(2024, 1, 16, 14, 30)]
+        );
+        assert_eq!(total_volume(&profiles[1]), Qty::from_f64(5.0));
+    }
+
+    #[test]
+    fn saturday_bars_give_no_profile_and_no_panic() {
+        let bars = vec![
+            bar(utc_ms(2024, 1, 13, 15, 0), 100.0, 5.0, 5.0),
+            bar(utc_ms(2024, 1, 14, 15, 0), 100.0, 5.0, 5.0),
+        ];
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        index.update(&bars);
+        assert_eq!(index.distribution_count(), 0);
+        assert!(
+            index
+                .visible_profiles(utc_ms(2024, 1, 12, 0, 0), utc_ms(2024, 1, 16, 0, 0))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn second_update_with_the_same_bars_changes_nothing() {
+        let bars = monday_bars();
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        assert!(index.update(&bars));
+        assert!(!index.update(&bars));
+        assert!(!index.update(&bars));
+    }
+
+    #[test]
+    fn profile_drawn_only_by_the_look_back_is_dropped() {
+        let mut index = RecurringKlineProfileIndex::new(NY, one_step());
+        index.update(&monday_bars());
+        // Tuesday 14:00 to 15:00: Monday's session ended on Monday, so it is not drawn.
+        let profiles =
+            index.visible_profiles(utc_ms(2024, 1, 16, 14, 0), utc_ms(2024, 1, 16, 15, 0));
+        assert!(profiles.is_empty());
+    }
+
+    #[test]
+    fn fixed_daily_profile_matches_the_per_day_volume_profile() {
+        // Deterministic pseudo-random bars over five days, some with no volume.
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let day0 = utc_ms(2024, 1, 15, 0, 0);
+        let mut bars = Vec::new();
+        for _ in 0..600 {
+            let time =
+                UnixMs::from_millis(day0.as_u64() + (next() % (5 * 86_400_000)) / 60_000 * 60_000);
+            let price = 100.0 + (next() % 40) as f64;
+            let buy = (next() % 50) as f64;
+            let sell = (next() % 50) as f64;
+            bars.push(bar(time, price, buy, sell));
+        }
+        // Klines have one bar per time, so keep the first bar for each time.
+        bars.sort_by_key(|bar| bar.time);
+        bars.dedup_by_key(|bar| bar.time);
+        let period = ProfilePeriod::Fixed(Timeframe::D1);
+        let mut index = RecurringKlineProfileIndex::new(period, one_step());
+        index.update(&bars);
+
+        for day in 0..5 {
+            let start = UnixMs::from_millis(day0.as_u64() + day * 86_400_000);
+            let end = start.offset_by_timeframe(Timeframe::D1, 1);
+            let expected = kline_volume_profile(&bars, start, end, one_step());
+            let actual = index
+                .visible_profiles(start, end)
+                .into_iter()
+                .find(|profile| profile.start == start)
+                .map(|profile| profile.distribution);
+            match (expected, actual) {
+                (None, None) => {}
+                (Some(expected), Some(actual)) => {
+                    assert_eq!(expected.total_volume(), actual.total_volume(), "day {day}");
+                    assert_eq!(
+                        expected.poc.map(|poc| poc.price),
+                        actual.poc.map(|poc| poc.price),
+                        "day {day}"
+                    );
+                    let levels = |distribution: &ProfileDistribution| {
+                        distribution
+                            .levels
+                            .iter()
+                            .map(|level| (level.price, level.total_qty()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(levels(&expected), levels(&actual), "day {day}");
+                }
+                (expected, actual) => panic!(
+                    "day {day}: expected {} profile, got {}",
+                    expected.is_some(),
+                    actual.is_some()
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn session_windows_for_a_friday_to_monday_range_are_two() {
+        let windows = NY.windows_overlapping(utc_ms(2024, 1, 19, 0, 0), utc_ms(2024, 1, 22, 23, 0));
+        assert_eq!(
+            windows,
+            vec![
+                (utc_ms(2024, 1, 19, 14, 30), utc_ms(2024, 1, 19, 21, 0)),
+                (utc_ms(2024, 1, 22, 14, 30), utc_ms(2024, 1, 22, 21, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn fixed_windows_are_the_interval_grid() {
+        let windows = ProfilePeriod::Fixed(Timeframe::H1)
+            .windows_overlapping(utc_ms(2024, 1, 15, 10, 30), utc_ms(2024, 1, 15, 12, 0));
+        assert_eq!(
+            windows,
+            vec![
+                (utc_ms(2024, 1, 15, 10, 0), utc_ms(2024, 1, 15, 11, 0)),
+                (utc_ms(2024, 1, 15, 11, 0), utc_ms(2024, 1, 15, 12, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_profile_needs_a_basis_of_30_minutes_or_less() {
+        let schedule = VolumeProfileSchedule::Session(SessionKind::NewYorkCash);
+        assert!(schedule.is_available(Basis::Time(Timeframe::M5)));
+        assert!(schedule.is_available(Basis::Time(Timeframe::M30)));
+        assert!(!schedule.is_available(Basis::Time(Timeframe::H1)));
+        assert!(!schedule.is_interval_available(Basis::Time(Timeframe::H1)));
+        assert!(!schedule.is_available(Basis::Tick(crate::aggr::TickCount(100))));
+        assert_eq!(schedule.period(), Some(NY));
+        assert_eq!(VolumeProfileSchedule::VisibleRange.period(), None);
+        assert_eq!(schedule.to_string(), "New York session");
+    }
+
+    #[test]
+    fn schedules_serialize_old_and_new_forms() {
+        let recurring = VolumeProfileSchedule::Recurring {
+            interval: Timeframe::D1,
+        };
+        let json = serde_json::to_string(&recurring).unwrap();
+        let reloaded: VolumeProfileSchedule = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, recurring);
+
+        let session = VolumeProfileSchedule::Session(SessionKind::NewYorkCash);
+        let json = serde_json::to_string(&session).unwrap();
+        let reloaded: VolumeProfileSchedule = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, session);
     }
 }
