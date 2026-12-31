@@ -548,27 +548,75 @@ impl KlineChart {
         })
     }
 
+    /// The walls and candidates to draw: only while the study is shown on a time basis.
+    fn liquidity_marks_object(
+        &self,
+    ) -> Option<crate::widget::chart::kline::studies::LiquidityMarksObject<'_>> {
+        let Basis::Time(timeframe) = self.basis else {
+            return None;
+        };
+        let study = self.studies.active_liquidity()?;
+        if !study.visible() {
+            return None;
+        }
+        let config = study.liquidity()?;
+        if !(config.show_walls || config.show_icebergs) {
+            return None;
+        }
+        let marks = self.liquidity.as_ref()?.marks()?;
+        Some(
+            crate::widget::chart::kline::studies::LiquidityMarksObject::new(
+                marks,
+                timeframe,
+                config.show_walls,
+                config.show_icebergs,
+            ),
+        )
+    }
+
     /// Creates, updates or drops the liquidity layer to match the studies and basis.
     fn sync_liquidity_layer(&mut self) {
         let (Some(config), Basis::Time(timeframe)) = (self.liquidity_settings(), self.basis) else {
             self.liquidity = None;
             return;
         };
+        // Walls and icebergs are measured on the chart's rows, like the footprint.
+        let marks =
+            (config.show_walls || config.show_icebergs).then_some(liquidity::MarkSettings {
+                step: self.data.tick_size(),
+                min_tick: PriceStep::from(self.data.base_ticker().min_ticksize),
+                range_bps: config.range_bps,
+                wall_multiple: u32::from(config.wall_multiple),
+            });
         match self.liquidity.as_mut() {
-            Some(layer) => layer.set_range_bps(config.range_bps),
+            Some(layer) => {
+                layer.set_range_bps(config.range_bps);
+                layer.sync_marks(marks);
+            }
             None => {
                 let min_tick = PriceStep::from(self.data.base_ticker().min_ticksize);
-                self.liquidity = Some(liquidity::LiquidityLayer::new(
+                let mut layer = liquidity::LiquidityLayer::new(
                     timeframe.to_milliseconds(),
                     min_tick,
                     config.range_bps,
-                ));
+                );
+                layer.sync_marks(marks);
+                self.liquidity = Some(layer);
             }
         }
     }
 
     pub(super) fn has_liquidity_layer(&self) -> bool {
         self.liquidity.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn liquidity_marks(&self) -> Vec<data::chart::kline::LiquidityMark> {
+        self.liquidity
+            .as_ref()
+            .and_then(|layer| layer.marks())
+            .map(|marks| marks.marks().copied().collect())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -591,9 +639,14 @@ impl KlineChart {
         Some(outcome)
     }
 
-    pub(super) fn ingest_replay_book(&mut self, depth: Option<&Depth>, as_of: UnixMs) {
+    pub(super) fn ingest_replay_book(
+        &mut self,
+        depth: Option<&Depth>,
+        as_of: UnixMs,
+        trades: &[exchange::Trade],
+    ) {
         if let Some(layer) = self.liquidity.as_mut() {
-            layer.ingest_replay(depth, as_of);
+            layer.ingest_replay(depth, as_of, trades);
         }
     }
 
@@ -614,16 +667,22 @@ impl KlineChart {
         }
     }
 
-    /// The depth stream dropped. `None` means every stream.
+    /// A stream dropped. `None` means every stream. Losing the depth stream
+    /// breaks the heatmap and the marks; losing the trades only the marks.
     pub(super) fn mark_liquidity_disconnected(&mut self, stream: Option<&StreamKind>) {
         let base = self.data.base_ticker();
-        let affects_chart = match stream {
-            None => true,
-            Some(StreamKind::Depth { ticker_info, .. }) => *ticker_info == base,
-            Some(_) => false,
+        let Some(layer) = self.liquidity.as_mut() else {
+            return;
         };
-        if affects_chart && let Some(layer) = self.liquidity.as_mut() {
-            layer.mark_disconnected();
+        match stream {
+            None => layer.mark_disconnected(),
+            Some(StreamKind::Depth { ticker_info, .. }) if *ticker_info == base => {
+                layer.mark_disconnected();
+            }
+            Some(StreamKind::Trades { ticker_info, .. }) if *ticker_info == base => {
+                layer.break_marks();
+            }
+            Some(_) => {}
         }
     }
 
@@ -1240,6 +1299,11 @@ impl KlineChart {
 
     pub fn mark_trade_gap(&mut self, ticker_info: &TickerInfo, resumed: &[exchange::Trade]) {
         self.data.mark_trade_gap(ticker_info, resumed);
+        if *ticker_info == self.data.base_ticker()
+            && let Some(layer) = self.liquidity.as_mut()
+        {
+            layer.break_marks();
+        }
         self.render_invalidation.invalidate();
     }
 
@@ -1655,6 +1719,7 @@ impl KlineChart {
                         trade_data_enabled,
                         self.render_invalidation.revision(),
                         &self.analysis,
+                        self.liquidity_marks_object(),
                     )
                     .with_legend_visibility(self.options.legend_visibility);
 
@@ -2751,6 +2816,16 @@ impl KlineChart {
             return;
         }
 
+        if let DataUpdate::LiveTrades {
+            ticker_info,
+            trades,
+        } = &update
+            && **ticker_info == self.data.base_ticker()
+            && let Some(layer) = self.liquidity.as_mut()
+        {
+            layer.ingest_trades(trades);
+        }
+
         let trade_data_enabled = self.trade_data_enabled();
         let effect = update.apply(
             self.basis,
@@ -2933,10 +3008,11 @@ impl KlineChart {
                 self.options.footprint = default_options;
                 changed.then_some(UpdatePolicy::Redraw)
             }
-            ChartCommand::SetTickMultiplier { multiplier } => self
-                .data
-                .set_tick_multiplier(multiplier)
-                .then_some(UpdatePolicy::ImmediateReconfigure),
+            ChartCommand::SetTickMultiplier { multiplier } => {
+                let changed = self.data.set_tick_multiplier(multiplier);
+                self.sync_liquidity_layer();
+                changed.then_some(UpdatePolicy::ImmediateReconfigure)
+            }
             ChartCommand::AddIndicator(kind) => {
                 let change = self.indicators.add_indicator(kind, self.basis, &self.data);
                 let (policy, fetch) = change.apply(&mut self.indicators, &self.data);
@@ -3245,8 +3321,16 @@ impl KlineChart {
         let mut requirements = self
             .indicators
             .data_requirements(self.basis, self.data.base_ticker());
-        requirements.trades |= !self.basis.is_time() || self.studies.requires_trade_data();
+        requirements.trades |= !self.basis.is_time()
+            || self.studies.requires_trade_data()
+            || self.liquidity_marks_need_trades();
         requirements
+    }
+
+    /// Walls and icebergs are measured from live trades, which the heatmap does not need.
+    fn liquidity_marks_need_trades(&self) -> bool {
+        self.liquidity_settings()
+            .is_some_and(|config| config.show_walls || config.show_icebergs)
     }
 
     fn data_requirements(&self) -> DataRequirements {
@@ -3592,6 +3676,9 @@ mod tests {
             opacity_percent,
             range_bps,
             contrast: data::chart::kline::HeatContrast::Auto,
+            show_walls: true,
+            show_icebergs: true,
+            wall_multiple: 5,
         }
     }
 
@@ -3755,6 +3842,442 @@ mod tests {
             StudyCommand::Set(vec![liquidity_study(true, 80, 500)]),
         );
         assert_eq!(chart.liquidity_column_count(), Some(0));
+    }
+
+    fn study_with_boxes(visible: bool, walls: bool, icebergs: bool) -> KlineStudy {
+        KlineStudy::Liquidity {
+            visible,
+            opacity_percent: 55,
+            range_bps: 100,
+            contrast: data::chart::kline::HeatContrast::Auto,
+            show_walls: walls,
+            show_icebergs: icebergs,
+            wall_multiple: 5,
+        }
+    }
+
+    /// A time chart with no trade data: the default footprint asks for trades.
+    fn heatmap_chart() -> KlineChart {
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[fine_tick_ticker()]);
+        let _ = chart.apply_command(ChartCommand::SetTradeDataEnabled(false));
+        chart
+    }
+
+    fn trades_streams(chart: &KlineChart) -> usize {
+        chart
+            .desired_streams()
+            .iter()
+            .filter(|stream| matches!(stream, StreamKind::Trades { .. }))
+            .count()
+    }
+
+    fn fine_cents(cents: i64) -> Price {
+        Price::from_f64(cents as f64 / 100.0)
+    }
+
+    /// Ten bids of one lot from 99.90 and ten asks of one lot from 100.01,
+    /// with `lots` on the bid at `wall_cents`.
+    fn wall_book(wall_cents: i64, lots: f64) -> Depth {
+        let mut bids: std::collections::BTreeMap<Price, Qty> = (9_990..=9_999)
+            .map(|cents| (fine_cents(cents), Qty::from_f64(1.0)))
+            .collect();
+        bids.insert(fine_cents(wall_cents), Qty::from_f64(lots));
+        let asks = (10_001..=10_010)
+            .map(|cents| (fine_cents(cents), Qty::from_f64(1.0)))
+            .collect();
+        Depth { bids, asks }
+    }
+
+    /// One live book every five seconds from `first` to `first + count`, the
+    /// wall at 20 lots.
+    fn feed_wall(chart: &mut KlineChart, wall_cents: i64, first: u64, count: u64) {
+        for i in first..first + count {
+            feed_book(
+                chart,
+                wall_cents,
+                20.0,
+                i * 5_000,
+                i + 1,
+                (i > 0).then_some(i),
+            );
+        }
+    }
+
+    fn feed_book(
+        chart: &mut KlineChart,
+        wall_cents: i64,
+        lots: f64,
+        at: u64,
+        seq: u64,
+        prev: Option<u64>,
+    ) -> liquidity::BookOutcome {
+        chart
+            .ingest_liquidity_book(
+                &wall_book(wall_cents, lots),
+                UnixMs::new(at),
+                liquidity::BookMeta {
+                    coverage: exchange::UpdateCoverage::Complete,
+                    sequence: Some(seq),
+                    prev_sequence: prev,
+                },
+            )
+            .expect("liquidity layer")
+    }
+
+    /// A time chart whose 99.95 bid has stood since 5 s, and was listed by
+    /// the time of 20 s. Live books refresh the record at most once a second,
+    /// so the second pass waits out one redraw tick.
+    fn wall_chart(wall_cents: i64) -> KlineChart {
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[fine_tick_ticker()]);
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(study_with_boxes(true, true, true)),
+        );
+        feed_wall(&mut chart, wall_cents, 0, 4);
+        std::thread::sleep(std::time::Duration::from_millis(1_050));
+        feed_wall(&mut chart, wall_cents, 4, 1);
+        chart
+    }
+
+    fn marks_of(chart: &KlineChart) -> Vec<data::chart::kline::LiquidityMark> {
+        chart
+            .liquidity
+            .as_ref()
+            .and_then(|layer| layer.marks())
+            .map(|marks| marks.marks().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn mark_of(chart: &KlineChart, cents: i64) -> data::chart::kline::LiquidityMark {
+        *marks_of(chart)
+            .iter()
+            .find(|mark| mark.is_bid && mark.price == fine_cents(cents))
+            .expect("mark at price")
+    }
+
+    fn traded_of(mark: data::chart::kline::LiquidityMark) -> Qty {
+        match mark.kind {
+            data::chart::kline::LiquidityMarkKind::Wall { traded, .. } => traded,
+            other => panic!("not a wall: {other:?}"),
+        }
+    }
+
+    fn unknown_ranges(chart: &KlineChart, to_ms: u64) -> Vec<data::chart::kline::UnknownRange> {
+        let query = data::chart::kline::LiquidityQuery {
+            from: UnixMs::new(0),
+            to: UnixMs::new(to_ms),
+            low: Price::from_f64(0.0),
+            high: Price::from_f64(1_000.0),
+            min_column_ms: 0,
+            min_row_steps: 1,
+            contrast: data::chart::kline::HeatContrast::Linear,
+        };
+        chart
+            .liquidity
+            .as_ref()
+            .expect("liquidity layer")
+            .view(query)
+            .unknown
+            .clone()
+    }
+
+    fn sell_trade(at: u64, cents: i64, lots: f64) -> exchange::Trade {
+        exchange::Trade::native(
+            UnixMs::new(at),
+            true,
+            fine_cents(cents),
+            Qty::from_f64(lots),
+        )
+    }
+
+    #[test]
+    fn liquidity_marks_want_trades_only_while_a_wall_or_iceberg_box_is_on() {
+        let mut chart = heatmap_chart();
+        assert!(!chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 0);
+
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(study_with_boxes(true, true, true)),
+        );
+        assert!(chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 1);
+        assert_eq!(depth_streams(&chart), 1);
+        assert_eq!(
+            chart.trade_data_setting_lock_reason(),
+            Some("Trade data is required by an active indicator or study")
+        );
+
+        // Either box alone keeps the trades.
+        for (walls, icebergs) in [(true, false), (false, true)] {
+            study_command(
+                &mut chart,
+                StudyCommand::Set(vec![study_with_boxes(true, walls, icebergs)]),
+            );
+            assert!(
+                chart.trade_data_enabled(),
+                "walls {walls} icebergs {icebergs}"
+            );
+            assert_eq!(trades_streams(&chart), 1);
+        }
+
+        // Both off: a heatmap only, with no trades asked for.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![study_with_boxes(true, false, false)]),
+        );
+        assert!(!chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 0);
+        assert_eq!(depth_streams(&chart), 1);
+        assert_eq!(chart.trade_data_setting_lock_reason(), None);
+
+        // A hidden study is still collecting, so its boxes still want trades.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![study_with_boxes(true, true, true)]),
+        );
+        study_command(
+            &mut chart,
+            StudyCommand::ToggleVisibility(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 1);
+
+        study_command(
+            &mut chart,
+            StudyCommand::Remove(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(!chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 0);
+    }
+
+    #[test]
+    fn a_tick_chart_gets_nothing_from_the_liquidity_study() {
+        let mut chart = KlineChart::new(Basis::Tick(TickCount(50)), &[fine_tick_ticker()]);
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(study_with_boxes(true, true, true)),
+        );
+        assert!(!chart.liquidity_marks_need_trades());
+        assert!(chart.liquidity_marks_object().is_none());
+        // The tick basis reads trades by itself: one stream, and no depth.
+        assert_eq!(trades_streams(&chart), 1);
+        assert_eq!(depth_streams(&chart), 0);
+    }
+
+    #[test]
+    fn walls_and_a_trades_study_share_one_trades_stream() {
+        let mut chart = KlineChart::new(Basis::Time(Timeframe::M5), &[fine_tick_ticker()]);
+        let big_trades: KlineStudy =
+            serde_json::from_str(r#"{"BigTrades":{}}"#).expect("default big trades study");
+        study_command(&mut chart, StudyCommand::Toggle(big_trades));
+        assert_eq!(trades_streams(&chart), 1);
+
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(study_with_boxes(true, true, true)),
+        );
+        assert_eq!(trades_streams(&chart), 1);
+        assert_eq!(depth_streams(&chart), 1);
+
+        // The boxes off leave the study's own trades.
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![big_trades, study_with_boxes(true, false, false)]),
+        );
+        assert_eq!(trades_streams(&chart), 1);
+    }
+
+    #[test]
+    fn a_heatmap_only_study_joins_a_chart_without_trade_data() {
+        let mut chart = heatmap_chart();
+        assert!(!chart.trade_data_enabled());
+        study_command(
+            &mut chart,
+            StudyCommand::Toggle(study_with_boxes(true, false, false)),
+        );
+        assert!(chart.has_liquidity_layer());
+        assert!(!chart.trade_data_enabled());
+        assert_eq!(trades_streams(&chart), 0);
+        assert_eq!(depth_streams(&chart), 1);
+
+        // Walls need trades, but the study still joins a chart without them.
+        let mut walls = heatmap_chart();
+        study_command(
+            &mut walls,
+            StudyCommand::Toggle(study_with_boxes(true, true, false)),
+        );
+        assert!(walls.studies().any(|study| study.liquidity().is_some()));
+        assert!(walls.trade_data_enabled());
+    }
+
+    #[test]
+    fn a_trade_gap_breaks_the_marks_and_not_the_heatmap_hold() {
+        let mut chart = wall_chart(9_995);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Standing
+        );
+
+        chart.mark_trade_gap(&fine_tick_ticker(), &[]);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Unknown
+        );
+        assert!(unknown_ranges(&chart, 25_000).is_empty());
+
+        // The depth keeps holding through the next book.
+        assert!(feed_book(&mut chart, 9_995, 20.0, 25_000, 6, Some(5)).accepted);
+        assert!(unknown_ranges(&chart, 30_000).is_empty());
+    }
+
+    #[test]
+    fn a_trade_gap_on_another_ticker_leaves_the_marks_alone() {
+        let mut chart = wall_chart(9_995);
+        chart.mark_trade_gap(&demo_ticker(), &[]);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Standing
+        );
+    }
+
+    #[test]
+    fn a_depth_loss_breaks_both_and_a_trade_loss_only_the_marks() {
+        let trades = StreamKind::Trades {
+            ticker_info: fine_tick_ticker(),
+        };
+        let mut lost_trades = wall_chart(9_995);
+        lost_trades.mark_liquidity_disconnected(Some(&trades));
+        assert_eq!(
+            mark_of(&lost_trades, 9_995).fate,
+            data::chart::kline::MarkFate::Unknown
+        );
+        assert!(feed_book(&mut lost_trades, 9_995, 20.0, 25_000, 6, Some(5)).accepted);
+        assert!(feed_book(&mut lost_trades, 9_995, 20.0, 30_000, 7, Some(6)).accepted);
+        assert!(unknown_ranges(&lost_trades, 35_000).is_empty());
+
+        let depth = depth_streams_of(&wall_chart(9_995));
+        let mut lost_depth = wall_chart(9_995);
+        lost_depth.mark_liquidity_disconnected(Some(&depth));
+        assert_eq!(
+            mark_of(&lost_depth, 9_995).fate,
+            data::chart::kline::MarkFate::Unknown
+        );
+        // The feed comes back without a sequence: the wall does not stand again.
+        assert!(feed_book(&mut lost_depth, 9_995, 20.0, 25_000, 1, None).accepted);
+        assert!(feed_book(&mut lost_depth, 9_995, 20.0, 30_000, 2, Some(1)).accepted);
+        assert_eq!(
+            mark_of(&lost_depth, 9_995).fate,
+            data::chart::kline::MarkFate::Unknown
+        );
+    }
+
+    fn depth_streams_of(chart: &KlineChart) -> StreamKind {
+        *chart
+            .desired_streams()
+            .iter()
+            .find(|stream| matches!(stream, StreamKind::Depth { .. }))
+            .expect("depth stream")
+    }
+
+    #[test]
+    fn live_trades_reach_the_marks_while_paused_and_historical_or_other_tickers_do_not() {
+        // Live trades count even while analytics are paused.
+        let mut paused = wall_chart(9_995);
+        paused.set_analytics_paused(true);
+        paused.apply_data(DataUpdate::LiveTrades {
+            ticker_info: &fine_tick_ticker(),
+            trades: &[sell_trade(20_100, 9_995, 18.0)],
+        });
+        assert!(feed_book(&mut paused, 9_995, 2.0, 20_100, 6, Some(5)).accepted);
+        std::thread::sleep(std::time::Duration::from_millis(1_050));
+        assert!(feed_book(&mut paused, 9_995, 2.0, 20_200, 7, Some(6)).accepted);
+        let mark = mark_of(&paused, 9_995);
+        assert_eq!(
+            mark.fate,
+            data::chart::kline::MarkFate::Ended(data::panel::liquidity::WallState::Consumed)
+        );
+        assert_eq!(traded_of(mark), Qty::from_f64(18.0));
+
+        // Historical trades, and live trades of another ticker, are not the tape.
+        let mut others = wall_chart(9_995);
+        others.apply_data(DataUpdate::HistoricalTrades {
+            ticker_info: fine_tick_ticker(),
+            trades: &[sell_trade(20_100, 9_995, 18.0)],
+            is_batches_done: true,
+            req_id: None,
+        });
+        others.apply_data(DataUpdate::LiveTrades {
+            ticker_info: &demo_ticker(),
+            trades: &[sell_trade(20_100, 9_995, 18.0)],
+        });
+        assert!(feed_book(&mut others, 9_995, 2.0, 20_100, 6, Some(5)).accepted);
+        std::thread::sleep(std::time::Duration::from_millis(1_050));
+        assert!(feed_book(&mut others, 9_995, 2.0, 20_200, 7, Some(6)).accepted);
+        let mark = mark_of(&others, 9_995);
+        assert_eq!(
+            mark.fate,
+            data::chart::kline::MarkFate::Ended(data::panel::liquidity::WallState::Withdrawn)
+        );
+        assert_eq!(traded_of(mark), Qty::ZERO);
+    }
+
+    #[test]
+    fn a_tick_size_change_restarts_the_marks_and_keeps_the_heatmap_columns() {
+        let mut chart = wall_chart(9_995);
+        let columns = chart.liquidity_column_count().expect("layer");
+        assert!(columns > 0);
+        assert_eq!(marks_of(&chart).len(), 1);
+
+        let _ = chart.apply_command(ChartCommand::SetTickMultiplier {
+            multiplier: TickMultiplier(2),
+        });
+        assert!(marks_of(&chart).is_empty());
+        assert_eq!(chart.liquidity_column_count(), Some(columns));
+    }
+
+    #[test]
+    fn a_silence_longer_than_ten_seconds_makes_standing_walls_unknown() {
+        let mut chart = wall_chart(9_995);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Standing
+        );
+        // Ten seconds after the last book is still held.
+        assert!(feed_book(&mut chart, 9_995, 20.0, 30_000, 6, Some(5)).accepted);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Standing
+        );
+        assert!(feed_book(&mut chart, 9_995, 20.0, 40_001, 7, Some(6)).accepted);
+        assert_eq!(
+            mark_of(&chart, 9_995).fate,
+            data::chart::kline::MarkFate::Unknown
+        );
+    }
+
+    #[test]
+    fn marks_are_drawn_only_while_the_study_is_shown_on_a_time_chart() {
+        let mut chart = wall_chart(9_995);
+        assert!(chart.liquidity_marks_object().is_some());
+
+        study_command(
+            &mut chart,
+            StudyCommand::ToggleVisibility(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(chart.liquidity_marks_object().is_none());
+        study_command(
+            &mut chart,
+            StudyCommand::ToggleVisibility(data::chart::kline::KlineStudyId::Liquidity),
+        );
+        assert!(chart.liquidity_marks_object().is_some());
+
+        study_command(
+            &mut chart,
+            StudyCommand::Set(vec![study_with_boxes(true, false, false)]),
+        );
+        assert!(chart.liquidity_marks_object().is_none());
+        assert!(chart.has_liquidity_layer());
     }
 
     fn orderflow_chart() -> KlineChart {

@@ -7,7 +7,7 @@ use std::fmt::{Display, Formatter};
 use exchange::{
     UnixMs,
     depth::Depth,
-    unit::{Price, PriceStep},
+    unit::{Price, PriceStep, Qty},
 };
 use serde::{Deserialize, Serialize};
 
@@ -227,7 +227,7 @@ impl LiquidityGrid {
     /// not used: crossed or one-sided (which also breaks the holding), or
     /// older than the last book.
     pub fn record(&mut self, depth: &Depth, time: UnixMs, max_hold_ms: u64) -> bool {
-        let Some((best_bid, best_ask)) = top_of_book(depth) else {
+        let Some(range) = BookRange::from_book(depth, self.range_bps) else {
             self.mark_break();
             return false;
         };
@@ -236,18 +236,17 @@ impl LiquidityGrid {
             return false;
         }
 
-        let mid = ((i128::from(best_bid) + i128::from(best_ask)) / 2) as i64;
         let step = match self.row_step {
             Some(step) => step,
             None => {
-                let step = step_for(self.min_tick, mid, self.range_bps);
+                let step = step_for(self.min_tick, range.mid, self.range_bps);
                 self.row_step = Some(step);
-                self.anchor_mid = Some(mid);
+                self.anchor_mid = Some(range.mid);
                 step
             }
         };
 
-        let book = bin_book(depth, mid, half_range(mid, self.range_bps), step);
+        let book = bin_book(depth, range, step);
         let previous = self.held.take();
         if let (Some(last), Some(previous)) = (self.last_time, previous.as_ref()) {
             let elapsed = time.as_u64() - last.as_u64();
@@ -681,6 +680,55 @@ fn group_count(a: i64, b: i64, factor: i64) -> u64 {
     u64::try_from(b.div_euclid(factor) - a.div_euclid(factor) + 1).unwrap_or(0)
 }
 
+/// The levels a book keeps for a given range around its mid: bids at or above
+/// `low`, asks at or below `high`, at most `MAX_LEVELS_PER_SIDE` per side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookRange {
+    pub(crate) mid: i64,
+    low: i64,
+    high: i64,
+}
+
+impl BookRange {
+    fn around(mid: i64, half: i64) -> Self {
+        Self {
+            mid,
+            low: mid.saturating_sub(half),
+            high: mid.saturating_add(half),
+        }
+    }
+
+    /// The range `range_bps` either side of the mid of an uncrossed, two-sided
+    /// book. `None` for a one-sided or crossed book.
+    pub(crate) fn from_book(depth: &Depth, range_bps: u16) -> Option<Self> {
+        let (best_bid, best_ask) = top_of_book(depth)?;
+        let mid = ((i128::from(best_bid) + i128::from(best_ask)) / 2) as i64;
+        Some(Self::around(mid, half_range(mid, range_bps)))
+    }
+
+    /// Price units from the low to the high edge.
+    pub(crate) fn span(self) -> i64 {
+        self.high.saturating_sub(self.low)
+    }
+
+    pub(crate) fn bids(self, depth: &Depth) -> impl Iterator<Item = (&Price, &Qty)> {
+        depth
+            .bids
+            .iter()
+            .rev()
+            .take_while(move |(price, _)| price.units >= self.low)
+            .take(MAX_LEVELS_PER_SIDE)
+    }
+
+    pub(crate) fn asks(self, depth: &Depth) -> impl Iterator<Item = (&Price, &Qty)> {
+        depth
+            .asks
+            .iter()
+            .take_while(move |(price, _)| price.units <= self.high)
+            .take(MAX_LEVELS_PER_SIDE)
+    }
+}
+
 fn top_of_book(depth: &Depth) -> Option<(i64, i64)> {
     let bid = depth
         .bids
@@ -714,18 +762,10 @@ fn step_for(min_tick: PriceStep, mid: i64, range_bps: u16) -> PriceStep {
         .unwrap_or(min_tick)
 }
 
-fn bin_book(depth: &Depth, mid: i64, half: i64, step: PriceStep) -> HeldBook {
-    let low = mid.saturating_sub(half);
-    let high = mid.saturating_add(half);
+fn bin_book(depth: &Depth, range: BookRange, step: PriceStep) -> HeldBook {
     let mut book = HeldBook::default();
 
-    let bids = depth
-        .bids
-        .iter()
-        .rev()
-        .take_while(|(price, _)| price.units >= low)
-        .take(MAX_LEVELS_PER_SIDE);
-    for (price, qty) in bids {
+    for (price, qty) in range.bids(depth) {
         let quantity = qty.to_f64();
         if quantity > 0.0 {
             *book
@@ -735,12 +775,7 @@ fn bin_book(depth: &Depth, mid: i64, half: i64, step: PriceStep) -> HeldBook {
         }
     }
 
-    let asks = depth
-        .asks
-        .iter()
-        .take_while(|(price, _)| price.units <= high)
-        .take(MAX_LEVELS_PER_SIDE);
-    for (price, qty) in asks {
+    for (price, qty) in range.asks(depth) {
         let quantity = qty.to_f64();
         if quantity > 0.0 {
             *book
@@ -1167,7 +1202,7 @@ mod tests {
             asks: asks.collect(),
         };
 
-        let book = bin_book(&depth, mid, 5_000, step);
+        let book = bin_book(&depth, BookRange::around(mid, 5_000), step);
 
         assert_eq!(book.bids.len(), 3_000);
         assert_eq!(book.asks.len(), 3_000);
@@ -1177,7 +1212,7 @@ mod tests {
         assert!((ask_total - 6_000.0).abs() < 1e-9, "ask total {ask_total}");
 
         // Levels beyond the range are left out, even when they are on the book.
-        let narrow = bin_book(&depth, mid, 1_000, step);
+        let narrow = bin_book(&depth, BookRange::around(mid, 1_000), step);
         assert_eq!(narrow.bids.len(), 1_000);
         assert_eq!(narrow.asks.len(), 1_000);
     }

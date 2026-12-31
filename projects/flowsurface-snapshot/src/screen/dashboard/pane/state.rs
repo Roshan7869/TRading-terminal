@@ -3598,6 +3598,9 @@ impl State {
                     opacity_percent: 55,
                     range_bps: 100,
                     contrast: HeatContrast::Auto,
+                    show_walls: true,
+                    show_icebergs: true,
+                    wall_multiple: 5,
                 }),
             ));
         }
@@ -4823,6 +4826,9 @@ mod tests {
             opacity_percent: 55,
             range_bps,
             contrast: data::chart::kline::HeatContrast::Auto,
+            show_walls: true,
+            show_icebergs: true,
+            wall_multiple: 5,
         }
     }
 
@@ -4902,6 +4908,62 @@ mod tests {
         );
         let depth = sized_book(100.0, 100.1);
         state.ingest_live_depth(stream, UnixMs::new(at), &depth, meta, 0)
+    }
+
+    #[test]
+    fn a_trade_gap_through_the_feed_ends_the_walls_and_leaves_the_heatmap_running() {
+        use data::chart::kline::MarkFate;
+
+        let ticker = binance_btc();
+        let mut state = candle_state_with_liquidity(ticker, true);
+        let depth = depth_streams(&state)[0];
+        let trades = StreamKind::Trades {
+            ticker_info: ticker,
+        };
+        assert!(state.matches_stream(&trades), "walls need the trades feed");
+
+        let level = |price: f64, qty: f64| (Price::from_f64(price), Qty::from_f64(qty));
+        let book = Depth {
+            bids: (1..=20)
+                .map(|i| {
+                    level(
+                        60_000.0 - f64::from(i) * 5.0,
+                        if i == 4 { 50.0 } else { 1.0 },
+                    )
+                })
+                .collect(),
+            asks: (1..=20)
+                .map(|i| level(60_000.0 + f64::from(i) * 5.0, 1.0))
+                .collect(),
+        };
+        let generation = state.subscription_generation.max(1);
+        let meta = |at: u64, seq: Option<u64>, coverage| {
+            let time = UnixMs::new(at);
+            UpdateMeta::new(generation, ticker, time, time, seq, None, coverage)
+        };
+        for seq in 1..=8 {
+            let at = seq * 1_000;
+            let meta = meta(at, Some(seq), UpdateCoverage::Complete);
+            assert!(state.ingest_live_depth(&depth, UnixMs::new(at), &book, meta, 0));
+        }
+
+        let gap = meta(8_500, None, UpdateCoverage::Gapped);
+        state.ingest_live_trades(&trades, &[], UnixMs::new(8_500), gap, 0);
+
+        let Content::Kline {
+            chart: Some(chart), ..
+        } = &state.content
+        else {
+            panic!("candle chart expected");
+        };
+        let marks = chart.liquidity_marks();
+        assert_eq!(marks.len(), 1, "marks {marks:?}");
+        assert!(marks[0].is_bid);
+        assert_eq!(marks[0].fate, MarkFate::Unknown);
+
+        // The book feed itself is whole, so the next book still counts.
+        let next = meta(9_000, Some(9), UpdateCoverage::Complete);
+        assert!(state.ingest_live_depth(&depth, UnixMs::new(9_000), &book, next, 0));
     }
 
     #[test]

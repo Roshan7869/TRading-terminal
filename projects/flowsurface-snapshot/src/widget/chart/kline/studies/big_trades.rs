@@ -3,6 +3,7 @@ use super::super::interaction::{
 };
 use super::super::layout::LayoutHitZone;
 use super::super::painting::PaintInputs;
+use super::readout;
 use super::{LayerHit, LayerPaintPhase, LayerPointerInput, StudyObjectKey};
 use crate::widget::chart::kline::footprint::row_height;
 use crate::widget::chart::kline::painting::PixelGeometry;
@@ -13,20 +14,16 @@ use data::chart::kline::{BigTradesConfig, ThresholdMode, series::BigTradeEntry};
 use data::config::theme::ACCENT_COUNT;
 use exchange::UnixMs;
 use exchange::unit::{MinTicksize, Price, Qty};
+use iced::Point;
 use iced::advanced::mouse::Interaction;
 use iced::theme::palette::Extended;
 use iced::widget::canvas;
-use iced::{Point, Size};
 
 const MAX_BUBBLES: usize = 2_048;
 const MIN_ROW_PX: f32 = 16.0;
 const MIN_COLUMN_PX: f32 = 16.0;
 const MAX_RADIUS_PX: f32 = 24.0;
 const MIN_RADIUS_PX: f32 = 3.0;
-const TOOLTIP_TEXT_SIZE: f32 = 11.0;
-const TOOLTIP_CHAR_WIDTH: f32 = TOOLTIP_TEXT_SIZE * 0.65;
-const TOOLTIP_LINE_HEIGHT: f32 = 14.0;
-const TOOLTIP_PADDING: f32 = 6.0;
 const PIE_STEPS_PER_TURN: f32 = 32.0;
 const SIZE_TEXT_MIN_RADIUS_PX: f32 = 9.0;
 const SIZE_TEXT_MAX_PX: f32 = 11.0;
@@ -284,65 +281,43 @@ impl BigTradesObject {
         effects
     }
 
-    fn fill_hover(&self, frame: &mut PaintInputs, context: LayerContext<'_>, palette: &Extended) {
+    /// The bubble under the crosshair and the cursor, in widget coordinates.
+    fn hovered(&self, context: LayerContext<'_>) -> Option<(Bubble, Point)> {
         let scene = context.scene;
         if !scene.interaction.readouts_visible() {
-            return;
+            return None;
         }
-        let Some(cursor) = scene.interaction.cursor else {
+        let cursor = scene.interaction.cursor?;
+        if cursor.panel_index != scene.primary.panel_index {
+            return None;
+        }
+        let origin = scene.layout.regions.plot;
+        let position = Point::new(origin.x + cursor.x_plot, origin.y + cursor.y_plot);
+        Some((self.bubble_at(context, position)?, position))
+    }
+
+    pub(super) fn is_hovered(&self, context: LayerContext<'_>) -> bool {
+        self.hovered(context).is_some()
+    }
+
+    fn fill_hover(&self, frame: &mut PaintInputs, context: LayerContext<'_>, palette: &Extended) {
+        let Some((bubble, position)) = self.hovered(context) else {
             return;
         };
-        if cursor.panel_index != scene.primary.panel_index {
-            return;
-        }
         let Some(series) = context.coordinates.series.first() else {
             return;
         };
+        let scene = context.scene;
         let origin = scene.layout.regions.plot;
-        let position = Point::new(origin.x + cursor.x_plot, origin.y + cursor.y_plot);
-        let Some(bubble) = self.bubble_at(context, position) else {
-            return;
-        };
 
         let lines = bubble.lines(series.ticker_info.min_ticksize, self.config.mode);
-        let longest = lines.iter().map(|line| line.chars().count()).max();
-        let size = Size::new(
-            longest.unwrap_or_default() as f32 * TOOLTIP_CHAR_WIDTH + TOOLTIP_PADDING * 2.0,
-            lines.len() as f32 * TOOLTIP_LINE_HEIGHT + TOOLTIP_PADDING * 2.0,
-        );
         let plot = *scene.primary_plot();
         let plot = iced::Rectangle {
             x: origin.x + plot.x,
             y: origin.y + plot.y,
             ..plot
         };
-        // Beside the cursor, flipped to stay inside the plot.
-        let gap = 12.0;
-        let x = if position.x + gap + size.width <= plot.x + plot.width {
-            position.x + gap
-        } else {
-            (position.x - gap - size.width).max(plot.x)
-        };
-        let y = (position.y + gap)
-            .min(plot.y + plot.height - size.height)
-            .max(plot.y);
-
-        frame.with_clip(plot, |frame| {
-            frame.fill_rectangle(Point::new(x, y), size, palette.background.strong.color);
-            for (index, content) in lines.into_iter().enumerate() {
-                frame.fill_text(canvas::Text {
-                    content,
-                    position: Point::new(
-                        x + TOOLTIP_PADDING,
-                        y + TOOLTIP_PADDING + index as f32 * TOOLTIP_LINE_HEIGHT,
-                    ),
-                    size: TOOLTIP_TEXT_SIZE.into(),
-                    font: crate::style::AZERET_MONO,
-                    color: palette.background.strong.text,
-                    ..Default::default()
-                });
-            }
-        });
+        readout::draw(frame, plot, position, lines, palette);
     }
 
     /// Bubbles in drawing order.
