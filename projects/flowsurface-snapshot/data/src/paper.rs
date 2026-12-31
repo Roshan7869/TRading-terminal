@@ -17,7 +17,8 @@ use crate::replay::{
     ReplayPlayer, ReplayPlayerSnapshot, ReplayTick,
 };
 pub use crate::risk::{
-    ExitCosts, RiskLimits, RiskLock, RiskLockReason, RiskState, loss_at_stop_cents, risk_based_qty,
+    ExitCosts, RiskLimits, RiskLock, RiskLockReason, RiskState, TradingHours, loss_at_stop_cents,
+    risk_based_qty,
 };
 use exchange::{
     InstrumentId, Kline, Trade, UnixMs, UpdateCoverage,
@@ -2543,11 +2544,19 @@ pub struct RiskStatus {
     pub daily_pnl_cents: i64,
     /// Loss still available today, `None` when there is no daily limit.
     pub daily_loss_left_cents: Option<i64>,
+    /// Profit still allowed today, `None` when there is no daily profit limit.
+    pub daily_profit_left_cents: Option<i64>,
+    /// Loss still allowed from the day's peak, `None` without a trailing limit.
+    pub trailing_loss_left_cents: Option<i64>,
     pub peak_equity_cents: i64,
     pub drawdown_bps: u32,
     pub open_positions: u32,
     pub gross_exposure_cents: i64,
     pub locks: Vec<RiskLock>,
+    /// Set while the risk limits are frozen; see [`PaperEngine::freeze_risk_limits`].
+    pub limits_frozen_until: Option<UnixMs>,
+    /// Whether exposure-increasing orders are refused at the engine clock.
+    pub outside_trading_hours: bool,
 }
 
 /// Versioned journal envelope persisting both the append-only [`PaperLedger`]
@@ -3051,6 +3060,7 @@ impl PaperEngine {
     /// Replaces the risk limits. Locks already set stay set; a tighter limit
     /// may set one immediately.
     pub fn set_risk_limits(&mut self, limits: RiskLimits) -> Result<(), PaperError> {
+        self.ensure_limits_unfrozen()?;
         limits.validate().map_err(PaperError::InvalidConfig)?;
         self.config.risk = limits;
         self.companion.risk = self.risk_at(self.clock);
@@ -3058,25 +3068,53 @@ impl PaperEngine {
     }
 
     pub fn set_max_position_abs_qty(&mut self, qty: Option<Qty>) -> Result<(), PaperError> {
+        self.ensure_limits_unfrozen()?;
         self.config = self.config.clone().with_max_position_abs_qty(qty)?;
         Ok(())
     }
 
     pub fn set_max_order_notional_cents(&mut self, cents: Option<i64>) -> Result<(), PaperError> {
+        self.ensure_limits_unfrozen()?;
         self.config = self.config.clone().with_max_order_notional_cents(cents)?;
         Ok(())
+    }
+
+    fn ensure_limits_unfrozen(&self) -> Result<(), PaperError> {
+        if self.companion.risk.limits_frozen(self.clock).is_some() {
+            return Err(PaperError::InvalidOrder(
+                "risk limits are frozen until the next session".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Freezes the risk limits until the next UTC midnight. There is no way to
+    /// unfreeze them early.
+    pub fn freeze_risk_limits(&mut self) {
+        let mut risk = self.risk_at(self.clock);
+        risk.freeze_limits(self.clock);
+        self.companion.risk = risk;
     }
 
     pub fn risk_status(&self) -> RiskStatus {
         let equity_cents = self.cache.summary.equity_cents;
         let risk = self.risk_at(self.clock);
+        let limits = &self.config.risk;
         let daily_pnl_cents = risk.daily_pnl_cents(equity_cents);
         RiskStatus {
             equity_cents,
             day_start_equity_cents: risk.day_start_equity_cents,
             daily_pnl_cents,
-            daily_loss_left_cents: self.config.risk.max_daily_loss_cents.map(|max| {
+            daily_loss_left_cents: limits.max_daily_loss_cents.map(|max| {
                 max.saturating_sub(daily_pnl_cents.saturating_neg().max(0))
+                    .max(0)
+            }),
+            daily_profit_left_cents: limits
+                .max_daily_profit_cents
+                .map(|max| max.saturating_sub(daily_pnl_cents.max(0)).max(0)),
+            trailing_loss_left_cents: limits.max_trailing_loss_cents.map(|max| {
+                let peak = risk.day_peak_equity_cents.unwrap_or(equity_cents);
+                max.saturating_sub(peak.saturating_sub(equity_cents).max(0))
                     .max(0)
             }),
             peak_equity_cents: risk.peak_equity_cents,
@@ -3089,6 +3127,10 @@ impl PaperEngine {
                 .iter()
                 .fold(0i64, |sum, p| sum.saturating_add(p.open_cost_cents)),
             locks: risk.active_locks(self.clock),
+            limits_frozen_until: risk.limits_frozen(self.clock),
+            outside_trading_hours: limits
+                .trading_hours
+                .is_some_and(|hours| !hours.contains(self.clock)),
         }
     }
 
@@ -3184,6 +3226,163 @@ impl PaperEngine {
         }
         *self = staged;
         Ok(count)
+    }
+
+    /// Closes what the risk limits call for, as of the latest quote. When a
+    /// daily lock flattens positions, every open position is closed. Otherwise
+    /// each position past its own loss or profit limit is closed, and then
+    /// paused for `position_pause_ms` when that is set. Returns the number of
+    /// closing orders submitted. An instrument with a working risk exit is
+    /// left alone until that order fills or is cancelled.
+    pub fn enforce_risk_exits(&mut self, as_of: UnixMs) -> Result<usize, PaperError> {
+        let limits = self.config.risk;
+        let position_limits =
+            limits.max_position_loss_cents.is_some() || limits.max_position_profit_cents.is_some();
+        let open: Vec<PaperPosition> = self
+            .cache
+            .positions
+            .iter()
+            .filter(|p| p.signed_qty_units != 0)
+            .cloned()
+            .collect();
+        if open.is_empty() || (!position_limits && !limits.flatten_on_lock) {
+            return Ok(0);
+        }
+        if as_of < self.clock {
+            return Err(PaperError::ClockRegression {
+                current: self.clock,
+                requested: as_of,
+            });
+        }
+
+        let risk = self.risk_at(as_of);
+        let daily_lock = risk.locks.iter().any(|lock| {
+            lock.is_active(as_of)
+                && matches!(
+                    lock.reason,
+                    RiskLockReason::DailyLoss
+                        | RiskLockReason::DailyProfit
+                        | RiskLockReason::TrailingLoss
+                )
+        });
+        // Each target carries the pause detail when a position limit closes it.
+        let targets: Vec<(PaperPosition, Option<String>)> = if limits.flatten_on_lock && daily_lock
+        {
+            open.into_iter().map(|p| (p, None)).collect()
+        } else {
+            open.into_iter()
+                .filter_map(|p| {
+                    let pnl = p.unrealized_pnl_cents;
+                    let which = if limits
+                        .max_position_loss_cents
+                        .is_some_and(|max| pnl <= -max)
+                    {
+                        "loss"
+                    } else if limits
+                        .max_position_profit_cents
+                        .is_some_and(|max| pnl >= max)
+                    {
+                        "profit"
+                    } else {
+                        return None;
+                    };
+                    let detail = format!(
+                        "{} closed at its position {which} limit, open P&L {}{}",
+                        p.instrument,
+                        if pnl < 0 { "-" } else { "" },
+                        crate::risk::dollars(pnl.saturating_abs())
+                    );
+                    Some((p, Some(detail)))
+                })
+                .collect()
+        };
+
+        // Most quotes close nothing, so don't copy the ledger for them.
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut staged = self.clone();
+        let mut count = 0;
+        let mut pauses = Vec::new();
+        for (position, pause_detail) in targets {
+            let instrument = position.instrument;
+            if self.is_fills_frozen(&instrument) {
+                continue;
+            }
+            let exit_working = self.cache.tickets.iter().any(|t| {
+                t.instrument == instrument
+                    && t.client_tag.as_deref() == Some("risk-exit")
+                    && matches!(
+                        t.status,
+                        PaperTicketStatus::Working | PaperTicketStatus::PartiallyFilled
+                    )
+            });
+            if exit_working {
+                continue;
+            }
+            staged.try_cancel_instrument(instrument, as_of, "risk exit")?;
+            let side = if position.signed_qty_units > 0 {
+                PaperOrderSide::Sell
+            } else {
+                PaperOrderSide::Buy
+            };
+            let request = PaperOrderRequest::market(instrument, side, position.abs_qty)
+                .with_reduce_only(true)
+                .with_time_in_force(PaperTimeInForce::GoodTilCancelled)
+                .with_client_tag("risk-exit");
+            staged.submit_order_internal(request, as_of, None, None, SubmitIntent::EXIT)?;
+            count += 1;
+            if let (Some(detail), Some(pause_ms)) = (pause_detail, limits.position_pause_ms) {
+                pauses.push((pause_ms, detail));
+            }
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        for (pause_ms, detail) in pauses {
+            staged
+                .companion
+                .risk
+                .lock_position_limit(as_of, pause_ms, detail);
+        }
+        *self = staged;
+        Ok(count)
+    }
+
+    /// Cancels the working orders of one instrument, protective ones included.
+    fn try_cancel_instrument(
+        &mut self,
+        instrument: InstrumentId,
+        as_of: UnixMs,
+        reason: &str,
+    ) -> Result<usize, PaperError> {
+        let orders: Vec<PaperWorkingOrder> = self
+            .cache
+            .working_orders
+            .iter()
+            .filter(|o| o.instrument == instrument)
+            .cloned()
+            .collect();
+        if orders.is_empty() {
+            return Ok(0);
+        }
+        let start = self.ledger.entries.len();
+        let mut ledger = self.ledger.clone();
+        for order in &orders {
+            ledger.push(as_of, cancel_event(order, reason));
+        }
+        let risk = self.risk_at(as_of);
+        self.commit(
+            ledger,
+            None,
+            start,
+            as_of,
+            self.next_order_id,
+            self.next_fill_id,
+            risk,
+        )?;
+        Ok(orders.len())
     }
 
     pub fn companion(&self) -> &PaperCompanionState {
@@ -3611,6 +3810,7 @@ impl PaperEngine {
             risk_rejection = evaluate_limit_rejection(&LimitCheck {
                 limits: &self.config.risk,
                 lock: risk.active_lock(as_of),
+                as_of,
                 increases,
                 current_signed_qty,
                 instrument_open_cost_cents: current_open_cost,
@@ -4249,6 +4449,7 @@ impl PaperEngine {
         if let Some(reason) = evaluate_limit_rejection(&LimitCheck {
             limits: &self.config.risk,
             lock: risk.active_lock(delivery.timestamp),
+            as_of: delivery.timestamp,
             increases: !(wo.reduce_only
                 || is_strict_reduction(current_signed_qty, delivery.side, delivery.fill_qty)),
             current_signed_qty,
@@ -4878,6 +5079,7 @@ impl PaperEngine {
                 if let Some(reason) = evaluate_limit_rejection(&LimitCheck {
                     limits: &self.config.risk,
                     lock: risk.active_lock(quote.as_of),
+                    as_of: quote.as_of,
                     increases: !(order.reduce_only
                         || is_strict_reduction(current_signed_qty, order.side, fill_qty)),
                     current_signed_qty,
@@ -5509,7 +5711,7 @@ impl PaperEngine {
         snapshot: &ReplayPlayerSnapshot,
     ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
         let instrument = snapshot.instrument;
-        let emitted = match self.pending_replay_quote.take() {
+        let mut emitted = match self.pending_replay_quote.take() {
             Some((quote, bar_start)) => self.apply_quote(quote, bar_start, None)?,
             None => Vec::new(),
         };
@@ -5517,6 +5719,19 @@ impl PaperEngine {
             self.clock = snapshot.as_of;
         }
         self.companion.risk = self.risk_at(snapshot.as_of);
+        // Replay practice runs have no live quote path, so exits are checked here.
+        let exits_from = self.ledger.entries.len();
+        if let Err(err) = self.enforce_risk_exits(self.clock) {
+            ::log::warn!("risk exits not enforced at replay time: {err}");
+        }
+        emitted.extend(
+            self.ledger
+                .entries
+                .get(exits_from..)
+                .unwrap_or_default()
+                .iter()
+                .cloned(),
+        );
 
         let gap_end = self.replay_gap_end.get(&instrument).copied();
         let (bid, ask) = snapshot_best_bid_ask(snapshot);
@@ -5668,7 +5883,7 @@ impl PaperEngine {
             .into_iter()
             .chain(new_trades.iter().map(|t| t.time))
             .min();
-        let emitted = self.apply_quote(quote, range_start, None)?;
+        let mut emitted = self.apply_quote(quote, range_start, None)?;
         self.last_replay_trade_count
             .insert(instrument, snapshot.trades.len());
         if let Some(bar_ts) = next_bar_time {
@@ -5676,6 +5891,18 @@ impl PaperEngine {
         }
         self.last_replay_snapshot_fingerprint
             .insert(instrument, snapshot_fp);
+        let exits_from = self.ledger.entries.len();
+        if let Err(err) = self.enforce_risk_exits(self.clock) {
+            ::log::warn!("risk exits not enforced at replay time: {err}");
+        }
+        emitted.extend(
+            self.ledger
+                .entries
+                .get(exits_from..)
+                .unwrap_or_default()
+                .iter()
+                .cloned(),
+        );
         Ok(emitted)
     }
 
@@ -7276,6 +7503,7 @@ fn is_strict_reduction(current_signed_qty: i64, side: PaperOrderSide, qty: Qty) 
 struct LimitCheck<'a> {
     limits: &'a RiskLimits,
     lock: Option<&'a RiskLock>,
+    as_of: UnixMs,
     /// Not reduce-only and not a strict reduction; a reversal counts.
     increases: bool,
     current_signed_qty: i64,
@@ -7299,6 +7527,15 @@ fn evaluate_limit_rejection(check: &LimitCheck<'_>) -> Result<Option<String>, Pa
         )));
     }
     let limits = check.limits;
+    if let Some(hours) = limits.trading_hours
+        && !hours.contains(check.as_of)
+    {
+        return Ok(Some(format!(
+            "outside trading hours {}-{} New York",
+            crate::risk::format_clock_minutes(hours.start_min),
+            crate::risk::format_clock_minutes(hours.end_min)
+        )));
+    }
     if let Some(max) = limits.max_open_positions
         && check.current_signed_qty == 0
         && check.open_positions as u64 >= u64::from(max)
@@ -14059,5 +14296,406 @@ mod replay_batch_tests {
         p.tick_with(10_000, |_| {}).expect("tick");
         // The pause itself is the dashboard's rule; the player must count both.
         assert_eq!(p.gap_event_count() - before, 2);
+    }
+}
+
+#[cfg(test)]
+mod money_management_tests {
+    use super::*;
+    use crate::risk::TradingHours;
+    use exchange::{Ticker, TickerInfo, adapter::Exchange};
+
+    const DAY_MS: u64 = 86_400_000;
+    /// Day 10 of the epoch, 01:00 UTC.
+    const T0: u64 = 10 * DAY_MS + 3_600_000;
+    const NEXT_MIDNIGHT: u64 = 11 * DAY_MS;
+    const INITIAL_CASH: i64 = 10_000_000;
+
+    fn ms(t: u64) -> UnixMs {
+        UnixMs::from_millis(t)
+    }
+
+    fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+        let at = chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, 0))
+            .expect("valid date");
+        at.and_utc().timestamp_millis() as u64
+    }
+
+    fn inst(symbol: &str) -> InstrumentId {
+        TickerInfo::new(
+            Ticker::new(symbol, Exchange::BinanceLinear),
+            0.1,
+            0.001,
+            None,
+        )
+        .instrument_id()
+    }
+
+    fn engine_at(limits: RiskLimits, started_at: u64) -> PaperEngine {
+        let cfg = PaperConfig::new(INITIAL_CASH, 0)
+            .expect("config")
+            .with_risk_limits(limits)
+            .expect("risk limits");
+        PaperEngine::new(cfg, ms(started_at)).expect("engine")
+    }
+
+    fn engine_with(limits: RiskLimits) -> PaperEngine {
+        engine_at(limits, T0)
+    }
+
+    fn quote(instrument: InstrumentId, t: u64, price: f64) -> PaperMarketQuote {
+        PaperMarketQuote::mid_or_mark(
+            instrument,
+            ms(t),
+            Price::from_f64(price),
+            Price::from_f64(price),
+        )
+    }
+
+    fn market(instrument: InstrumentId, side: PaperOrderSide, qty: f64) -> PaperOrderRequest {
+        PaperOrderRequest::market(instrument, side, Qty::from_f64(qty))
+    }
+
+    fn status(e: &PaperEngine, id: u64) -> PaperTicketStatus {
+        e.ticket(id).expect("query").expect("ticket").status
+    }
+
+    fn rejection(e: &PaperEngine, id: u64) -> String {
+        e.ticket(id)
+            .expect("query")
+            .expect("ticket")
+            .rejection_reason
+            .unwrap_or_default()
+    }
+
+    fn signed_units(e: &PaperEngine, instrument: InstrumentId) -> i64 {
+        e.positions()
+            .expect("positions")
+            .iter()
+            .find(|p| p.instrument == instrument)
+            .map_or(0, |p| p.signed_qty_units)
+    }
+
+    fn risk_exit_tickets(e: &PaperEngine) -> usize {
+        e.tickets()
+            .expect("tickets")
+            .iter()
+            .filter(|t| t.client_tag.as_deref() == Some("risk-exit"))
+            .count()
+    }
+
+    #[test]
+    fn position_loss_closes_one_symbol_once_then_pauses_new_exposure() {
+        let (btc, eth) = (inst("BTCUSDT"), inst("ETHUSDT"));
+        let limits = RiskLimits {
+            max_position_loss_cents: Some(50_000),
+            position_pause_ms: Some(60_000),
+            ..RiskLimits::default()
+        };
+        let mut e = engine_with(limits);
+        e.on_market_quote(quote(btc, T0, 50_000.0)).expect("btc");
+        e.on_market_quote(quote(eth, T0, 3_000.0)).expect("eth");
+        let btc_entry = e
+            .submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0))
+            .expect("btc entry");
+        let eth_entry = e
+            .submit_order(market(eth, PaperOrderSide::Buy, 1.0), ms(T0))
+            .expect("eth entry");
+        assert_eq!(status(&e, btc_entry), PaperTicketStatus::Filled);
+        assert_eq!(status(&e, eth_entry), PaperTicketStatus::Filled);
+        assert_eq!(e.enforce_risk_exits(ms(T0)).expect("no loss yet"), 0);
+
+        // BTC marked $600 lower: open loss past the $500 limit. The quote has no
+        // bid size, so the exit rests instead of filling.
+        let thin = PaperMarketQuote::mid_or_mark(
+            btc,
+            ms(T0 + 1_000),
+            Price::from_f64(49_400.0),
+            Price::from_f64(49_400.0),
+        )
+        .with_available_liquidity(Some(Qty::from_units(0)), Some(Qty::from_units(0)));
+        e.on_market_quote(thin).expect("loss quote");
+        assert_eq!(e.enforce_risk_exits(ms(T0 + 1_000)).expect("exit"), 1);
+        assert_eq!(e.enforce_risk_exits(ms(T0 + 1_100)).expect("again"), 0);
+        assert_eq!(
+            risk_exit_tickets(&e),
+            1,
+            "one exit order, not one per quote"
+        );
+        assert_eq!(signed_units(&e, eth), units_of(1.0), "eth is not closed");
+
+        // The next quote with size fills the resting exit.
+        let liquid = PaperMarketQuote::mid_or_mark(
+            btc,
+            ms(T0 + 2_000),
+            Price::from_f64(49_400.0),
+            Price::from_f64(49_400.0),
+        );
+        e.on_market_quote(liquid).expect("liquid quote");
+        assert_eq!(signed_units(&e, btc), 0);
+
+        // The pause blocks new exposure on every symbol until it ends.
+        e.on_market_quote(quote(btc, T0 + 30_000, 49_400.0))
+            .expect("quote");
+        let blocked = e
+            .submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0 + 30_000))
+            .expect("submit");
+        assert_eq!(status(&e, blocked), PaperTicketStatus::Rejected);
+        assert!(
+            rejection(&e, blocked).contains("PositionLimit"),
+            "{}",
+            rejection(&e, blocked)
+        );
+        let status_now = e.risk_status();
+        assert_eq!(status_now.locks[0].until, Some(ms(T0 + 61_000)));
+
+        e.on_market_quote(quote(eth, T0 + 61_000, 3_000.0))
+            .expect("quote");
+        let allowed = e
+            .submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0 + 61_000))
+            .expect("submit");
+        assert_eq!(status(&e, allowed), PaperTicketStatus::Filled);
+    }
+
+    fn units_of(v: f64) -> i64 {
+        Qty::from_f64(v).units
+    }
+
+    #[test]
+    fn flatten_on_lock_closes_every_position_and_only_when_asked() {
+        let (btc, eth) = (inst("BTCUSDT"), inst("ETHUSDT"));
+        for flatten in [true, false] {
+            let limits = RiskLimits {
+                max_daily_loss_cents: Some(100_000),
+                flatten_on_lock: flatten,
+                ..RiskLimits::default()
+            };
+            let mut e = engine_with(limits);
+            e.on_market_quote(quote(btc, T0, 50_000.0)).expect("btc");
+            e.on_market_quote(quote(eth, T0, 3_000.0)).expect("eth");
+            e.submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0))
+                .expect("btc");
+            e.submit_order(market(eth, PaperOrderSide::Buy, 1.0), ms(T0))
+                .expect("eth");
+            // Both marks fall: equity loses $2,000 against a $1,000 limit.
+            e.on_market_quote(quote(btc, T0 + 1_000, 48_000.0))
+                .expect("btc");
+            e.on_market_quote(quote(eth, T0 + 1_000, 2_000.0))
+                .expect("eth");
+            assert!(
+                e.risk_status()
+                    .locks
+                    .iter()
+                    .any(|l| l.reason == RiskLockReason::DailyLoss)
+            );
+            let closed = e.enforce_risk_exits(ms(T0 + 1_000)).expect("exits");
+            if flatten {
+                assert_eq!(closed, 2);
+                assert_eq!(signed_units(&e, btc), 0);
+                assert_eq!(signed_units(&e, eth), 0);
+            } else {
+                assert_eq!(closed, 0);
+                assert_eq!(signed_units(&e, btc), units_of(1.0));
+                assert_eq!(signed_units(&e, eth), units_of(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn daily_profit_lock_refuses_new_exposure() {
+        let btc = inst("BTCUSDT");
+        let limits = RiskLimits {
+            max_daily_profit_cents: Some(100_000),
+            ..RiskLimits::default()
+        };
+        let mut e = engine_with(limits);
+        e.on_market_quote(quote(btc, T0, 50_000.0)).expect("quote");
+        e.submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0))
+            .expect("entry");
+        e.on_market_quote(quote(btc, T0 + 1_000, 51_100.0))
+            .expect("quote");
+        assert_eq!(e.risk_status().daily_profit_left_cents, Some(0));
+        let id = e
+            .submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0 + 1_000))
+            .expect("submit");
+        assert_eq!(status(&e, id), PaperTicketStatus::Rejected);
+        assert!(rejection(&e, id).contains("DailyProfit"));
+    }
+
+    #[test]
+    fn trailing_loss_counts_from_the_day_peak_and_resets_next_day() {
+        let btc = inst("BTCUSDT");
+        let limits = RiskLimits {
+            max_trailing_loss_cents: Some(50_000),
+            ..RiskLimits::default()
+        };
+        let mut e = engine_with(limits);
+        e.on_market_quote(quote(btc, T0, 50_000.0)).expect("quote");
+        e.submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0))
+            .expect("entry");
+        e.on_market_quote(quote(btc, T0 + 1_000, 51_000.0))
+            .expect("up");
+        e.on_market_quote(quote(btc, T0 + 2_000, 50_400.0))
+            .expect("down");
+        // Peak equity $101,000.00, now $100,400.00: $600 off the peak.
+        assert!(
+            e.risk_status()
+                .locks
+                .iter()
+                .any(|l| l.reason == RiskLockReason::TrailingLoss)
+        );
+        let id = e
+            .submit_order(market(btc, PaperOrderSide::Sell, 0.5), ms(T0 + 2_000))
+            .expect("reduce");
+        assert_eq!(
+            status(&e, id),
+            PaperTicketStatus::Filled,
+            "reducing is allowed"
+        );
+
+        e.on_market_quote(quote(btc, NEXT_MIDNIGHT + 1_000, 50_400.0))
+            .expect("next day");
+        assert!(e.risk_status().locks.is_empty());
+        let fresh = e
+            .submit_order(
+                market(btc, PaperOrderSide::Buy, 0.5),
+                ms(NEXT_MIDNIGHT + 1_000),
+            )
+            .expect("submit");
+        assert_eq!(status(&e, fresh), PaperTicketStatus::Filled);
+    }
+
+    #[test]
+    fn trading_hours_refuse_entries_outside_and_allow_closing() {
+        let btc = inst("BTCUSDT");
+        let limits = RiskLimits {
+            trading_hours: Some(TradingHours {
+                start_min: 9 * 60 + 30,
+                end_min: 16 * 60,
+            }),
+            ..RiskLimits::default()
+        };
+        // 2024-03-11 is in EDT: 14:00 UTC is 10:00 New York.
+        let mut e = engine_at(limits, utc(2024, 3, 11, 14, 0));
+        e.on_market_quote(quote(btc, utc(2024, 3, 11, 14, 0), 50_000.0))
+            .expect("open");
+        assert!(!e.risk_status().outside_trading_hours);
+        let entry = e
+            .submit_order(
+                market(btc, PaperOrderSide::Buy, 1.0),
+                ms(utc(2024, 3, 11, 14, 0)),
+            )
+            .expect("entry");
+        assert_eq!(status(&e, entry), PaperTicketStatus::Filled);
+
+        // 21:00 UTC is 17:00 New York, after the close.
+        e.on_market_quote(quote(btc, utc(2024, 3, 11, 21, 0), 50_000.0))
+            .expect("close");
+        assert!(e.risk_status().outside_trading_hours);
+        let late_entry = e
+            .submit_order(
+                market(btc, PaperOrderSide::Buy, 1.0),
+                ms(utc(2024, 3, 11, 21, 0)),
+            )
+            .expect("submit");
+        assert_eq!(status(&e, late_entry), PaperTicketStatus::Rejected);
+        assert!(rejection(&e, late_entry).contains("outside trading hours 09:30-16:00 New York"));
+        let exit = e
+            .submit_order(
+                market(btc, PaperOrderSide::Sell, 1.0).with_reduce_only(true),
+                ms(utc(2024, 3, 11, 21, 0)),
+            )
+            .expect("exit");
+        assert_eq!(status(&e, exit), PaperTicketStatus::Filled);
+    }
+
+    #[test]
+    fn trading_hours_follow_the_new_york_clock_across_the_dst_change() {
+        let btc = inst("BTCUSDT");
+        let limits = RiskLimits {
+            trading_hours: Some(TradingHours {
+                start_min: 9 * 60 + 30,
+                end_min: 16 * 60,
+            }),
+            ..RiskLimits::default()
+        };
+        // 2024-03-09 is EST: 14:29 UTC is 09:29 New York, one minute early.
+        let mut e = engine_at(limits, utc(2024, 3, 9, 14, 29));
+        e.on_market_quote(quote(btc, utc(2024, 3, 9, 14, 29), 50_000.0))
+            .expect("early");
+        let early = e
+            .submit_order(
+                market(btc, PaperOrderSide::Buy, 1.0),
+                ms(utc(2024, 3, 9, 14, 29)),
+            )
+            .expect("submit");
+        assert_eq!(status(&e, early), PaperTicketStatus::Rejected);
+        e.on_market_quote(quote(btc, utc(2024, 3, 9, 14, 30), 50_000.0))
+            .expect("open");
+        let open = e
+            .submit_order(
+                market(btc, PaperOrderSide::Buy, 1.0),
+                ms(utc(2024, 3, 9, 14, 30)),
+            )
+            .expect("submit");
+        assert_eq!(status(&e, open), PaperTicketStatus::Filled);
+        // 2024-03-10 is EDT: 13:30 UTC is 09:30 New York.
+        e.on_market_quote(quote(btc, utc(2024, 3, 10, 13, 30), 50_000.0))
+            .expect("dst");
+        assert!(!e.risk_status().outside_trading_hours);
+    }
+
+    #[test]
+    fn frozen_limits_refuse_changes_until_next_utc_midnight() {
+        let btc = inst("BTCUSDT");
+        let mut e = engine_with(RiskLimits::default());
+        e.on_market_quote(quote(btc, T0, 50_000.0)).expect("quote");
+        e.freeze_risk_limits();
+        assert_eq!(e.risk_status().limits_frozen_until, Some(ms(NEXT_MIDNIGHT)));
+        let limits = RiskLimits {
+            max_daily_loss_cents: Some(1_000),
+            ..RiskLimits::default()
+        };
+        let err = e.set_risk_limits(limits).expect_err("frozen");
+        assert!(
+            err.to_string().contains("frozen until the next session"),
+            "{err}"
+        );
+        assert!(
+            e.set_max_position_abs_qty(Some(Qty::from_f64(1.0)))
+                .is_err()
+        );
+        assert!(e.set_max_order_notional_cents(Some(1_000)).is_err());
+
+        e.on_market_quote(quote(btc, NEXT_MIDNIGHT, 50_000.0))
+            .expect("next day");
+        assert_eq!(e.risk_status().limits_frozen_until, None);
+        e.set_risk_limits(limits).expect("unfrozen");
+    }
+
+    #[test]
+    fn default_journal_carries_no_money_management_fields() {
+        let btc = inst("BTCUSDT");
+        let mut e = engine_with(RiskLimits::default());
+        e.on_market_quote(quote(btc, T0, 50_000.0)).expect("quote");
+        e.submit_order(market(btc, PaperOrderSide::Buy, 1.0), ms(T0))
+            .expect("entry");
+        let json = e.to_journal_json().expect("journal");
+        for field in [
+            "max_daily_profit_cents",
+            "max_trailing_loss_cents",
+            "max_position_loss_cents",
+            "max_position_profit_cents",
+            "position_pause_ms",
+            "trading_hours",
+            "flatten_on_lock",
+            "day_peak_equity_cents",
+            "limits_frozen_until",
+        ] {
+            assert!(!json.contains(field), "{field} is written by default");
+        }
+        let reopened = PaperEngine::from_journal_json(&json).expect("old-shape journal opens");
+        assert_eq!(reopened.ledger(), e.ledger());
     }
 }

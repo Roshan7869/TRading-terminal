@@ -21,6 +21,7 @@ use data::paper::{
     RiskLimits, RiskLockReason, RiskStatus, risk_based_qty,
 };
 use data::replay::ReplayPlayer;
+use data::risk::{TradingHours, format_clock_minutes};
 use exchange::{
     InstrumentId, UnixMs,
     unit::{Price, Qty},
@@ -52,7 +53,9 @@ pub enum Message {
     ToggleLimits,
     LimitChanged(LimitField, String),
     RequireLiquidityToggled(bool),
+    FlattenOnLockToggled(bool),
     ApplyLimits,
+    ApplyAndFreezeLimits,
     SelectTrade(u64),
     GroupingChanged(Grouping),
     EntryReasonChanged(String),
@@ -68,7 +71,14 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitField {
     DailyLoss,
+    DailyProfit,
+    TrailingLoss,
     Drawdown,
+    PositionLoss,
+    PositionProfit,
+    PositionPause,
+    HoursStart,
+    HoursEnd,
     OpenPositions,
     Exposure,
     PerSymbol,
@@ -80,9 +90,16 @@ pub enum LimitField {
 }
 
 impl LimitField {
-    pub const ALL: [LimitField; 10] = [
+    pub const ALL: [LimitField; 17] = [
         Self::DailyLoss,
+        Self::DailyProfit,
+        Self::TrailingLoss,
         Self::Drawdown,
+        Self::PositionLoss,
+        Self::PositionProfit,
+        Self::PositionPause,
+        Self::HoursStart,
+        Self::HoursEnd,
         Self::OpenPositions,
         Self::Exposure,
         Self::PerSymbol,
@@ -95,8 +112,15 @@ impl LimitField {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DailyLoss => "Max daily loss $",
+            Self::DailyLoss => "Daily loss limit $",
+            Self::DailyProfit => "Daily profit limit $",
+            Self::TrailingLoss => "Trailing loss limit $",
             Self::Drawdown => "Max drawdown %",
+            Self::PositionLoss => "Position loss limit $",
+            Self::PositionProfit => "Position profit limit $",
+            Self::PositionPause => "Pause after limit (min)",
+            Self::HoursStart => "From (New York HH:MM)",
+            Self::HoursEnd => "Until (New York HH:MM)",
             Self::OpenPositions => "Max open positions",
             Self::Exposure => "Max exposure $",
             Self::PerSymbol => "Max per symbol $",
@@ -108,6 +132,46 @@ impl LimitField {
         }
     }
 }
+
+/// The form's groups, in display order, with the fields of each.
+const LIMIT_GROUPS: [(&str, &[LimitField]); 5] = [
+    (
+        "Daily limits",
+        &[
+            LimitField::DailyLoss,
+            LimitField::DailyProfit,
+            LimitField::TrailingLoss,
+            LimitField::Drawdown,
+        ],
+    ),
+    (
+        "One position",
+        &[
+            LimitField::PositionLoss,
+            LimitField::PositionProfit,
+            LimitField::PositionPause,
+        ],
+    ),
+    (
+        "Trading hours",
+        &[LimitField::HoursStart, LimitField::HoursEnd],
+    ),
+    (
+        "Size",
+        &[
+            LimitField::OpenPositions,
+            LimitField::Exposure,
+            LimitField::PerSymbol,
+            LimitField::Order,
+            LimitField::PositionQty,
+            LimitField::RiskPerTrade,
+        ],
+    ),
+    (
+        "Order checks",
+        &[LimitField::QuoteAge, LimitField::DuplicateWindow],
+    ),
+];
 
 /// Journal grouping for the statistics table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -136,7 +200,14 @@ impl Grouping {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitInputs {
     max_daily_loss: String,
+    max_daily_profit: String,
+    max_trailing_loss: String,
     max_drawdown: String,
+    position_loss: String,
+    position_profit: String,
+    position_pause: String,
+    hours_start: String,
+    hours_end: String,
     max_open_positions: String,
     max_exposure: String,
     max_per_symbol: String,
@@ -146,13 +217,21 @@ pub struct LimitInputs {
     max_quote_age: String,
     duplicate_window: String,
     require_liquidity: bool,
+    flatten_on_lock: bool,
 }
 
 impl LimitInputs {
     fn get(&self, field: LimitField) -> &str {
         match field {
             LimitField::DailyLoss => &self.max_daily_loss,
+            LimitField::DailyProfit => &self.max_daily_profit,
+            LimitField::TrailingLoss => &self.max_trailing_loss,
             LimitField::Drawdown => &self.max_drawdown,
+            LimitField::PositionLoss => &self.position_loss,
+            LimitField::PositionProfit => &self.position_profit,
+            LimitField::PositionPause => &self.position_pause,
+            LimitField::HoursStart => &self.hours_start,
+            LimitField::HoursEnd => &self.hours_end,
             LimitField::OpenPositions => &self.max_open_positions,
             LimitField::Exposure => &self.max_exposure,
             LimitField::PerSymbol => &self.max_per_symbol,
@@ -167,7 +246,14 @@ impl LimitInputs {
     fn set(&mut self, field: LimitField, value: String) {
         let slot = match field {
             LimitField::DailyLoss => &mut self.max_daily_loss,
+            LimitField::DailyProfit => &mut self.max_daily_profit,
+            LimitField::TrailingLoss => &mut self.max_trailing_loss,
             LimitField::Drawdown => &mut self.max_drawdown,
+            LimitField::PositionLoss => &mut self.position_loss,
+            LimitField::PositionProfit => &mut self.position_profit,
+            LimitField::PositionPause => &mut self.position_pause,
+            LimitField::HoursStart => &mut self.hours_start,
+            LimitField::HoursEnd => &mut self.hours_end,
             LimitField::OpenPositions => &mut self.max_open_positions,
             LimitField::Exposure => &mut self.max_exposure,
             LimitField::PerSymbol => &mut self.max_per_symbol,
@@ -560,6 +646,37 @@ pub fn parse_price(raw: &str) -> Result<Option<Price>, String> {
     Ok(Some(price))
 }
 
+/// `HH:MM` on the New York clock to minutes past midnight; blank is `None`.
+pub fn parse_clock_minutes(raw: &str) -> Result<Option<u16>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let part = |digits: &str, max: u16| -> Option<u16> {
+        let ok = (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+        digits.parse::<u16>().ok().filter(|v| ok && *v < max)
+    };
+    let (hours, minutes) = text
+        .split_once(':')
+        .ok_or_else(|| format!("must be HH:MM, got '{text}'"))?;
+    match (part(hours, 24), part(minutes, 60)) {
+        (Some(h), Some(m)) => Ok(Some(h * 60 + m)),
+        _ => Err(format!("must be HH:MM, 00-23 and 00-59, got '{text}'")),
+    }
+}
+
+/// Minutes with up to three decimals to milliseconds; blank is `None`.
+pub fn parse_pause_ms(raw: &str) -> Result<Option<u64>, String> {
+    let Some(thousandths) = parse_scaled(raw, 3)? else {
+        return Ok(None);
+    };
+    // One minute is 1 000 thousandths and 60 000 ms, so each thousandth is 60 ms.
+    let ms = thousandths
+        .checked_mul(60)
+        .ok_or_else(|| format!("'{}' is too large", raw.trim()))?;
+    Ok(Some(u64::try_from(ms).unwrap_or(0)))
+}
+
 /// Dollars from cents with thousands separators, for example `-$50.00`.
 pub fn format_dollars(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
@@ -638,10 +755,48 @@ pub fn parse_limits(input: &LimitInputs) -> Result<ParsedLimits, String> {
             other => Ok(other),
         }
     };
+    let pause = |field: LimitField| -> Result<Option<u64>, String> {
+        match parse_pause_ms(input.get(field)).map_err(|e| named(field, e))? {
+            Some(0) => Err(named(field, "must be greater than 0 min".into())),
+            other => Ok(other),
+        }
+    };
+    let clock = |field: LimitField| -> Result<Option<u16>, String> {
+        parse_clock_minutes(input.get(field)).map_err(|e| named(field, e))
+    };
+    let trading_hours = match (clock(LimitField::HoursStart)?, clock(LimitField::HoursEnd)?) {
+        (None, None) => None,
+        (Some(start_min), Some(end_min)) if start_min == end_min => {
+            return Err(named(
+                LimitField::HoursEnd,
+                "must differ from the start time".into(),
+            ));
+        }
+        (Some(start_min), Some(end_min)) => Some(TradingHours { start_min, end_min }),
+        (Some(_), None) => {
+            return Err(named(
+                LimitField::HoursEnd,
+                "set both trading hours or neither".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(named(
+                LimitField::HoursStart,
+                "set both trading hours or neither".into(),
+            ));
+        }
+    };
 
     let risk = RiskLimits {
         max_daily_loss_cents: positive_cents(LimitField::DailyLoss)?,
+        max_daily_profit_cents: positive_cents(LimitField::DailyProfit)?,
+        max_trailing_loss_cents: positive_cents(LimitField::TrailingLoss)?,
         max_drawdown_bps: bps(LimitField::Drawdown)?,
+        max_position_loss_cents: positive_cents(LimitField::PositionLoss)?,
+        max_position_profit_cents: positive_cents(LimitField::PositionProfit)?,
+        position_pause_ms: pause(LimitField::PositionPause)?,
+        trading_hours,
+        flatten_on_lock: input.flatten_on_lock,
         max_open_positions: count(LimitField::OpenPositions)?,
         max_gross_exposure_cents: positive_cents(LimitField::Exposure)?,
         max_symbol_exposure_cents: positive_cents(LimitField::PerSymbol)?,
@@ -682,9 +837,32 @@ fn limit_inputs_from(engine: &PaperEngine) -> LimitInputs {
         m.map(|m| format!("{}.{:03}", m / 1000, m % 1000))
             .unwrap_or_default()
     };
+    // Minutes with three decimals, from milliseconds.
+    let minutes = |m: Option<u64>| {
+        m.map(|m| {
+            let thousandths = m / 60;
+            format!("{}.{:03}", thousandths / 1000, thousandths % 1000)
+        })
+        .unwrap_or_default()
+    };
+    let (hours_start, hours_end) = match risk.trading_hours {
+        Some(hours) => (
+            format_clock_minutes(hours.start_min),
+            format_clock_minutes(hours.end_min),
+        ),
+        None => (String::new(), String::new()),
+    };
     LimitInputs {
         max_daily_loss: cents(risk.max_daily_loss_cents),
+        max_daily_profit: cents(risk.max_daily_profit_cents),
+        max_trailing_loss: cents(risk.max_trailing_loss_cents),
         max_drawdown: bps(risk.max_drawdown_bps),
+        position_loss: cents(risk.max_position_loss_cents),
+        position_profit: cents(risk.max_position_profit_cents),
+        position_pause: minutes(risk.position_pause_ms),
+        hours_start,
+        hours_end,
+        flatten_on_lock: risk.flatten_on_lock,
         max_open_positions: count(risk.max_open_positions),
         max_exposure: cents(risk.max_gross_exposure_cents),
         max_per_symbol: cents(risk.max_symbol_exposure_cents),
@@ -697,6 +875,33 @@ fn limit_inputs_from(engine: &PaperEngine) -> LimitInputs {
         max_quote_age: ms(risk.max_quote_age_ms),
         duplicate_window: ms(risk.duplicate_window_ms),
         require_liquidity: risk.require_displayed_liquidity,
+    }
+}
+
+/// The state word that opens the risk section, from the locks active at `as_of`.
+pub fn risk_state_line(status: &RiskStatus, as_of: UnixMs) -> String {
+    if status.locks.iter().any(|lock| lock.until.is_none()) {
+        return "Locked".to_owned();
+    }
+    if let Some(resumes) = status.locks.iter().filter_map(|lock| lock.until).max() {
+        let left_ms = resumes.as_u64().saturating_sub(as_of.as_u64());
+        return format!("Paused, resumes in {}", countdown(left_ms));
+    }
+    if status.outside_trading_hours {
+        return "Outside trading hours".to_owned();
+    }
+    "Trading".to_owned()
+}
+
+/// Time left as `1h 05m`, `4m 32s` or `45s`, rounded up to the second.
+fn countdown(ms: u64) -> String {
+    let secs = ms.div_ceil(1_000);
+    if secs >= 3_600 {
+        format!("{}h {:02}m", secs / 3_600, secs % 3_600 / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -727,7 +932,10 @@ pub fn risk_status_line(status: &RiskStatus, limits: &RiskLimits) -> String {
 fn lock_line(lock: &data::paper::RiskLock) -> String {
     let reason = match lock.reason {
         RiskLockReason::DailyLoss => "Daily loss lock",
+        RiskLockReason::DailyProfit => "Daily profit lock",
+        RiskLockReason::TrailingLoss => "Trailing loss lock",
         RiskLockReason::Drawdown => "Drawdown lock",
+        RiskLockReason::PositionLimit => "Position limit pause",
         RiskLockReason::Manual => "Kill switch",
     };
     let until = match lock.until {
@@ -969,7 +1177,12 @@ impl Dashboard {
                 self.paper.desk.limits.require_liquidity = value;
                 Ok(())
             }
-            Message::ApplyLimits => self.desk_apply_limits(),
+            Message::FlattenOnLockToggled(value) => {
+                self.paper.desk.limits.flatten_on_lock = value;
+                Ok(())
+            }
+            Message::ApplyLimits => self.desk_apply_limits(false),
+            Message::ApplyAndFreezeLimits => self.desk_apply_limits(true),
             Message::SelectTrade(index) => self.desk_select_trade(index),
             Message::GroupingChanged(grouping) => {
                 self.paper.desk.grouping = grouping;
@@ -1205,6 +1418,9 @@ impl Dashboard {
             RiskLockReason::Manual => "Kill switch cleared".to_owned(),
             RiskLockReason::Drawdown => "Drawdown lock cleared; peak equity rebased".to_owned(),
             RiskLockReason::DailyLoss => "Daily loss lock cleared".to_owned(),
+            RiskLockReason::DailyProfit => "Daily profit lock cleared".to_owned(),
+            RiskLockReason::TrailingLoss => "Trailing loss lock cleared".to_owned(),
+            RiskLockReason::PositionLimit => "Position limit pause cleared".to_owned(),
         });
         Ok(())
     }
@@ -1221,8 +1437,17 @@ impl Dashboard {
 
     /// Applies the whole form or nothing: the change is staged on a copy of
     /// the engine and swapped in only when every field is valid.
-    fn desk_apply_limits(&mut self) -> Result<(), String> {
+    /// With `freeze`, the applied limits are then locked until the next UTC
+    /// midnight, in the same staged copy.
+    fn desk_apply_limits(&mut self, freeze: bool) -> Result<(), String> {
         let parsed = parse_limits(&self.paper.desk.limits)?;
+        if freeze
+            && parsed.risk.is_unset()
+            && parsed.max_order_notional_cents.is_none()
+            && parsed.max_position_qty.is_none()
+        {
+            return Err("set at least one limit before locking them".to_owned());
+        }
         let engine = self.paper.engine_mut()?;
         let mut staged = engine.clone();
         staged
@@ -1234,10 +1459,17 @@ impl Dashboard {
         staged
             .set_max_position_abs_qty(parsed.max_position_qty)
             .map_err(|e| e.to_string())?;
+        if freeze {
+            staged.freeze_risk_limits();
+        }
         *engine = staged;
         self.paper.mark_edited();
         self.desk_after_action(None);
-        self.paper.desk.status = Some("Risk limits applied".to_owned());
+        self.paper.desk.status = Some(if freeze {
+            "Risk limits applied and locked until the next session".to_owned()
+        } else {
+            "Risk limits applied".to_owned()
+        });
         Ok(())
     }
 
@@ -1340,7 +1572,8 @@ impl Dashboard {
         let status = engine.risk_status();
         let desk = &self.paper.desk;
         let mut section = column![
-            text(risk_status_line(&status, &engine.config().risk)).size(style::text_size::SMALL)
+            text(risk_state_line(&status, engine.clock())).size(style::text_size::SMALL),
+            text(risk_status_line(&status, &engine.config().risk)).size(style::text_size::SMALL),
         ]
         .spacing(4);
         for lock in &status.locks {
@@ -1381,39 +1614,91 @@ impl Dashboard {
             section = section.push(text(status_line.clone()).size(style::text_size::SMALL));
         }
         if desk.limits_open {
-            section = section.push(self.paper_desk_limits_form());
+            section = section.push(self.paper_desk_limits_form(status.limits_frozen_until));
         }
         section.into()
     }
 
-    fn paper_desk_limits_form(&self) -> Element<'_, DashboardMessage> {
+    /// The grouped limit form, then its buttons. While the limits are frozen
+    /// the inputs are read-only and both buttons are disabled.
+    fn paper_desk_limits_form(&self, frozen: Option<UnixMs>) -> Element<'_, DashboardMessage> {
         let limits = &self.paper.desk.limits;
-        let mut form = column![].spacing(4);
-        for pair in LimitField::ALL.chunks(2) {
-            let mut line = row![].align_y(Alignment::Center).spacing(6);
-            for &field in pair {
-                line = line
-                    .push(
+        let editable = frozen.is_none();
+        // One column per group, side by side, so the whole form is in view.
+        let mut groups = row![].spacing(20);
+        for (title, fields) in LIMIT_GROUPS {
+            let mut form = column![text(title).size(style::text_size::BODY)]
+                .spacing(4)
+                .width(Length::Fixed(270.0));
+            for &field in fields {
+                let input = text_input("off", limits.get(field))
+                    .size(style::text_size::SMALL)
+                    .width(Length::Fixed(100.0));
+                let input = if editable {
+                    input.on_input(move |value| wrap(Message::LimitChanged(field, value)))
+                } else {
+                    input
+                };
+                form = form.push(
+                    row![
                         text(field.label())
                             .size(style::text_size::SMALL)
-                            .width(Length::Fixed(150.0)),
-                    )
-                    .push(
-                        text_input("off", limits.get(field))
-                            .on_input(move |value| wrap(Message::LimitChanged(field, value)))
-                            .size(style::text_size::SMALL)
-                            .width(Length::Fixed(120.0)),
-                    );
+                            .width(Length::Fixed(164.0)),
+                        input,
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(6),
+                );
             }
-            form = form.push(line);
+            if title == "Daily limits" {
+                let flatten = checkbox(limits.flatten_on_lock)
+                    .label("Close positions when a daily limit is hit")
+                    .size(style::text_size::SMALL);
+                let flatten = if editable {
+                    flatten.on_toggle(|value| wrap(Message::FlattenOnLockToggled(value)))
+                } else {
+                    flatten
+                };
+                form = form.push(flatten);
+            }
+            if title == "Order checks" {
+                let liquidity = checkbox(limits.require_liquidity)
+                    .label("Require displayed liquidity")
+                    .size(style::text_size::SMALL);
+                let liquidity = if editable {
+                    liquidity.on_toggle(|value| wrap(Message::RequireLiquidityToggled(value)))
+                } else {
+                    liquidity
+                };
+                form = form.push(liquidity);
+            }
+            groups = groups.push(form);
         }
-        form = form.push(
-            checkbox(limits.require_liquidity)
-                .label("Require displayed liquidity")
-                .on_toggle(|value| wrap(Message::RequireLiquidityToggled(value))),
-        );
-        form.push(action("Apply limits", Message::ApplyLimits))
-            .into()
+
+        let apply = |label: &'static str, message: Message| -> Element<'static, DashboardMessage> {
+            if editable {
+                action(label, message)
+            } else {
+                button(text(label).size(style::text_size::SMALL)).into()
+            }
+        };
+        let buttons = row![
+            apply("Apply limits", Message::ApplyLimits),
+            apply(
+                "Apply and lock until next session",
+                Message::ApplyAndFreezeLimits
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let mut body = column![buttons].spacing(8);
+        if let Some(until) = frozen {
+            body = body.push(
+                text(format!("Limits locked until {} UTC", utc_minute(until)))
+                    .size(style::text_size::SMALL),
+            );
+        }
+        body.push(groups.wrap().vertical_spacing(10)).into()
     }
 
     /// Stop, target, setup and risk % inputs with the Size button.
@@ -2186,5 +2471,178 @@ mod tests {
                 .iter()
                 .any(|l| lock_line(l).starts_with("LOCK Kill switch"))
         );
+    }
+
+    #[test]
+    fn money_management_fields_parse_and_hours_name_the_bad_field() {
+        let mut input = LimitInputs::default();
+        input.set(LimitField::DailyProfit, "500".to_owned());
+        input.set(LimitField::TrailingLoss, "250.50".to_owned());
+        input.set(LimitField::PositionLoss, "100".to_owned());
+        input.set(LimitField::PositionProfit, "200".to_owned());
+        input.set(LimitField::PositionPause, "1.5".to_owned());
+        input.set(LimitField::HoursStart, "09:30".to_owned());
+        input.set(LimitField::HoursEnd, "16:00".to_owned());
+        input.flatten_on_lock = true;
+        let parsed = parse_limits(&input).expect("parses").risk;
+        assert_eq!(parsed.max_daily_profit_cents, Some(50_000));
+        assert_eq!(parsed.max_trailing_loss_cents, Some(25_050));
+        assert_eq!(parsed.max_position_loss_cents, Some(10_000));
+        assert_eq!(parsed.max_position_profit_cents, Some(20_000));
+        assert_eq!(parsed.position_pause_ms, Some(90_000));
+        assert_eq!(
+            parsed.trading_hours,
+            Some(TradingHours {
+                start_min: 9 * 60 + 30,
+                end_min: 16 * 60
+            })
+        );
+        assert!(parsed.flatten_on_lock);
+
+        // A window that wraps past midnight is valid.
+        let mut wrap = input.clone();
+        wrap.set(LimitField::HoursStart, "22:00".to_owned());
+        wrap.set(LimitField::HoursEnd, "4:00".to_owned());
+        assert!(parse_limits(&wrap).is_ok());
+
+        let mut only_end = input.clone();
+        only_end.set(LimitField::HoursStart, String::new());
+        assert!(
+            parse_limits(&only_end)
+                .unwrap_err()
+                .starts_with("From (New York")
+        );
+        let mut only_start = input.clone();
+        only_start.set(LimitField::HoursEnd, String::new());
+        assert!(
+            parse_limits(&only_start)
+                .unwrap_err()
+                .starts_with("Until (New York")
+        );
+        let mut midnight_start = input.clone();
+        midnight_start.set(LimitField::HoursStart, "25:00".to_owned());
+        assert!(
+            parse_limits(&midnight_start)
+                .unwrap_err()
+                .starts_with("From (New York")
+        );
+        let mut same = input.clone();
+        same.set(LimitField::HoursEnd, "09:30".to_owned());
+        assert!(
+            parse_limits(&same)
+                .unwrap_err()
+                .starts_with("Until (New York")
+        );
+        let mut no_colon = input.clone();
+        no_colon.set(LimitField::HoursStart, "0930".to_owned());
+        assert!(
+            parse_limits(&no_colon)
+                .unwrap_err()
+                .starts_with("From (New York")
+        );
+
+        let mut zero_pause = input.clone();
+        zero_pause.set(LimitField::PositionPause, "0".to_owned());
+        assert!(
+            parse_limits(&zero_pause)
+                .unwrap_err()
+                .starts_with("Pause after")
+        );
+        let mut negative_pause = input;
+        negative_pause.set(LimitField::PositionPause, "-1".to_owned());
+        assert!(
+            parse_limits(&negative_pause)
+                .unwrap_err()
+                .starts_with("Pause after")
+        );
+    }
+
+    #[test]
+    fn an_empty_form_cannot_be_locked_until_the_next_session() {
+        let mut dash = dash_with_session(100_000_000);
+        assert!(dash.desk_apply_limits(true).is_err());
+        let status = dash.paper.engine().unwrap().risk_status();
+        assert!(status.limits_frozen_until.is_none());
+    }
+
+    #[test]
+    fn risk_state_word_follows_the_locks_and_the_frozen_form_builds() {
+        let mut dash = dash_with_session(100_000_000);
+        feed(&mut dash, 121.0, 123.0, T0 + 1_000);
+        dash.paper_desk_update(Message::ToggleLimits);
+        dash.paper_desk_update(Message::LimitChanged(
+            LimitField::DailyLoss,
+            "1.00".to_owned(),
+        ));
+        dash.paper_desk_update(Message::ApplyAndFreezeLimits);
+        assert_eq!(dash.paper.error(), None);
+        let engine = dash.paper.engine().expect("engine");
+        assert!(engine.risk_status().limits_frozen_until.is_some());
+        assert_eq!(state_word(&dash), "Trading");
+        let _ = dash.paper_desk_risk_view();
+
+        // A loss past $1.00 locks entries until the next UTC midnight.
+        market(&mut dash, PaperOrderSide::Buy, "1").expect("buy");
+        feed(&mut dash, 100.0, 101.0, T0 + 2_000);
+        assert!(
+            state_word(&dash).starts_with("Paused, resumes in "),
+            "{}",
+            state_word(&dash)
+        );
+        let _ = dash.paper_desk_risk_view();
+        let _ = dash.orders_drawer_content(super::super::DrawerKind::Positions);
+
+        dash.paper_desk_update(Message::KillSwitch);
+        assert_eq!(state_word(&dash), "Locked");
+        let _ = dash.paper_desk_risk_view();
+    }
+
+    fn state_word(dash: &Dashboard) -> String {
+        let engine = dash.paper.engine().expect("engine");
+        risk_state_line(&engine.risk_status(), engine.clock())
+    }
+
+    #[test]
+    fn position_limit_closes_on_the_quote_path_and_pauses_entries() {
+        let mut dash = dash_with_session(100_000_000);
+        feed(&mut dash, 121.0, 123.0, T0 + 1_000);
+        dash.paper_desk_update(Message::ToggleLimits);
+        dash.paper_desk_update(Message::LimitChanged(
+            LimitField::PositionLoss,
+            "1.00".to_owned(),
+        ));
+        dash.paper_desk_update(Message::LimitChanged(
+            LimitField::PositionPause,
+            "1".to_owned(),
+        ));
+        dash.paper_desk_update(Message::ApplyLimits);
+        assert_eq!(dash.paper.error(), None);
+        market(&mut dash, PaperOrderSide::Buy, "1").expect("buy");
+
+        // Open loss of $22.50 on one unit: the position closes on this quote.
+        feed(&mut dash, 100.0, 101.0, T0 + 2_000);
+        let engine = dash.paper.engine().expect("engine");
+        assert!(
+            engine
+                .live_positions()
+                .iter()
+                .all(|p| p.signed_qty_units == 0)
+        );
+        assert!(
+            engine
+                .risk_status()
+                .locks
+                .iter()
+                .any(|l| l.reason == RiskLockReason::PositionLimit)
+        );
+        assert!(
+            state_word(&dash).starts_with("Paused, resumes in 1m"),
+            "{}",
+            state_word(&dash)
+        );
+        let blocked = market(&mut dash, PaperOrderSide::Buy, "1").expect("submitted");
+        let engine = dash.paper.engine().expect("engine");
+        let ticket = engine.ticket(blocked).expect("query").expect("ticket");
+        assert_eq!(ticket.status, PaperTicketStatus::Rejected);
     }
 }

@@ -5,6 +5,7 @@ use crate::{
         inspector::{self, InspectorSection},
     },
 };
+use data::chart::kline::studies::ProfileDisplay;
 use data::chart::kline::studies::analysis::NodeSettings;
 use data::chart::kline::{
     AutoLevel, AutoStatus, ClusterSettings, HeatContrast, KlineStudy, MAX_CLUSTER_TICKS,
@@ -109,6 +110,13 @@ fn volume_profile_color_section<'a>(
         });
 
     let mut sections = column![].spacing(inspector::MODAL_SECTION_SPACING);
+    let display_picker = pick_list(
+        PROFILE_DISPLAY_CHOICES,
+        Some(colors.display),
+        move |display| on_change(colors.with_display(display)),
+    )
+    .width(Length::Fill);
+    sections = sections.push(study_setting("Display", display_picker));
     if matches!(
         schedule,
         VolumeProfileSchedule::Recurring { .. } | VolumeProfileSchedule::Session(_)
@@ -131,6 +139,12 @@ fn volume_profile_color_section<'a>(
     sections.extend(controls).into()
 }
 
+const PROFILE_DISPLAY_CHOICES: [ProfileDisplay; 4] = [
+    ProfileDisplay::BuySell,
+    ProfileDisplay::ValueArea,
+    ProfileDisplay::Delta,
+    ProfileDisplay::Values,
+];
 const NODE_HVN_PERCENT_CHOICES: [u8; 5] = [40, 50, 60, 70, 80];
 const NODE_LVN_PERCENT_CHOICES: [u8; 5] = [15, 25, 35, 45, 55];
 

@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 #[cfg(test)]
 pub use content::kline::Message as KlineChartMessage;
-pub use content::kline::{KlineChart, PaperFillHighlight};
+pub use content::kline::{ChartTemplate, KlineChart, PaperFillHighlight, TemplateStatus};
 pub use content::scanner::{MAX_WATCHLIST_TICKERS, ZoneHighlight, ZoneSelection};
 #[cfg(test)]
 pub use content::scanner::{Message as ScannerMessage, SeededZone};

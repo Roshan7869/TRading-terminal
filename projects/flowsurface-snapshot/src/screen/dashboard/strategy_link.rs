@@ -1716,7 +1716,7 @@ impl Dashboard {
         let mut lines = column![].spacing(2);
         if engine.config().risk.max_daily_loss_cents.is_none() {
             lines = lines.push(
-                text("Set a daily loss limit first: Risk limits, then Max daily loss $.")
+                text("Set a daily loss limit first: Risk limits, then Daily loss limit $.")
                     .size(style::text_size::SMALL),
             );
         }

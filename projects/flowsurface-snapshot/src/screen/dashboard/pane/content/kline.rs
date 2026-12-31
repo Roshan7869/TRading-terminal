@@ -10,9 +10,12 @@ mod profile;
 mod rebuild;
 mod settings;
 mod studies;
+mod template;
 mod toolbar;
 mod updates;
 mod viewport;
+
+pub use template::{ChartTemplate, TemplateStatus};
 
 use crate::connector::fetcher::FetchSpec;
 use crate::layout::ChartResourcesMessage;

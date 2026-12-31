@@ -1383,7 +1383,7 @@ fn draw_footprint_row_text(
     );
 }
 
-fn draw_footprint_text(
+pub(super) fn draw_footprint_text(
     frame: &mut PaintInputs,
     content: String,
     position: Point,

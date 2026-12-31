@@ -967,6 +967,7 @@ impl PaperSession {
         scanner: Option<&ScannerSnapshot>,
         replay_position: Option<ReplayPosition>,
     ) -> Result<usize, String> {
+        let as_of = quote.as_of;
         let result = self
             .engine_mut()?
             .on_market_quote(quote)
@@ -974,11 +975,30 @@ impl PaperSession {
         match result {
             Ok(_) => {
                 self.error = None;
+                let exits = self.enforce_risk_exits(as_of);
+                if exits > 0 {
+                    self.mark_edited();
+                }
                 Ok(self.observe_new_fills_with_position(scanner, replay_position))
             }
             Err(err) => {
                 self.error = Some(err.clone());
                 Err(err)
+            }
+        }
+    }
+
+    /// Closes what the risk limits call for at `as_of`. A failure is logged
+    /// and does not fail the quote that caused it. Returns the closing orders.
+    fn enforce_risk_exits(&mut self, as_of: UnixMs) -> usize {
+        let result = self
+            .engine_mut()
+            .and_then(|engine| engine.enforce_risk_exits(as_of).map_err(|e| e.to_string()));
+        match result {
+            Ok(count) => count,
+            Err(err) => {
+                log::warn!("Paper risk exits not enforced: {err}");
+                0
             }
         }
     }

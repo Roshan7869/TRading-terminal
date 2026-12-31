@@ -43,6 +43,31 @@ const fn default_show_volume_profile_developing() -> bool {
     false
 }
 
+/// How a volume profile is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProfileDisplay {
+    /// Buy and sell volume side by side, as before.
+    #[default]
+    BuySell,
+    /// One bar of total volume per row, coloured by the value area.
+    ValueArea,
+    /// Only the delta of each row.
+    Delta,
+    /// Value area bars with the row's total volume written on them.
+    Values,
+}
+
+impl Display for ProfileDisplay {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BuySell => formatter.write_str("Buy / sell"),
+            Self::ValueArea => formatter.write_str("Value area"),
+            Self::Delta => formatter.write_str("Delta"),
+            Self::Values => formatter.write_str("Values"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeProfileColorSlot {
     Buy,
@@ -111,6 +136,8 @@ pub struct VolumeProfileColorConfig {
     /// High and low volume node markers.
     #[serde(default)]
     pub nodes: NodeSettings,
+    #[serde(default)]
+    pub display: ProfileDisplay,
 }
 
 impl Default for VolumeProfileColorConfig {
@@ -130,6 +157,7 @@ impl VolumeProfileColorConfig {
             show_npoc: true,
             show_developing: false,
             nodes: NodeSettings::defaults(),
+            display: ProfileDisplay::BuySell,
         }
     }
 
@@ -197,14 +225,29 @@ impl VolumeProfileColorConfig {
     pub const fn with_nodes(self, nodes: NodeSettings) -> Self {
         Self { nodes, ..self }
     }
+
+    pub const fn with_display(self, display: ProfileDisplay) -> Self {
+        Self { display, ..self }
+    }
 }
 
-/// Longest bar a New York session profile accepts (30 minutes). The session
-/// opens on a 30-minute edge, so only bars of 1 to 30 minutes fit.
-const SESSION_MAX_BASIS_MS: u64 = 30 * 60_000;
+/// Longest bar a session profile accepts. The New York session opens on a
+/// 30-minute edge, so only bars of 1 to 30 minutes fit it.
+const fn session_max_basis_ms(kind: SessionKind) -> u64 {
+    match kind {
+        SessionKind::NewYorkCash => 30 * 60_000,
+        SessionKind::Week => 4 * 3_600_000,
+    }
+}
 
-/// Look-back for a session profile's POC lines. A session is under 24 hours.
-const SESSION_PROFILE_LOOKBACK_MS: u64 = 86_400_000;
+/// Look-back for a session profile's POC lines. A New York session is under
+/// 24 hours; a week is 7 days.
+const fn session_profile_lookback_ms(kind: SessionKind) -> u64 {
+    match kind {
+        SessionKind::NewYorkCash => 86_400_000,
+        SessionKind::Week => 7 * 86_400_000,
+    }
+}
 
 /// Groups bars into profiles. Not saved: the schedule is what gets saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -234,7 +277,7 @@ impl ProfilePeriod {
     pub fn lookback_ms(self) -> u64 {
         match self {
             Self::Fixed(interval) => interval.to_milliseconds(),
-            Self::Session(_) => SESSION_PROFILE_LOOKBACK_MS,
+            Self::Session(kind) => session_profile_lookback_ms(kind),
         }
     }
 
@@ -333,7 +376,9 @@ impl VolumeProfileSchedule {
                 Self::minimum_recurring_interval(basis).is_some()
             }
             (Self::Recurring { .. }, Basis::Tick(_) | Basis::Bar(_)) => false,
-            (Self::Session(_), Basis::Time(tf)) => tf.to_milliseconds() <= SESSION_MAX_BASIS_MS,
+            (Self::Session(kind), Basis::Time(tf)) => {
+                tf.to_milliseconds() <= session_max_basis_ms(kind)
+            }
             (Self::Session(_), Basis::Tick(_) | Basis::Bar(_)) => false,
         }
     }
@@ -1704,6 +1749,21 @@ mod tests {
         let round_trip = serde_json::to_string(&config.with_show_developing(true)).unwrap();
         let reloaded: VolumeProfileColorConfig = serde_json::from_str(&round_trip).unwrap();
         assert!(reloaded.show_developing);
+    }
+
+    #[test]
+    fn saved_color_config_without_display_loads_as_buy_sell() {
+        let saved = r##"{"buy":{"role":"Secondary","shade":"Strong"},"sell":{"role":"Secondary","shade":"Soft"},"naked_poc":{"role":"Warning","shade":"Strong"},"filled_poc":{"role":"Neutral","shade":"Strong"},"show_poc":true,"show_npoc":false,"show_developing":false}"##;
+        let config: VolumeProfileColorConfig = serde_json::from_str(saved).unwrap();
+        assert_eq!(config.display, ProfileDisplay::BuySell);
+        let round_trip =
+            serde_json::to_string(&config.with_display(ProfileDisplay::Values)).unwrap();
+        let reloaded: VolumeProfileColorConfig = serde_json::from_str(&round_trip).unwrap();
+        assert_eq!(reloaded.display, ProfileDisplay::Values);
+        assert_eq!(
+            serde_json::from_str::<ProfileDisplay>(r#""ValueArea""#).unwrap(),
+            ProfileDisplay::ValueArea
+        );
     }
 
     #[test]
