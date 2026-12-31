@@ -6,8 +6,9 @@ pub mod tpo_shape;
 pub mod volume_profile;
 
 pub use big_trades::{
-    BigTradesConfig, ClusterSettings, DEFAULT_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD,
-    MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS, MIN_BIG_TRADES_THRESHOLD, big_trades_step_count,
+    AutoLevel, AutoStatus, BigTradesConfig, BigTradesSetup, ClusterSettings,
+    DEFAULT_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD, MAX_CLUSTER_TICKS,
+    MAX_CLUSTER_WINDOW_MS, MIN_BIG_TRADES_THRESHOLD, ThresholdMode, big_trades_step_count,
     big_trades_step_for_threshold, big_trades_threshold_at_step, big_trades_threshold_label,
 };
 pub use tpo::{
@@ -123,6 +124,10 @@ enum PersistedKlineStudy {
         visible: bool,
         #[serde(default)]
         cluster: ClusterSettings,
+        #[serde(default)]
+        mode: ThresholdMode,
+        #[serde(default)]
+        show_size_text: bool,
     },
 }
 
@@ -169,6 +174,10 @@ pub enum KlineStudy {
         visible: bool,
         #[serde(default)]
         cluster: ClusterSettings,
+        #[serde(default)]
+        mode: ThresholdMode,
+        #[serde(default)]
+        show_size_text: bool,
     },
 }
 
@@ -221,6 +230,8 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 sell_color,
                 visible,
                 cluster,
+                mode,
+                show_size_text,
             } => Ok(Self::BigTrades {
                 threshold: threshold.clamp(MIN_BIG_TRADES_THRESHOLD, MAX_BIG_TRADES_THRESHOLD),
                 radius_scale: radius_scale.map(|scale| scale.clamp(10, 200)),
@@ -228,6 +239,8 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 sell_color,
                 visible,
                 cluster: cluster.clamped(),
+                mode,
+                show_size_text,
             }),
         }
     }
@@ -323,6 +336,8 @@ impl KlineStudy {
             sell_color: default_big_trades_sell_color(),
             visible: true,
             cluster: ClusterSettings::defaults(),
+            mode: ThresholdMode::Fixed,
+            show_size_text: false,
         },
     ];
 
@@ -445,6 +460,8 @@ impl KlineStudy {
                 buy_color,
                 sell_color,
                 cluster,
+                mode,
+                show_size_text,
                 ..
             } => Self::BigTrades {
                 threshold,
@@ -453,6 +470,8 @@ impl KlineStudy {
                 sell_color,
                 visible,
                 cluster,
+                mode,
+                show_size_text,
             },
         }
     }
@@ -537,6 +556,8 @@ impl KlineStudy {
                     sell_color: _,
                     visible,
                     cluster,
+                    mode,
+                    show_size_text: _,
                 },
                 Self::BigTrades {
                     threshold: previous_threshold,
@@ -545,10 +566,17 @@ impl KlineStudy {
                     sell_color: _,
                     visible: previous_visible,
                     cluster: previous_cluster,
+                    mode: previous_mode,
+                    show_size_text: _,
                 },
             ) => {
-                (threshold, visible, cluster)
-                    != (previous_threshold, previous_visible, previous_cluster)
+                (threshold, visible, cluster, mode)
+                    != (
+                        previous_threshold,
+                        previous_visible,
+                        previous_cluster,
+                        previous_mode,
+                    )
             }
             _ => true,
         }
@@ -717,7 +745,7 @@ impl KlineStudy {
         matches!(self, Self::TpoProfile { .. })
     }
 
-    pub const fn big_trades(self) -> Option<BigTradesConfig> {
+    pub fn big_trades(self) -> Option<BigTradesConfig> {
         match self {
             Self::BigTrades {
                 threshold,
@@ -725,10 +753,14 @@ impl KlineStudy {
                 buy_color,
                 sell_color,
                 cluster,
+                mode,
+                show_size_text,
                 ..
             } => Some(BigTradesConfig {
-                cluster,
+                cluster: cluster.for_threshold(mode),
                 threshold,
+                mode,
+                show_size_text,
                 radius_scale,
                 buy_color,
                 sell_color,
@@ -800,13 +832,20 @@ impl Display for KlineStudy {
                     "{source} TPO Profile ({anchor}, {letter_period})"
                 )
             }
-            Self::BigTrades { threshold, .. } => {
-                write!(
-                    formatter,
-                    "Big Trades ({})",
-                    big_trades_threshold_label(*threshold)
-                )
-            }
+            Self::BigTrades {
+                threshold, mode, ..
+            } => match mode {
+                ThresholdMode::Fixed => {
+                    write!(
+                        formatter,
+                        "Big Trades ({})",
+                        big_trades_threshold_label(*threshold)
+                    )
+                }
+                ThresholdMode::Auto(level) => {
+                    write!(formatter, "Big Trades (Auto {})", level.label())
+                }
+            },
         }
     }
 }
@@ -975,5 +1014,71 @@ mod tests {
             .expect("recurring profile");
         assert!(session.same_family(session));
         assert!(!session.same_family(recurring));
+    }
+
+    fn big_trades(mode: ThresholdMode, show_size_text: bool) -> KlineStudy {
+        match KlineStudy::ALL
+            .into_iter()
+            .find(|study| study.big_trades().is_some())
+            .expect("big trades study")
+        {
+            KlineStudy::BigTrades {
+                threshold,
+                radius_scale,
+                buy_color,
+                sell_color,
+                visible,
+                cluster,
+                ..
+            } => KlineStudy::BigTrades {
+                threshold,
+                radius_scale,
+                buy_color,
+                sell_color,
+                visible,
+                cluster,
+                mode,
+                show_size_text,
+            },
+            _ => unreachable!("big trades study"),
+        }
+    }
+
+    #[test]
+    fn big_trades_saved_before_modes_load_as_fixed() {
+        let study: KlineStudy =
+            serde_json::from_str(r#"{"BigTrades":{"threshold":50000}}"#).unwrap();
+        let config = study.big_trades().unwrap();
+        assert_eq!(config.mode, ThresholdMode::Fixed);
+        assert!(!config.show_size_text);
+        assert_eq!(config.threshold, 50_000);
+    }
+
+    #[test]
+    fn big_trades_auto_mode_round_trips() {
+        let study = big_trades(ThresholdMode::Auto(AutoLevel::Medium), true);
+        let json = serde_json::to_string(&study).unwrap();
+        let loaded: KlineStudy = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, study);
+        assert_eq!(loaded.to_string(), "Big Trades (Auto medium)");
+    }
+
+    #[test]
+    fn big_trades_auto_forces_clustering_only_when_read() {
+        let study = big_trades(ThresholdMode::Auto(AutoLevel::Strong), false);
+        assert!(study.big_trades().unwrap().cluster.enabled);
+        // The saved study keeps the user's own choice.
+        let KlineStudy::BigTrades { cluster, .. } = study else {
+            panic!("big trades study");
+        };
+        assert!(!cluster.enabled);
+    }
+
+    #[test]
+    fn big_trades_mode_change_reconfigures_but_size_text_does_not() {
+        let fixed = big_trades(ThresholdMode::Fixed, false);
+        let auto = big_trades(ThresholdMode::Auto(AutoLevel::Medium), false);
+        assert!(auto.requires_reconfiguration(fixed));
+        assert!(!big_trades(ThresholdMode::Fixed, true).requires_reconfiguration(fixed));
     }
 }

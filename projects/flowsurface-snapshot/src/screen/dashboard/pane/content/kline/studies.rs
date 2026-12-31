@@ -7,7 +7,7 @@ use crate::widget::chart::kline::studies::{
 };
 use crate::widget::chart::kline::{KlineWidget, StudiesLegend, StudyLegendRow};
 use data::chart::Basis;
-use data::chart::kline::ClusterSettings;
+use data::chart::kline::BigTradesSetup;
 use data::chart::kline::studies::analysis::AnalysisCache;
 use data::chart::kline::{
     FetchBatch, FetchRange, KlineData, SettingsSnapshot, TpoBoundaryEdits, TpoProfileStatus,
@@ -67,11 +67,15 @@ impl Default for StudyState {
 }
 
 impl StudyState {
-    fn active_big_trades(&self) -> Option<(u64, ClusterSettings)> {
+    fn active_big_trades(&self) -> Option<BigTradesSetup> {
         self.active()
             .filter(|study| study.visible())
             .find_map(|study| study.big_trades())
-            .map(|config| (config.threshold, config.cluster))
+            .map(|config| BigTradesSetup {
+                cluster: config.cluster,
+                mode: config.mode,
+                fixed: config.threshold,
+            })
     }
 
     pub(super) fn configure_caches(

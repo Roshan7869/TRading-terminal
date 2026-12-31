@@ -7,11 +7,11 @@ use crate::{
 };
 use data::chart::kline::studies::analysis::NodeSettings;
 use data::chart::kline::{
-    ClusterSettings, KlineStudy, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
+    AutoLevel, AutoStatus, ClusterSettings, KlineStudy, MAX_CLUSTER_TICKS, MAX_CLUSTER_WINDOW_MS,
     MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
-    MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_TPO_VALUE_AREA_PERCENT,
+    MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD, MIN_TPO_VALUE_AREA_PERCENT,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource,
-    TpoAnchor, TpoColorConfig, VolumeProfileColorConfig, VolumeProfileSchedule,
+    ThresholdMode, TpoAnchor, TpoColorConfig, VolumeProfileColorConfig, VolumeProfileSchedule,
     big_trades_step_count, big_trades_step_for_threshold, big_trades_threshold_at_step,
     big_trades_threshold_label,
 };
@@ -27,6 +27,7 @@ pub fn view(
     basis: data::chart::Basis,
     theme_accents: ThemeAccents,
     tab: inspector::InspectorTab,
+    auto_status: Option<AutoStatus>,
 ) -> Option<Element<'static, KlineStudy>> {
     if tab == inspector::InspectorTab::Source
         || (tab == inspector::InspectorTab::Inputs
@@ -41,7 +42,13 @@ pub fn view(
         return None;
     }
 
-    Some(kline_study_config_view(&study, basis, theme_accents, tab))
+    Some(kline_study_config_view(
+        &study,
+        basis,
+        theme_accents,
+        tab,
+        auto_status,
+    ))
 }
 
 fn study_setting<'a, M>(
@@ -279,29 +286,235 @@ fn big_trades_color_settings<'a>(
     .into()
 }
 
-fn big_trades_threshold_slider<'a>(
+/// Every field of a big trades study, so each control writes the whole study back.
+#[derive(Clone, Copy)]
+struct BigTradesSettings {
     threshold: u64,
+    mode: ThresholdMode,
+    show_size_text: bool,
     radius_scale: Option<i32>,
     buy_color: ThemeColor,
     sell_color: ThemeColor,
     visible: bool,
     cluster: ClusterSettings,
-) -> Element<'a, KlineStudy> {
+}
+
+impl BigTradesSettings {
+    fn study(self) -> KlineStudy {
+        KlineStudy::BigTrades {
+            threshold: self.threshold,
+            mode: self.mode,
+            show_size_text: self.show_size_text,
+            radius_scale: self.radius_scale,
+            buy_color: self.buy_color,
+            sell_color: self.sell_color,
+            visible: self.visible,
+            cluster: self.cluster,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeChoice {
+    Fixed,
+    Auto(AutoLevel),
+}
+
+impl ModeChoice {
+    const ALL: [Self; 4] = [
+        Self::Fixed,
+        Self::Auto(AutoLevel::Low),
+        Self::Auto(AutoLevel::Medium),
+        Self::Auto(AutoLevel::Strong),
+    ];
+
+    fn of(mode: ThresholdMode) -> Self {
+        match mode {
+            ThresholdMode::Fixed => Self::Fixed,
+            ThresholdMode::Auto(level) => Self::Auto(level),
+        }
+    }
+
+    fn mode(self) -> ThresholdMode {
+        match self {
+            Self::Fixed => ThresholdMode::Fixed,
+            Self::Auto(level) => ThresholdMode::Auto(level),
+        }
+    }
+}
+
+impl std::fmt::Display for ModeChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed => write!(formatter, "Fixed"),
+            Self::Auto(level) => write!(formatter, "Auto {}", level.label()),
+        }
+    }
+}
+
+fn big_trades_threshold_slider<'a>(settings: BigTradesSettings) -> Element<'a, KlineStudy> {
     classic_slider_row(
         Some(text("Size filter")),
         0..=big_trades_step_count().saturating_sub(1) as u32,
-        big_trades_step_for_threshold(threshold) as u32,
-        move |step| KlineStudy::BigTrades {
-            threshold: big_trades_threshold_at_step(step as usize),
-            radius_scale,
-            buy_color,
-            sell_color,
-            visible,
-            cluster,
+        big_trades_step_for_threshold(settings.threshold) as u32,
+        move |step| {
+            BigTradesSettings {
+                threshold: big_trades_threshold_at_step(step as usize),
+                ..settings
+            }
+            .study()
         },
         |step| big_trades_threshold_label(big_trades_threshold_at_step(*step as usize)),
         Some(1),
     )
+}
+
+fn big_trades_auto_notes<'a>(
+    level: AutoLevel,
+    fixed: u64,
+    status: Option<AutoStatus>,
+) -> Element<'a, KlineStudy> {
+    let mut notes = column![
+        crate::widget::text::body(format!("About {} bubbles per hour", level.per_hour())),
+        crate::widget::text::body(format!(
+            "The lowest limit is ${}.",
+            data::util::abbr_large_numbers(MIN_BIG_TRADES_THRESHOLD as f64)
+        )),
+    ]
+    .spacing(8);
+    if let Some(AutoStatus::Learning {
+        covered_hours,
+        samples,
+    }) = status
+    {
+        notes = notes.push(crate::widget::text::body(format!(
+            "Learning: {covered_hours:.1} of 2 hours, {samples} of 1,000 trade groups. Fixed limit ${} is used until then.",
+            data::util::abbr_large_numbers(fixed as f64)
+        )));
+    }
+    notes.into()
+}
+
+fn big_trades_inputs<'a>(
+    settings: BigTradesSettings,
+    auto_status: Option<AutoStatus>,
+) -> Element<'a, KlineStudy> {
+    let mode_picker = pick_list(
+        ModeChoice::ALL,
+        Some(ModeChoice::of(settings.mode)),
+        move |choice: ModeChoice| {
+            BigTradesSettings {
+                mode: choice.mode(),
+                ..settings
+            }
+            .study()
+        },
+    );
+    let mut inputs =
+        column![study_setting("Mode", mode_picker)].spacing(inspector::MODAL_SECTION_SPACING);
+    match settings.mode {
+        ThresholdMode::Fixed => inputs = inputs.push(big_trades_threshold_slider(settings)),
+        ThresholdMode::Auto(level) => {
+            inputs = inputs.push(big_trades_auto_notes(
+                level,
+                settings.threshold,
+                auto_status,
+            ));
+        }
+    }
+
+    // Auto measures clusters, so the checkbox is on and cannot be turned off.
+    let auto = matches!(settings.mode, ThresholdMode::Auto(_));
+    let cluster = settings.cluster;
+    let clustering = cluster.enabled || auto;
+    let on_cluster_change = move |cluster| {
+        BigTradesSettings {
+            cluster,
+            ..settings
+        }
+        .study()
+    };
+    let toggle = checkbox(clustering).label("Cluster nearby trades");
+    let toggle = if auto {
+        toggle
+    } else {
+        toggle.on_toggle(move |enabled| on_cluster_change(ClusterSettings { enabled, ..cluster }))
+    };
+    let mut cluster_controls = column![toggle].spacing(8);
+    if auto {
+        cluster_controls =
+            cluster_controls.push(crate::widget::text::body("Auto turns clustering on."));
+    }
+    if clustering {
+        cluster_controls = cluster_controls
+            .push(classic_slider_row(
+                Some(crate::widget::text::body("Within")),
+                50..=MAX_CLUSTER_WINDOW_MS,
+                cluster.window_ms,
+                move |window_ms| {
+                    on_cluster_change(ClusterSettings {
+                        window_ms,
+                        ..cluster
+                    })
+                },
+                |value| format!("{value} ms"),
+                Some(50),
+            ))
+            .push(classic_slider_row(
+                Some(crate::widget::text::body("Price reach")),
+                0..=MAX_CLUSTER_TICKS,
+                cluster.ticks,
+                move |ticks| on_cluster_change(ClusterSettings { ticks, ..cluster }),
+                |value| format!("{value} ticks"),
+                Some(1),
+            ))
+            .push(
+                checkbox(cluster.pie)
+                    .label("Pie for buy and sell in one spot")
+                    .on_toggle(move |pie| on_cluster_change(ClusterSettings { pie, ..cluster })),
+            );
+    }
+    let cluster_section = study_setting("Clustering", cluster_controls);
+
+    let on_radius_change = move |radius_scale| {
+        BigTradesSettings {
+            radius_scale,
+            ..settings
+        }
+        .study()
+    };
+    let mut radius_controls = column![
+        checkbox(settings.radius_scale.is_some())
+            .label("Dynamic circle radius")
+            .on_toggle(move |dynamic| on_radius_change(dynamic.then_some(100))),
+    ]
+    .spacing(8);
+    if let Some(scale) = settings.radius_scale {
+        radius_controls = radius_controls.push(classic_slider_row(
+            Some(crate::widget::text::body("Circle radius scaling")),
+            10..=200,
+            scale,
+            move |value| on_radius_change(Some(value)),
+            |value| format!("{}%", value),
+            Some(10),
+        ));
+    }
+    radius_controls = radius_controls.push(
+        checkbox(settings.show_size_text)
+            .label("Show size in bubbles")
+            .on_toggle(move |show_size_text| {
+                BigTradesSettings {
+                    show_size_text,
+                    ..settings
+                }
+                .study()
+            }),
+    );
+    let radius_section = study_setting("Visualization", radius_controls);
+
+    column![inputs, radius_section, cluster_section]
+        .spacing(inspector::MODAL_SECTION_SPACING)
+        .into()
 }
 
 fn kline_study_config_view<'a>(
@@ -309,6 +522,7 @@ fn kline_study_config_view<'a>(
     basis: data::chart::Basis,
     theme_accents: ThemeAccents,
     tab: inspector::InspectorTab,
+    auto_status: Option<AutoStatus>,
 ) -> Element<'a, KlineStudy> {
     match study {
         KlineStudy::VolumeProfile {
@@ -422,121 +636,37 @@ fn kline_study_config_view<'a>(
         }
         KlineStudy::BigTrades {
             threshold,
+            mode,
+            show_size_text,
             radius_scale,
             buy_color,
             sell_color,
             visible,
             cluster,
         } => {
-            let cluster = *cluster;
-            let threshold = *threshold;
-            let radius_scale = *radius_scale;
-            let buy_color = *buy_color;
-            let sell_color = *sell_color;
-            let visible = *visible;
+            let settings = BigTradesSettings {
+                threshold: *threshold,
+                mode: *mode,
+                show_size_text: *show_size_text,
+                radius_scale: *radius_scale,
+                buy_color: *buy_color,
+                sell_color: *sell_color,
+                visible: *visible,
+                cluster: *cluster,
+            };
             match tab {
-                inspector::InspectorTab::Inputs => {
-                    let slider = big_trades_threshold_slider(
-                        threshold,
-                        radius_scale,
-                        buy_color,
-                        sell_color,
-                        visible,
-                        cluster,
-                    );
-                    let on_cluster_change = move |cluster| KlineStudy::BigTrades {
-                        threshold,
-                        radius_scale,
-                        buy_color,
-                        sell_color,
-                        visible,
-                        cluster,
-                    };
-                    let mut cluster_controls = column![
-                        checkbox(cluster.enabled)
-                            .label("Cluster nearby trades")
-                            .on_toggle(move |enabled| on_cluster_change(ClusterSettings {
-                                enabled,
-                                ..cluster
-                            })),
-                    ]
-                    .spacing(8);
-                    if cluster.enabled {
-                        cluster_controls = cluster_controls
-                            .push(classic_slider_row(
-                                Some(crate::widget::text::body("Within")),
-                                50..=MAX_CLUSTER_WINDOW_MS,
-                                cluster.window_ms,
-                                move |window_ms| {
-                                    on_cluster_change(ClusterSettings {
-                                        window_ms,
-                                        ..cluster
-                                    })
-                                },
-                                |value| format!("{value} ms"),
-                                Some(50),
-                            ))
-                            .push(classic_slider_row(
-                                Some(crate::widget::text::body("Price reach")),
-                                0..=MAX_CLUSTER_TICKS,
-                                cluster.ticks,
-                                move |ticks| {
-                                    on_cluster_change(ClusterSettings { ticks, ..cluster })
-                                },
-                                |value| format!("{value} ticks"),
-                                Some(1),
-                            ))
-                            .push(
-                                checkbox(cluster.pie)
-                                    .label("Pie for buy and sell in one spot")
-                                    .on_toggle(move |pie| {
-                                        on_cluster_change(ClusterSettings { pie, ..cluster })
-                                    }),
-                            );
-                    }
-                    let cluster_section = study_setting("Clustering", cluster_controls);
-
-                    let on_radius_change = move |radius_scale| KlineStudy::BigTrades {
-                        threshold,
-                        radius_scale,
-                        buy_color,
-                        sell_color,
-                        visible,
-                        cluster,
-                    };
-                    let mut radius_controls = column![
-                        checkbox(radius_scale.is_some())
-                            .label("Dynamic circle radius")
-                            .on_toggle(move |dynamic| on_radius_change(dynamic.then_some(100))),
-                    ]
-                    .spacing(8);
-                    if let Some(scale) = radius_scale {
-                        radius_controls = radius_controls.push(classic_slider_row(
-                            Some(crate::widget::text::body("Circle radius scaling")),
-                            10..=200,
-                            scale,
-                            move |value| on_radius_change(Some(value)),
-                            |value| format!("{}%", value),
-                            Some(10),
-                        ));
-                    }
-                    let radius_section = study_setting("Visualization", radius_controls);
-
-                    column![slider, radius_section, cluster_section]
-                        .spacing(inspector::MODAL_SECTION_SPACING)
-                        .into()
-                }
+                inspector::InspectorTab::Inputs => big_trades_inputs(settings, auto_status),
                 inspector::InspectorTab::Style => big_trades_color_settings(
-                    buy_color,
-                    sell_color,
+                    settings.buy_color,
+                    settings.sell_color,
                     theme_accents,
-                    move |buy_color, sell_color| KlineStudy::BigTrades {
-                        threshold,
-                        radius_scale,
-                        buy_color,
-                        sell_color,
-                        visible,
-                        cluster,
+                    move |buy_color, sell_color| {
+                        BigTradesSettings {
+                            buy_color,
+                            sell_color,
+                            ..settings
+                        }
+                        .study()
                     },
                 ),
                 inspector::InspectorTab::Source => column![].into(),

@@ -5,7 +5,14 @@ use exchange::{
     unit::{Price, PriceStep, Qty, qty::volume_size_unit},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+
+pub mod auto_threshold;
+pub mod clusterer;
+
+pub use auto_threshold::{AutoLevel, AutoStatus, ThresholdMode};
+
+use auto_threshold::AutoThreshold;
+use clusterer::{Limit, MarketCtx, TradeClusterer};
 
 pub const DEFAULT_BIG_TRADES_THRESHOLD: u64 = 2_500_000;
 pub const MIN_BIG_TRADES_THRESHOLD: u64 = 10_000;
@@ -86,12 +93,6 @@ pub const DEFAULT_CLUSTER_TICKS: u32 = 5;
 pub const MAX_CLUSTER_WINDOW_MS: u32 = 5_000;
 pub const MAX_CLUSTER_TICKS: u32 = 100;
 
-/// A cluster is a burst when its trade rate over the cluster window reaches
-/// this multiple of the recent average.
-const BURST_RATE_MULTIPLE: f64 = 4.0;
-const BURST_MIN_TRADES: u32 = 5;
-const BASELINE_SECONDS: u64 = 60;
-const MIN_BASELINE_SECONDS: u64 = 10;
 /// Trades further behind the newest one than this are backfilled history.
 const HISTORY_SLACK_MS: u64 = 5_000;
 
@@ -124,6 +125,14 @@ impl ClusterSettings {
         }
     }
 
+    /// Auto limits are measured on clusters, so auto turns clustering on.
+    pub fn for_threshold(self, mode: ThresholdMode) -> Self {
+        Self {
+            enabled: self.enabled || matches!(mode, ThresholdMode::Auto(_)),
+            ..self
+        }
+    }
+
     /// Whether both settings bucket trades identically.
     fn same_buckets(self, other: Self) -> bool {
         self.enabled == other.enabled
@@ -137,10 +146,21 @@ impl Default for ClusterSettings {
     }
 }
 
+/// What the bubble cache is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BigTradesSetup {
+    pub cluster: ClusterSettings,
+    pub mode: ThresholdMode,
+    /// The fixed limit, also used while an automatic one is still learning.
+    pub fixed: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BigTradesConfig {
     pub cluster: ClusterSettings,
     pub threshold: u64,
+    pub mode: ThresholdMode,
+    pub show_size_text: bool,
     pub radius_scale: Option<i32>,
     pub buy_color: ThemeColor,
     pub sell_color: ThemeColor,
@@ -163,101 +183,52 @@ pub struct BigTradeEntry {
     pub side: AggressorSide,
     pub count: u32,
     pub burst: bool,
+    /// The limit in effect when the cluster opened.
+    pub limit: f64,
+    pub auto_limit: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct OpenCluster {
-    entry: BigTradeEntry,
-    anchor: Price,
-    /// Base-asset size, the weight of the average price.
-    base: f64,
-    /// Average trades per second before the cluster began, when known.
-    baseline: Option<f64>,
-    emitted: bool,
-}
-
-/// Trades per second over the last minute of completed seconds.
-#[derive(Clone, Debug, Default)]
-struct TradeRate {
-    first_second: Option<u64>,
-    seconds: VecDeque<(u64, u32)>,
-    total: u64,
-}
-
-impl TradeRate {
-    fn push(&mut self, time: UnixMs) {
-        let second = time.as_u64() / 1_000;
-        // A silence longer than the whole window may be a lost feed, so the
-        // average starts over instead of counting it as quiet.
-        if self
-            .seconds
-            .back()
-            .is_some_and(|&(last, _)| last + BASELINE_SECONDS < second)
-        {
-            *self = Self::default();
-        }
-        self.first_second.get_or_insert(second);
-        match self.seconds.back_mut() {
-            Some((last, count)) if *last >= second => *count += 1,
-            _ => self.seconds.push_back((second, 1)),
-        }
-        self.total += 1;
-        while let Some(&(oldest, count)) = self.seconds.front()
-            && oldest + BASELINE_SECONDS < second
-        {
-            self.seconds.pop_front();
-            self.total -= u64::from(count);
-        }
-    }
-
-    /// Average before the second containing `time`; `None` without enough
-    /// history.
-    fn average_before(&self, time: UnixMs) -> Option<f64> {
-        let second = time.as_u64() / 1_000;
-        let covered = second
-            .checked_sub(self.first_second?)?
-            .min(BASELINE_SECONDS);
-        if covered < MIN_BASELINE_SECONDS {
-            return None;
-        }
-        let trades: u64 = self
-            .seconds
-            .iter()
-            .filter(|(at, _)| *at < second && *at + covered >= second)
-            .map(|(_, count)| u64::from(*count))
-            .sum();
-        (trades > 0).then(|| trades as f64 / covered as f64)
-    }
+#[derive(Clone)]
+struct AutoState {
+    hours: AutoThreshold,
+    level: AutoLevel,
 }
 
 #[derive(Clone)]
 pub(crate) struct BigTradesCache {
-    threshold: u64,
+    mode: ThresholdMode,
+    fixed: u64,
     cluster: ClusterSettings,
     entries: Vec<BigTradeEntry>,
     consumed: usize,
-    /// Latest cluster of each direction: buy, sell, unknown.
-    open: [Option<OpenCluster>; 3],
-    rate: TradeRate,
+    clusterer: TradeClusterer,
+    auto: Option<AutoState>,
     newest: UnixMs,
 }
 
 impl BigTradesCache {
     pub(crate) fn new(
-        threshold: u64,
-        cluster: ClusterSettings,
+        setup: BigTradesSetup,
         trades: &[Trade],
         raw_base: usize,
         ticker_info: &TickerInfo,
         basis: Basis,
     ) -> Self {
+        let cluster = setup.cluster.for_threshold(setup.mode);
         let mut cache = Self {
-            threshold,
+            mode: setup.mode,
+            fixed: setup.fixed,
             cluster,
             entries: Vec::new(),
             consumed: 0,
-            open: [None; 3],
-            rate: TradeRate::default(),
+            clusterer: TradeClusterer::new(cluster),
+            auto: match setup.mode {
+                ThresholdMode::Fixed => None,
+                ThresholdMode::Auto(level) => Some(AutoState {
+                    hours: AutoThreshold::new(MIN_BIG_TRADES_THRESHOLD as f64),
+                    level,
+                }),
+            },
             newest: UnixMs::new(0),
         };
         cache.fold(trades, raw_base, ticker_info, basis);
@@ -265,8 +236,19 @@ impl BigTradesCache {
     }
 
     /// Whether this cache already holds the buckets these settings ask for.
-    pub(crate) fn matches(&self, threshold: u64, cluster: ClusterSettings) -> bool {
-        self.threshold == threshold && self.cluster.same_buckets(cluster)
+    pub(crate) fn matches(&self, setup: BigTradesSetup) -> bool {
+        self.mode == setup.mode
+            && self.fixed == setup.fixed
+            && self
+                .cluster
+                .same_buckets(setup.cluster.for_threshold(setup.mode))
+    }
+
+    /// Learning progress of the automatic limit at the newest trade.
+    pub(crate) fn auto_status(&self) -> Option<AutoStatus> {
+        self.auto
+            .as_ref()
+            .map(|auto| auto.hours.status(self.newest))
     }
 
     pub(crate) fn in_time_range(&self, start: UnixMs, end: UnixMs) -> &[BigTradeEntry] {
@@ -303,22 +285,14 @@ impl BigTradesCache {
     pub(crate) fn drop_before(&mut self, new_base: usize, dropped: usize) {
         self.entries.retain(|entry| entry.index >= new_base);
         self.consumed = self.consumed.saturating_sub(dropped);
-        for slot in &mut self.open {
-            if slot.is_some_and(|open| open.entry.index < new_base) {
-                *slot = None;
-            }
-        }
+        self.clusterer.close_where(|entry| entry.index >= new_base);
     }
 
     /// Time-basis counterpart of [`Self::drop_before`], keyed by trade time.
     pub(crate) fn drop_before_time(&mut self, first: UnixMs, dropped: usize) {
         self.entries.retain(|entry| entry.time >= first);
         self.consumed = self.consumed.saturating_sub(dropped);
-        for slot in &mut self.open {
-            if slot.is_some_and(|open| open.entry.time < first) {
-                *slot = None;
-            }
-        }
+        self.clusterer.close_where(|entry| entry.time >= first);
     }
 
     fn fold_single(
@@ -332,7 +306,7 @@ impl BigTradesCache {
         let previous_len = self.entries.len();
         let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
         let market_type = ticker_info.market_type();
-        let threshold = self.threshold as f64;
+        let threshold = self.fixed as f64;
         self.entries.extend(
             trades[start..]
                 .iter()
@@ -351,6 +325,8 @@ impl BigTradesCache {
                         side: trade.side,
                         count: 1,
                         burst: false,
+                        limit: threshold,
+                        auto_limit: false,
                     })
                 }),
         );
@@ -402,73 +378,34 @@ impl BigTradesCache {
         ticker_info: &TickerInfo,
         basis: Basis,
     ) {
-        let slot = if trade.side == AggressorSide::Unknown {
-            2
-        } else {
-            usize::from(trade.side.is_sell())
+        if let Some(auto) = self.auto.as_mut() {
+            auto.hours.observe_time(trade.time);
+        }
+        let market = MarketCtx {
+            tick_units: PriceStep::from(ticker_info.min_ticksize).units,
+            market_type: ticker_info.market_type(),
+            size_in_quote: volume_size_unit() == SizeUnit::Quote,
         };
-        let notional = ticker_info.market_type().qty_in_quote_value(
-            trade.qty,
-            trade.price,
-            volume_size_unit() == SizeUnit::Quote,
-        );
-        let tick = PriceStep::from(ticker_info.min_ticksize).units;
-        let reach = tick.saturating_mul(i64::from(self.cluster.ticks));
-        let window_ms = u64::from(self.cluster.window_ms);
-        let price = trade.price.to_f64();
-        let base = if price > 0.0 { notional / price } else { 0.0 };
-
-        let joins = self.open[slot].is_some_and(|open| {
-            trade.time >= open.entry.time
-                && trade.time.as_u64() - open.entry.time.as_u64() <= window_ms
-                && trade.price.units.abs_diff(open.anchor.units) <= reach.unsigned_abs()
-        });
-
-        let mut cluster = match self.open[slot] {
-            Some(mut open) if joins => {
-                let entry = &mut open.entry;
-                entry.last_time = entry.last_time.max(trade.time);
-                entry.count = entry.count.saturating_add(1);
-                entry.qty = Qty::from_units(entry.qty.units.saturating_add(trade.qty.units));
-                entry.notional += notional;
-                if entry.side != trade.side {
-                    entry.side = AggressorSide::inferred(entry.side.is_sell());
-                }
-                open.base += base;
-                if open.base > 0.0 {
-                    entry.price = Price::from_f64(entry.notional / open.base);
-                }
-                open
-            }
-            _ => OpenCluster {
-                entry: BigTradeEntry {
-                    index,
-                    time: trade.time,
-                    last_time: trade.time,
-                    price: trade.price,
-                    qty: trade.qty,
-                    notional,
-                    is_sell: trade.is_sell,
-                    side: trade.side,
-                    count: 1,
-                    burst: false,
-                },
-                anchor: trade.price,
-                base,
-                baseline: self.rate.average_before(trade.time),
-                emitted: false,
+        let fixed = self.fixed;
+        let auto = &mut self.auto;
+        let limit_at = |time: UnixMs| match auto
+            .as_mut()
+            .and_then(|auto| auto.hours.limit_at(time, auto.level))
+        {
+            Some(value) => Limit { value, auto: true },
+            None => Limit {
+                value: fixed as f64,
+                auto: false,
             },
         };
-        self.rate.push(trade.time);
-        self.newest = self.newest.max(trade.time);
+        let push = self.clusterer.push(index, trade, market, limit_at);
 
-        cluster.entry.burst = cluster.entry.count >= BURST_MIN_TRADES
-            && cluster.baseline.is_some_and(|average| {
-                f64::from(cluster.entry.count) * 1_000.0 / window_ms as f64
-                    >= BURST_RATE_MULTIPLE * average
-            });
-
-        if cluster.emitted || cluster.entry.notional >= self.threshold as f64 {
+        if let Some(replaced) = push.replaced
+            && let Some(auto) = self.auto.as_mut()
+        {
+            auto.hours.insert_sample(replaced.time, replaced.notional);
+        }
+        if push.emitted {
             let by_time = basis.is_time();
             let key = |entry: &BigTradeEntry| {
                 (
@@ -476,20 +413,21 @@ impl BigTradesCache {
                     entry.index,
                 )
             };
-            match self.entries.binary_search_by_key(&key(&cluster.entry), key) {
-                Ok(at) => self.entries[at] = cluster.entry,
-                Err(at) => self.entries.insert(at, cluster.entry),
+            match self.entries.binary_search_by_key(&key(&push.entry), key) {
+                Ok(at) => self.entries[at] = push.entry,
+                Err(at) => self.entries.insert(at, push.entry),
             }
-            cluster.emitted = true;
         }
-        self.open[slot] = Some(cluster);
+        self.newest = self.newest.max(trade.time);
     }
 
     fn reset_clusters(&mut self) {
         self.entries.clear();
-        self.open = [None; 3];
-        self.rate = TradeRate::default();
+        self.clusterer.reset();
         self.newest = UnixMs::new(0);
+        if let Some(auto) = self.auto.as_mut() {
+            auto.hours.reset();
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -502,6 +440,7 @@ impl BigTradesCache {
 mod tests {
     use super::*;
     use crate::chart::kline::KlineStudy;
+    use auto_threshold::HOUR_MS;
     use exchange::{Ticker, Timeframe, adapter::Exchange};
 
     const BUY: AggressorSide = AggressorSide::NativeBuy;
@@ -536,8 +475,24 @@ mod tests {
 
     const BASIS: Basis = Basis::Time(Timeframe::M1);
 
+    fn fixed(threshold: u64, cluster: ClusterSettings) -> BigTradesSetup {
+        BigTradesSetup {
+            cluster,
+            mode: ThresholdMode::Fixed,
+            fixed: threshold,
+        }
+    }
+
+    fn auto(level: AutoLevel) -> BigTradesSetup {
+        BigTradesSetup {
+            cluster: settings(false),
+            mode: ThresholdMode::Auto(level),
+            fixed: 50_000,
+        }
+    }
+
     fn build(threshold: u64, trades: &[Trade]) -> BigTradesCache {
-        BigTradesCache::new(threshold, settings(true), trades, 0, &info(), BASIS)
+        BigTradesCache::new(fixed(threshold, settings(true)), trades, 0, &info(), BASIS)
     }
 
     fn summary(cache: &BigTradesCache) -> Vec<(u64, u32, Qty, bool)> {
@@ -545,6 +500,15 @@ mod tests {
             .entries
             .iter()
             .map(|e| (e.time.as_u64(), e.count, e.qty, e.burst))
+            .collect()
+    }
+
+    /// Entries by time with their limits, for comparing runs with other arrival orders.
+    fn limits(cache: &BigTradesCache) -> Vec<(u64, u64, bool)> {
+        cache
+            .entries
+            .iter()
+            .map(|e| (e.time.as_u64(), e.limit.to_bits(), e.auto_limit))
             .collect()
     }
 
@@ -565,7 +529,7 @@ mod tests {
         assert_eq!(entry.last_time, UnixMs::new(1_200));
 
         // Off keeps per-trade filtering.
-        let off = BigTradesCache::new(250, settings(false), &trades, 0, &info(), BASIS);
+        let off = BigTradesCache::new(fixed(250, settings(false)), &trades, 0, &info(), BASIS);
         assert_eq!(off.entries.len(), 1);
         assert_eq!(off.entries[0].qty, Qty::from_f64(301.2));
     }
@@ -643,7 +607,7 @@ mod tests {
             trade(1_002, BUY, 100.0, 500.0),
         ];
         let basis = Basis::Tick(data_tick());
-        let cache = BigTradesCache::new(500, settings(true), &trades, 0, &info(), basis);
+        let cache = BigTradesCache::new(fixed(500, settings(true)), &trades, 0, &info(), basis);
         let indices: Vec<_> = cache.entries.iter().map(|e| e.index).collect();
         assert_eq!(indices, vec![0, 1]);
     }
@@ -683,6 +647,102 @@ mod tests {
             .collect();
         trades.extend((0..5).map(|i| trade(630_000 + i, BUY, 100.0, 1.0)));
         assert!(!build(0, &trades).entries.last().unwrap().burst);
+    }
+
+    /// Five hours of trades, one every two seconds, sizes $1K to $100K.
+    fn long_tape() -> Vec<Trade> {
+        (0..9_000)
+            .map(|i| {
+                let side = if (i * 7) % 10 < 6 { BUY } else { SELL };
+                let qty = 1_000.0 + ((i * 7_919) % 99_000) as f64;
+                trade(i * 2_000, side, 100.0 + (i % 5) as f64 * 0.1, qty)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn auto_batches_match_a_single_batch() {
+        let trades = long_tape();
+        let whole = BigTradesCache::new(auto(AutoLevel::Medium), &trades, 0, &info(), BASIS);
+        assert!(whole.entries.iter().any(|e| e.auto_limit));
+
+        let mut pieces = BigTradesCache::new(auto(AutoLevel::Medium), &[], 0, &info(), BASIS);
+        for end in 1..=trades.len() {
+            pieces.fold(&trades[..end], 0, &info(), BASIS);
+        }
+        assert_eq!(summary(&whole), summary(&pieces));
+        assert_eq!(limits(&whole), limits(&pieces));
+    }
+
+    #[test]
+    fn auto_backfill_matches_an_in_order_load() {
+        let trades = long_tape();
+        let half = trades.len() / 2;
+        let mut arrival = trades[half..].to_vec();
+        arrival.extend_from_slice(&trades[..half]);
+
+        let in_order = BigTradesCache::new(auto(AutoLevel::Medium), &trades, 0, &info(), BASIS);
+        let mut backfilled =
+            BigTradesCache::new(auto(AutoLevel::Medium), &arrival[..half], 0, &info(), BASIS);
+        backfilled.fold(&arrival, 0, &info(), BASIS);
+        assert_eq!(limits(&backfilled), limits(&in_order));
+        assert_eq!(summary(&backfilled), summary(&in_order));
+    }
+
+    #[test]
+    fn auto_learning_uses_the_fixed_limit_and_turns_clustering_on() {
+        let trades = long_tape();
+        // Ten minutes of trades cannot cover two hours.
+        let cache = BigTradesCache::new(auto(AutoLevel::Low), &trades[..300], 0, &info(), BASIS);
+        assert!(cache.cluster.enabled);
+        assert!(!cache.entries.is_empty());
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|e| !e.auto_limit && e.limit == 50_000.0)
+        );
+        assert!(matches!(
+            cache.auto_status(),
+            Some(AutoStatus::Learning { .. })
+        ));
+    }
+
+    #[test]
+    fn adding_trades_does_not_move_a_frozen_hour() {
+        let trades = long_tape();
+        // Three hours in: hour two is complete and its limits are frozen.
+        let end = 5_400;
+        let prefix = BigTradesCache::new(auto(AutoLevel::Low), &trades[..end], 0, &info(), BASIS);
+        let whole = BigTradesCache::new(auto(AutoLevel::Low), &trades, 0, &info(), BASIS);
+        let last_start = trades[end - 1].time.as_u64();
+        let settled: Vec<_> = prefix
+            .entries
+            .iter()
+            .filter(|e| e.time.as_u64() + 1_000 < last_start && e.time.as_u64() >= 2 * HOUR_MS)
+            .collect();
+        assert!(settled.iter().any(|e| e.auto_limit));
+        for entry in settled {
+            let same = whole
+                .entries
+                .iter()
+                .find(|e| e.time == entry.time && e.index == entry.index)
+                .expect("settled entry");
+            assert_eq!(
+                (same.limit, same.auto_limit),
+                (entry.limit, entry.auto_limit)
+            );
+        }
+    }
+
+    #[test]
+    fn switching_mode_rebuilds_the_cache() {
+        let cache = build(50_000, &[]);
+        assert!(cache.matches(fixed(50_000, settings(true))));
+        assert!(!cache.matches(auto(AutoLevel::Medium)));
+        let auto_cache = BigTradesCache::new(auto(AutoLevel::Medium), &[], 0, &info(), BASIS);
+        assert!(auto_cache.matches(auto(AutoLevel::Medium)));
+        assert!(!auto_cache.matches(auto(AutoLevel::Strong)));
     }
 
     #[test]

@@ -12,10 +12,10 @@ use data::{
         heatmap::Config as HeatmapConfig,
         heatmap::indicators::HeatmapIndicatorConfig,
         kline::{
-            ChartOptions, ChartSettings, Config as KlineConfig, FootprintConfig,
+            AutoLevel, ChartOptions, ChartSettings, Config as KlineConfig, FootprintConfig,
             FootprintImbalanceConfig, FootprintPocConfig, IndicatorConfig, IndicatorId,
             IndicatorInstance, IndicatorInstanceId, KlineStudy, LegendVisibility,
-            OrderFlowSignalConfig, PanelConfig, SettingsSnapshot, StudyDataSource,
+            OrderFlowSignalConfig, PanelConfig, SettingsSnapshot, StudyDataSource, ThresholdMode,
             VolumeProfileSchedule, composition::ChartComposition, panel_config_from_spec,
             studies::analysis::NodeSettings,
         },
@@ -61,9 +61,11 @@ impl WorkspaceTemplate {
         match self {
             Self::Context => "4h, 1h and 15m charts with session profile, VWAP and 30m TPO",
             Self::Liquidity => "Large heatmap with walls and icebergs, ladder and tape",
-            Self::Footprint => "5m bid x ask footprint with imbalance, signals, CVD and delta",
+            Self::Footprint => {
+                "5m bid x ask footprint with imbalance, signals, CVD, delta and auto big trades"
+            }
             Self::Auction => {
-                "5m footprint with New York session profile and nodes, ladder and tape"
+                "5m footprint with New York session profile and nodes, auto big trades, ladder and tape"
             }
             Self::Replay => "5m footprint, heatmap, ladder and tape with the replay drawer open",
             Self::Paper => {
@@ -521,7 +523,48 @@ fn liquidity_configuration(feed: FeedSource) -> Configuration<pane::State> {
 /// statistics, order-flow signals and zones, CVD and delta panels. Ladder and
 /// tape sit in a narrow column on the right.
 fn footprint_configuration(feed: FeedSource) -> Configuration<pane::State> {
-    footprint_column(kline_pane(Timeframe::M5, footprint_spec(), feed), feed)
+    let KlineSpec {
+        options,
+        indicators,
+        mut studies,
+    } = footprint_spec();
+    studies.push(auto_big_trades());
+    let chart = kline_pane(
+        Timeframe::M5,
+        KlineSpec {
+            options,
+            indicators,
+            studies,
+        },
+        feed,
+    );
+    footprint_column(chart, feed)
+}
+
+/// Big trades with an automatic limit (about 20 bubbles per hour) and the
+/// size written in each bubble.
+fn auto_big_trades() -> KlineStudy {
+    match find_study(|study| study.big_trades().is_some()) {
+        KlineStudy::BigTrades {
+            threshold,
+            radius_scale,
+            buy_color,
+            sell_color,
+            visible,
+            cluster,
+            ..
+        } => KlineStudy::BigTrades {
+            threshold,
+            radius_scale,
+            buy_color,
+            sell_color,
+            visible,
+            cluster,
+            mode: ThresholdMode::Auto(AutoLevel::Medium),
+            show_size_text: true,
+        },
+        other => other,
+    }
 }
 
 /// 5m footprint with the New York session volume profile (nodes and developing
@@ -532,7 +575,7 @@ fn auction_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: footprint_options(),
             indicators: footprint_spec().indicators,
-            studies: vec![session_profile_new_york()],
+            studies: vec![session_profile_new_york(), auto_big_trades()],
         },
         feed,
     );
@@ -874,6 +917,40 @@ mod tests {
         };
         assert!(tape.show_speed);
         assert_eq!(tape.group_window, GroupWindow::Ms100);
+    }
+
+    #[test]
+    fn footprint_and_auction_carry_one_auto_big_trades_study() {
+        install_bundled_catalog_for_tests();
+        for template in [WorkspaceTemplate::Footprint, WorkspaceTemplate::Auction] {
+            let dash = template.dashboard(false);
+            let config = kline_config_of(&dash, Timeframe::M5);
+            let big = config
+                .settings
+                .study_configs
+                .iter()
+                .filter(|study| study.big_trades().is_some())
+                .copied()
+                .collect::<Vec<_>>();
+            assert_eq!(big.len(), 1, "{}", template.name());
+            assert!(big[0].visible());
+            let bubbles = big[0].big_trades().expect("big trades");
+            assert_eq!(bubbles.mode, ThresholdMode::Auto(AutoLevel::Medium));
+            assert!(bubbles.show_size_text);
+        }
+        for template in [WorkspaceTemplate::Replay, WorkspaceTemplate::Paper] {
+            let dash = template.dashboard(false);
+            let config = kline_config_of(&dash, Timeframe::M5);
+            assert!(
+                config
+                    .settings
+                    .study_configs
+                    .iter()
+                    .all(|study| study.big_trades().is_none()),
+                "{}",
+                template.name()
+            );
+        }
     }
 
     #[test]

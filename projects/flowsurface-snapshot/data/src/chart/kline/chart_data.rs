@@ -8,8 +8,8 @@ use super::{
     ThemeAccent,
 };
 use crate::chart::Basis;
-use crate::chart::kline::ClusterSettings;
 use crate::chart::kline::studies::volume_profile::ProfilePeriod;
+use crate::chart::kline::{AutoStatus, BigTradesSetup};
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -144,10 +144,14 @@ impl KlineData {
         }
     }
 
-    pub fn configure_big_trades(&mut self, settings: Option<(u64, ClusterSettings)>) {
+    pub fn configure_big_trades(&mut self, setup: Option<BigTradesSetup>) {
         if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_big_trades(settings);
+            base_series.configure_big_trades(setup);
         }
+    }
+
+    pub fn big_trades_auto_status(&self) -> Option<AutoStatus> {
+        self.base_series()?.big_trades_auto_status()
     }
 
     pub fn set_tick_multiplier(&mut self, multiplier: TickMultiplier) -> bool {

@@ -9,7 +9,7 @@ use crate::widget::chart::kline::painting::PixelGeometry;
 use crate::widget::chart::kline::scene::XAxis;
 use crate::widget::resolve_theme_color;
 use data::chart::Basis;
-use data::chart::kline::{BigTradesConfig, series::BigTradeEntry};
+use data::chart::kline::{BigTradesConfig, ThresholdMode, series::BigTradeEntry};
 use data::config::theme::ACCENT_COUNT;
 use exchange::UnixMs;
 use exchange::unit::{MinTicksize, Price, Qty};
@@ -28,6 +28,11 @@ const TOOLTIP_CHAR_WIDTH: f32 = TOOLTIP_TEXT_SIZE * 0.65;
 const TOOLTIP_LINE_HEIGHT: f32 = 14.0;
 const TOOLTIP_PADDING: f32 = 6.0;
 const PIE_STEPS_PER_TURN: f32 = 32.0;
+const SIZE_TEXT_MIN_RADIUS_PX: f32 = 9.0;
+const SIZE_TEXT_MAX_PX: f32 = 11.0;
+const SIZE_TEXT_MIN_PX: f32 = 7.0;
+/// Width budget of the size label, as a multiple of the radius.
+const SIZE_TEXT_FIT: f32 = 1.7;
 
 /// Buy, sell, unknown.
 const SIDES: usize = 3;
@@ -105,6 +110,8 @@ struct Bubble {
     time: UnixMs,
     last_time: UnixMs,
     burst: bool,
+    /// The limit of the bubble's biggest cluster, and whether it was automatic.
+    limit: (f64, bool),
 }
 
 impl Bubble {
@@ -112,7 +119,7 @@ impl Bubble {
         self.center.distance(point) <= self.radius
     }
 
-    fn lines(&self, min_ticksize: MinTicksize) -> Vec<String> {
+    fn lines(&self, min_ticksize: MinTicksize, mode: ThresholdMode) -> Vec<String> {
         let [buy, sell, unknown] = self.sides;
         let money = |value: f64| format!("${}", data::util::abbr_large_numbers(value));
         let side = match (buy > 0.0, sell > 0.0, unknown > 0.0) {
@@ -143,7 +150,37 @@ impl Bubble {
             self.trades,
             self.last_time.as_u64().saturating_sub(self.time.as_u64())
         ));
+        let (limit, auto) = self.limit;
+        lines.push(match mode {
+            ThresholdMode::Auto(level) if auto => {
+                format!("Limit was {} (auto, {})", money(limit), level.label())
+            }
+            ThresholdMode::Auto(_) => {
+                format!("Limit was {} (fixed, still learning)", money(limit))
+            }
+            ThresholdMode::Fixed => format!("Limit was {} (fixed)", money(limit)),
+        });
         lines
+    }
+}
+
+/// Font size of a bubble's size label, or `None` when the bubble is too small
+/// or the label too long to read.
+fn size_text_px(radius: f32, label_chars: usize) -> Option<f32> {
+    if radius < SIZE_TEXT_MIN_RADIUS_PX || label_chars == 0 {
+        return None;
+    }
+    let size = SIZE_TEXT_MAX_PX.min(SIZE_TEXT_FIT * radius / label_chars as f32);
+    (size >= SIZE_TEXT_MIN_PX).then_some(size)
+}
+
+/// Black or white, whichever reads better on `fill`.
+fn label_color(fill: iced::Color) -> iced::Color {
+    let luminance = 0.2126 * fill.r + 0.7152 * fill.g + 0.0722 * fill.b;
+    if luminance < 0.5 {
+        iced::Color::WHITE
+    } else {
+        iced::Color::BLACK
     }
 }
 
@@ -267,7 +304,7 @@ impl BigTradesObject {
             return;
         };
 
-        let lines = bubble.lines(series.ticker_info.min_ticksize);
+        let lines = bubble.lines(series.ticker_info.min_ticksize, self.config.mode);
         let longest = lines.iter().map(|line| line.chars().count()).max();
         let size = Size::new(
             longest.unwrap_or_default() as f32 * TOOLTIP_CHAR_WIDTH + TOOLTIP_PADDING * 2.0,
@@ -485,6 +522,7 @@ impl BigTradesObject {
                     time,
                     last_time,
                     burst: cell.burst,
+                    limit: (entry.limit, entry.auto_limit),
                 })
             })
             .collect()
@@ -520,6 +558,7 @@ impl BigTradesObject {
                     radius,
                     slot,
                     sides: [buy, sell, _],
+                    notional,
                     ..
                 } = bubble;
                 let color = match slot {
@@ -528,7 +567,8 @@ impl BigTradesObject {
                     1 => sell_color,
                     _ => buy_color,
                 };
-                if clustered && buy > 0.0 && sell > 0.0 {
+                let two_sided = clustered && buy > 0.0 && sell > 0.0;
+                if two_sided {
                     let split = (buy / (buy + sell)) as f32;
                     frame.fill(
                         &wedge(center, radius, 0.0, split),
@@ -562,7 +602,51 @@ impl BigTradesObject {
                         stroke(palette.warning.base.color).with_width(stroke_width * 2.0),
                     );
                 }
+                if self.config.show_size_text {
+                    let content = data::util::abbr_large_numbers(notional);
+                    if let Some(size) = size_text_px(radius, content.chars().count()) {
+                        let on = match (two_sided, buy >= sell) {
+                            (true, true) => buy_color,
+                            (true, false) => sell_color,
+                            (false, _) => color,
+                        };
+                        frame.fill_text(canvas::Text {
+                            content,
+                            position: center,
+                            color: label_color(on),
+                            size: size.into(),
+                            align_x: iced::Alignment::Center.into(),
+                            align_y: iced::Alignment::Center.into(),
+                            font: crate::style::AZERET_MONO,
+                            ..Default::default()
+                        });
+                    }
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_text_needs_a_readable_bubble() {
+        // Too small a bubble.
+        assert_eq!(size_text_px(8.0, 4), None);
+        // Fits the width budget only below 7 px.
+        assert_eq!(size_text_px(12.0, 4), None);
+        let size = size_text_px(20.0, 4).unwrap();
+        assert!((size - 8.5).abs() < 1e-4);
+        // Large bubbles cap at 11 px.
+        assert_eq!(size_text_px(30.0, 4), Some(SIZE_TEXT_MAX_PX));
+        assert_eq!(size_text_px(30.0, 0), None);
+    }
+
+    #[test]
+    fn label_is_black_on_light_fills_and_white_on_dark() {
+        assert_eq!(label_color(iced::Color::WHITE), iced::Color::BLACK);
+        assert_eq!(label_color(iced::Color::BLACK), iced::Color::WHITE);
     }
 }
