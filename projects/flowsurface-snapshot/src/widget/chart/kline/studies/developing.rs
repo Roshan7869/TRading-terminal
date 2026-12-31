@@ -4,28 +4,34 @@ use super::super::painting::PaintInputs;
 use super::super::painting::PixelGeometry;
 use super::super::scene::Scene;
 use crate::widget::resolve_theme_color;
+use data::chart::kline::ProfilePeriod;
 use data::chart::kline::VolumeProfileColorConfig;
 use data::chart::kline::series::KlineSeries;
 use data::chart::kline::studies::analysis::{
-    AnalysisCache, DevelopingPoint, current_period_first_index,
+    AnalysisCache, DevelopingPoint, current_period_first_index, current_session_first_index,
 };
 use data::config::theme::ACCENT_COUNT;
-use exchange::Timeframe;
 use exchange::unit::{Price, PriceStep};
 use iced::theme::palette::Extended;
 use iced::{Color, Point, Size};
 use std::rc::Rc;
 
 /// Developing points of the period holding the latest bar, or `None` when the
-/// series has no bars or the period interval is not a whole number of milliseconds.
+/// series has no bars. For a session, `None` also when the latest bar is outside
+/// every session.
 pub(super) fn current_period_developing(
     analysis: &AnalysisCache,
     series: &KlineSeries,
-    interval: Timeframe,
+    period: ProfilePeriod,
     tick_size: PriceStep,
     use_trades: bool,
 ) -> Option<Rc<Vec<DevelopingPoint>>> {
-    let first = current_period_first_index(series, interval.to_milliseconds())?;
+    let first = match period {
+        ProfilePeriod::Fixed(interval) => {
+            current_period_first_index(series, interval.to_milliseconds())?
+        }
+        ProfilePeriod::Session(kind) => current_session_first_index(series, kind)?,
+    };
     let points = analysis.developing(series, first, tick_size, use_trades);
     (!points.is_empty()).then_some(points)
 }

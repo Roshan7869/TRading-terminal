@@ -20,6 +20,7 @@ pub mod replay;
 pub mod research;
 pub mod risk;
 pub mod scanner;
+pub mod session;
 pub mod snapshot;
 pub mod stream;
 pub mod tickers_table;

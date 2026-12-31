@@ -1,6 +1,6 @@
+use exchange::UnixMs;
 use exchange::unit::price::Price;
 use exchange::unit::qty::Qty;
-use exchange::{Timeframe, UnixMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
@@ -211,9 +211,19 @@ impl PocLineTracker {
         }
     }
 
+    /// Starts of profiles whose POC line is still visible: the line ends at or
+    /// after `earliest` and its profile starts at or before `latest`.
+    pub(crate) fn poc_line_starts(&self, earliest: UnixMs, latest: UnixMs) -> BTreeSet<UnixMs> {
+        self.poc_lines_by_end
+            .range(earliest..)
+            .flat_map(|(_, starts)| starts.iter().copied())
+            .filter(|&start| start <= latest)
+            .collect()
+    }
+
     pub(crate) fn visible_starts(
         &self,
-        interval: Timeframe,
+        lookback_ms: u64,
         earliest: UnixMs,
         latest: UnixMs,
         profiles: &BTreeMap<UnixMs, impl PocProfile>,
@@ -222,18 +232,71 @@ impl PocLineTracker {
             return BTreeSet::new();
         }
 
-        let body_start = earliest.saturating_sub(interval.to_milliseconds());
+        let body_start = earliest.saturating_sub(lookback_ms);
         let mut visible_starts = profiles
             .range(body_start..=latest)
             .map(|(&start, _)| start)
             .collect::<BTreeSet<_>>();
-        for starts in self
-            .poc_lines_by_end
-            .range(earliest..)
-            .map(|(_, starts)| starts)
-        {
-            visible_starts.extend(starts.iter().copied().filter(|&start| start <= latest));
-        }
+        visible_starts.extend(self.poc_line_starts(earliest, latest));
         visible_starts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profiles_at(starts: &[u64]) -> BTreeMap<UnixMs, NoPoc> {
+        starts
+            .iter()
+            .map(|&start| (UnixMs::new(start), NoPoc))
+            .collect()
+    }
+
+    /// Profile with no POC: only the starts matter for these tests.
+    struct NoPoc;
+
+    impl PocProfile for NoPoc {
+        fn price_range(
+            &self,
+        ) -> Option<(exchange::unit::price::Price, exchange::unit::price::Price)> {
+            None
+        }
+
+        fn poc(&self) -> Option<PointOfControl> {
+            None
+        }
+
+        fn set_poc_status(&mut self, _status: NPoc) {}
+    }
+
+    #[test]
+    fn earliest_after_latest_gives_no_starts() {
+        let tracker = PocLineTracker::default();
+        let profiles = profiles_at(&[1_000, 2_000]);
+        let starts =
+            tracker.visible_starts(10_000, UnixMs::new(5_000), UnixMs::new(4_000), &profiles);
+        assert!(starts.is_empty());
+    }
+
+    #[test]
+    fn look_back_includes_the_profile_started_before_the_range() {
+        let tracker = PocLineTracker::default();
+        let day = 86_400_000;
+        let profiles = profiles_at(&[day, 2 * day]);
+        // The range starts 23 h into day 1, so the day 1 profile is one hour before it.
+        let earliest = UnixMs::new(day + 23 * 3_600_000);
+        let latest = UnixMs::new(2 * day + 7_200_000);
+        let starts = tracker.visible_starts(day, earliest, latest, &profiles);
+        assert_eq!(
+            starts.into_iter().collect::<Vec<_>>(),
+            vec![UnixMs::new(day), UnixMs::new(2 * day)]
+        );
+        // A one hour look-back does not reach day 1.
+        let starts = tracker.visible_starts(3_600_000, earliest, latest, &profiles);
+        assert_eq!(
+            starts.into_iter().collect::<Vec<_>>(),
+            vec![UnixMs::new(2 * day)]
+        );
     }
 }

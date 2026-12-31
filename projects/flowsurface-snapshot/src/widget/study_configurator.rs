@@ -100,7 +100,10 @@ fn volume_profile_color_section<'a>(
         });
 
     let mut sections = column![].spacing(inspector::MODAL_SECTION_SPACING);
-    if matches!(schedule, VolumeProfileSchedule::Recurring { .. }) {
+    if matches!(
+        schedule,
+        VolumeProfileSchedule::Recurring { .. } | VolumeProfileSchedule::Session(_)
+    ) {
         sections = sections.push(crate::widget::inspector::modal_container(
             poc_line_controls(colors.show_poc, colors.show_npoc, true, move |all, show| {
                 on_change(colors.with_show_poc(all).with_show_npoc(show))
@@ -329,6 +332,12 @@ fn kline_study_config_view<'a>(
                 ))
                 .into();
             }
+            if matches!(schedule, VolumeProfileSchedule::Session(_)) && !study.is_available(basis) {
+                return iced::widget::center(text(
+                    "The New York session profile needs a time chart of 30 minutes or less",
+                ))
+                .into();
+            }
 
             match tab {
                 inspector::InspectorTab::Inputs => {
@@ -364,6 +373,7 @@ fn kline_study_config_view<'a>(
                     let reserved_area = match schedule {
                         VolumeProfileSchedule::VisibleRange => "of the chart width",
                         VolumeProfileSchedule::Recurring { .. } => "of each profile interval",
+                        VolumeProfileSchedule::Session(_) => "of each session",
                     };
                     let width_section = volume_profile_width_section(
                         width_percent,

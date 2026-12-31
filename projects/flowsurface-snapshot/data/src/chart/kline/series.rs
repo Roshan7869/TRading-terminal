@@ -17,12 +17,13 @@ pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::{BigTradesCache, ClusterSettings};
 use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
-    ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
-    kline_session_volume_profiles, kline_viewport_volume_profile,
+    ProfilePeriod, ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
+    kline_session_volume_profiles, kline_viewport_volume_profile, visible_period_windows,
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::chart::{Basis, PlotData};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
+use crate::session;
 use exchange::{
     Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs,
     adapter::MarketKind,
@@ -107,27 +108,83 @@ pub struct FootprintPocLine {
     pub poc: PointOfControl,
 }
 
+/// Finds the profile window of each trade. Trades come in time order, so the
+/// last window found, or the gap found after a miss, usually answers the next
+/// trade without a date calculation.
+struct PeriodCursor {
+    period: ProfilePeriod,
+    /// Last window found: `(start, end)`.
+    window: Option<(UnixMs, UnixMs)>,
+    /// Time range `[from, until)` with no window (outside every session).
+    gap: Option<(UnixMs, UnixMs)>,
+}
+
+impl PeriodCursor {
+    fn new(period: ProfilePeriod) -> Self {
+        Self {
+            period,
+            window: None,
+            gap: None,
+        }
+    }
+
+    fn window_of(&mut self, time: UnixMs) -> Option<(UnixMs, UnixMs)> {
+        if let Some((start, end)) = self.window
+            && start <= time
+            && time < end
+        {
+            return Some((start, end));
+        }
+        if let Some((from, until)) = self.gap
+            && from <= time
+            && time < until
+        {
+            return None;
+        }
+        match self.period {
+            ProfilePeriod::Fixed(_) => self.period.window_of(time),
+            ProfilePeriod::Session(kind) => match self.period.window_of(time) {
+                Some(window) => {
+                    self.window = Some(window);
+                    Some(window)
+                }
+                None => {
+                    // No session holds `time`, so none holds the times up to the next one.
+                    let until = session::session_after(kind, time)
+                        .map_or(UnixMs::new(u64::MAX), |next| next.start);
+                    self.gap = Some((time, until));
+                    None
+                }
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RecurringProfileCache {
-    interval: Timeframe,
+    period: ProfilePeriod,
     exact_profiles: BTreeMap<UnixMs, FxHashMap<Price, (Qty, Qty)>>,
     projections: BTreeMap<PriceStep, RecurringProfileProjection>,
 }
 
 impl RecurringProfileCache {
-    fn new(interval: Timeframe) -> Self {
+    fn new(period: ProfilePeriod) -> Self {
         Self {
-            interval,
+            period,
             exact_profiles: BTreeMap::new(),
             projections: BTreeMap::new(),
         }
     }
 
     fn insert_trades(&mut self, trades: &[Trade]) {
+        let mut cursor = PeriodCursor::new(self.period);
         for trade in trades {
+            let Some((start, _)) = cursor.window_of(trade.time) else {
+                continue;
+            };
             let row = self
                 .exact_profiles
-                .entry(trade.time.floor_to(self.interval))
+                .entry(start)
                 .or_default()
                 .entry(trade.price)
                 .or_default();
@@ -152,7 +209,7 @@ impl RecurringProfileCache {
             if self.projections.contains_key(&step) {
                 continue;
             }
-            let mut projection = RecurringProfileProjection::new(self.interval, step);
+            let mut projection = RecurringProfileProjection::new(self.period, step);
             for (&start, rows) in &self.exact_profiles {
                 let mut profile = ProfileAccumulator::new(step);
                 for (&price, &(buy, sell)) in rows {
@@ -168,24 +225,26 @@ impl RecurringProfileCache {
 
 #[derive(Clone)]
 struct RecurringProfileProjection {
-    interval: Timeframe,
+    period: ProfilePeriod,
     tick_size: PriceStep,
     profiles: BTreeMap<UnixMs, ProfileAccumulator>,
     poc_lines: PocLineTracker,
 }
 
 impl RecurringProfileProjection {
-    fn new(interval: Timeframe, tick_size: PriceStep) -> Self {
+    fn new(period: ProfilePeriod, tick_size: PriceStep) -> Self {
         Self {
-            interval,
+            period,
             tick_size,
             profiles: BTreeMap::new(),
             poc_lines: PocLineTracker::default(),
         }
     }
 
-    fn add_trade(&mut self, trade: &Trade) -> UnixMs {
-        let start = trade.time.floor_to(self.interval);
+    /// Adds one trade to its window. Returns the window start, or `None` when
+    /// the trade lies outside every window.
+    fn add_trade(&mut self, trade: &Trade, cursor: &mut PeriodCursor) -> Option<UnixMs> {
+        let (start, _) = cursor.window_of(trade.time)?;
         let price = trade.price.round_to_step(self.tick_size);
         let (buy_qty, sell_qty, unknown_qty) = match trade.side {
             exchange::AggressorSide::NativeBuy | exchange::AggressorSide::InferredBuy => {
@@ -200,13 +259,16 @@ impl RecurringProfileProjection {
             .entry(start)
             .or_insert_with(|| ProfileAccumulator::new(self.tick_size))
             .add_volume_with_unknown(price, buy_qty, sell_qty, unknown_qty);
-        start
+        Some(start)
     }
 
     fn insert_trades(&mut self, trades: &[Trade]) {
         let mut affected_starts = BTreeSet::new();
+        let mut cursor = PeriodCursor::new(self.period);
         for trade in trades {
-            affected_starts.insert(self.add_trade(trade));
+            if let Some(start) = self.add_trade(trade, &mut cursor) {
+                affected_starts.insert(start);
+            }
         }
 
         if affected_starts.len() == 1
@@ -235,22 +297,24 @@ impl RecurringProfileProjection {
             return Vec::new();
         }
 
-        let visible_starts =
-            self.poc_lines
-                .visible_starts(self.interval, earliest, latest, &self.profiles);
-
-        visible_starts
-            .into_iter()
-            .filter_map(|start| {
-                self.profiles
-                    .get(&start)
-                    .map(|profile| AnchoredProfileDistribution {
-                        start,
-                        end: start.saturating_add(self.interval.to_milliseconds()),
-                        distribution: profile.distribution(),
-                    })
-            })
-            .collect()
+        visible_period_windows(
+            self.period,
+            &self.poc_lines,
+            &self.profiles,
+            earliest,
+            latest,
+        )
+        .into_iter()
+        .filter_map(|(start, end)| {
+            self.profiles
+                .get(&start)
+                .map(|profile| AnchoredProfileDistribution {
+                    start,
+                    end,
+                    distribution: profile.distribution(),
+                })
+        })
+        .collect()
     }
 }
 
@@ -565,7 +629,7 @@ pub struct KlineSeries {
     trade_sequence_id: uuid::Uuid,
     open_interest: Option<OpenInterestSeries>,
     trade_time_range: Option<(UnixMs, UnixMs)>,
-    recurring_profile_caches: BTreeMap<Timeframe, RecurringProfileCache>,
+    recurring_profile_caches: BTreeMap<ProfilePeriod, RecurringProfileCache>,
     visible_profile_cache: Option<VisibleTradeProfileCache>,
     big_trades_cache: Option<BigTradesCache>,
     vwap_moments: VwapMomentsCache,
@@ -1598,20 +1662,23 @@ impl KlineSeries {
         self.visible_profile_cache = None;
     }
 
-    pub fn configure_recurring_profile_intervals(&mut self, intervals: &[(Timeframe, PriceStep)]) {
-        let mut desired = BTreeMap::<Timeframe, BTreeSet<PriceStep>>::new();
-        for &(interval, step) in intervals {
-            desired.entry(interval).or_default().insert(step);
+    pub fn configure_recurring_profile_intervals(
+        &mut self,
+        periods: &[(ProfilePeriod, PriceStep)],
+    ) {
+        let mut desired = BTreeMap::<ProfilePeriod, BTreeSet<PriceStep>>::new();
+        for &(period, step) in periods {
+            desired.entry(period).or_default().insert(step);
         }
         self.recurring_profile_caches
-            .retain(|interval, _| desired.contains_key(interval));
-        for (interval, steps) in desired {
-            if !self.recurring_profile_caches.contains_key(&interval) {
-                let cache = self.build_recurring_profile_cache(interval);
-                self.recurring_profile_caches.insert(interval, cache);
+            .retain(|period, _| desired.contains_key(period));
+        for (period, steps) in desired {
+            if !self.recurring_profile_caches.contains_key(&period) {
+                let cache = self.build_recurring_profile_cache(period);
+                self.recurring_profile_caches.insert(period, cache);
             }
             self.recurring_profile_caches
-                .get_mut(&interval)
+                .get_mut(&period)
                 .expect("recurring source initialized")
                 .configure_steps(&steps);
         }
@@ -1790,8 +1857,8 @@ impl KlineSeries {
         }
     }
 
-    fn build_recurring_profile_cache(&self, interval: Timeframe) -> RecurringProfileCache {
-        let mut cache = RecurringProfileCache::new(interval);
+    fn build_recurring_profile_cache(&self, period: ProfilePeriod) -> RecurringProfileCache {
+        let mut cache = RecurringProfileCache::new(period);
         cache.insert_trades(&self.raw_trades);
         cache
     }
@@ -2125,13 +2192,13 @@ impl KlineSeries {
 
     pub fn recurring_trade_price_distributions(
         &self,
-        interval: Timeframe,
+        period: ProfilePeriod,
         tick_size: PriceStep,
         earliest: UnixMs,
         latest: UnixMs,
     ) -> Vec<AnchoredProfileDistribution> {
         self.recurring_profile_caches
-            .get(&interval)
+            .get(&period)
             .and_then(|cache| cache.projections.get(&tick_size))
             .map(|projection| projection.visible_profiles(earliest, latest))
             .unwrap_or_default()
@@ -4304,9 +4371,48 @@ mod tests {
     }
 
     #[test]
+    fn session_trade_profile_skips_trades_outside_the_window_like_the_bar_profile() {
+        let period = ProfilePeriod::Session(crate::session::SessionKind::NewYorkCash);
+        let step = PriceStep {
+            units: Price::from_f64(1.0).units,
+        };
+        let trade_at = |time_ms: u64, qty: f64| Trade {
+            time: UnixMs::new(time_ms),
+            is_sell: false,
+            price: Price::from_f64(100.0),
+            qty: Qty::from_f64(qty),
+            side: exchange::AggressorSide::NativeBuy,
+        };
+        // 2024-01-15 (Monday, winter time): 14:25Z out, 14:30Z in, 20:55Z in, 21:00Z out.
+        let monday_1425 = 1_705_328_700_000;
+        let monday_1430 = monday_1425 + 5 * 60_000;
+        let monday_2055 = monday_1430 + 385 * 60_000;
+        let monday_2100 = monday_2055 + 5 * 60_000;
+        let trades = [
+            trade_at(monday_1425, 7.0),
+            trade_at(monday_1430, 5.0),
+            trade_at(monday_2055, 3.0),
+            trade_at(monday_2100, 9.0),
+        ];
+
+        let mut cache = RecurringProfileCache::new(period);
+        cache.insert_trades(&trades);
+        cache.configure_steps(&BTreeSet::from([step]));
+        let projected = cache.projections[&step].visible_profiles(
+            UnixMs::new(monday_1430 - 3_600_000),
+            UnixMs::new(monday_2100 + 3_600_000),
+        );
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].start, UnixMs::new(monday_1430));
+        assert_eq!(projected[0].end, UnixMs::new(monday_2100));
+        assert_eq!(projected[0].distribution.total_volume(), Qty::from_f64(8.0));
+        assert_eq!(cache.exact_profiles.len(), 1);
+    }
+
+    #[test]
     fn recurring_profile_keeps_unknown_side_trades_as_volume() {
         let mut projection = RecurringProfileProjection::new(
-            Timeframe::M1,
+            ProfilePeriod::Fixed(Timeframe::M1),
             PriceStep {
                 units: Price::from_f64(1.0).units,
             },
@@ -4318,7 +4424,10 @@ mod tests {
             qty: Qty::from_f64(7.0),
             side: exchange::AggressorSide::Unknown,
         };
-        let start = projection.add_trade(&trade);
+        let mut cursor = PeriodCursor::new(projection.period);
+        let start = projection
+            .add_trade(&trade, &mut cursor)
+            .expect("fixed windows hold every trade");
         let distribution = projection.profiles[&start].distribution();
         let level = distribution.levels[0];
 

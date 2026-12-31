@@ -6,6 +6,7 @@
 use super::volume_profile::{ProfileAccumulator, ProfileDistribution};
 use crate::chart::kline::drawing::DrawingId;
 use crate::chart::kline::series::KlineSeries;
+use crate::session::{SessionKind, session_containing};
 use exchange::unit::{Price, PriceStep, Qty};
 use exchange::{Kline, SizeUnit, UnixMs};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -612,12 +613,24 @@ pub fn current_period_first_index(bars: &impl BarSource, period_ms: u64) -> Opti
     let period_ms = period_ms.max(1);
     let latest_time = bars.bar(latest)?.time.as_u64();
     let period_start = UnixMs::from_millis((latest_time / period_ms) * period_ms);
+    first_index_at_or_after(bars, period_start, latest)
+}
 
-    // Bars are in time order, so the first one at or after the period start is found by bisection.
+/// Index of the first bar of the session that holds the latest bar. `None` when
+/// there are no bars, or when the latest bar lies outside every session.
+pub fn current_session_first_index(bars: &impl BarSource, kind: SessionKind) -> Option<usize> {
+    let latest = bars.bar_count().checked_sub(1)?;
+    let window = session_containing(kind, bars.bar(latest)?.time)?;
+    first_index_at_or_after(bars, window.start, latest)
+}
+
+/// First bar index whose time is at or after `start`, searched up to `latest`.
+/// Bars are in time order, so bisection finds it.
+fn first_index_at_or_after(bars: &impl BarSource, start: UnixMs, latest: usize) -> Option<usize> {
     let (mut low, mut high) = (0, latest);
     while low < high {
         let middle = low + (high - low) / 2;
-        if bars.bar(middle)?.time < period_start {
+        if bars.bar(middle)?.time < start {
             low = middle + 1;
         } else {
             high = middle;

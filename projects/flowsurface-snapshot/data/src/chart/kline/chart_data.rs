@@ -9,6 +9,7 @@ use super::{
 };
 use crate::chart::Basis;
 use crate::chart::kline::ClusterSettings;
+use crate::chart::kline::studies::volume_profile::ProfilePeriod;
 use exchange::{Kline, TickMultiplier, TickerInfo, Timeframe, Trade, UnixMs, unit::PriceStep};
 use indicator_engine::IndicatorFrame;
 use rustc_hash::FxHashMap;
@@ -127,9 +128,12 @@ impl KlineData {
         self.series.get_mut(idx)
     }
 
-    pub fn configure_recurring_profile_intervals(&mut self, intervals: &[(Timeframe, PriceStep)]) {
+    pub fn configure_recurring_profile_intervals(
+        &mut self,
+        periods: &[(ProfilePeriod, PriceStep)],
+    ) {
         if let Some(base_series) = self.base_series_mut() {
-            base_series.configure_recurring_profile_intervals(intervals);
+            base_series.configure_recurring_profile_intervals(periods);
         }
     }
 
@@ -676,21 +680,21 @@ impl KlineData {
         &self,
         studies: impl IntoIterator<Item = KlineStudy>,
         basis: Basis,
-    ) -> Vec<(Timeframe, PriceStep)> {
+    ) -> Vec<(ProfilePeriod, PriceStep)> {
         let tick_size = self.tick_size();
-        let mut recurring_intervals = studies
+        let mut recurring_periods = studies
             .into_iter()
             .filter(|study| study.source() == StudyDataSource::Trades)
             .filter_map(|study| {
                 study
-                    .recurring_profile_interval()
+                    .recurring_profile_period()
                     .filter(|_| study.is_interval_available(basis))
-                    .map(|interval| (interval, tick_size))
+                    .map(|period| (period, tick_size))
             })
             .collect::<Vec<_>>();
-        recurring_intervals.sort_unstable();
-        recurring_intervals.dedup();
-        recurring_intervals
+        recurring_periods.sort_unstable();
+        recurring_periods.dedup();
+        recurring_periods
     }
 }
 
