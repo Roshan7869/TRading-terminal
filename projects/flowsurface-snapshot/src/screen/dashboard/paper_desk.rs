@@ -17,7 +17,8 @@ use data::journal::{
 };
 use data::live_signals::episodes_with_strategy;
 use data::paper::{
-    PaperEngine, PaperPositionSide, RiskLimits, RiskLockReason, RiskStatus, risk_based_qty,
+    ExitCosts, PaperConfig, PaperEngine, PaperMarketQuote, PaperOrderSide, PaperPositionSide,
+    RiskLimits, RiskLockReason, RiskStatus, risk_based_qty,
 };
 use data::replay::ReplayPlayer;
 use exchange::{
@@ -241,15 +242,40 @@ pub struct DeskState {
     journal: Mutex<Option<Arc<JournalCache>>>,
     rows: Mutex<Option<(RowsKey, Arc<RenderedRows>)>>,
     journal_computes: AtomicU64,
+    /// Exact cost totals, keyed like the journal cache (entries, checksum).
+    costs: Mutex<Option<(CostKey, Arc<CostBlock>)>>,
+    cost_computes: AtomicU64,
     /// Chart snapshots of closed trades (see `trade_snapshots`).
     pub(super) snapshots: super::trade_snapshots::SnapshotState,
 }
 
 impl DeskState {
+    /// Sets the one-line status shown on the desk.
+    pub(super) fn set_status(&mut self, text: String) {
+        self.status = Some(text);
+    }
+
     /// Setup label for the next ticket, from the Setup input.
     pub(super) fn setup_tag(&self) -> Option<String> {
         let tag = self.setup_input.trim();
         (!tag.is_empty()).then(|| tag.to_owned())
+    }
+
+    /// Stop and target are prices of one symbol, so they go when the symbol changes.
+    pub(super) fn clear_ticket_levels(&mut self) {
+        self.stop_input = String::new();
+        self.target_input = String::new();
+    }
+
+    /// Copies what the trader typed for the next order, and the shown limits.
+    pub(super) fn carry_inputs_from(&mut self, old: &Self) {
+        self.stop_input = old.stop_input.clone();
+        self.target_input = old.target_input.clone();
+        self.setup_input = old.setup_input.clone();
+        self.risk_pct_input = old.risk_pct_input.clone();
+        self.limits = old.limits.clone();
+        self.limits_open = old.limits_open;
+        self.grouping = old.grouping;
     }
 
     /// Stop and target levels from the ticket inputs; `None` when blank.
@@ -307,6 +333,124 @@ impl DeskState {
         self.journal_computes.fetch_add(1, Ordering::Relaxed);
         *slot = Some(Arc::clone(&cache));
         cache
+    }
+
+    /// How many times the cost totals have been recomputed.
+    #[cfg(test)]
+    pub(super) fn cost_computes(&self) -> u64 {
+        self.cost_computes.load(Ordering::Relaxed)
+    }
+
+    /// Exact cost totals for the engine's ledger. The ledger walk is O(n), so
+    /// the result is kept until the entry count or checksum changes.
+    pub(super) fn costs(&self, engine: &PaperEngine) -> Result<Arc<CostBlock>, String> {
+        let key = (
+            engine.ledger().entries.len(),
+            engine.ledger().ledger_checksum,
+        );
+        let mut slot = self.costs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached_key, block)) = slot.as_ref()
+            && *cached_key == key
+        {
+            return Ok(Arc::clone(block));
+        }
+        let sub = engine.sub_cent_summary().map_err(|e| e.to_string())?;
+        let base = engine
+            .no_passive_fill_baseline()
+            .map_err(|e| e.to_string())?;
+        let block = Arc::new(CostBlock {
+            fees_e8: sub.total_fees_e8,
+            funding_e8: sub.total_funding_e8,
+            net_e8: sub.net_realized_pnl_e8,
+            taker_only_net_e8: base.baseline_net_pnl_e8,
+            difference_e8: base.net_pnl_advantage_e8,
+            passive_fill_share_bps: base.passive_fill_share_bps,
+            fills: base.maker_fill_count + base.taker_fill_count,
+        });
+        self.cost_computes.fetch_add(1, Ordering::Relaxed);
+        *slot = Some((key, Arc::clone(&block)));
+        Ok(block)
+    }
+}
+
+/// Ledger entry count and checksum, the cache key for [`CostBlock`].
+type CostKey = (usize, u64);
+
+/// Exact totals in `1e-8` quote units, and the taker-only comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CostBlock {
+    pub fees_e8: i128,
+    pub funding_e8: i128,
+    /// Realised net after fees and funding.
+    pub net_e8: i128,
+    /// Net if every fill had been a taker fill.
+    pub taker_only_net_e8: i128,
+    /// Actual net minus taker-only net; positive when passive fills helped.
+    pub difference_e8: i128,
+    pub passive_fill_share_bps: u32,
+    pub fills: u64,
+}
+
+/// Exact `1e-8` quote amount as dollars with four decimals, rounded half away.
+pub(super) fn format_e8(value_e8: i128) -> String {
+    let negative = value_e8 < 0;
+    let q = (value_e8.unsigned_abs() + 5_000) / 10_000;
+    let sign = if negative && q > 0 { "-" } else { "" };
+    format!("{sign}{}.{:04}", q / 10_000, q % 10_000)
+}
+
+/// Lines of the cost block, or the error text. Plain text, so tests can read it.
+pub(super) fn cost_lines(costs: &Result<Arc<CostBlock>, String>) -> Vec<String> {
+    let block = match costs {
+        Ok(block) => block,
+        Err(err) => return vec![format!("Costs unavailable: {err}")],
+    };
+    if block.fills == 0 {
+        return vec!["No fills yet".to_owned()];
+    }
+    let verdict = match block.difference_e8.cmp(&0) {
+        std::cmp::Ordering::Greater => "passive fills saved",
+        std::cmp::Ordering::Less => "passive fills cost",
+        std::cmp::Ordering::Equal => "no difference",
+    };
+    let share = block.passive_fill_share_bps;
+    vec![
+        format!("Fees {}", format_e8(block.fees_e8)),
+        format!("Funding {}", format_e8(block.funding_e8)),
+        format!("Realised net (exact) {}", format_e8(block.net_e8)),
+        format!(
+            "If every fill was taker: net {}, difference {} ({verdict})",
+            format_e8(block.taker_only_net_e8),
+            format_e8(block.difference_e8)
+        ),
+        format!("Passive fills {}.{:02}%", share / 100, share % 100),
+    ]
+}
+
+/// Fee and slippage rates a risk-sized order is assumed to pay. Both legs pay
+/// the taker fee: the exit is a stop, and a crossing limit is a taker fill.
+/// A resting limit has no entry slippage, as in the engine.
+fn size_costs(config: &PaperConfig, kind: TicketOrderKind, crosses: bool) -> ExitCosts {
+    let entry_slip_bps = match kind {
+        TicketOrderKind::Limit if !crosses => 0,
+        _ => config.slippage_bps,
+    };
+    ExitCosts {
+        entry_fee_bps: config.taker_fee_bps,
+        exit_fee_bps: config.taker_fee_bps,
+        entry_slip_bps,
+        exit_slip_bps: config.slippage_bps,
+    }
+}
+
+/// Whether a limit sent now would fill at once. With no quote, assume it does.
+fn limit_crosses(quote: Option<&PaperMarketQuote>, side: PaperOrderSide, limit: Price) -> bool {
+    let Some(quote) = quote else {
+        return true;
+    };
+    match side {
+        PaperOrderSide::Buy => quote.ask.is_none_or(|ask| ask <= limit),
+        PaperOrderSide::Sell => quote.bid.is_none_or(|bid| bid >= limit),
     }
 }
 
@@ -803,7 +947,9 @@ impl Dashboard {
                 self.paper.desk.risk_pct_input = value;
                 Ok(())
             }
-            Message::SizeFromRisk => self.desk_size_from_risk(),
+            Message::SizeFromRisk => {
+                self.with_practice_run_at_replay_time(Self::desk_size_from_risk)
+            }
             Message::ClosePosition(instrument) => self.desk_close_position(instrument),
             Message::NewPracticeAccount => {
                 self.restart_practice_account();
@@ -929,6 +1075,7 @@ impl Dashboard {
     }
 
     fn desk_size_from_risk(&mut self) -> Result<(), String> {
+        self.sync_ticket_symbol();
         let ticker = self
             .paper_ticket_instrument()
             .ok_or("no instrument selected for the paper ticket")?;
@@ -937,6 +1084,7 @@ impl Dashboard {
         let stop =
             parse_price(&self.paper.desk.stop_input)?.ok_or("enter a Stop to size the order")?;
         let kind = self.paper.kind();
+        let side = self.paper.side();
         let price_input = self.paper.price_input().to_owned();
         if !self.replay_session().is_active() {
             let scanner = self.paper_scanner_snapshot(ticker.instrument_id());
@@ -953,7 +1101,14 @@ impl Dashboard {
             TicketOrderKind::Market => engine
                 .market_marks()
                 .get(&ticker.instrument_id())
-                .map(|quote| quote.mark)
+                .map(|quote| {
+                    // A market order pays the far side of the book, not the mark.
+                    let far = match side {
+                        PaperOrderSide::Buy => quote.ask,
+                        PaperOrderSide::Sell => quote.bid,
+                    };
+                    far.unwrap_or(quote.mark)
+                })
                 .ok_or("no mark price for the instrument yet")?,
             TicketOrderKind::Limit | TicketOrderKind::StopMarket => {
                 parse_price(&price_input)?.ok_or("enter a Price to size a limit or stop order")?
@@ -961,17 +1116,26 @@ impl Dashboard {
         };
         let equity = engine.live_summary().equity_cents;
         let lot = Qty::from_units(Qty::min_qty_units(ticker.min_qty));
+        let crosses = kind == TicketOrderKind::Limit
+            && limit_crosses(
+                engine.market_marks().get(&ticker.instrument_id()),
+                side,
+                entry,
+            );
+        let costs = size_costs(engine.config(), kind, crosses);
         let qty = risk_based_qty(
             equity,
             risk_bps,
+            side,
             entry,
             stop,
             ticker.contract_size.map(|size| size.as_f64()),
             Some(lot),
+            costs,
         )?;
         self.paper.set_qty_input(format_qty_units(qty.units));
         self.paper.desk.status = Some(format!(
-            "Size set to {} (risk {} of equity)",
+            "Size set to {} (risk {} of equity, fees and slippage included)",
             format_qty_units(qty.units),
             format_bps(i64::from(risk_bps))
         ));
@@ -1280,14 +1444,29 @@ impl Dashboard {
         .into()
     }
 
+    /// Exact fee, funding and passive-fill totals, from the cached cost block.
+    fn paper_desk_costs_view(&self) -> Element<'_, DashboardMessage> {
+        let Some(engine) = self.paper.engine() else {
+            return column![].into();
+        };
+        let costs = self.paper.desk.costs(engine);
+        let mut block = column![text("Costs (exact)").size(style::text_size::SMALL)].spacing(2);
+        for line in cost_lines(&costs) {
+            block = block.push(text(line).size(style::text_size::TINY));
+        }
+        block.into()
+    }
+
     /// Journal performance, equity curve, trade list and note editor.
     pub(super) fn paper_desk_journal_view(&self) -> Element<'_, DashboardMessage> {
+        let costs = self.paper_desk_costs_view();
         let Ok(cache) = self.desk_journal() else {
-            return column![].into();
+            return column![costs].into();
         };
         let desk = &self.paper.desk;
         let s = &cache.overall;
         let mut section = column![
+            costs,
             text("Performance (closed trades, net of fees and funding)")
                 .size(style::text_size::SMALL)
         ]
@@ -1685,14 +1864,25 @@ mod tests {
         dash.paper_desk_update(Message::SizeFromRisk);
         assert_eq!(dash.paper.error(), None);
 
-        // Budget: 1% of $1,000,000 = $10,000; loss per unit is $5 at entry 100.
+        // Budget: 1% of $1,000,000 = $10,000. A market buy pays the ask, so the
+        // price loss is $5.50 per unit; fees and slippage come on top.
         let qty: f64 = dash.paper.qty_input().parse().expect("qty");
-        assert!(qty > 0.0);
-        assert!(qty * 5.0 <= 10_000.0 + 1e-9, "qty {qty} exceeds budget");
-        assert!(
-            (qty - 2_000.0).abs() < 1.0,
-            "sized to the budget, got {qty}"
-        );
+        assert!(qty > 1_700.0 && qty < 10_000.0 / 5.5, "got {qty}");
+        let engine = dash.paper.engine().expect("engine");
+        let costs = size_costs(engine.config(), TicketOrderKind::Market, false);
+        let loss_of = |q: Qty| {
+            data::paper::loss_at_stop_cents(
+                PaperOrderSide::Buy,
+                P::from_f64(100.5),
+                P::from_f64(95.0),
+                q,
+                None,
+                costs,
+            )
+            .expect("loss")
+        };
+        assert!(loss_of(Qty::from_f64(qty)) <= 1_000_000);
+        assert!(loss_of(Qty::from_f64(qty + 0.001)) > 1_000_000);
     }
 
     #[test]
@@ -1783,6 +1973,87 @@ mod tests {
         assert_eq!(notes.entry_reason.as_deref(), Some("retest held"));
         assert_eq!(notes.mistake_tags, vec!["late exit".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn costs_cached_by_ledger_length() {
+        let mut dash = dash_with_session(100_000_000);
+        feed(&mut dash, 121.0, 123.0, T0 + 1_000);
+        market(&mut dash, PaperOrderSide::Buy, "1").expect("buy");
+
+        let _ = dash.paper_desk_journal_view();
+        let _ = dash.paper_desk_journal_view();
+        assert_eq!(dash.paper.desk.cost_computes(), 1);
+
+        feed(&mut dash, 121.0, 123.0, T0 + 2_000);
+        market(&mut dash, PaperOrderSide::Sell, "1").expect("sell");
+        let _ = dash.paper_desk_journal_view();
+        assert_eq!(dash.paper.desk.cost_computes(), 2);
+    }
+
+    #[test]
+    fn format_e8_four_decimals() {
+        assert_eq!(format_e8(12_345_678_900), "123.4568");
+        assert_eq!(format_e8(-5_000), "-0.0001");
+        assert_eq!(format_e8(0), "0.0000");
+    }
+
+    #[test]
+    fn cost_block_matches_engine_comparison() {
+        let mut dash = dash_with_session(100_000_000);
+        feed(&mut dash, 121.0, 123.0, T0 + 1_000);
+        market(&mut dash, PaperOrderSide::Buy, "1").expect("buy");
+        let engine = dash.paper.engine().expect("engine");
+        let base = engine.no_passive_fill_baseline().expect("baseline");
+        let sub = engine.sub_cent_summary().expect("sub-cent");
+        let block = dash.paper.desk.costs(engine).expect("costs");
+        assert_eq!(block.difference_e8, base.net_pnl_advantage_e8);
+        assert_eq!(block.taker_only_net_e8, base.baseline_net_pnl_e8);
+        assert_eq!(block.net_e8, sub.net_realized_pnl_e8);
+    }
+
+    #[test]
+    fn empty_ledger_says_no_fills() {
+        let dash = dash_with_session(100_000_000);
+        let lines = cost_lines(&dash.paper.desk.costs(dash.paper.engine().expect("engine")));
+        assert_eq!(lines, vec!["No fills yet".to_owned()]);
+        assert!(!lines.iter().any(|l| l.contains('%')));
+    }
+
+    #[test]
+    fn cost_error_shows_text_and_no_numbers() {
+        let lines = cost_lines(&Err("ledger check failed".to_owned()));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("ledger check failed"));
+        assert!(!lines.iter().any(|l| l.starts_with("Fees")));
+    }
+
+    #[test]
+    fn desk_sizing_uses_engine_rates_and_limit_crossing() {
+        let mut cfg = PaperConfig::new(1_000_000, 0).expect("config");
+        cfg.taker_fee_bps = 10;
+        cfg.maker_fee_bps = 0;
+        cfg.slippage_bps = 5;
+        let size = |kind, crosses| {
+            risk_based_qty(
+                1_000_000,
+                100,
+                PaperOrderSide::Buy,
+                P::from_f64(100.0),
+                P::from_f64(99.0),
+                None,
+                Some(Qty::from_f64(1.0)),
+                size_costs(&cfg, kind, crosses),
+            )
+            .expect("size")
+        };
+        assert_eq!(size(TicketOrderKind::Market, false), Qty::from_f64(77.0));
+        assert_eq!(size(TicketOrderKind::Limit, false), Qty::from_f64(80.0));
+        assert_eq!(size(TicketOrderKind::Limit, true), Qty::from_f64(77.0));
+        assert_eq!(
+            size(TicketOrderKind::StopMarket, false),
+            Qty::from_f64(77.0)
+        );
     }
 
     #[test]
