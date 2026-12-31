@@ -8,14 +8,16 @@ use crate::{
 use data::chart::kline::studies::analysis::NodeSettings;
 use data::chart::kline::{
     AutoLevel, AutoStatus, ClusterSettings, HeatContrast, KlineStudy, MAX_CLUSTER_TICKS,
-    MAX_CLUSTER_WINDOW_MS, MAX_LIQUIDITY_OPACITY_PERCENT, MAX_TPO_VALUE_AREA_PERCENT,
-    MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD,
-    MIN_LIQUIDITY_OPACITY_PERCENT, MIN_TPO_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_OPACITY_PERCENT,
+    MAX_CLUSTER_WINDOW_MS, MAX_LIQUIDITY_OPACITY_PERCENT, MAX_LIQUIDITY_WALL_MULTIPLE,
+    MAX_TPO_VALUE_AREA_PERCENT, MAX_VOLUME_PROFILE_OPACITY_PERCENT,
+    MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_BIG_TRADES_THRESHOLD, MIN_LIQUIDITY_OPACITY_PERCENT,
+    MIN_LIQUIDITY_WALL_MULTIPLE, MIN_TPO_VALUE_AREA_PERCENT, MIN_VOLUME_PROFILE_OPACITY_PERCENT,
     MIN_VOLUME_PROFILE_WIDTH_PERCENT, StudyDataSource, ThresholdMode, TpoAnchor, TpoColorConfig,
     VolumeProfileColorConfig, VolumeProfileSchedule, big_trades_step_count,
     big_trades_step_for_threshold, big_trades_threshold_at_step, big_trades_threshold_label,
 };
 use data::config::theme::ThemeColor;
+use data::panel::liquidity::ICEBERG_CAVEAT;
 use exchange::Timeframe;
 use iced::{
     Element, Length,
@@ -677,12 +679,18 @@ fn kline_study_config_view<'a>(
             opacity_percent,
             range_bps,
             contrast,
+            show_walls,
+            show_icebergs,
+            wall_multiple,
         } => liquidity_study_config_view(
             LiquiditySettings {
                 visible: *visible,
                 opacity_percent: *opacity_percent,
                 range_bps: *range_bps,
                 contrast: *contrast,
+                show_walls: *show_walls,
+                show_icebergs: *show_icebergs,
+                wall_multiple: *wall_multiple,
             },
             tab,
         ),
@@ -700,6 +708,9 @@ struct LiquiditySettings {
     opacity_percent: u8,
     range_bps: u16,
     contrast: HeatContrast,
+    show_walls: bool,
+    show_icebergs: bool,
+    wall_multiple: u8,
 }
 
 impl LiquiditySettings {
@@ -709,6 +720,9 @@ impl LiquiditySettings {
             opacity_percent: self.opacity_percent,
             range_bps: self.range_bps,
             contrast: self.contrast,
+            show_walls: self.show_walls,
+            show_icebergs: self.show_icebergs,
+            wall_multiple: self.wall_multiple,
         }
     }
 }
@@ -759,12 +773,68 @@ fn liquidity_study_config_view<'a>(
                 },
             )
             .width(Length::Fill);
-            column![
+            let walls =
+                checkbox(settings.show_walls)
+                    .label("Show walls")
+                    .on_toggle(move |show_walls| {
+                        LiquiditySettings {
+                            show_walls,
+                            ..settings
+                        }
+                        .study()
+                    });
+            let icebergs = checkbox(settings.show_icebergs)
+                .label("Show iceberg candidates")
+                .on_toggle(move |show_icebergs| {
+                    LiquiditySettings {
+                        show_icebergs,
+                        ..settings
+                    }
+                    .study()
+                });
+            let mut items: Vec<Element<'a, KlineStudy>> = vec![
                 study_setting("Range", range),
-                text(LIQUIDITY_HELP).size(crate::style::text_size::SMALL),
-            ]
-            .spacing(inspector::MODAL_SECTION_SPACING)
-            .into()
+                study_setting("Walls and icebergs", column![walls, icebergs].spacing(8)),
+            ];
+            if settings.show_walls {
+                let size = classic_slider_row(
+                    None,
+                    f32::from(MIN_LIQUIDITY_WALL_MULTIPLE)..=f32::from(MAX_LIQUIDITY_WALL_MULTIPLE),
+                    f32::from(
+                        settings
+                            .wall_multiple
+                            .clamp(MIN_LIQUIDITY_WALL_MULTIPLE, MAX_LIQUIDITY_WALL_MULTIPLE),
+                    ),
+                    move |value| {
+                        LiquiditySettings {
+                            wall_multiple: value.round().clamp(
+                                f32::from(MIN_LIQUIDITY_WALL_MULTIPLE),
+                                f32::from(MAX_LIQUIDITY_WALL_MULTIPLE),
+                            ) as u8,
+                            ..settings
+                        }
+                        .study()
+                    },
+                    |value| format!("{value:.0}x median"),
+                    Some(1.0),
+                );
+                items.push(study_setting("Wall size", size));
+            }
+            if settings.show_icebergs {
+                items.push(
+                    text(ICEBERG_CAVEAT)
+                        .size(crate::style::text_size::SMALL)
+                        .into(),
+                );
+            }
+            items.push(
+                text(LIQUIDITY_HELP)
+                    .size(crate::style::text_size::SMALL)
+                    .into(),
+            );
+            column(items)
+                .spacing(inspector::MODAL_SECTION_SPACING)
+                .into()
         }
         inspector::InspectorTab::Style => {
             let opacity = classic_slider_row(

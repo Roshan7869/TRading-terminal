@@ -405,7 +405,7 @@ impl Content {
                 chart.restore_liquidity_layer(liquidity);
                 if chart.has_liquidity_layer() {
                     let depth = replay_depth(snapshot);
-                    chart.ingest_replay_book(depth.as_ref(), snapshot.as_of);
+                    chart.ingest_replay_book(depth.as_ref(), snapshot.as_of, &snapshot.trades);
                 }
                 let mut by_tf: std::collections::BTreeMap<Timeframe, Vec<Kline>> =
                     std::collections::BTreeMap::new();

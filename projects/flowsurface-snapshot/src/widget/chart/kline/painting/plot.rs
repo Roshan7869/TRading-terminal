@@ -545,10 +545,18 @@ mod tests {
     use iced::advanced::layout::Node;
     use iced::{Point, Size};
 
-    use crate::widget::chart::kline::studies::{LiquidityPaint, LiquiditySource, fill_liquidity};
-    use data::chart::kline::{
-        HeatContrast, LiquidityQuery, LiquidityRect, LiquiditySide, LiquidityView, UnknownRange,
+    use crate::widget::chart::kline::painting::PaintOperation;
+    use crate::widget::chart::kline::painting::PreparedText;
+    use crate::widget::chart::kline::scene::{CursorInfo, CursorTarget};
+    use crate::widget::chart::kline::studies::{
+        BigTradesObject, LayerPointerInput, LiquidityMarksObject, LiquidityPaint, LiquiditySource,
+        StudyObject, StudyObjectKey, fill_liquidity,
     };
+    use data::chart::kline::{
+        BigTradesSetup, ClusterSettings, HeatContrast, KlineStudy, LiquidityMarks, LiquidityQuery,
+        LiquidityRect, LiquiditySide, LiquidityView, ThresholdMode, UnknownRange,
+    };
+    use iced::widget::canvas;
     use std::sync::Arc;
 
     fn test_layout_tree(plot_width: f32, plot_height: f32) -> PanelLayoutTree {
@@ -665,6 +673,16 @@ mod tests {
     }
 
     fn test_scene_for_series(series: &[KlineSeries], plot_width: f32, spacing_px: f32) -> Scene {
+        test_scene_over(series, plot_width, spacing_px, 95.0, 110.0)
+    }
+
+    fn test_scene_over(
+        series: &[KlineSeries],
+        plot_width: f32,
+        spacing_px: f32,
+        low: f32,
+        high: f32,
+    ) -> Scene {
         let basis = Basis::Time(Timeframe::M1);
         let x_axis = XAxis::for_series(basis, series).expect("x axis");
         let bounds = x_axis.data_bounds(series).expect("data bounds");
@@ -679,8 +697,8 @@ mod tests {
         );
         let value_scale = PanelValueScale::new(None, Some(series[0].ticker_info));
         let y_range = YUnitRange::new(
-            value_scale.value_to_unit_f32(95.0),
-            value_scale.value_to_unit_f32(110.0),
+            value_scale.value_to_unit_f32(low),
+            value_scale.value_to_unit_f32(high),
         );
         Scene {
             layout: test_layout_tree(plot_width, 200.0),
@@ -1128,5 +1146,784 @@ mod tests {
         let hatched = paint_liquidity(unknown, &scene, false);
         assert!(hatched.solid_rectangles().is_empty());
         assert!(hatched.stroke_count() >= 1);
+    }
+
+    /// The $1 rows of the test series.
+    fn dollar_step() -> PriceStep {
+        PriceStep {
+            units: Price::from_f64(1.0).units,
+        }
+    }
+
+    /// Asks 101 to 105, one lot each, and the bids given, as whole levels.
+    fn ladder_depth(bids: &[(f64, f64)]) -> exchange::depth::Depth {
+        let bids = bids
+            .iter()
+            .map(|&(p, q)| (Price::from_f64(p), Qty::from_f64(q)))
+            .collect();
+        let asks = (101..=105)
+            .map(|p| (Price::from_f64(f64::from(p)), Qty::from_f64(1.0)))
+            .collect();
+        exchange::depth::Depth { bids, asks }
+    }
+
+    /// Bids 91 to 100, one lot each, with `overrides` set on them.
+    fn dollar_depth(overrides: &[(f64, f64)]) -> exchange::depth::Depth {
+        let mut bids: Vec<(f64, f64)> = (91..=100).map(|p| (f64::from(p), 1.0)).collect();
+        for &(p, q) in overrides {
+            match bids.iter_mut().find(|(price, _)| *price == p) {
+                Some(level) => level.1 = q,
+                None => bids.push((p, q)),
+            }
+        }
+        ladder_depth(&bids)
+    }
+
+    /// First candle at 60 s, so the books and trades below sit inside the candles.
+    const T0: u64 = 60_000;
+
+    fn sell(at: u64, price: f64, lots: f64) -> Trade {
+        Trade::native(
+            UnixMs::new(at),
+            true,
+            Price::from_f64(price),
+            Qty::from_f64(lots),
+        )
+    }
+
+    /// Books once a second from `from` to `to`, all with the same bids.
+    fn book_each_second(
+        marks: &mut LiquidityMarks,
+        from: u64,
+        to: u64,
+        depth: &exchange::depth::Depth,
+    ) {
+        for at in (from..=to).step_by(1_000) {
+            marks.on_book(depth, UnixMs::new(at));
+        }
+    }
+
+    /// Walls drawn with the study at `phase`, on a scene with its cursor where `hover` says.
+    fn draw_marks(
+        marks: &LiquidityMarks,
+        scene: &Scene,
+        series: &[KlineSeries],
+        walls: bool,
+        icebergs: bool,
+        phase: LayerPaintPhase,
+    ) -> PaintInputs {
+        let composition = ChartComposition::prototype_kline();
+        let mut objects = StudyObjects::default();
+        objects.register(StudyObject::LiquidityMarks(LiquidityMarksObject::new(
+            marks,
+            Timeframe::M1,
+            walls,
+            icebergs,
+        )));
+        let states = StudyStates::default();
+        let palette = *iced::Theme::Dark.extended_palette();
+        let accents = [iced::Color::TRANSPARENT; ACCENT_COUNT];
+        let pixels = PixelGeometry::new(PixelRatio::default(), Point::ORIGIN);
+        let context = LayerContext {
+            scene,
+            coordinates: ChartCoordinates {
+                series,
+                composition: &composition,
+                basis: Basis::Time(Timeframe::M1),
+                timezone: UserTimezone::Utc,
+            },
+            position: None,
+            modifiers: keyboard::Modifiers::empty(),
+        };
+        let mut inputs = PaintInputs::default();
+        objects.paint(
+            phase,
+            context,
+            &states,
+            &mut inputs,
+            &palette,
+            &accents,
+            pixels,
+        );
+        inputs
+    }
+
+    /// Plot-local points a path runs through: its starts and segment ends.
+    fn path_points(path: &iced::widget::canvas::Path) -> Vec<Point> {
+        use iced::widget::canvas::path::lyon_path::Event;
+        path.raw()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Begin { at } => Some(at),
+                Event::Line { to, .. } | Event::Quadratic { to, .. } | Event::Cubic { to, .. } => {
+                    Some(to)
+                }
+                Event::End { .. } => None,
+            })
+            .map(|p| Point::new(p.x, p.y))
+            .collect()
+    }
+
+    /// A stroke or fill as drawn: its points, colour, and whether it is dashed.
+    #[derive(Debug, Clone)]
+    struct Drawn {
+        points: Vec<Point>,
+        color: iced::Color,
+        dashed: bool,
+        stroked: bool,
+    }
+
+    fn drawn(inputs: &PaintInputs) -> Vec<Drawn> {
+        fn walk(operations: &[PaintOperation], out: &mut Vec<Drawn>) {
+            for operation in operations {
+                match operation {
+                    PaintOperation::Stroke { path, stroke } => {
+                        if let canvas::Style::Solid(color) = stroke.style {
+                            out.push(Drawn {
+                                points: path_points(&path.0),
+                                color,
+                                dashed: !stroke.segments.is_empty(),
+                                stroked: true,
+                            });
+                        }
+                    }
+                    PaintOperation::Fill { path, fill } => {
+                        if let canvas::Style::Solid(color) = fill.0.style {
+                            out.push(Drawn {
+                                points: path_points(&path.0),
+                                color,
+                                dashed: false,
+                                stroked: false,
+                            });
+                        }
+                    }
+                    PaintOperation::Clip { inputs, .. } => walk(&inputs.operations, out),
+                    PaintOperation::Text(_) | PaintOperation::Rectangle { .. } => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&inputs.operations, &mut out);
+        out
+    }
+
+    fn texts(inputs: &PaintInputs) -> Vec<(String, Point)> {
+        fn walk(operations: &[PaintOperation], out: &mut Vec<(String, Point)>) {
+            for operation in operations {
+                match operation {
+                    PaintOperation::Text(PreparedText(text)) => {
+                        out.push((text.content.clone(), text.position));
+                    }
+                    PaintOperation::Clip { inputs, .. } => walk(&inputs.operations, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&inputs.operations, &mut out);
+        out
+    }
+
+    /// The horizontal lines a wall is drawn with: two points on row `y`.
+    fn wall_lines(drawn: &[Drawn], y: f32) -> Vec<Drawn> {
+        drawn
+            .iter()
+            .filter(|item| {
+                item.stroked
+                    && item.points.len() == 2
+                    && (item.points[0].y - y).abs() < 0.01
+                    && (item.points[1].y - y).abs() < 0.01
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// A circle at the end of a wall: filled (consumed) or outlined (withdrawn).
+    fn end_circle(drawn: &[Drawn], at: Point) -> Option<bool> {
+        drawn
+            .iter()
+            .find(|item| {
+                item.points.len() > 2
+                    && item
+                        .points
+                        .iter()
+                        .all(|p| (p.x - at.x).hypot(p.y - at.y) <= 3.5)
+            })
+            .map(|item| item.stroked)
+    }
+
+    /// The row a bid wall at `price` is drawn on: the middle of its $1 row.
+    fn bid_row_y(scene: &Scene, price: f64) -> f32 {
+        scene.map_primary_plot_with_anchor_f32((price + 0.5) as f32, None)
+    }
+
+    fn right_edge(scene: &Scene) -> f32 {
+        let plot = *scene.primary_plot();
+        plot.x + plot.width
+    }
+
+    #[test]
+    fn a_standing_wall_runs_to_the_right_edge_with_its_size() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut marks, T0, T0 + 6_000, &dollar_depth(&[(98.0, 20.0)]));
+        marks.refresh();
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            true,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let y = bid_row_y(&scene, 98.0);
+        let lines = wall_lines(&drawn(&inputs), y);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let wall = &lines[0];
+        assert_eq!(wall.color.a, 1.0);
+        assert!(!wall.dashed);
+        let right = right_edge(&scene);
+        assert!((wall.points[1].x - right).abs() < 0.01, "{wall:?}");
+        assert!(wall.points[0].x < right - 20.0, "{wall:?}");
+        // Nothing is drawn at the end of a standing wall.
+        assert!(end_circle(&drawn(&inputs), Point::new(right, y)).is_none());
+
+        let size = data::util::abbr_large_numbers(20.0);
+        let label = texts(&inputs)
+            .into_iter()
+            .find(|(content, _)| *content == size)
+            .expect("size label");
+        assert!(
+            (label.1.x - right).abs() < 0.01 && (label.1.y - (y - 3.0)).abs() < 0.01,
+            "{label:?}"
+        );
+    }
+
+    #[test]
+    fn consumed_withdrawn_and_unknown_walls_are_drawn_in_their_own_styles() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let y = bid_row_y(&scene, 98.0);
+        let standing = dollar_depth(&[(98.0, 20.0)]);
+        let eaten = dollar_depth(&[(98.0, 2.0)]);
+
+        // Consumed: trades took 18 of the 20 lots as it went.
+        let mut consumed = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut consumed, T0, T0 + 6_000, &standing);
+        consumed.on_trades(&[sell(T0 + 6_100, 98.0, 18.0)]);
+        consumed.on_book(&eaten, UnixMs::new(T0 + 6_100));
+        consumed.refresh();
+        // Withdrawn: the same drop with no trades.
+        let mut withdrawn = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut withdrawn, T0, T0 + 6_000, &standing);
+        withdrawn.on_book(&eaten, UnixMs::new(T0 + 6_100));
+        withdrawn.refresh();
+        // Unknown: the feed breaks while it stands.
+        let mut unknown = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut unknown, T0, T0 + 6_000, &standing);
+        unknown.break_now();
+
+        let draw = |marks: &LiquidityMarks| {
+            let inputs = draw_marks(
+                marks,
+                &scene,
+                &series,
+                true,
+                true,
+                LayerPaintPhase::AfterIndicators,
+            );
+            drawn(&inputs)
+        };
+        let consumed_drawn = draw(&consumed);
+        let withdrawn_drawn = draw(&withdrawn);
+        let unknown_drawn = draw(&unknown);
+
+        let line = |items: &[Drawn]| {
+            let lines = wall_lines(items, y);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            lines[0].clone()
+        };
+        let (c, w, u) = (
+            line(&consumed_drawn),
+            line(&withdrawn_drawn),
+            line(&unknown_drawn),
+        );
+
+        // Consumed: solid, full strength, a filled dot where it ended.
+        assert!(!c.dashed && c.color.a == 1.0);
+        assert_eq!(end_circle(&consumed_drawn, c.points[1]), Some(false));
+        // Withdrawn: dashed, full strength, an open ring where it ended.
+        assert!(w.dashed && w.color.a == 1.0);
+        assert_eq!(end_circle(&withdrawn_drawn, w.points[1]), Some(true));
+        // Unknown: faded, solid, and no end mark.
+        assert!(!u.dashed && (u.color.a - 0.35).abs() < 1e-4, "{u:?}");
+        assert!(end_circle(&unknown_drawn, u.points[1]).is_none());
+        assert_ne!(c.color.a, u.color.a);
+    }
+
+    #[test]
+    fn at_most_eight_standing_walls_per_side_are_drawn() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 70.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 4_000, 5);
+        // Thirty bids of one lot, and ten walls of 20 lots among them.
+        let mut bids: Vec<(f64, f64)> = (71..=100).map(|p| (f64::from(p), 1.0)).collect();
+        for level in bids.iter_mut().filter(|(p, _)| (81.0..=90.0).contains(p)) {
+            level.1 = 20.0;
+        }
+        book_each_second(&mut marks, T0, T0 + 6_000, &ladder_depth(&bids));
+        marks.refresh();
+        assert_eq!(marks.marks().filter(|m| m.is_bid).count(), 10);
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            false,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let right = right_edge(&scene);
+        let walls = drawn(&inputs)
+            .into_iter()
+            .filter(|item| {
+                item.stroked && item.points.len() == 2 && (item.points[1].x - right).abs() < 0.01
+            })
+            .count();
+        assert_eq!(walls, 8);
+    }
+
+    #[test]
+    fn a_wall_shorter_than_three_pixels_on_screen_is_left_out() {
+        let series = vec![test_zone_series()];
+        // Ten pixels a minute: a five second wall is under a pixel.
+        let scene = test_scene_over(&series, 400.0, 10.0, 90.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        let standing = dollar_depth(&[(97.0, 20.0), (99.0, 20.0)]);
+        book_each_second(&mut marks, T0, T0 + 6_000, &standing);
+        marks.on_trades(&[sell(T0 + 6_100, 97.0, 18.0)]);
+        marks.on_book(
+            &dollar_depth(&[(97.0, 2.0), (99.0, 20.0)]),
+            UnixMs::new(T0 + 6_100),
+        );
+        // The 99 bid stands for thirty seconds, then is pulled.
+        book_each_second(
+            &mut marks,
+            T0 + 7_000,
+            T0 + 30_000,
+            &dollar_depth(&[(97.0, 2.0), (99.0, 20.0)]),
+        );
+        marks.on_book(&dollar_depth(&[(97.0, 2.0)]), UnixMs::new(T0 + 31_000));
+        marks.refresh();
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            false,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let items = drawn(&inputs);
+        assert!(
+            wall_lines(&items, bid_row_y(&scene, 99.0)).len() == 1,
+            "30 s wall drawn"
+        );
+        assert!(
+            wall_lines(&items, bid_row_y(&scene, 97.0)).is_empty(),
+            "5 s wall skipped"
+        );
+    }
+
+    #[test]
+    fn a_wall_first_seen_inside_the_last_visible_bar_is_drawn() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        // Listed 186 s in, which is inside the last candle (from 180 s).
+        book_each_second(&mut marks, 185_000, 191_000, &dollar_depth(&[(98.0, 20.0)]));
+        marks.refresh();
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            true,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let lines = wall_lines(&drawn(&inputs), bid_row_y(&scene, 98.0));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].points[0].x > scene.primary_plot().x);
+        assert!((lines[0].points[1].x - right_edge(&scene)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_label_closer_than_twelve_pixels_to_a_larger_one_is_left_out() {
+        let series = vec![test_zone_series()];
+        // One dollar is about six pixels here, so the two walls' labels touch.
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(
+            &mut marks,
+            T0,
+            T0 + 6_000,
+            &dollar_depth(&[(98.0, 30.0), (97.0, 20.0)]),
+        );
+        marks.refresh();
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            false,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let labels: Vec<String> = texts(&inputs)
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        assert!(
+            labels.contains(&data::util::abbr_large_numbers(30.0)),
+            "{labels:?}"
+        );
+        assert!(
+            !labels.contains(&data::util::abbr_large_numbers(20.0)),
+            "{labels:?}"
+        );
+        // Both walls are still drawn; only the label is left out.
+        assert_eq!(
+            wall_lines(&drawn(&inputs), bid_row_y(&scene, 97.0)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_hidden_study_or_both_boxes_off_draws_nothing() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut marks, T0, T0 + 6_000, &dollar_depth(&[(98.0, 20.0)]));
+        marks.refresh();
+
+        let off = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            false,
+            false,
+            LayerPaintPhase::AfterIndicators,
+        );
+        assert_eq!(off, PaintInputs::default());
+        let hover_off = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            false,
+            false,
+            LayerPaintPhase::Overlay,
+        );
+        assert_eq!(hover_off, PaintInputs::default());
+        // Either box alone still draws the walls.
+        let walls_only = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            false,
+            LayerPaintPhase::AfterIndicators,
+        );
+        assert_eq!(
+            wall_lines(&drawn(&walls_only), bid_row_y(&scene, 98.0)).len(),
+            1
+        );
+    }
+
+    /// Points the cursor at plot-local `at` on a scene.
+    fn hover(scene: &mut Scene, at: Point) {
+        scene.interaction.target = CursorTarget::Plot(0);
+        scene.interaction.cursor = Some(CursorInfo {
+            x_unit: 0,
+            panel_index: 0,
+            y_primary_unit: None,
+            y_indicator_unit: None,
+            x_plot: at.x,
+            y_plot: at.y,
+        });
+    }
+
+    #[test]
+    fn hovering_a_wall_reads_out_its_size_state_and_duration() {
+        let series = vec![test_zone_series()];
+        let mut scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut marks, T0, T0 + 6_000, &dollar_depth(&[(98.0, 20.0)]));
+        marks.refresh();
+        let y = bid_row_y(&scene, 98.0);
+        let right = right_edge(&scene);
+        hover(&mut scene, Point::new(right - 60.0, y));
+
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            true,
+            true,
+            LayerPaintPhase::Overlay,
+        );
+        let lines: Vec<String> = texts(&inputs)
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        assert!(lines.contains(&"Bid wall".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&format!("Average {}", data::util::abbr_large_numbers(20.0))),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"State: active".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"Pulled 0% of peak (inferred)".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"Stood 5 s".to_string()), "{lines:?}");
+    }
+
+    #[test]
+    fn hovering_an_iceberg_candidate_reads_out_its_flow() {
+        let series = vec![test_zone_series()];
+        let mut scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        // The 100 bid shows 5 lots and is refilled as it trades: an iceberg.
+        let shown = dollar_depth(&[(100.0, 5.0)]);
+        marks.on_book(&shown, UnixMs::new(T0));
+        for round in 0..4 {
+            let at = T0 + 1_000 + round * 2_000;
+            marks.on_book(&dollar_depth(&[(100.0, 5.0)]), UnixMs::new(at - 100));
+            marks.on_trades(&[sell(at, 100.0, 4.0)]);
+            marks.on_book(&dollar_depth(&[(100.0, 1.0)]), UnixMs::new(at));
+            marks.on_book(&dollar_depth(&[(100.0, 5.0)]), UnixMs::new(at + 100));
+            marks.refresh();
+        }
+        let iceberg = marks
+            .marks()
+            .find(|mark| {
+                matches!(
+                    mark.kind,
+                    data::chart::kline::LiquidityMarkKind::Iceberg { .. }
+                )
+            })
+            .copied()
+            .expect("iceberg candidate");
+        assert!(iceberg.is_bid);
+
+        // Its diamond is centred on its first sighting, so its centre is where to hover.
+        let plain = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            false,
+            true,
+            LayerPaintPhase::AfterIndicators,
+        );
+        let diamond = drawn(&plain)
+            .into_iter()
+            .find(|item| item.points.len() == 4)
+            .expect("diamond");
+        let centre = Point::new(
+            diamond.points.iter().map(|p| p.x).sum::<f32>() / 4.0,
+            diamond.points.iter().map(|p| p.y).sum::<f32>() / 4.0,
+        );
+        hover(&mut scene, centre);
+        let inputs = draw_marks(
+            &marks,
+            &scene,
+            &series,
+            false,
+            true,
+            LayerPaintPhase::Overlay,
+        );
+        let lines: Vec<String> = texts(&inputs)
+            .into_iter()
+            .map(|(content, _)| content)
+            .collect();
+        assert!(
+            lines.contains(&"Bid iceberg candidate".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&format!("Traded {}", data::util::abbr_large_numbers(16.0))),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "Shown at most {}",
+                data::util::abbr_large_numbers(5.0)
+            )),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"Refills 4".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"Inferred, not confirmed".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn no_wall_tooltip_shows_while_a_bubble_is_hovered() {
+        let mut series_trades = test_zone_series();
+        series_trades.configure_big_trades(Some(BigTradesSetup {
+            cluster: ClusterSettings::defaults(),
+            mode: ThresholdMode::Fixed,
+            fixed: 1,
+        }));
+        let series = vec![series_trades];
+        let mut scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut marks, T0, T0 + 6_000, &dollar_depth(&[(99.0, 20.0)]));
+        marks.refresh();
+
+        let config = serde_json::from_str::<KlineStudy>(r#"{"BigTrades":{"threshold":1}}"#)
+            .expect("big trades study")
+            .big_trades()
+            .expect("big trades config");
+        let bubbles = BigTradesObject::new(config, true);
+        let composition = ChartComposition::prototype_kline();
+        let palette = *iced::Theme::Dark.extended_palette();
+        let accents = [iced::Color::TRANSPARENT; ACCENT_COUNT];
+        let pixels = PixelGeometry::new(PixelRatio::default(), Point::ORIGIN);
+        let context = LayerContext {
+            scene: &scene,
+            coordinates: ChartCoordinates {
+                series: &series,
+                composition: &composition,
+                basis: Basis::Time(Timeframe::M1),
+                timezone: UserTimezone::Utc,
+            },
+            position: None,
+            modifiers: keyboard::Modifiers::empty(),
+        };
+        let mut bubble_fill = PaintInputs::default();
+        let mut objects = StudyObjects::default();
+        objects.register(StudyObject::BigTrades(bubbles));
+        objects.paint(
+            LayerPaintPhase::AfterIndicators,
+            context,
+            &StudyStates::default(),
+            &mut bubble_fill,
+            &palette,
+            &accents,
+            pixels,
+        );
+        let bubble = drawn(&bubble_fill)
+            .into_iter()
+            .find(|item| !item.stroked)
+            .expect("a bubble");
+        let (min, max) = bubble.points.iter().fold(
+            (
+                Point::new(f32::MAX, f32::MAX),
+                Point::new(f32::MIN, f32::MIN),
+            ),
+            |(lo, hi), p| {
+                (
+                    Point::new(lo.x.min(p.x), lo.y.min(p.y)),
+                    Point::new(hi.x.max(p.x), hi.y.max(p.y)),
+                )
+            },
+        );
+        let centre = Point::new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+        let wall_y = bid_row_y(&scene, 99.0);
+        hover(&mut scene, Point::new(centre.x, wall_y));
+
+        let tooltip = |with_bubbles: bool| {
+            let mut study_objects = StudyObjects::default();
+            if with_bubbles {
+                study_objects.register(StudyObject::BigTrades(BigTradesObject::new(config, true)));
+            }
+            study_objects.register(StudyObject::LiquidityMarks(LiquidityMarksObject::new(
+                &marks,
+                Timeframe::M1,
+                true,
+                false,
+            )));
+            let context = LayerContext {
+                scene: &scene,
+                coordinates: ChartCoordinates {
+                    series: &series,
+                    composition: &composition,
+                    basis: Basis::Time(Timeframe::M1),
+                    timezone: UserTimezone::Utc,
+                },
+                position: None,
+                modifiers: keyboard::Modifiers::empty(),
+            };
+            let mut inputs = PaintInputs::default();
+            study_objects.paint(
+                LayerPaintPhase::Overlay,
+                context,
+                &StudyStates::default(),
+                &mut inputs,
+                &palette,
+                &accents,
+                pixels,
+            );
+            texts(&inputs)
+                .into_iter()
+                .map(|(content, _)| content)
+                .collect::<Vec<_>>()
+        };
+
+        // Without the bubble the same cursor reads the wall out ...
+        let alone = tooltip(false);
+        assert!(alone.contains(&"Bid wall".to_string()), "{alone:?}");
+        // ... but with the bubble under it, the bubble alone is read out.
+        let covered = tooltip(true);
+        assert!(!covered.contains(&"Bid wall".to_string()), "{covered:?}");
+        assert!(
+            covered.iter().any(|line| line.starts_with("Total")),
+            "{covered:?}"
+        );
+    }
+
+    #[test]
+    fn pressing_over_a_wall_gives_the_study_no_hit() {
+        let series = vec![test_zone_series()];
+        let scene = test_scene_over(&series, 400.0, 40.0, 78.0, 112.0);
+        let mut marks = LiquidityMarks::new(dollar_step(), 500, 5);
+        book_each_second(&mut marks, T0, T0 + 6_000, &dollar_depth(&[(98.0, 20.0)]));
+        marks.refresh();
+        let composition = ChartComposition::prototype_kline();
+        let mut objects = StudyObjects::default();
+        objects.register(StudyObject::LiquidityMarks(LiquidityMarksObject::new(
+            &marks,
+            Timeframe::M1,
+            true,
+            true,
+        )));
+        let mut states = StudyStates::default();
+        let at = Point::new(right_edge(&scene) - 60.0, bid_row_y(&scene, 98.0));
+        let context = LayerContext {
+            scene: &scene,
+            coordinates: ChartCoordinates {
+                series: &series,
+                composition: &composition,
+                basis: Basis::Time(Timeframe::M1),
+                timezone: UserTimezone::Utc,
+            },
+            position: Some(at),
+            modifiers: keyboard::Modifiers::empty(),
+        };
+        assert!(objects.hit_test(context, &states).is_none());
+        let effects = objects
+            .pointer(
+                StudyObjectKey::LiquidityMarks,
+                LayerPointerInput::Pressed,
+                context,
+                &mut states,
+            )
+            .expect("registered object");
+        assert!(effects.gesture.is_none());
     }
 }

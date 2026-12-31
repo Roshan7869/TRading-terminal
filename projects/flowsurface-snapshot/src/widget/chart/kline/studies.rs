@@ -2,7 +2,9 @@ use super::painting::PaintInputs;
 mod big_trades;
 mod developing;
 mod liquidity;
+mod liquidity_marks;
 mod nodes;
+mod readout;
 mod tpo;
 mod volume_profile;
 
@@ -15,6 +17,7 @@ use iced::advanced::mouse::Interaction;
 use iced::theme::palette::Extended;
 pub(super) use liquidity::fill_liquidity;
 pub use liquidity::{LiquidityPaint, LiquiditySource};
+pub use liquidity_marks::LiquidityMarksObject;
 use rustc_hash::FxHashMap;
 pub use tpo::{TpoInteraction, TpoObject};
 pub use volume_profile::{ProfileBarSource, VolumeProfileObject};
@@ -23,6 +26,7 @@ pub use volume_profile::{ProfileBarSource, VolumeProfileObject};
 pub enum StudyObjectKey {
     Study(KlineStudyId),
     VolumeProfiles,
+    LiquidityMarks,
     BigTrades,
 }
 
@@ -69,6 +73,7 @@ pub enum StudyObject<'a> {
     Tpo(TpoObject<'a>),
     VolumeProfiles(VolumeProfileObject<'a>),
     BigTrades(BigTradesObject),
+    LiquidityMarks(LiquidityMarksObject<'a>),
 }
 
 pub(super) enum StudyObjectState {
@@ -82,6 +87,7 @@ impl StudyObject<'_> {
             Self::Tpo(object) => object.key(),
             Self::VolumeProfiles(_) => StudyObjectKey::VolumeProfiles,
             Self::BigTrades(_) => StudyObjectKey::BigTrades,
+            Self::LiquidityMarks(_) => StudyObjectKey::LiquidityMarks,
         }
     }
 
@@ -91,7 +97,7 @@ impl StudyObject<'_> {
             Self::VolumeProfiles(_) => Some(StudyObjectState::VolumeProfiles(
                 volume_profile::VolumeProfileState::default(),
             )),
-            Self::BigTrades(_) => None,
+            Self::BigTrades(_) | Self::LiquidityMarks(_) => None,
         }
     }
 
@@ -157,6 +163,9 @@ impl StudyObject<'_> {
             }
             Self::BigTrades(object) => {
                 object.paint(phase, context, frame, palette, accents, pixels);
+            }
+            Self::LiquidityMarks(object) => {
+                object.paint(phase, context, frame, palette, pixels);
             }
         }
     }
@@ -228,7 +237,15 @@ impl<'a> StudyObjects<'a> {
         accents: &[iced::Color; ACCENT_COUNT],
         pixels: PixelGeometry,
     ) {
+        // One tooltip at a time: a bubble covers the wall it sits on.
+        let bubble_hovered = phase == LayerPaintPhase::Overlay
+            && self.objects.iter().any(|object| {
+                matches!(object, StudyObject::BigTrades(bubbles) if bubbles.is_hovered(context))
+            });
         for object in &self.objects {
+            if bubble_hovered && matches!(object, StudyObject::LiquidityMarks(_)) {
+                continue;
+            }
             object.paint(
                 phase,
                 context,

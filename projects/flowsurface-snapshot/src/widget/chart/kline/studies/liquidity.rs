@@ -165,7 +165,7 @@ fn span_x(scene: &Scene, timeframe: Timeframe, start: UnixMs, end: UnixMs) -> Op
     (x1 > x0).then_some((x0, x1))
 }
 
-fn x_for_time(scene: &Scene, timeframe: Timeframe, time: UnixMs) -> Option<f32> {
+pub(super) fn x_for_time(scene: &Scene, timeframe: Timeframe, time: UnixMs) -> Option<f32> {
     let bar_ms = timeframe.to_milliseconds().max(1);
     let bar_start = time.floor_to(timeframe);
     let bar = scene.x_unit_for_time(bar_start)? as f32;

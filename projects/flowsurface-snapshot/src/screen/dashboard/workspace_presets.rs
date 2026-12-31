@@ -65,7 +65,7 @@ impl WorkspaceTemplate {
                 "5m bid x ask footprint with imbalance, signals, CVD, delta and auto big trades"
             }
             Self::Auction => {
-                "5m footprint with New York session profile and nodes, auto big trades, ladder and tape"
+                "5m footprint with New York session profile and nodes, liquidity walls, auto big trades, ladder and tape"
             }
             Self::Replay => "5m footprint, heatmap, ladder and tape with the replay drawer open",
             Self::Paper => {
@@ -575,11 +575,20 @@ fn auction_configuration(feed: FeedSource) -> Configuration<pane::State> {
         KlineSpec {
             options: footprint_options(),
             indicators: footprint_spec().indicators,
-            studies: vec![session_profile_new_york(), auto_big_trades()],
+            studies: vec![
+                session_profile_new_york(),
+                liquidity_study(),
+                auto_big_trades(),
+            ],
         },
         feed,
     );
     footprint_column(chart, feed)
+}
+
+/// The liquidity heatmap, on, with walls and iceberg candidates from its defaults.
+fn liquidity_study() -> KlineStudy {
+    find_study(|study| study.liquidity().is_some()).with_visibility(true)
 }
 
 /// Chart on the left (78% of the width); ladder over tape on the right.
@@ -694,6 +703,7 @@ mod tests {
 
     use data::chart::kline::{KlineStudy, LayerSource};
     use data::layout::pane::{ContentKind, LinkGroup};
+    use exchange::adapter::StreamKind;
 
     fn kinds(dash: &Dashboard) -> Vec<ContentKind> {
         let mut kinds: Vec<ContentKind> = dash
@@ -917,6 +927,72 @@ mod tests {
         };
         assert!(tape.show_speed);
         assert_eq!(tape.group_window, GroupWindow::Ms100);
+    }
+
+    #[test]
+    fn auction_carries_a_visible_liquidity_study_between_profile_and_big_trades() {
+        install_bundled_catalog_for_tests();
+        let dash = WorkspaceTemplate::Auction.dashboard(false);
+        let config = kline_config_of(&dash, Timeframe::M5);
+        let studies = &config.settings.study_configs;
+        let liquidity_at = studies
+            .iter()
+            .position(|study| study.liquidity().is_some())
+            .expect("liquidity study");
+        let study = studies[liquidity_at];
+        assert!(study.visible());
+        let settings = study.liquidity().expect("liquidity settings");
+        assert!(settings.show_walls);
+        assert!(settings.show_icebergs);
+        assert_eq!(settings.wall_multiple, 5);
+
+        let profile_at = studies
+            .iter()
+            .position(|study| matches!(study, KlineStudy::VolumeProfile { .. }))
+            .expect("session profile");
+        let big_at = studies
+            .iter()
+            .position(|study| study.big_trades().is_some())
+            .expect("big trades");
+        assert!(profile_at < liquidity_at && liquidity_at < big_at);
+        assert!(
+            WorkspaceTemplate::Auction
+                .description()
+                .contains("liquidity walls")
+        );
+    }
+
+    #[test]
+    fn auction_chart_wants_the_depth_stream_and_trades_for_its_walls() {
+        install_bundled_catalog_for_tests();
+        let dash = WorkspaceTemplate::Auction.dashboard(true);
+        let state = dash
+            .panes
+            .iter()
+            .map(|(_, state)| state)
+            .find(|state| {
+                state.content.kind() == ContentKind::CandlestickChart
+                    && state.settings.selected_basis == Some(Basis::Time(Timeframe::M5))
+            })
+            .expect("auction chart");
+        let pane::Content::Kline {
+            chart: Some(chart), ..
+        } = &state.content
+        else {
+            panic!("auction chart is a candle chart");
+        };
+        assert!(chart.trade_data_enabled());
+        let streams = chart.desired_streams();
+        let trades = streams
+            .iter()
+            .filter(|stream| matches!(stream, StreamKind::Trades { .. }))
+            .count();
+        let depth = streams
+            .iter()
+            .filter(|stream| matches!(stream, StreamKind::Depth { .. }))
+            .count();
+        assert_eq!(trades, 1, "{streams:?}");
+        assert_eq!(depth, 1, "{streams:?}");
     }
 
     #[test]

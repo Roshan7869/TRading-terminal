@@ -55,6 +55,9 @@ pub const MAX_LIQUIDITY_OPACITY_PERCENT: u8 = 100;
 pub const DEFAULT_LIQUIDITY_RANGE_BPS: u16 = 100;
 pub const MIN_LIQUIDITY_RANGE_BPS: u16 = 10;
 pub const MAX_LIQUIDITY_RANGE_BPS: u16 = 500;
+pub const DEFAULT_LIQUIDITY_WALL_MULTIPLE: u8 = 5;
+pub const MIN_LIQUIDITY_WALL_MULTIPLE: u8 = 2;
+pub const MAX_LIQUIDITY_WALL_MULTIPLE: u8 = 20;
 
 const fn default_study_visible() -> bool {
     true
@@ -68,12 +71,23 @@ const fn default_liquidity_range_bps() -> u16 {
     DEFAULT_LIQUIDITY_RANGE_BPS
 }
 
+const fn default_liquidity_show() -> bool {
+    true
+}
+
+const fn default_liquidity_wall_multiple() -> u8 {
+    DEFAULT_LIQUIDITY_WALL_MULTIPLE
+}
+
 /// Settings of the order book liquidity heatmap, as read by the chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiquidityConfig {
     pub opacity_percent: u8,
     pub range_bps: u16,
     pub contrast: HeatContrast,
+    pub show_walls: bool,
+    pub show_icebergs: bool,
+    pub wall_multiple: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -165,6 +179,12 @@ enum PersistedKlineStudy {
         range_bps: u16,
         #[serde(default)]
         contrast: HeatContrast,
+        #[serde(default = "default_liquidity_show")]
+        show_walls: bool,
+        #[serde(default = "default_liquidity_show")]
+        show_icebergs: bool,
+        #[serde(default = "default_liquidity_wall_multiple")]
+        wall_multiple: u8,
     },
 }
 
@@ -225,6 +245,12 @@ pub enum KlineStudy {
         range_bps: u16,
         #[serde(default)]
         contrast: HeatContrast,
+        #[serde(default = "default_liquidity_show")]
+        show_walls: bool,
+        #[serde(default = "default_liquidity_show")]
+        show_icebergs: bool,
+        #[serde(default = "default_liquidity_wall_multiple")]
+        wall_multiple: u8,
     },
 }
 
@@ -294,12 +320,19 @@ impl<'de> Deserialize<'de> for KlineStudy {
                 opacity_percent,
                 range_bps,
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple,
             } => Ok(Self::Liquidity {
                 visible,
                 opacity_percent: opacity_percent
                     .clamp(MIN_LIQUIDITY_OPACITY_PERCENT, MAX_LIQUIDITY_OPACITY_PERCENT),
                 range_bps: range_bps.clamp(MIN_LIQUIDITY_RANGE_BPS, MAX_LIQUIDITY_RANGE_BPS),
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple: wall_multiple
+                    .clamp(MIN_LIQUIDITY_WALL_MULTIPLE, MAX_LIQUIDITY_WALL_MULTIPLE),
             }),
         }
     }
@@ -404,6 +437,9 @@ impl KlineStudy {
             opacity_percent: DEFAULT_LIQUIDITY_OPACITY_PERCENT,
             range_bps: DEFAULT_LIQUIDITY_RANGE_BPS,
             contrast: HeatContrast::Auto,
+            show_walls: true,
+            show_icebergs: true,
+            wall_multiple: DEFAULT_LIQUIDITY_WALL_MULTIPLE,
         },
     ];
 
@@ -559,12 +595,18 @@ impl KlineStudy {
                 opacity_percent,
                 range_bps,
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple,
                 ..
             } => Self::Liquidity {
                 visible,
                 opacity_percent,
                 range_bps,
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple,
             },
         }
     }
@@ -850,11 +892,17 @@ impl KlineStudy {
                 opacity_percent,
                 range_bps,
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple,
                 ..
             } => Some(LiquidityConfig {
                 opacity_percent,
                 range_bps,
                 contrast,
+                show_walls,
+                show_icebergs,
+                wall_multiple,
             }),
             _ => None,
         }
@@ -1208,6 +1256,9 @@ mod tests {
             opacity_percent,
             range_bps,
             contrast,
+            show_walls: true,
+            show_icebergs: true,
+            wall_multiple: DEFAULT_LIQUIDITY_WALL_MULTIPLE,
         }
     }
 
@@ -1244,6 +1295,9 @@ mod tests {
                 opacity_percent: MIN_LIQUIDITY_OPACITY_PERCENT,
                 range_bps: MAX_LIQUIDITY_RANGE_BPS,
                 contrast: HeatContrast::Linear,
+                show_walls: true,
+                show_icebergs: true,
+                wall_multiple: DEFAULT_LIQUIDITY_WALL_MULTIPLE,
             }
         );
 
@@ -1252,6 +1306,69 @@ mod tests {
         let config = study.liquidity().unwrap();
         assert_eq!(config.opacity_percent, MAX_LIQUIDITY_OPACITY_PERCENT);
         assert_eq!(config.range_bps, MIN_LIQUIDITY_RANGE_BPS);
+    }
+
+    #[test]
+    fn liquidity_study_saved_before_walls_loads_with_them_on() {
+        let saved = r#"{"Liquidity":{"visible":true,"opacity_percent":40,"range_bps":200,"contrast":"Linear"}}"#;
+        let study: KlineStudy = serde_json::from_str(saved).unwrap();
+        let config = study.liquidity().unwrap();
+        assert!(config.show_walls);
+        assert!(config.show_icebergs);
+        assert_eq!(config.wall_multiple, DEFAULT_LIQUIDITY_WALL_MULTIPLE);
+        assert_eq!(config.opacity_percent, 40);
+    }
+
+    #[test]
+    fn liquidity_wall_settings_round_trip_and_clamp() {
+        let study = KlineStudy::Liquidity {
+            visible: true,
+            opacity_percent: 55,
+            range_bps: 100,
+            contrast: HeatContrast::Auto,
+            show_walls: false,
+            show_icebergs: true,
+            wall_multiple: 9,
+        };
+        let json = serde_json::to_string(&study).unwrap();
+        let loaded: KlineStudy = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, study);
+
+        let high: KlineStudy =
+            serde_json::from_str(r#"{"Liquidity":{"wall_multiple":99,"show_icebergs":false}}"#)
+                .unwrap();
+        let config = high.liquidity().unwrap();
+        assert_eq!(config.wall_multiple, MAX_LIQUIDITY_WALL_MULTIPLE);
+        assert!(!config.show_icebergs);
+        let low: KlineStudy = serde_json::from_str(r#"{"Liquidity":{"wall_multiple":0}}"#).unwrap();
+        assert_eq!(
+            low.liquidity().unwrap().wall_multiple,
+            MIN_LIQUIDITY_WALL_MULTIPLE
+        );
+    }
+
+    #[test]
+    fn liquidity_wall_inputs_survive_visibility_and_reset_to_defaults_with_inputs() {
+        let study = KlineStudy::Liquidity {
+            visible: true,
+            opacity_percent: 20,
+            range_bps: 100,
+            contrast: HeatContrast::Linear,
+            show_walls: false,
+            show_icebergs: false,
+            wall_multiple: 12,
+        };
+        let hidden = study.with_visibility(false);
+        assert_eq!(hidden.liquidity(), study.liquidity());
+        assert!(!hidden.visible());
+
+        // Style is kept when inputs reset, and the wall inputs go back to their defaults.
+        let reset = study.with_default_inputs(Basis::Time(Timeframe::M1));
+        let config = reset.liquidity().unwrap();
+        assert!(config.show_walls && config.show_icebergs);
+        assert_eq!(config.wall_multiple, DEFAULT_LIQUIDITY_WALL_MULTIPLE);
+        assert_eq!(config.opacity_percent, 20);
+        assert!(!reset.requires_reconfiguration(study));
     }
 
     #[test]

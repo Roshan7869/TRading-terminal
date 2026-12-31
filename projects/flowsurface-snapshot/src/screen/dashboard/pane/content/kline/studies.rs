@@ -2,8 +2,8 @@ use super::fetch::FetchCoordinator;
 use super::profile::{ProfilePlan, ProfileState, ProfileTradeUpdate, TpoEditCommand};
 use super::updates::{DataUpdate, DataUpdateEffect};
 use crate::widget::chart::kline::studies::{
-    BigTradesObject, ProfileBarSource, StudyObject, StudyObjectEvent, TpoInteraction, TpoObject,
-    VolumeProfileObject,
+    BigTradesObject, LiquidityMarksObject, ProfileBarSource, StudyObject, StudyObjectEvent,
+    TpoInteraction, TpoObject, VolumeProfileObject,
 };
 use crate::widget::chart::kline::{KlineWidget, StudiesLegend, StudyLegendRow};
 use data::chart::Basis;
@@ -310,6 +310,7 @@ impl StudyState {
         trade_data_enabled: bool,
         chart_revision: u64,
         analysis: &'a AnalysisCache,
+        liquidity_marks: Option<LiquidityMarksObject<'a>>,
     ) -> KlineWidget<'a> {
         let plan = self.profile_plan(basis, data);
         let active_studies = self.active();
@@ -364,6 +365,11 @@ impl StudyState {
             )))
         } else {
             chart
+        };
+        // Registered before big trades, so the bubbles are drawn on top.
+        let chart = match liquidity_marks {
+            Some(object) => chart.with_study_object(StudyObject::LiquidityMarks(object)),
+            None => chart,
         };
         let chart = if let Some(config) = active_studies
             .clone()
