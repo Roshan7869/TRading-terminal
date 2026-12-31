@@ -14,10 +14,10 @@ use super::{Dashboard, Message as DashboardMessage};
 use crate::style;
 use crate::widget::toast::Toast;
 use data::live_signals::{
-    AccountContext, ApprovalMode, Decision, LiveCandleEvent, LiveFileStatus, LiveInboxUpdate,
-    LiveLinkSettings, LiveSession, LiveSignal, LiveSignalInbox, RefusalReason, StrategyApproval,
-    StuckExitRecord, decide, entry_max_age_ms, key_belongs_to, key_belongs_to_row,
-    pair_matches_ticker, signal_key, worker_is_late,
+    AccountContext, ApprovalMode, Decision, ExitRuleKind, LiveCandle, LiveCandleEvent,
+    LiveFileStatus, LiveInboxUpdate, LiveLinkSettings, LiveSession, LiveSignal, LiveSignalInbox,
+    RefusalReason, StrategyApproval, StuckExitRecord, decide, entry_max_age_ms, exit_rule_hit,
+    key_belongs_to, key_belongs_to_row, pair_matches_ticker, signal_key, worker_is_late,
 };
 use data::paper::{
     PaperEngine, PaperOrderRequest, PaperOrderSide, PaperPositionSide, PositionOwner,
@@ -48,6 +48,9 @@ const PRACTICE_DECIDED_KEEP: usize = 500;
 /// Said wherever entries are off but an open position still closes on its exit.
 const EXIT_NOTE: &str =
     "New entries are not placed. A position it already opened still closes on its exit signal.";
+/// Wait after a refused take-profit or trailing-stop close before the next try.
+const RULE_EXIT_RETRY_MS: u64 = 5_000;
+const MS_PER_MINUTE: u64 = 60_000;
 
 /// Messages of the strategy section, wrapped as `Message::StrategyLink`.
 #[derive(Debug, Clone)]
@@ -206,6 +209,41 @@ fn close_attempt_key(key: &str, sent: u32) -> String {
     }
 }
 
+/// A take-profit or trailing-stop exit that was hit and is not done yet. It stays
+/// until the position is flat, even if the price moves back.
+#[derive(Debug, Clone)]
+struct RuleExit {
+    kind: ExitRuleKind,
+    /// Key of the first close order of this exit.
+    key: String,
+    /// The close in progress: how many orders went out, and the units at the start.
+    run: CloseRun,
+    /// After a refused order, no new try before this time.
+    retry_after: Option<UnixMs>,
+}
+
+/// Client key of a take-profit or trailing-stop close: a signal-style key with
+/// the opening time of the position and `roi` or `trailing` as the last part.
+fn rule_exit_key(
+    session: &LiveSession,
+    opened_at: u64,
+    side: SignalSide,
+    kind: ExitRuleKind,
+) -> String {
+    let version = session.version.get(..12).unwrap_or(&session.version);
+    let kind = match kind {
+        ExitRuleKind::Roi => "roi",
+        ExitRuleKind::TrailingStop => "trailing",
+    };
+    format!(
+        "sig1|{}|{version}|{}|{}|{opened_at}|{}|{kind}",
+        session.strategy,
+        session.pair,
+        session.timeframe,
+        side_word(side),
+    )
+}
+
 /// Strategy link state: settings, worker files, the candle still to decide per
 /// file and the last outcomes.
 #[derive(Debug, Default)]
@@ -238,6 +276,12 @@ pub struct StrategyLink {
     practice_stuck: BTreeMap<String, StuckExit>,
     /// Exits sent in parts and not yet finished, by signal key.
     closes: BTreeMap<String, CloseRun>,
+    /// Newest candle of each row, for the entry check of a take-profit exit.
+    newest_candles: BTreeMap<String, LiveCandle>,
+    /// Take-profit and trailing-stop exits of the live account, by row. Memory only.
+    rule_exits: BTreeMap<String, RuleExit>,
+    /// The same for the practice account.
+    practice_rule_exits: BTreeMap<String, RuleExit>,
 }
 
 impl StrategyLink {
@@ -311,8 +355,10 @@ impl StrategyLink {
     fn absorb(&mut self, update: LiveInboxUpdate, accepting: bool, now: UnixMs) {
         self.files = update.files;
         for event in update.candles {
-            self.sessions
-                .insert(session_row(&event.session), event.session.clone());
+            let row = session_row(&event.session);
+            self.newest_candles
+                .insert(row.clone(), event.candle.clone());
+            self.sessions.insert(row, event.session.clone());
             if !accepting {
                 continue;
             }
@@ -407,6 +453,21 @@ impl StrategyLink {
         }
     }
 
+    /// The take-profit and trailing-stop exits of the account in use.
+    fn rule_exits_now(&self) -> &BTreeMap<String, RuleExit> {
+        match self.account.unwrap_or_default() {
+            Account::Live => &self.rule_exits,
+            Account::Practice => &self.practice_rule_exits,
+        }
+    }
+
+    fn rule_exits_now_mut(&mut self) -> &mut BTreeMap<String, RuleExit> {
+        match self.account.unwrap_or_default() {
+            Account::Live => &mut self.rule_exits,
+            Account::Practice => &mut self.practice_rule_exits,
+        }
+    }
+
     /// Records that a strategy exit did not go through on the account in use. The
     /// row stays until its position is flat or no longer the strategy's; see
     /// `Dashboard::check_stuck_exits`.
@@ -465,6 +526,7 @@ impl StrategyLink {
     /// A new practice account has no practice decisions.
     pub(super) fn practice_reset(&mut self) {
         self.practice_decided.clear();
+        self.practice_rule_exits.clear();
         self.restart_reader();
     }
 
@@ -553,6 +615,13 @@ impl StrategyLink {
             return Err(format!(
                 "Approval refused: the look-ahead check is {}. Only a strategy whose look-ahead check is clean can be approved.",
                 lookahead_text(lookahead)
+            ));
+        }
+        if let Some(reason) = status.entry_block {
+            return Err(refusal_text(
+                reason,
+                None,
+                status.pair.as_deref().unwrap_or_default(),
             ));
         }
         let notional_cents = parse_dollars(self.sizes.get(row).map_or("", String::as_str))?
@@ -851,7 +920,8 @@ impl Dashboard {
         link.use_account(account);
         link.receive(now, accepting);
         let finished = if blocked_reason(accepting, self.replay_session().is_active()).is_none() {
-            self.strategy_link_process(&mut link, now, tickers)
+            let rule_exits = self.strategy_rule_exits(&mut link, now, tickers);
+            rule_exits + self.strategy_link_process(&mut link, now, tickers)
         } else {
             0
         };
@@ -926,6 +996,193 @@ impl Dashboard {
             }
         }
         finished
+    }
+
+    /// Closes the open positions that their strategy's take-profit or trailing stop
+    /// has reached on the live price. Runs on each tick before the candle signals.
+    fn strategy_rule_exits(
+        &mut self,
+        link: &mut StrategyLink,
+        now: UnixMs,
+        tickers: &[TickerInfo],
+    ) -> usize {
+        let mut finished = 0;
+        let sessions: Vec<LiveSession> = link
+            .sessions
+            .values()
+            .filter(|session| session.exit_rules.is_some())
+            .cloned()
+            .collect();
+        for session in sessions {
+            let row = session_row(&session);
+            let Some(ticker) = tickers
+                .iter()
+                .copied()
+                .find(|ticker| pair_matches_ticker(&session.pair, ticker))
+            else {
+                continue;
+            };
+            let instrument = ticker.instrument_id();
+            let side = self.paper.engine().and_then(|engine| {
+                let owner =
+                    engine.position_key_owner(instrument, |key| key_belongs_to(key, &session));
+                matches!(owner, PositionOwner::Keyed { .. })
+                    .then(|| open_side(engine, instrument))
+                    .flatten()
+            });
+            let Some(side) = side else {
+                // Flat, or not the strategy's own: nothing of this row is pending.
+                link.rule_exits_now_mut().remove(&row);
+                continue;
+            };
+            // A signal exit sent in parts goes on by itself.
+            if link.closes.keys().any(|key| key_belongs_to(key, &session)) {
+                continue;
+            }
+            let mut exit = match link.rule_exits_now().get(&row).cloned() {
+                Some(exit) => exit,
+                None => {
+                    let Some((kind, opened_at)) =
+                        self.rule_exit_hit(link, &session, ticker, side, now)
+                    else {
+                        continue;
+                    };
+                    let exit = self.start_rule_exit(&session, opened_at, side, kind, instrument);
+                    link.rule_exits_now_mut().insert(row.clone(), exit.clone());
+                    exit
+                }
+            };
+            if exit
+                .retry_after
+                .is_some_and(|at| now.as_u64() < at.as_u64())
+            {
+                continue;
+            }
+            let carried = self.close_own(
+                &exit.key,
+                Some(exit.run),
+                ticker,
+                &session.strategy,
+                now,
+                u64::MAX,
+            );
+            link.mark_stuck(
+                &session,
+                side,
+                Some(instrument),
+                &exit_reason(&carried.text),
+            );
+            if carried.retry {
+                exit.run = carried.run.unwrap_or(exit.run);
+                exit.retry_after = carried
+                    .text
+                    .starts_with("exit not done:")
+                    .then(|| UnixMs::new(now.as_u64() + RULE_EXIT_RETRY_MS));
+                link.rule_exits_now_mut().insert(row, exit);
+                continue;
+            }
+            link.rule_exits_now_mut().remove(&row);
+            let what = match exit.kind {
+                ExitRuleKind::Roi => "take-profit (minimal_roi)",
+                ExitRuleKind::TrailingStop => "trailing stop",
+            };
+            let label = format!("{} {}", session.strategy, session.pair);
+            link.finish(
+                exit.key,
+                now,
+                label,
+                format!("{what} reached, closed the position"),
+            );
+            finished += 1;
+        }
+        finished
+    }
+
+    /// The take-profit or trailing stop that the open position has reached on
+    /// the live price, with the time it opened. The price is the side that closes
+    /// the position, and the peak is the best price since the open.
+    fn rule_exit_hit(
+        &mut self,
+        link: &StrategyLink,
+        session: &LiveSession,
+        ticker: TickerInfo,
+        side: SignalSide,
+        now: UnixMs,
+    ) -> Option<(ExitRuleKind, u64)> {
+        let rules = session.exit_rules.as_ref()?;
+        let instrument = ticker.instrument_id();
+        let range = self.paper.engine()?.open_position_range(instrument)?;
+        let mark = self.fresh_mark(ticker, now)?;
+        let engine = self.paper.engine()?;
+        let quote = engine.market_marks().get(&instrument);
+        let closing = match side {
+            SignalSide::Long => quote.and_then(|quote| quote.bid),
+            SignalSide::Short => quote.and_then(|quote| quote.ask),
+        }
+        .map(|price| price.to_f64())
+        .filter(|price| price.is_finite() && *price > 0.0)
+        .unwrap_or(mark);
+        let fee = f64::from(engine.config().taker_fee_bps) / 10_000.0;
+        let opened_at = range.opened_at.as_u64();
+        let minutes = now.as_u64().saturating_sub(opened_at) / MS_PER_MINUTE;
+        let peak = match side {
+            SignalSide::Long => range.high,
+            SignalSide::Short => range.low,
+        }
+        .to_f64();
+        let entry_signal_now =
+            link.newest_candles
+                .get(&session_row(session))
+                .is_some_and(|candle| {
+                    now.as_u64().saturating_sub(candle.close_time)
+                        <= session.timeframe.to_milliseconds()
+                        && candle
+                            .signals
+                            .iter()
+                            .any(|signal| signal.kind == SignalKind::Entry && signal.side == side)
+                });
+        exit_rule_hit(
+            rules,
+            side,
+            range.avg_entry.to_f64(),
+            peak,
+            closing,
+            minutes,
+            fee,
+            entry_signal_now,
+        )
+        .map(|kind| (kind, opened_at))
+    }
+
+    /// A new take-profit or trailing-stop close. A key that was already used
+    /// returns its old order, so the close starts at the first unused attempt.
+    fn start_rule_exit(
+        &self,
+        session: &LiveSession,
+        opened_at: u64,
+        side: SignalSide,
+        kind: ExitRuleKind,
+        instrument: InstrumentId,
+    ) -> RuleExit {
+        let key = rule_exit_key(session, opened_at, side, kind);
+        let mut sent = 0;
+        if let Some(engine) = self.paper.engine() {
+            while engine
+                .client_order_id(&close_attempt_key(&key, sent))
+                .is_some()
+            {
+                sent += 1;
+            }
+        }
+        RuleExit {
+            kind,
+            key,
+            run: CloseRun {
+                sent,
+                start_units: self.open_units(instrument),
+            },
+            retry_after: None,
+        }
     }
 
     /// Clears the stuck exits of the account in use whose position is flat or no
@@ -1512,8 +1769,22 @@ impl Dashboard {
             lines = lines
                 .push(text(format!("Last file problem: {problem}")).size(style::text_size::TINY));
         }
+        if let Some(applied) = session.and_then(applied_text) {
+            lines = lines.push(text(applied).size(style::text_size::TINY));
+        }
         if let Some(not_applied) = session.and_then(not_applied_text) {
             lines = lines.push(text(not_applied).size(style::text_size::TINY));
+        }
+        let blocked = status.entry_block;
+        if let Some(reason) = blocked {
+            let pair = status.pair.as_deref().unwrap_or_default();
+            lines = lines.push(
+                text(format!(
+                    "Approval is not offered: {}.",
+                    refusal_text(reason, None, pair)
+                ))
+                .size(style::text_size::SMALL),
+            );
         }
 
         let approval = link.approval_for(&row);
@@ -1559,15 +1830,16 @@ impl Dashboard {
         });
         let size_row = row.clone();
         let size_for_input = row.clone();
+        let approve_row = (blocked.is_none()).then(|| row.clone());
         let controls = row![
             text_input("USD per entry", &size_text)
                 .on_input(move |value| wrap(Message::SizeChanged(size_for_input.clone(), value)))
                 .size(style::text_size::SMALL)
                 .width(Length::Fixed(120.0)),
             button(text("Show only").size(style::text_size::SMALL))
-                .on_press(wrap(Message::ShowOnly(size_row.clone()))),
+                .on_press_maybe(approve_row.clone().map(|row| wrap(Message::ShowOnly(row)))),
             button(text("Paper").size(style::text_size::SMALL))
-                .on_press(wrap(Message::Paper(size_row.clone()))),
+                .on_press_maybe(approve_row.map(|row| wrap(Message::Paper(row)))),
             button(text("Remove").size(style::text_size::SMALL))
                 .on_press(wrap(Message::Remove(size_row))),
         ]
@@ -1583,14 +1855,29 @@ fn qty_text(units: i64) -> String {
     format!("{:?}", Qty::from_units(units).to_f64())
 }
 
+/// The strategy's exits that the live link applies to its positions, in short.
+fn applied_text(session: &LiveSession) -> Option<String> {
+    let rules = session.exit_rules.as_ref()?;
+    let mut parts = vec![format!("stop {:.0}%", rules.stoploss * 100.0)];
+    if !rules.roi.is_empty() {
+        parts.push("ROI levels".to_owned());
+    }
+    if rules.trailing_stop {
+        parts.push("trailing stop".to_owned());
+    }
+    Some(format!("Exits: {}", parts.join(", ")))
+}
+
 /// Exits the worker sends that the paper engine does not apply.
 fn not_applied_text(session: &LiveSession) -> Option<String> {
     let mut parts = Vec::new();
-    if !session.minimal_roi.is_empty() {
-        parts.push("ROI take-profit levels");
-    }
-    if session.trailing_stop {
-        parts.push("trailing stop");
+    if session.exit_rules.is_none() {
+        if !session.minimal_roi.is_empty() {
+            parts.push("ROI take-profit levels");
+        }
+        if session.trailing_stop {
+            parts.push("trailing stop");
+        }
     }
     if session
         .not_modelled
@@ -1611,6 +1898,7 @@ fn not_applied_text(session: &LiveSession) -> Option<String> {
 mod tests {
     use super::super::orders::{PaperSession, TicketOrderKind};
     use super::*;
+    use data::live_signals::LiveSignalFile;
     use data::paper::{PaperConfig, PaperMarketQuote, PaperOrderSide, RiskLimits, RiskLockReason};
     use exchange::{Ticker, adapter::Exchange, unit::Price as P};
 
@@ -2730,5 +3018,227 @@ mod tests {
         link.update(Message::Paper(row), UnixMs::new(now));
         assert_eq!(link.settings.approvals.len(), 1, "{:?}", link.notice);
         assert_eq!(link.settings.approvals[0].version, OTHER_VERSION);
+    }
+
+    /// A worker session with a take-profit table or a trailing stop. `exit_keys`
+    /// adds the settings a current worker sends.
+    fn rules_session_line(version: &str, roi: &str, trailing: bool, exit_keys: bool) -> String {
+        let keys = if exit_keys {
+            r#","trailing_stop_positive":null,"trailing_stop_positive_offset":0,"trailing_only_offset_is_reached":false,"ignore_roi_if_entry_signal":false"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{version}","pair":"{PAIR}","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"clean"}},"minimal_roi":{roi},"trailing_stop":{trailing}{keys},"not_modelled":[],"missing_data":[],"source":"binance-usdm","started_at":{T0}}}"#
+        )
+    }
+
+    /// Entry at 100 on the first candle; the stoploss is 6% below.
+    fn entered_with_rules(
+        name: &str,
+        roi: &str,
+        trailing: bool,
+    ) -> (TempDir, Dashboard, StrategyLink, LiveSignalInbox) {
+        let dir = TempDir::new(name);
+        write_worker(
+            &dir.worker_file(),
+            &[
+                rules_session_line(VERSION, roi, trailing, true),
+                candle_line(T0, 100.0, LONG_ENTRY),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let mut link = link_with(&dir, approval(ApprovalMode::Paper, T0 - 1));
+        let mut dash = dash_with(limited_config());
+        quote(&mut dash, 100.0, ENTRY_NOW);
+        deliver(&mut link, &mut inbox, ENTRY_NOW);
+        let link = tick(&mut dash, link, ENTRY_NOW);
+        assert_eq!(position_qty(&dash), 100_000_000, "{:?}", outcomes(&link));
+        assert_eq!(stop_count(&dash), 1);
+        (dir, dash, link, inbox)
+    }
+
+    fn reached_lines(link: &StrategyLink) -> Vec<String> {
+        outcomes(link)
+            .into_iter()
+            .filter(|line| line.contains("reached"))
+            .collect()
+    }
+
+    #[test]
+    fn take_profit_closes_the_position_once_and_removes_its_stop() {
+        let (_dir, mut dash, link, _inbox) = entered_with_rules("rule-roi", r#"{"0":0.05}"#, false);
+        let at = ENTRY_NOW + 60_000;
+        quote(&mut dash, 104.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 100_000_000, "below the take-profit");
+
+        let at = ENTRY_NOW + 120_000;
+        quote(&mut dash, 105.5, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 0, "{:?}", outcomes(&link));
+        assert_eq!(stop_count(&dash), 0);
+        assert_eq!(reached_lines(&link).len(), 1, "{:?}", outcomes(&link));
+        assert!(outcomes(&link)[0].ends_with(
+            "EmaTrendFollowing BTC/USDT:USDT: take-profit (minimal_roi) reached, closed the position"
+        ));
+
+        let at = ENTRY_NOW + 180_000;
+        quote(&mut dash, 110.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 0);
+        assert_eq!(reached_lines(&link).len(), 1);
+    }
+
+    #[test]
+    fn trailing_stop_closes_when_the_price_falls_back_from_its_peak() {
+        let (_dir, mut dash, link, _inbox) = entered_with_rules("rule-trail", "{}", true);
+        // The peak is 110, so the stop is 110 * 0.94 = 103.4.
+        let at = ENTRY_NOW + 60_000;
+        quote(&mut dash, 110.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 100_000_000);
+
+        let at = ENTRY_NOW + 120_000;
+        quote(&mut dash, 104.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 100_000_000, "above the trailing stop");
+
+        let at = ENTRY_NOW + 180_000;
+        quote(&mut dash, 103.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 0, "{:?}", outcomes(&link));
+        assert_eq!(stop_count(&dash), 0);
+        assert!(outcomes(&link)[0].ends_with(
+            "EmaTrendFollowing BTC/USDT:USDT: trailing stop reached, closed the position"
+        ));
+    }
+
+    #[test]
+    fn a_rule_exit_stays_latched_while_its_close_waits_for_the_book() {
+        let (_dir, mut dash, link, _inbox) = entered_with_rules("rule-latch", "{}", true);
+        let at = ENTRY_NOW + 60_000;
+        quote(&mut dash, 110.0, at);
+        let link = tick(&mut dash, link, at);
+
+        // The stop is hit, but the book has no size to close against.
+        let at = ENTRY_NOW + 120_000;
+        thin_quote(&mut dash, at, 0.0);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 100_000_000, "{:?}", outcomes(&link));
+        assert_eq!(
+            link.practice_stuck
+                .values()
+                .next()
+                .map(|s| s.reason.as_str()),
+            Some("waiting: the order book has no size to close against")
+        );
+
+        // The price moves back above the stop. The exit still closes.
+        let at = ENTRY_NOW + 180_000;
+        quote(&mut dash, 112.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 0, "{:?}", outcomes(&link));
+        assert_eq!(reached_lines(&link).len(), 1);
+        assert!(link.practice_stuck.is_empty());
+    }
+
+    #[test]
+    fn a_manual_position_is_not_closed_by_a_take_profit() {
+        let (_dir, mut dash, link, _inbox) =
+            entered_with_rules("rule-manual", r#"{"0":0.05}"#, false);
+        dash.paper.set_ticket_ticker(Some(btc()));
+        dash.paper.set_side(PaperOrderSide::Sell);
+        dash.paper.set_kind(TicketOrderKind::Market);
+        dash.paper.set_qty_input("0.5".to_owned());
+        dash.submit_paper_ticket().expect("manual sell");
+
+        let at = ENTRY_NOW + 60_000;
+        quote(&mut dash, 110.0, at);
+        let link = tick(&mut dash, link, at);
+        assert_eq!(position_qty(&dash), 50_000_000);
+        assert!(reached_lines(&link).is_empty(), "{:?}", outcomes(&link));
+    }
+
+    #[test]
+    fn approval_is_refused_for_an_old_worker_and_allowed_for_a_new_one() {
+        let dir = TempDir::new("rule-approve");
+        write_worker(
+            &dir.worker_file(),
+            &[
+                rules_session_line(VERSION, r#"{"0":0.05}"#, false, false),
+                candle_line(T0, 100.0, ""),
+            ],
+        );
+        let now = T0 + 2 * H1 + 30_000;
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        let mut link = StrategyLink::open(dir.file("settings.json"));
+        deliver(&mut link, &mut inbox, now);
+        let row = row_id("EmaTrendFollowing", PAIR, "1h");
+        assert_eq!(
+            link.files[0].entry_block,
+            Some(RefusalReason::UnmodelledExitRules)
+        );
+        link.update(
+            Message::SizeChanged(row.clone(), "100".to_owned()),
+            UnixMs::new(now),
+        );
+        link.update(Message::Paper(row.clone()), UnixMs::new(now));
+        assert!(link.settings.approvals.is_empty());
+        assert!(
+            link.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("too old")),
+            "{:?}",
+            link.notice
+        );
+
+        // The worker restarted with the current settings: a new session line in a new file.
+        let renewed = dir.file("EmaTrendFollowing__BTC_USDT_USDT__1h_b.live.jsonl");
+        write_worker(
+            &renewed,
+            &[
+                rules_session_line(OTHER_VERSION, r#"{"0":0.05}"#, false, true),
+                candle_line(T0 + H1, 100.0, ""),
+            ],
+        );
+        let mut inbox = LiveSignalInbox::new(&dir.0);
+        deliver(&mut link, &mut inbox, now);
+        link.update(Message::Paper(row), UnixMs::new(now));
+        assert_eq!(link.settings.approvals.len(), 1, "{:?}", link.notice);
+        assert_eq!(link.settings.approvals[0].version, OTHER_VERSION);
+    }
+
+    #[test]
+    fn the_row_shows_the_exits_it_applies() {
+        let dir = TempDir::new("rule-text");
+        let path = dir.worker_file();
+        write_worker(
+            &path,
+            &[rules_session_line(VERSION, r#"{"0":0.05}"#, true, true)],
+        );
+        let mut file = LiveSignalFile::new(&path);
+        file.poll(ENTRY_NOW).expect("poll");
+        let session = file.session().expect("session");
+        assert_eq!(
+            applied_text(session).as_deref(),
+            Some("Exits: stop -6%, ROI levels, trailing stop")
+        );
+        assert_eq!(not_applied_text(session).as_deref(), None);
+
+        write_worker(
+            &path,
+            &[rules_session_line(VERSION, r#"{"0":0.05}"#, true, false)],
+        );
+        let mut old = LiveSignalFile::new(&path);
+        old.poll(ENTRY_NOW).expect("poll");
+        let session = old.session().expect("session");
+        assert_eq!(applied_text(session), None);
+        assert_eq!(
+            not_applied_text(session).as_deref(),
+            Some(
+                "Not applied on paper (the strategy's own exits only): ROI take-profit levels, trailing stop"
+            )
+        );
     }
 }

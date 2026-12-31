@@ -461,16 +461,32 @@ fn parse_timeframe(text: &str) -> Option<Timeframe> {
 }
 
 fn validate_rules(header: &SignalHeader) -> Result<Vec<(u64, f64)>, String> {
+    check_exit_rules(
+        header.stoploss,
+        header.trailing_stop_positive,
+        header.trailing_stop_positive_offset,
+        &header.minimal_roi,
+    )
+}
+
+/// The stoploss, trailing and ROI settings of a strategy, checked and with the
+/// ROI levels sorted by minutes. Shared with the live link's session line.
+pub(crate) fn check_exit_rules(
+    stoploss: f64,
+    trailing_stop_positive: Option<f64>,
+    trailing_stop_positive_offset: f64,
+    minimal_roi: &BTreeMap<String, f64>,
+) -> Result<Vec<(u64, f64)>, String> {
     // Freqtrade stoploss is a negative ratio; leveraged strategies may go to -1.
-    if !(header.stoploss < 0.0 && header.stoploss >= -1.0) {
-        return Err(format!("stoploss {} is outside [-1, 0)", header.stoploss));
+    if !(-1.0..0.0).contains(&stoploss) {
+        return Err(format!("stoploss {stoploss} is outside [-1, 0)"));
     }
-    let positive = header.trailing_stop_positive.unwrap_or(0.01);
-    if !(positive > 0.0 && positive < 1.0 && header.trailing_stop_positive_offset >= 0.0) {
+    let positive = trailing_stop_positive.unwrap_or(0.01);
+    if !(positive > 0.0 && positive < 1.0 && trailing_stop_positive_offset >= 0.0) {
         return Err("invalid trailing stop settings".to_owned());
     }
-    let mut roi = Vec::with_capacity(header.minimal_roi.len());
-    for (minutes, ratio) in &header.minimal_roi {
+    let mut roi = Vec::with_capacity(minimal_roi.len());
+    for (minutes, ratio) in minimal_roi {
         let minutes: u64 = minutes
             .parse()
             .map_err(|_| format!("minimal_roi key {minutes:?} is not a minute count"))?;
@@ -543,6 +559,57 @@ pub(super) fn flags_per_bar(bars: &[ResearchBar], set: &SignalSet) -> Vec<BarFla
     flags
 }
 
+/// Fee-adjusted profit ratio of a position entered at `entry` when it could be
+/// closed at `price`. `sign` is 1 for a long and -1 for a short.
+pub(crate) fn profit_ratio_at(sign: f64, entry: f64, price: f64, fee: f64) -> f64 {
+    sign * (price * (1.0 - sign * fee) - entry * (1.0 + sign * fee)) / (entry * (1.0 + sign * fee))
+}
+
+/// The price at which [`profit_ratio_at`] equals `ratio`.
+pub(crate) fn target_price_at(sign: f64, entry: f64, ratio: f64, fee: f64) -> f64 {
+    entry * (1.0 + sign * fee) * (1.0 + sign * ratio) / (1.0 - sign * fee)
+}
+
+/// The part of a header that [`Position::trail`] reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TrailRule {
+    /// Freqtrade stoploss, a negative ratio.
+    pub stoploss: f64,
+    pub positive: Option<f64>,
+    pub offset: f64,
+    pub only_offset_reached: bool,
+}
+
+/// Where the trailing stop of [`Position::trail`] stands once the best price
+/// since entry is `best`, in closed form and without the original stop. `None`
+/// when trailing has not started. Before the offset the best price is the offset
+/// price itself, which a path that moves in small steps reaches to within a step.
+pub(crate) fn trailing_stop_at_best(
+    rule: TrailRule,
+    sign: f64,
+    entry: f64,
+    best: f64,
+    fee: f64,
+) -> Option<f64> {
+    let reached = |price: f64| profit_ratio_at(sign, entry, price, fee) >= rule.offset;
+    let candidate = |price: f64, distance: f64| price * (1.0 - sign * distance);
+    let after_offset =
+        reached(best).then(|| candidate(best, rule.positive.unwrap_or(-rule.stoploss)));
+    if rule.only_offset_reached {
+        return after_offset;
+    }
+    let before_offset_best = if reached(best) {
+        target_price_at(sign, entry, rule.offset, fee)
+    } else {
+        best
+    };
+    let before = candidate(before_offset_best, -rule.stoploss);
+    Some(match after_offset {
+        Some(after) if sign * (after - before) > 0.0 => after,
+        _ => before,
+    })
+}
+
 /// State of the open position. Prices are handled in "favourable" terms so that
 /// long and short share one code path.
 struct Position {
@@ -566,14 +633,11 @@ impl Position {
     }
 
     fn profit_ratio(&self, price: f64, fee: f64) -> f64 {
-        let sign = self.sign();
-        sign * (price * (1.0 - sign * fee) - self.entry_price * (1.0 + sign * fee))
-            / (self.entry_price * (1.0 + sign * fee))
+        profit_ratio_at(self.sign(), self.entry_price, price, fee)
     }
 
     fn target_price(&self, ratio: f64, fee: f64) -> f64 {
-        let sign = self.sign();
-        self.entry_price * (1.0 + sign * fee) * (1.0 + sign * ratio) / (1.0 - sign * fee)
+        target_price_at(self.sign(), self.entry_price, ratio, fee)
     }
 
     /// Ratchet the trailing stop using the best price of a bar. When it moved,
@@ -1346,6 +1410,72 @@ mod tests {
         // The low breaks the old stop at 90: the high cannot help any more.
         assert!((exit("long", [100.0, 110.0, 85.0, 100.0]) - 90.0).abs() < 1e-9);
         assert!((exit("short", [100.0, 115.0, 90.0, 100.0]) - 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closed_form_trailing_stop_matches_the_ratchet_at_every_step() {
+        let fee = 0.0005;
+        let rules = [
+            r#","stoploss":-0.05,"trailing_stop":true,"trailing_stop_positive":0.02,"trailing_stop_positive_offset":0.04,"trailing_only_offset_is_reached":true"#,
+            r#","stoploss":-0.05,"trailing_stop":true,"trailing_stop_positive":0.08,"trailing_stop_positive_offset":0.03"#,
+            r#","stoploss":-0.05,"trailing_stop":true,"trailing_stop_positive_offset":0.03,"trailing_only_offset_is_reached":true"#,
+            r#","stoploss":-0.02,"trailing_stop":true,"trailing_stop_positive":0.05,"trailing_stop_positive_offset":0.01"#,
+        ];
+        for extra in rules {
+            for (direction, sign, side) in [
+                (TradeDirection::Long, 1.0, "long"),
+                (TradeDirection::Short, -1.0, "short"),
+            ] {
+                let s = set(extra, "clean", &[signal(0, side, "entry")]);
+                let header = s.header();
+                let rule = TrailRule {
+                    stoploss: header.stoploss,
+                    positive: header.trailing_stop_positive,
+                    offset: header.trailing_stop_positive_offset,
+                    only_offset_reached: header.trailing_only_offset_is_reached,
+                };
+                // Before the offset the stop moves with the best price; after it, the
+                // closed form uses the offset price. Only a step-wise path can differ
+                // from that by about one price step, when the positive distance is
+                // wider than the stoploss.
+                let tolerance = if rule.positive.is_some() && !rule.only_offset_reached {
+                    0.05
+                } else {
+                    1e-9
+                };
+                let mut position = Position {
+                    direction,
+                    entry_index: 0,
+                    entry_price: 100.0,
+                    stop: 100.0 * (1.0 + sign * header.stoploss),
+                };
+                let original = position.stop;
+                let mut peak: f64 = 100.0;
+                for k in 0..600 {
+                    let k = f64::from(k);
+                    // Up and down, with a slow trend: the best price keeps its peak.
+                    let best = 100.0 * (1.0 + sign * (0.0002 * k + 0.03 * (k / 300.0).sin()));
+                    peak = if sign > 0.0 {
+                        peak.max(best)
+                    } else {
+                        peak.min(best)
+                    };
+                    let before = position.stop;
+                    position.trail(header, best, fee);
+                    assert!(sign * (position.stop - before) >= 0.0, "stop moved back");
+                    let closed = trailing_stop_at_best(rule, sign, 100.0, peak, fee);
+                    let expected = match closed {
+                        Some(stop) if sign * (stop - original) > 0.0 => stop,
+                        _ => original,
+                    };
+                    assert!(
+                        (position.stop - expected).abs() <= tolerance,
+                        "{side} {extra}: step {k}: ratchet {} closed form {expected}",
+                        position.stop
+                    );
+                }
+            }
+        }
     }
 
     #[test]

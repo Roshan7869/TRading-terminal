@@ -572,3 +572,36 @@ def test_strategy_name_is_checked_before_a_file_name_is_built(repo, tmp_path):
     assert done.returncode == 2
     assert "letters, digits and underscores" in done.stderr
     assert not out.exists()
+
+
+def test_exit_fields_follow_the_export_conversions():
+    from types import SimpleNamespace as NS
+
+    plain = NS(trailing_stop_positive=None, trailing_stop_positive_offset=None,
+               trailing_only_offset_is_reached=0, ignore_roi_if_entry_signal=1)
+    assert live_worker.exit_fields(plain) == {
+        "trailing_stop_positive": None, "trailing_stop_positive_offset": 0.0,
+        "trailing_only_offset_is_reached": False, "ignore_roi_if_entry_signal": True}
+    trailing = NS(trailing_stop_positive=0.02, trailing_stop_positive_offset=0.05,
+                  trailing_only_offset_is_reached=True, ignore_roi_if_entry_signal=False)
+    assert live_worker.exit_fields(trailing) == {
+        "trailing_stop_positive": 0.02, "trailing_stop_positive_offset": 0.05,
+        "trailing_only_offset_is_reached": True, "ignore_roi_if_entry_signal": False}
+
+
+def test_session_line_carries_the_exit_settings():
+    from types import SimpleNamespace as NS
+
+    meta = {"timeframe": "1h", "startup": 10, "stoploss": -0.1, "minimal_roi": {"0": 0.2},
+            "trailing_stop": True, "trailing_stop_positive": 0.02,
+            "trailing_stop_positive_offset": 0.05, "trailing_only_offset_is_reached": True,
+            "ignore_roi_if_entry_signal": False, "can_short": False, "not_modelled": []}
+    fake = NS(name="Clean", pair="BTC/USDT:USDT", timeframe="1h", source=NS(name="binance-usdm",
+              now_ms=lambda: 5))
+    state = NS(meta=meta, version="a" * 64, lookahead="clean", series=[], unavailable=[])
+    line = live_worker.Live.session_line(fake, state)
+    assert line["trailing_stop_positive"] == 0.02
+    assert line["trailing_stop_positive_offset"] == 0.05
+    assert line["trailing_only_offset_is_reached"] is True
+    assert line["ignore_roi_if_entry_signal"] is False
+    assert line["minimal_roi"] == {"0": 0.2} and line["trailing_stop"] is True

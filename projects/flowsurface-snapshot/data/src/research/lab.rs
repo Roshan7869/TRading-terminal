@@ -365,7 +365,7 @@ pub fn with_actual_funding(
 }
 
 /// Whether the trade was closed at its exit bar's open, so that bar was not held.
-fn left_at_open(trade: &SimulatedTrade, entry: usize, exit: usize) -> bool {
+pub(super) fn left_at_open(trade: &SimulatedTrade, entry: usize, exit: usize) -> bool {
     exit > entry && exit - entry == trade.hold_bars
 }
 
@@ -443,16 +443,16 @@ impl Context<'_> {
 }
 
 /// Maps bars to return periods: UTC days when there are enough, else bars.
-struct Periods {
+pub(super) struct Periods {
     kind: ReturnPeriod,
-    count: usize,
+    pub(super) count: usize,
     first_bar: usize,
     first_day: u64,
     bar_ms: u64,
 }
 
 impl Periods {
-    fn new(bars: &[ResearchBar], first: usize, bar_ms: u64) -> Self {
+    pub(super) fn new(bars: &[ResearchBar], first: usize, bar_ms: u64) -> Self {
         let first_day = bars[first].time.as_u64() / DAY_MS;
         let last_day = bars[bars.len() - 1].time.as_u64() / DAY_MS;
         let days = (last_day - first_day + 1) as usize;
@@ -472,7 +472,7 @@ impl Periods {
 
     /// Period in which a bar's close falls. A close exactly at midnight belongs
     /// to the day that just ended.
-    fn of_bar(&self, bars: &[ResearchBar], index: usize) -> usize {
+    pub(super) fn of_bar(&self, bars: &[ResearchBar], index: usize) -> usize {
         match self.kind {
             ReturnPeriod::Daily => {
                 let close = exit_instant(bars[index].time, self.bar_ms).saturating_sub(1);
@@ -486,6 +486,20 @@ impl Periods {
         let mut out = vec![0.0; self.count];
         for placed in trades {
             out[self.of_bar(bars, placed.last_held)] += placed.trade.net_pnl / capital;
+        }
+        out
+    }
+
+    /// Returns from `(last held bar index, net pnl)` pairs, for callers without `Placed`.
+    pub(super) fn returns_at_exits(
+        &self,
+        bars: &[ResearchBar],
+        exits: &[(usize, f64)],
+        capital: f64,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0; self.count];
+        for &(index, pnl) in exits {
+            out[self.of_bar(bars, index)] += pnl / capital;
         }
         out
     }
@@ -1018,24 +1032,7 @@ pub fn build_lab_report(
         .iter()
         .map(|c| periods.returns(bars, c, capital))
         .collect();
-    let trial_sharpes: Vec<f64> = columns
-        .iter()
-        .map(|c| stats::sharpe_ratio(c).unwrap_or(0.0))
-        .collect();
-    let trial_variance = match trial_sharpes.len() {
-        0 => None,
-        1 => Some(0.0),
-        n => {
-            let mean = super::mean(&trial_sharpes);
-            Some(
-                trial_sharpes
-                    .iter()
-                    .map(|s| (s - mean).powi(2))
-                    .sum::<f64>()
-                    / (n - 1) as f64,
-            )
-        }
-    };
+    let trial_variance = stats::trial_sharpe_variance(&columns);
     let trials = candidates.len();
     let moments = stats::moments(&returns);
     let sr = moments.map(|m| m.mean / m.std);
@@ -1267,12 +1264,12 @@ pub fn walk_forward(
         .copied()
         .filter(|bar| config.calendar.is_active(bar.time))
         .collect();
-    walk_forward_windows(
+    let (report, _test_ranges) = walk_forward_windows(
         &bars,
         config.candidate_grid.len(),
         config.position_notional,
         spec,
-        |candidate, range| {
+        |candidate, range, _role| {
             let Some(&params) = config.candidate_grid.get(candidate) else {
                 return Ok(None);
             };
@@ -1291,15 +1288,23 @@ pub fn walk_forward(
             )?;
             Ok(Some(metrics.trades))
         },
-    )
+    )?;
+    Ok(report)
 }
 
 fn net_pnl_sum(trades: &[SimulatedTrade]) -> f64 {
     trades.iter().fold(0.0, |sum, trade| sum + trade.net_pnl)
 }
 
+/// Whether a walk-forward `simulate` call is for a train or a test window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowRole {
+    Train,
+    Test,
+}
+
 /// Shared walk-forward loop over calendar-active `bars`. `simulate(candidate,
-/// range)` gives the trades of `candidate` over that bar range, or `None` when
+/// range, role)` gives the trades of `candidate` over that bar range, or `None` when
 /// the candidate has no data there. Each window picks the candidate with the
 /// highest train net PnL among those with trades in train, the lower index
 /// winning ties. A candidate without test data cannot be chosen there, so the
@@ -1309,14 +1314,19 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
     candidates: usize,
     notional: f64,
     spec: &WalkForwardSpec,
-    mut simulate: impl FnMut(usize, std::ops::Range<usize>) -> Result<Option<Vec<SimulatedTrade>>, E>,
-) -> Result<WalkForwardReport, E> {
+    mut simulate: impl FnMut(
+        usize,
+        std::ops::Range<usize>,
+        WindowRole,
+    ) -> Result<Option<Vec<SimulatedTrade>>, E>,
+) -> Result<(WalkForwardReport, Vec<std::ops::Range<usize>>), E> {
     if spec.train_bars < 2 || spec.test_bars < 2 || spec.step_bars < spec.test_bars {
         return Err(bad_config("walk-forward needs train >= 2, test >= 2 and step >= test").into());
     }
 
     let mut windows: Vec<WalkForwardWindow> = Vec::new();
     let mut oos_trades = Vec::new();
+    let mut test_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for k in 0.. {
         let offset = k * spec.step_bars;
         let train_start = if spec.anchored { 0 } else { offset };
@@ -1328,7 +1338,7 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
         }
         let mut trained: Vec<(usize, f64)> = Vec::new();
         for candidate in 0..candidates {
-            if let Some(trades) = simulate(candidate, train_start..train_end)?
+            if let Some(trades) = simulate(candidate, train_start..train_end, WindowRole::Train)?
                 && !trades.is_empty()
             {
                 trained.push((candidate, net_pnl_sum(&trades)));
@@ -1343,7 +1353,7 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
                 }
             }
             let (candidate, train_net) = trained.remove(top);
-            if let Some(test) = simulate(candidate, test_start..test_end)? {
+            if let Some(test) = simulate(candidate, test_start..test_end, WindowRole::Test)? {
                 chosen = Some((candidate, train_net, test));
                 break;
             }
@@ -1364,6 +1374,7 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
             oos_trades.extend(test);
         }
         windows.push(window);
+        test_ranges.push(test_start..test_end);
     }
     if windows.is_empty() {
         return Err(bad_config("dataset is too short for one walk-forward window").into());
@@ -1379,7 +1390,7 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
     });
     let test_bars: usize = chosen.iter().map(|w| w.test.bar_count).sum();
     let test_rate = chosen.iter().map(|w| w.test_net_pnl).sum::<f64>() / test_bars.max(1) as f64;
-    Ok(WalkForwardReport {
+    let report = WalkForwardReport {
         oos_expectancy_bps: (!oos_trades.is_empty()).then(|| {
             let total: f64 = oos_trades.iter().map(|t: &SimulatedTrade| t.net_pnl).sum();
             bps(total / oos_trades.len() as f64, notional)
@@ -1397,7 +1408,8 @@ pub(super) fn walk_forward_windows<E: From<ResearchError>>(
         efficiency: train_rate.filter(|&r| r > 0.0).map(|r| test_rate / r),
         windows,
         oos_trades,
-    })
+    };
+    Ok((report, test_ranges))
 }
 
 /// Net PnL per UTC day with open positions valued at each day's close, so that a

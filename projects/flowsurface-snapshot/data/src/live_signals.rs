@@ -8,7 +8,10 @@
 
 use crate::journal::{TradeEpisode, build_episodes};
 use crate::paper::{PaperEngine, PaperLedgerEventKind, PositionOwner};
-use crate::research::signals::{Lookahead, LookaheadStatus, SignalKind, SignalSide};
+use crate::research::signals::{
+    Lookahead, LookaheadStatus, SignalKind, SignalSide, TrailRule, check_exit_rules,
+    profit_ratio_at, trailing_stop_at_best,
+};
 use exchange::adapter::Exchange;
 use exchange::{TickerInfo, Timeframe};
 use serde::{Deserialize, Serialize};
@@ -50,10 +53,13 @@ pub struct LiveSession {
     pub stoploss: f64,
     pub can_short: bool,
     pub lookahead: LookaheadStatus,
-    /// Take-profit levels by minutes; not applied by the paper engine.
+    /// Take-profit levels by minutes, as the worker sent them.
     pub minimal_roi: BTreeMap<String, f64>,
-    /// Not applied by the paper engine; shown to the user.
+    /// Whether the strategy has a trailing stop, as the worker sent it.
     pub trailing_stop: bool,
+    /// The ROI and trailing settings the live link applies. `None` when the
+    /// worker did not send them (an older worker) or they are not valid.
+    pub exit_rules: Option<LiveExitRules>,
     /// Parts of the strategy the worker does not model, shown to the user.
     pub not_modelled: Vec<String>,
     /// Data series the worker could not load; non-empty blocks approval/entries.
@@ -62,13 +68,27 @@ pub struct LiveSession {
     pub started_at: u64,
 }
 
+/// Exit settings of a strategy that the live link applies to its own positions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveExitRules {
+    /// Take-profit levels, sorted by minutes open.
+    pub roi: Vec<(u64, f64)>,
+    pub trailing_stop: bool,
+    /// Freqtrade stoploss, a negative ratio.
+    pub stoploss: f64,
+    pub trailing_stop_positive: Option<f64>,
+    pub trailing_stop_positive_offset: f64,
+    pub trailing_only_offset_is_reached: bool,
+    pub ignore_roi_if_entry_signal: bool,
+}
+
 impl LiveSession {
     /// Returns a refusal reason when this session cannot be approved or enter trades.
     pub fn entry_block_reason(&self) -> Option<RefusalReason> {
         if !self.missing_data.is_empty() {
             return Some(RefusalReason::MissingData);
         }
-        if !self.minimal_roi.is_empty() || self.trailing_stop {
+        if (!self.minimal_roi.is_empty() || self.trailing_stop) && self.exit_rules.is_none() {
             return Some(RefusalReason::UnmodelledExitRules);
         }
         None
@@ -126,6 +146,8 @@ pub struct LiveFileStatus {
     pub malformed_lines: u64,
     /// The latest line problem or read error, in plain English.
     pub problem: Option<String>,
+    /// Why entries cannot be approved for this strategy: only the old-worker case.
+    pub entry_block: Option<RefusalReason>,
 }
 
 /// Incremental reader for one live file.
@@ -187,6 +209,9 @@ impl LiveSignalFile {
             last_evaluated_at: self.newest.as_ref().map(|n| n.candle.evaluated_at),
             malformed_lines: self.malformed_lines,
             problem: self.problem.clone(),
+            entry_block: session
+                .and_then(LiveSession::entry_block_reason)
+                .filter(|reason| *reason == RefusalReason::UnmodelledExitRules),
         }
     }
 
@@ -369,6 +394,14 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Session keys that only a worker with the exit settings sends.
+const EXIT_KEYS: [&str; 4] = [
+    "trailing_stop_positive",
+    "trailing_stop_positive_offset",
+    "trailing_only_offset_is_reached",
+    "ignore_roi_if_entry_signal",
+];
+
 #[derive(Deserialize)]
 struct RawSession {
     strategy: String,
@@ -384,12 +417,43 @@ struct RawSession {
     #[serde(default)]
     trailing_stop: bool,
     #[serde(default)]
+    trailing_stop_positive: Option<f64>,
+    #[serde(default)]
+    trailing_stop_positive_offset: Option<f64>,
+    #[serde(default)]
+    trailing_only_offset_is_reached: Option<bool>,
+    #[serde(default)]
+    ignore_roi_if_entry_signal: Option<bool>,
+    #[serde(default)]
     not_modelled: Vec<String>,
     #[serde(default)]
     missing_data: Vec<String>,
     #[serde(default)]
     source: String,
     started_at: u64,
+}
+
+/// The exit settings of a session line, when they are all there and valid.
+fn exit_rules_of(raw: &RawSession) -> Option<LiveExitRules> {
+    let offset = raw.trailing_stop_positive_offset?;
+    let only_offset = raw.trailing_only_offset_is_reached?;
+    let ignore_roi = raw.ignore_roi_if_entry_signal?;
+    let roi = check_exit_rules(
+        raw.stoploss,
+        raw.trailing_stop_positive,
+        offset,
+        &raw.minimal_roi,
+    )
+    .ok()?;
+    Some(LiveExitRules {
+        roi,
+        trailing_stop: raw.trailing_stop,
+        stoploss: raw.stoploss,
+        trailing_stop_positive: raw.trailing_stop_positive,
+        trailing_stop_positive_offset: offset,
+        trailing_only_offset_is_reached: only_offset,
+        ignore_roi_if_entry_signal: ignore_roi,
+    })
 }
 
 fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
@@ -400,6 +464,8 @@ fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
     if schema != LIVE_SCHEMA {
         return Err(format!("unsupported schema {schema:?}"));
     }
+    // An older worker does not send the exit settings: the line still parses, without them.
+    let has_exit_keys = EXIT_KEYS.iter().all(|key| value.get(*key).is_some());
     let raw: RawSession =
         serde_json::from_value(value).map_err(|e| format!("bad session line ({e})"))?;
     if !valid_strategy(&raw.strategy) {
@@ -416,6 +482,7 @@ fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
     if !(raw.stoploss.is_finite() && raw.stoploss > -1.0 && raw.stoploss < 0.0) {
         return Err(format!("stoploss {} is outside (-1, 0)", raw.stoploss));
     }
+    let exit_rules = has_exit_keys.then(|| exit_rules_of(&raw)).flatten();
     Ok(LiveSession {
         strategy: raw.strategy,
         version: raw.version,
@@ -426,6 +493,7 @@ fn parse_session(value: serde_json::Value) -> Result<LiveSession, String> {
         lookahead: raw.lookahead.status,
         minimal_roi: raw.minimal_roi,
         trailing_stop: raw.trailing_stop,
+        exit_rules,
         not_modelled: raw.not_modelled,
         missing_data: raw.missing_data,
         source: raw.source,
@@ -810,7 +878,7 @@ impl std::fmt::Display for RefusalReason {
                 "the strategy is missing required data series, so entries are refused"
             }
             Self::UnmodelledExitRules => {
-                "the strategy uses minimal_roi or trailing_stop rules that are not modelled, so entries are refused"
+                "the worker is too old to send the strategy's take-profit and trailing-stop settings; restart it with the current live_worker.py"
             }
             Self::TooOld => "the candle is too old to act on",
             Self::InFuture => "the candle is dated in the future",
@@ -1106,6 +1174,70 @@ pub fn worker_is_late(status: &LiveFileStatus, now: u64) -> bool {
     now > successor_close.saturating_add(LATE_GRACE_MS)
 }
 
+/// Which exit rule of the strategy a live position hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRuleKind {
+    Roi,
+    TrailingStop,
+}
+
+/// Checks the trailing stop and the ROI levels against the live `price` of an
+/// open position. `peak_price` is the best price since entry: the high of a long,
+/// the low of a short. The trailing stop is checked first. Only a trailing stop
+/// that is better than the original stoploss counts, because that stop is
+/// already a working order in the account. `fee_ratio` is the taker fee per side.
+#[allow(clippy::too_many_arguments)]
+pub fn exit_rule_hit(
+    rules: &LiveExitRules,
+    side: SignalSide,
+    entry_price: f64,
+    peak_price: f64,
+    price: f64,
+    minutes_open: u64,
+    fee_ratio: f64,
+    entry_signal_now: bool,
+) -> Option<ExitRuleKind> {
+    let usable = |value: f64| value.is_finite() && value > 0.0;
+    if ![entry_price, peak_price, price].into_iter().all(usable)
+        || !fee_ratio.is_finite()
+        || fee_ratio < 0.0
+    {
+        return None;
+    }
+    let sign = match side {
+        SignalSide::Long => 1.0,
+        SignalSide::Short => -1.0,
+    };
+    if rules.trailing_stop {
+        let best = if sign > 0.0 {
+            peak_price.max(price)
+        } else {
+            peak_price.min(price)
+        };
+        let rule = TrailRule {
+            stoploss: rules.stoploss,
+            positive: rules.trailing_stop_positive,
+            offset: rules.trailing_stop_positive_offset,
+            only_offset_reached: rules.trailing_only_offset_is_reached,
+        };
+        let original = entry_price * (1.0 + sign * rules.stoploss);
+        let stop = trailing_stop_at_best(rule, sign, entry_price, best, fee_ratio)
+            .filter(|stop| sign * (stop - original) > 0.0);
+        if stop.is_some_and(|stop| sign * (price - stop) <= 0.0) {
+            return Some(ExitRuleKind::TrailingStop);
+        }
+    }
+    if rules.ignore_roi_if_entry_signal && entry_signal_now {
+        return None;
+    }
+    let (_, ratio) = rules
+        .roi
+        .iter()
+        .rev()
+        .find(|(from, _)| *from <= minutes_open)?;
+    (profit_ratio_at(sign, entry_price, price, fee_ratio) >= *ratio).then_some(ExitRuleKind::Roi)
+}
+
 /// Whether a freqtrade pair such as "BTC/USDT:USDT" is exactly this instrument:
 /// Binance USDT linear perpetual "BTCUSDT". Other quotes, settlements, venues
 /// and dated contracts such as "BTCUSDT_260327" do not match.
@@ -1273,6 +1405,7 @@ mod tests {
             lookahead: LookaheadStatus::Clean,
             minimal_roi: BTreeMap::new(),
             trailing_stop: false,
+            exit_rules: None,
             not_modelled: vec!["custom_exit".to_owned()],
             missing_data: Vec::new(),
             source: "binance-usdm".to_owned(),
@@ -2222,6 +2355,7 @@ mod tests {
             last_evaluated_at: None,
             malformed_lines: 0,
             problem: None,
+            entry_block: None,
         };
         let limit = T0 + 2 * H1 + 2 * 60_000;
         assert!(!worker_is_late(&status, limit));
@@ -2586,5 +2720,228 @@ mod tests {
             let decisions = decide(&exit, &s, Some(&approval()), &context, now_for(T0));
             assert!(matches!(decisions.as_slice(), [Decision::CloseOwn { .. }]));
         }
+    }
+
+    fn session_line_with(exits: &str) -> String {
+        format!(
+            r#"{{"type":"session","schema":"flowsurface-live-v1","strategy":"EmaTrendFollowing","version":"{VERSION}","pair":"BTC/USDT:USDT","timeframe":"1h","stoploss":-0.06,"can_short":false,"lookahead":{{"status":"clean"}},"minimal_roi":{{"0":0.2,"60":0.05}},"trailing_stop":true{exits},"not_modelled":[],"missing_data":[],"source":"binance-usdm","started_at":{T0}}}"#
+        )
+    }
+
+    fn read_session(line: String) -> (LiveSession, LiveFileStatus) {
+        let dir = TempDir::new("exit-session");
+        let path = dir.file("a.live.jsonl");
+        write_lines(&path, &[line]);
+        let mut file = LiveSignalFile::new(&path);
+        poll_ok(&mut file);
+        (file.session().expect("session").clone(), file.status())
+    }
+
+    #[test]
+    fn new_session_line_carries_the_exit_settings_and_allows_entries() {
+        let (s, status) = read_session(session_line_with(
+            r#","trailing_stop_positive":0.02,"trailing_stop_positive_offset":0.05,"trailing_only_offset_is_reached":true,"ignore_roi_if_entry_signal":false"#,
+        ));
+        let rules = s.exit_rules.clone().expect("exit rules");
+        assert_eq!(rules.roi, vec![(0, 0.2), (60, 0.05)]);
+        assert!(rules.trailing_stop && rules.trailing_only_offset_is_reached);
+        assert_eq!(rules.trailing_stop_positive, Some(0.02));
+        assert_eq!(rules.trailing_stop_positive_offset, 0.05);
+        assert!(!rules.ignore_roi_if_entry_signal);
+        assert_eq!(s.entry_block_reason(), None);
+        assert_eq!(status.entry_block, None);
+
+        // A null positive distance means the stoploss distance is used.
+        let (s, _) = read_session(session_line_with(
+            r#","trailing_stop_positive":null,"trailing_stop_positive_offset":0,"trailing_only_offset_is_reached":false,"ignore_roi_if_entry_signal":true"#,
+        ));
+        let rules = s.exit_rules.expect("exit rules");
+        assert_eq!(rules.trailing_stop_positive, None);
+        assert!(rules.ignore_roi_if_entry_signal);
+    }
+
+    #[test]
+    fn old_session_line_still_parses_and_blocks_only_the_entries_it_cannot_judge() {
+        let (s, status) = read_session(session_line_with(""));
+        assert_eq!(s.exit_rules, None);
+        assert_eq!(
+            s.entry_block_reason(),
+            Some(RefusalReason::UnmodelledExitRules)
+        );
+        assert_eq!(status.entry_block, Some(RefusalReason::UnmodelledExitRules));
+
+        // Invalid values (a positive distance of 1.5) leave the rules unknown too.
+        let (s, status) = read_session(session_line_with(
+            r#","trailing_stop_positive":1.5,"trailing_stop_positive_offset":0,"trailing_only_offset_is_reached":false,"ignore_roi_if_entry_signal":false"#,
+        ));
+        assert_eq!(s.exit_rules, None);
+        assert_eq!(status.entry_block, Some(RefusalReason::UnmodelledExitRules));
+
+        // A plain strategy without ROI or trailing stop never needed the settings.
+        let mut plain = session();
+        plain.minimal_roi.clear();
+        plain.trailing_stop = false;
+        assert_eq!(plain.entry_block_reason(), None);
+    }
+
+    fn exit_rules(roi: &[(u64, f64)], trailing: Option<(Option<f64>, f64, bool)>) -> LiveExitRules {
+        let (positive, offset, only, on) = match trailing {
+            Some((positive, offset, only)) => (positive, offset, only, true),
+            None => (None, 0.0, false, false),
+        };
+        LiveExitRules {
+            roi: roi.to_vec(),
+            trailing_stop: on,
+            stoploss: -0.05,
+            trailing_stop_positive: positive,
+            trailing_stop_positive_offset: offset,
+            trailing_only_offset_is_reached: only,
+            ignore_roi_if_entry_signal: false,
+        }
+    }
+
+    fn hit(
+        rules: &LiveExitRules,
+        side: SignalSide,
+        peak: f64,
+        price: f64,
+        minutes: u64,
+    ) -> Option<ExitRuleKind> {
+        exit_rule_hit(rules, side, 100.0, peak, price, minutes, 0.0, false)
+    }
+
+    #[test]
+    fn roi_levels_are_checked_by_minutes_open_and_profit() {
+        let rules = exit_rules(&[(0, 0.05), (60, 0.01)], None);
+        assert_eq!(hit(&rules, SignalSide::Long, 100.0, 104.9, 30), None);
+        assert_eq!(
+            hit(&rules, SignalSide::Long, 100.0, 105.0, 30),
+            Some(ExitRuleKind::Roi)
+        );
+        assert_eq!(hit(&rules, SignalSide::Long, 100.0, 101.0, 59), None);
+        assert_eq!(
+            hit(&rules, SignalSide::Long, 100.0, 101.0, 60),
+            Some(ExitRuleKind::Roi)
+        );
+        let later = exit_rules(&[(10, 0.02)], None);
+        assert_eq!(hit(&later, SignalSide::Long, 100.0, 110.0, 5), None);
+        assert_eq!(
+            hit(&later, SignalSide::Long, 100.0, 102.0, 10),
+            Some(ExitRuleKind::Roi)
+        );
+    }
+
+    #[test]
+    fn roi_is_net_of_the_taker_fee_on_each_side() {
+        let rules = exit_rules(&[(0, 0.02)], None);
+        let at = |price: f64| {
+            exit_rule_hit(
+                &rules,
+                SignalSide::Long,
+                100.0,
+                100.0,
+                price,
+                0,
+                0.001,
+                false,
+            )
+        };
+        assert_eq!(at(102.0), None);
+        assert_eq!(at(102.5), Some(ExitRuleKind::Roi));
+    }
+
+    #[test]
+    fn short_positions_mirror_roi_and_trailing() {
+        let rules = exit_rules(&[(0, 0.02)], None);
+        assert_eq!(
+            hit(&rules, SignalSide::Short, 100.0, 98.0, 0),
+            Some(ExitRuleKind::Roi)
+        );
+        assert_eq!(hit(&rules, SignalSide::Short, 100.0, 98.1, 0), None);
+
+        let trailing = exit_rules(&[], Some((None, 0.0, false)));
+        // Peak (lowest) 90: the stop is 90 * 1.05 = 94.5.
+        assert_eq!(
+            hit(&trailing, SignalSide::Short, 90.0, 94.6, 0),
+            Some(ExitRuleKind::TrailingStop)
+        );
+        assert_eq!(hit(&trailing, SignalSide::Short, 90.0, 94.4, 0), None);
+    }
+
+    #[test]
+    fn trailing_stop_without_a_positive_distance_uses_the_stoploss_distance() {
+        let rules = exit_rules(&[], Some((None, 0.0, false)));
+        // Peak 110: the stop is 110 * 0.95 = 104.5.
+        assert_eq!(
+            hit(&rules, SignalSide::Long, 110.0, 104.4, 0),
+            Some(ExitRuleKind::TrailingStop)
+        );
+        assert_eq!(hit(&rules, SignalSide::Long, 110.0, 104.6, 0), None);
+        // The peak is the best price so far: a price above it moves the stop up.
+        assert_eq!(hit(&rules, SignalSide::Long, 110.0, 120.0, 0), None);
+        // A stop that is not better than the original stop is not a trailing exit.
+        assert_eq!(hit(&rules, SignalSide::Long, 100.0, 94.9, 0), None);
+    }
+
+    #[test]
+    fn positive_distance_applies_only_after_the_offset() {
+        let rules = exit_rules(&[], Some((Some(0.02), 0.05, true)));
+        // Peak 110 is past the 5% offset: the stop is 110 * 0.98 = 107.8.
+        assert_eq!(
+            hit(&rules, SignalSide::Long, 110.0, 107.7, 0),
+            Some(ExitRuleKind::TrailingStop)
+        );
+        assert_eq!(hit(&rules, SignalSide::Long, 110.0, 108.0, 0), None);
+        // Peak 103 is short of the offset: with only-offset there is no trailing stop at all.
+        assert_eq!(hit(&rules, SignalSide::Long, 103.0, 99.0, 0), None);
+
+        let not_only = exit_rules(&[], Some((Some(0.02), 0.05, false)));
+        // Before the offset the stop follows the peak at the stoploss distance: 103 * 0.95.
+        assert_eq!(
+            hit(&not_only, SignalSide::Long, 103.0, 97.8, 0),
+            Some(ExitRuleKind::TrailingStop)
+        );
+        assert_eq!(hit(&not_only, SignalSide::Long, 103.0, 98.0, 0), None);
+    }
+
+    #[test]
+    fn stop_beats_roi_and_ignore_flag_holds_roi_back_only_for_a_known_entry() {
+        let both = exit_rules(&[(0, 0.02)], Some((Some(0.02), 0.05, true)));
+        assert_eq!(
+            hit(&both, SignalSide::Long, 110.0, 107.7, 0),
+            Some(ExitRuleKind::TrailingStop)
+        );
+
+        let mut ignore = exit_rules(&[(0, 0.02)], None);
+        ignore.ignore_roi_if_entry_signal = true;
+        let at =
+            |now: bool| exit_rule_hit(&ignore, SignalSide::Long, 100.0, 100.0, 102.0, 0, 0.0, now);
+        assert_eq!(at(true), None);
+        assert_eq!(at(false), Some(ExitRuleKind::Roi));
+    }
+
+    #[test]
+    fn unusable_prices_never_hit() {
+        let rules = exit_rules(&[(0, 0.0)], Some((None, 0.0, false)));
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(hit(&rules, SignalSide::Long, 100.0, bad, 0), None);
+            assert_eq!(
+                exit_rule_hit(&rules, SignalSide::Long, 100.0, bad, 100.0, 0, 0.0, false),
+                None
+            );
+        }
+        assert_eq!(
+            exit_rule_hit(
+                &rules,
+                SignalSide::Long,
+                100.0,
+                100.0,
+                f64::NAN,
+                0,
+                0.0,
+                false
+            ),
+            None
+        );
     }
 }

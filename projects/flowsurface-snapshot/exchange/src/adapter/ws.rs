@@ -32,7 +32,10 @@ use futures::channel::mpsc::Sender;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::channel::mpsc::UnboundedSender;
 use std::collections::VecDeque;
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 const HEARTBEAT_SEND_FAILED_REASON: &str = "Failed to send heartbeat ping";
@@ -47,6 +50,17 @@ pub(super) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DRAIN_PER_TICK: usize = 256;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const FRAME_CHANNEL_CAPACITY: usize = 512;
+
+static DELIVERED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Feed events `(delivered, dropped)` since process start. Only ever grows.
+pub fn feed_counters() -> (u64, u64) {
+    (
+        DELIVERED_EVENTS.load(Ordering::Relaxed),
+        DROPPED_EVENTS.load(Ordering::Relaxed),
+    )
+}
 
 pub(super) static TLS_CONNECTOR: LazyLock<TlsConnector> = LazyLock::new(|| {
     let root_store = tokio_rustls::rustls::RootCertStore::from_iter(
@@ -308,6 +322,7 @@ impl EventDelivery {
     }
 
     fn record_drop(&mut self, stream: StreamKind) {
+        DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
         if !self.allowed.contains(&stream) {
             if !self.warned_unknown_stream {
                 self.warned_unknown_stream = true;
@@ -335,6 +350,7 @@ impl EventDelivery {
             if let Some(stream) = clears_stream {
                 self.dropped.remove(&stream);
             }
+            DELIVERED_EVENTS.fetch_add(1, Ordering::Relaxed);
             return DeliverOutcome::Delivered;
         }
 
@@ -348,6 +364,7 @@ impl EventDelivery {
                 if let Some(stream) = stream {
                     self.dropped.remove(&stream);
                 }
+                DELIVERED_EVENTS.fetch_add(1, Ordering::Relaxed);
                 DeliverOutcome::Delivered
             }
             Err(err) if err.is_full() => {
@@ -1906,9 +1923,106 @@ mod trade_buffer_tests {
         assert_eq!(meta.coverage, UpdateCoverage::Complete);
     }
 
+    /// The feed counters are global: tests that move them run one at a time.
+    #[cfg(not(feature = "unbounded-channel"))]
+    static COUNTER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    fn feed_trade(stream: StreamKind, info: TickerInfo) -> Event {
+        let meta = UpdateMeta::new(
+            1,
+            info,
+            UnixMs::new(1),
+            UnixMs::new(1),
+            None,
+            None,
+            UpdateCoverage::Complete,
+        );
+        Event::TradesReceived(stream, UnixMs::new(1), Box::new([]), meta)
+    }
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    #[test]
+    fn feed_counters_count_one_full_channel_drop() {
+        let _counters = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let info = TickerInfo::new(ticker(), 0.1, 0.001, None);
+            let stream = StreamKind::Trades { ticker_info: info };
+            // Capacity 1 leaves room for two events before the channel is full.
+            let (mut tx, _rx) = channel(1);
+            let mut delivery = EventDelivery::new(&[stream]);
+            for _ in 0..2 {
+                assert_eq!(
+                    delivery.deliver(&mut tx, feed_trade(stream, info)).await,
+                    DeliverOutcome::Delivered
+                );
+            }
+
+            let before = feed_counters();
+            assert_eq!(
+                delivery.deliver(&mut tx, feed_trade(stream, info)).await,
+                DeliverOutcome::Dropped
+            );
+            let after = feed_counters();
+            assert_eq!(after.1 - before.1, 1);
+            assert_eq!(after.0, before.0);
+        });
+    }
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    #[test]
+    fn feed_counters_count_one_delivered_event() {
+        let _counters = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let info = TickerInfo::new(ticker(), 0.1, 0.001, None);
+            let stream = StreamKind::Trades { ticker_info: info };
+            let (mut tx, _rx) = channel(EVENT_CHANNEL_CAPACITY);
+            let mut delivery = EventDelivery::new(&[stream]);
+
+            let before = feed_counters();
+            assert_eq!(
+                delivery.deliver(&mut tx, feed_trade(stream, info)).await,
+                DeliverOutcome::Delivered
+            );
+            let after = feed_counters();
+            assert_eq!(after.0 - before.0, 1);
+            assert_eq!(after.1, before.1);
+        });
+    }
+
+    #[cfg(not(feature = "unbounded-channel"))]
+    #[test]
+    fn feed_counters_ignore_a_closed_channel() {
+        let _counters = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let info = TickerInfo::new(ticker(), 0.1, 0.001, None);
+            let stream = StreamKind::Trades { ticker_info: info };
+            let (mut tx, rx) = channel(EVENT_CHANNEL_CAPACITY);
+            drop(rx);
+            let mut delivery = EventDelivery::new(&[stream]);
+
+            let before = feed_counters();
+            assert_eq!(
+                delivery.deliver(&mut tx, feed_trade(stream, info)).await,
+                DeliverOutcome::Closed
+            );
+            assert_eq!(feed_counters(), before);
+        });
+    }
+
     #[cfg(not(feature = "unbounded-channel"))]
     #[test]
     fn event_delivery_marks_next_event_gapped_and_preserves_lifecycle() {
+        let _counters = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("rt");
@@ -2000,6 +2114,7 @@ mod trade_buffer_tests {
     #[cfg(not(feature = "unbounded-channel"))]
     #[test]
     fn event_delivery_isolation() {
+        let _counters = COUNTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("rt");

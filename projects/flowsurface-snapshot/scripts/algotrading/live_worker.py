@@ -325,6 +325,17 @@ def load_strategy(runner):
         raise ExportError(load_error_reason(error)) from error
 
 
+def exit_fields(strategy):
+    """The trailing and ROI settings the live link applies, as export_signals.py writes them."""
+    positive = strategy.trailing_stop_positive
+    return {
+        "trailing_stop_positive": None if positive is None else float(positive),
+        "trailing_stop_positive_offset": float(strategy.trailing_stop_positive_offset or 0),
+        "trailing_only_offset_is_reached": bool(strategy.trailing_only_offset_is_reached),
+        "ignore_roi_if_entry_signal": bool(strategy.ignore_roi_if_entry_signal),
+    }
+
+
 def strategy_meta(strategy):
     return {
         "timeframe": strategy.timeframe,
@@ -332,6 +343,7 @@ def strategy_meta(strategy):
         "stoploss": float(strategy.stoploss),
         "minimal_roi": {str(k): float(v) for k, v in strategy.minimal_roi.items()},
         "trailing_stop": bool(strategy.trailing_stop),
+        **exit_fields(strategy),
         "can_short": bool(strategy.can_short),
         "not_modelled": unmodelled(strategy),
     }
@@ -690,6 +702,10 @@ class Live:
             "pair": self.pair, "timeframe": self.timeframe, "stoploss": meta["stoploss"],
             "can_short": meta["can_short"], "lookahead": {"status": state.lookahead},
             "minimal_roi": meta["minimal_roi"], "trailing_stop": meta["trailing_stop"],
+            "trailing_stop_positive": meta["trailing_stop_positive"],
+            "trailing_stop_positive_offset": meta["trailing_stop_positive_offset"],
+            "trailing_only_offset_is_reached": meta["trailing_only_offset_is_reached"],
+            "ignore_roi_if_entry_signal": meta["ignore_roi_if_entry_signal"],
             "not_modelled": meta["not_modelled"], "source": self.source.name,
             "started_at": int(self.source.now_ms()),
             "informative": [f"{p} {t}" for p, t, _ in state.series[1:]],

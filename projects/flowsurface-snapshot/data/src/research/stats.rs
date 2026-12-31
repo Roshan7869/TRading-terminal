@@ -97,6 +97,21 @@ pub fn sharpe_ratio(x: &[f64]) -> Option<f64> {
     moments(x).map(|m| m.mean / m.std)
 }
 
+/// Sample variance (n - 1) of the Sharpe ratios of the tried settings, per period.
+/// Settings whose Sharpe is undefined (no data, or flat) are not counted.
+pub fn trial_sharpe_variance(columns: &[Vec<f64>]) -> Option<f64> {
+    let srs: Vec<f64> = columns.iter().filter_map(|c| sharpe_ratio(c)).collect();
+    match srs.len() {
+        0 => None,
+        1 => Some(0.0),
+        n => {
+            let mean = srs.iter().sum::<f64>() / n as f64;
+            let var = srs.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+            var.is_finite().then_some(var)
+        }
+    }
+}
+
 /// Standard normal CDF, West (2005) "Better approximations to cumulative normal
 /// functions" (double precision form of Hart's algorithm).
 pub fn normal_cdf(x: f64) -> f64 {
@@ -1230,5 +1245,24 @@ mod tests {
         let m = average(x);
         let variance = x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / x.len() as f64;
         close(long_run_variance(x, 1.0), variance, 1e-12);
+    }
+
+    #[test]
+    fn trial_variance_skips_undefined_settings() {
+        let data = noise(7, 50);
+        let other = noise(8, 50);
+        assert_eq!(
+            trial_sharpe_variance(std::slice::from_ref(&data)),
+            Some(0.0)
+        );
+        assert_eq!(trial_sharpe_variance(&[]), None);
+        assert_eq!(trial_sharpe_variance(&[Vec::new()]), None);
+        let alone = trial_sharpe_variance(std::slice::from_ref(&data));
+        assert_eq!(trial_sharpe_variance(&[data.clone(), Vec::new()]), alone);
+        assert_eq!(trial_sharpe_variance(&[data.clone(), vec![0.5; 50]]), alone);
+
+        let (a, b) = (sharpe_ratio(&data).unwrap(), sharpe_ratio(&other).unwrap());
+        let two = trial_sharpe_variance(&[data, other]).unwrap();
+        close(two, (a - b).powi(2) / 2.0, 1e-12);
     }
 }
