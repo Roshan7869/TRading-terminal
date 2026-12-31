@@ -30,6 +30,10 @@ pub(super) const LAPTOP_COMPACT_AVAILABLE_WIDTH_PX: f32 = 900.0;
 /// Per-side allowance for the imbalance marker lanes reserved by
 /// `FootprintColumnLayout` (marker up to 3px + gap up to 1.5px per side).
 const FOOTPRINT_MARKER_ALLOWANCE_PER_SIDE_PX: f32 = 4.5;
+/// The candle beside the rows and its gap.
+const FOOTPRINT_CANDLE_ALLOWANCE_PX: f32 = 12.0;
+/// Rows are joined until they are this tall, whatever the chart's own row.
+const FOOTPRINT_ROW_READABLE_PX: f32 = 14.0;
 
 /// Measured inputs for a footprint fit. `plot_height_px` is the measured
 /// primary plot height, `visible_range_ticks` is the visible price range
@@ -98,7 +102,7 @@ pub(super) fn compute_footprint_fit(inputs: &FootprintFitInputs) -> FootprintFit
         && inputs.row_height_px.is_finite()
         && inputs.row_height_px > 0.0
     {
-        inputs.row_height_px
+        inputs.row_height_px.max(FOOTPRINT_ROW_READABLE_PX)
     } else {
         0.0
     };
@@ -114,6 +118,7 @@ pub(super) fn compute_footprint_fit(inputs: &FootprintFitInputs) -> FootprintFit
         + chars * FOOTPRINT_CHAR_WIDTH_RATIO * text_size_px;
     let required_spacing_px = (2.0 * required_cluster_px
         + 2.0 * FOOTPRINT_MARKER_ALLOWANCE_PER_SIDE_PX
+        + FOOTPRINT_CANDLE_ALLOWANCE_PX
         + FOOTPRINT_CELL_INSET_PX * 2.0)
         .clamp(FOOTPRINT_MIN_COLUMN_WIDTH_PX, MAX_HORIZONTAL_SPACING_PX);
 

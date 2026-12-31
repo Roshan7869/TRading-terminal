@@ -1333,6 +1333,9 @@ impl KlineChart {
         self.liquidity = None;
         self.sync_liquidity_layer();
         self.fetch = FetchCoordinator::new(&[base_ticker]);
+        // The new series starts without the indicator and study caches, so
+        // big trades and session profiles would stay empty until an edit.
+        self.reconcile_indicator_layout(true);
         self.analytics_paused = false;
         self.indicator_evaluations = 0;
         self.scanner_zone_highlight = None;
@@ -1831,16 +1834,16 @@ impl KlineChart {
                 lines = lines.push(iced::widget::text(label).size(12));
             }
             if self.footprint_wanted() {
-                has_status = true;
                 let status = self.footprint_status();
                 if matches!(status, FootprintStatus::ClusterOverview { .. }) {
+                    has_status = true;
                     lines = lines.push(iced::widget::text(status.label()).size(12));
+                    lines = lines.push(
+                        iced::widget::button(iced::widget::text("Fit footprint").size(12))
+                            .on_press(Message::FitFootprintRequested)
+                            .padding([2, 6]),
+                    );
                 }
-                lines = lines.push(
-                    iced::widget::button(iced::widget::text("Fit footprint").size(12))
-                        .on_press(Message::FitFootprintRequested)
-                        .padding([2, 6]),
-                );
             }
             let status_overlay: Option<iced::Element<'_, Message>> = has_status.then(|| {
                 iced::widget::row![
@@ -4715,8 +4718,9 @@ mod tests {
             }
         }
 
+        // Two cluster widths, marker allowances, the 12px candle lane and cell insets.
         fn expected_spacing(chars: usize, text_size_px: f32) -> f32 {
-            2.0 * (4.0 + chars as f32 * 0.64 * text_size_px) + 9.0 + 4.0
+            2.0 * (4.0 + chars as f32 * 0.64 * text_size_px) + 9.0 + 12.0 + 4.0
         }
 
         let measured = FootprintFitInputs {
@@ -4727,9 +4731,9 @@ mod tests {
             visible_range_ticks: 10.0,
             max_label_chars: 6,
         };
-        // row_height 8 -> text size 7; cluster = 4 + 6*0.64*7 = 30.88;
-        // spacing = 2*30.88 + 9 + 4 = 74.76.
-        assert_spacing(&measured, expected_spacing(6, 7.0));
+        // row_height 8 is lifted to the 14px readable row -> text size 12;
+        // cluster = 4 + 6*0.64*12 = 50.08; spacing = 2*50.08 + 9 + 12 + 4 = 125.16.
+        assert_spacing(&measured, expected_spacing(6, 12.0));
 
         let unmeasured = FootprintFitInputs {
             row_height_px: 0.0,
@@ -4737,7 +4741,7 @@ mod tests {
         };
         // No measured row height: minimum text size 5 (never a
         // width-derived estimate); cluster = 4 + 6*0.64*5 = 23.2;
-        // spacing = 2*23.2 + 9 + 4 = 59.4.
+        // spacing = 2*23.2 + 9 + 12 + 4 = 71.4.
         assert_spacing(&unmeasured, expected_spacing(6, 5.0));
 
         // Chart level: the fit inputs must carry the row height measured
@@ -4775,7 +4779,8 @@ mod tests {
 
         // Explicit Fit uses the visible range on screen at click time:
         // zoom the primary Y viewport to 1000..=1010 (10 currency units
-        // = 4 chart ticks) in a 32px-high plot -> row height 8 -> text 7.
+        // = 4 chart ticks) in a 32px-high plot -> row height 8, lifted to the
+        // 14px readable row -> text 12.
         send_size(&mut chart, 1000.0, 32.0);
         let panel_id = chart
             .indicators
@@ -4812,7 +4817,7 @@ mod tests {
         chart.fit_footprint();
         assert!(
             (chart.viewport.horizontal_world.spacing()
-                - expected_spacing(inputs.max_label_chars, 7.0))
+                - expected_spacing(inputs.max_label_chars, 12.0))
             .abs()
                 < 0.01,
             "explicit fit spacing {} must use measured row height",

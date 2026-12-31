@@ -2,68 +2,37 @@ use crate::connector::fetcher::{self, FetchRange, FetchSpec, FetchedData};
 use data::chart::kline::OpenInterestSeries;
 use exchange::{
     Kline, PushFrequency, Ticker, TickerInfo, Timeframe, Trade, UnixMs, UpdateCoverage, UpdateMeta,
-    Volume,
     adapter::{Exchange, StreamKind, StreamTicksize},
     depth::Depth,
     unit::{
-        Price, Qty,
+        Qty,
         qty::{SizeUnit, volume_size_unit},
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::Arc,
     time::Instant,
 };
+
+mod market;
 
 pub const MAX_DEMO_TRADE_QUEUE: usize = 256;
 pub const MAX_DEMO_DEPTH_QUEUE: usize = 64;
 pub const MAX_DEMO_KLINE_QUEUE: usize = 64;
 pub const MAX_DEMO_FETCH_QUEUE: usize = 32;
 
-const DEMO_BASE_PRICE: f64 = 64_000.0;
 const DEMO_STEP_INTERVAL_MS: u64 = 250;
 const DEMO_MAX_HISTORY_BARS: u64 = 160;
 /// Profile sources ask for short bars over many sessions, and ask again for
 /// whatever part of the range an answer leaves out.
 const DEMO_MAX_PROFILE_BARS: u64 = 50_000;
-const DEMO_MAX_HISTORY_TRADES: u64 = 64;
 
-/// The bar immediately before the pipeline anchor bar — already closed
-/// once the anchor (successor) bar is present, at any anchor offset inside
-/// its period — carries the deterministic stacked buy zone. The zone is
-/// seeded with actual historical trades (see `take_startup_zone_seed` and
-/// `deterministic_historical_trades`) on the first DEMO step, so it is
-/// confirmed from first load instead of only after the forming anchor bar
-/// closes. At each zone level (base price −8, −7 and −6 real ticks for the
-/// demo ticker, spaced by the minimum ticksize rather than the 25× display
-/// grouping) buyers print [`DEMO_STACKED_ZONE_BUY_QTY`] against a nonzero
-/// diagonal sell of [`DEMO_STACKED_ZONE_SELL_QTY`] one tick below (ratio
-/// 7, clearing the production 200% threshold of strictly more than 3×).
-/// Generic historical bars never trade below base −7 ticks and generic
-/// live bars never below base −5, both strictly above the zone low
-/// (base −8), so neither the immediate successor nor later bars mitigate
-/// the zone immediately.
-const DEMO_STACKED_ZONE_BUY_QTY: f64 = 3.5;
-const DEMO_STACKED_ZONE_SELL_QTY: f64 = 0.5;
-
-/// Levels per side of the demo book, enough for the near and far liquidity
-/// bands (5 and 25 bp) to be measured.
-const DEMO_BOOK_LEVELS: u64 = 60;
-/// Tick gaps between neighbouring levels, cycled. Uneven on purpose; the
-/// average gap puts the outermost level about 31 bp from mid.
-const DEMO_BOOK_TICK_GAPS: [u64; 10] = [10, 20, 35, 50, 25, 40, 15, 60, 30, 55];
-/// Typical level size in base units; sizes vary around it by step and level.
-const DEMO_BOOK_TYPICAL_QTY: f64 = 2.0;
-/// One wall per side: a level at this many times the typical size, shown
-/// for `DEMO_WALL_STEPS` steps (7.5 s, past the 5 s wall minimum) once per
-/// `DEMO_WALL_CYCLE_STEPS` (60 s), starting `DEMO_WALL_START_STEP` in.
-const DEMO_WALL_MULTIPLE: f64 = 8.0;
-const DEMO_WALL_CYCLE_STEPS: u64 = 240;
-const DEMO_WALL_START_STEP: u64 = 20;
-const DEMO_WALL_STEPS: u64 = 30;
-const DEMO_BID_WALL_LEVEL: u64 = 12;
-const DEMO_ASK_WALL_LEVEL: u64 = 9;
+/// Startup footprint seed: the trades of this many bars before the anchor
+/// bar (and of the forming bar), capped at an hour.
+const STARTUP_TRADE_BARS: u64 = 12;
+/// Open interest points per request.
+const DEMO_MAX_OPEN_INTEREST_POINTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FeedSource {
@@ -230,7 +199,7 @@ pub struct DemoPipeline {
     kline_queue: VecDeque<DemoKlineUpdate>,
     fetch_queue: VecDeque<fetcher::FetchUpdate>,
     pending_paints: BTreeSet<uuid::Uuid>,
-    seeded_zone_panes: BTreeSet<uuid::Uuid>,
+    seeded_trade_panes: BTreeSet<uuid::Uuid>,
     coalesced_paint_count: u64,
     flushed_paint_count: u64,
     dropped_trade_batches: u64,
@@ -251,6 +220,9 @@ impl DemoPipeline {
     }
 
     pub fn new_with_anchor(anchor_ms: u64) -> Self {
+        // Slots are whole multiples of the step, so the pipeline's slot grid
+        // lines up. Rounded up, so the anchor is never before the moment it was asked for.
+        let anchor_ms = anchor_ms.div_ceil(DEMO_STEP_INTERVAL_MS) * DEMO_STEP_INTERVAL_MS;
         Self {
             anchor_ms,
             step_index: 0,
@@ -263,7 +235,7 @@ impl DemoPipeline {
             kline_queue: VecDeque::with_capacity(MAX_DEMO_KLINE_QUEUE),
             fetch_queue: VecDeque::with_capacity(MAX_DEMO_FETCH_QUEUE),
             pending_paints: BTreeSet::new(),
-            seeded_zone_panes: BTreeSet::new(),
+            seeded_trade_panes: BTreeSet::new(),
             coalesced_paint_count: 0,
             flushed_paint_count: 0,
             dropped_trade_batches: 0,
@@ -381,7 +353,7 @@ impl DemoPipeline {
             | fetcher::FetchUpdate::Error { pane_id: id, .. } => *id != pane_id,
         });
         self.pending_paints.remove(&pane_id);
-        self.seeded_zone_panes.remove(&pane_id);
+        self.seeded_trade_panes.remove(&pane_id);
         self.resend_depth_snapshot();
     }
 
@@ -402,32 +374,29 @@ impl DemoPipeline {
         self.kline_queue.clear();
         self.fetch_queue.clear();
         self.pending_paints.clear();
-        self.seeded_zone_panes.clear();
+        self.seeded_trade_panes.clear();
     }
 
-    /// One-time startup seed for a footprint pane: the stacked zone's real
-    /// trades as batches-done historical data covering only the closed bar
-    /// before the anchor bar. Queued by `step_demo` after the startup kline
-    /// fetches, so the zone bucket already exists when the trades land, and
-    /// drained through the production fetched-trades path. It carries no
-    /// request id because no fetch-plan request is pending for it; the
-    /// normal (globally gated) historical trade fetch is untouched, and
-    /// live steps stay in the forming bar. Re-armed by `clear_pane` /
-    /// `clear_all` so a recreated pane or a fresh DEMO session reseeds.
-    pub fn take_startup_zone_seed(
+    /// One-time startup seed for a footprint pane: the real trades of the
+    /// last twelve bars before the anchor bar and of the forming bar (at
+    /// most an hour back), as historical data through the production
+    /// fetched-trades path. Queued by `step_demo` after the startup kline
+    /// fetches, so the bars already exist when the trades land. It carries
+    /// no request id because no fetch-plan request is pending for it. Live
+    /// steps start at the anchor, so nothing is counted twice. Re-armed by
+    /// `clear_pane` / `clear_all`.
+    pub fn take_startup_trades(
         &mut self,
         pane_id: uuid::Uuid,
         ticker: TickerInfo,
         timeframe: Timeframe,
     ) -> Option<fetcher::FetchUpdate> {
-        if !self.seeded_zone_panes.insert(pane_id) {
+        if !self.seeded_trade_panes.insert(pane_id) {
             return None;
         }
-        let zone_ms = demo_stacked_zone_bar_ms(self.anchor_ms, timeframe);
-        let dt = timeframe.to_milliseconds().max(1);
-        let from = UnixMs::from_millis(zone_ms);
-        let to = UnixMs::from_millis(zone_ms.saturating_add(dt));
-        let batch = deterministic_historical_trades(ticker, timeframe, from, to, self.anchor_ms);
+        let bar_ms = timeframe.to_milliseconds().max(1);
+        let batch = market::startup_trades(self.anchor_ms, bar_ms, STARTUP_TRADE_BARS, ticker);
+        let until = UnixMs::from_millis(self.anchor_ms);
         let has_data = !batch.is_empty();
         Some(fetcher::FetchUpdate::Data {
             pane_id,
@@ -436,7 +405,7 @@ impl DemoPipeline {
             },
             data: FetchedData::Trades {
                 batch,
-                until_time: to,
+                until_time: until,
                 is_batches_done: true,
                 has_data,
                 req_id: None,
@@ -458,7 +427,12 @@ impl DemoPipeline {
         self.step_index = self.step_index.saturating_add(1);
 
         let offset_ms = step.saturating_mul(DEMO_STEP_INTERVAL_MS);
-        let event_time = UnixMs::from_millis(self.anchor_ms.saturating_add(offset_ms));
+        let event_ms = self.anchor_ms.saturating_add(offset_ms);
+        let event_time = UnixMs::from_millis(event_ms);
+        // Slots are 250 ms, and the anchor is aligned to them, so this step
+        // covers exactly one slot of the market.
+        let slot = event_ms / DEMO_STEP_INTERVAL_MS;
+        let slot_end = (slot + 1) * DEMO_STEP_INTERVAL_MS;
 
         let depth_stream = StreamKind::Depth {
             ticker_info: ticker,
@@ -469,17 +443,16 @@ impl DemoPipeline {
             ticker_info: ticker,
         };
 
-        // 1. Deterministic live candle update anchored to the current bar.
-        // Live bars are always generic — including the anchor bar, which is
-        // the zone's non-mitigating successor — never the zone bar, whose
-        // candle and trades arrive only as historical data.
+        // 1. Live candle for each timeframe: the forming bar up to this slot,
+        // read from the same market as history, so it agrees with it.
         // Live klines carry no source sequence, so each timeframe is sent
         // without one. Several timeframes of one instrument can share a pane
         // (the TPO and profile sources add an M1 stream), and a shared
         // per-instrument sequence would reject the other timeframe's bars.
         for &timeframe in timeframes {
             let bar_time = event_time.floor_to(timeframe);
-            let kline = deterministic_kline_at(step, bar_time, ticker);
+            let dt = timeframe.to_milliseconds().max(1);
+            let kline = market::kline(bar_time.as_u64(), dt, slot_end, ticker);
             let _ = self.enqueue_kline(DemoKlineUpdate {
                 pane_id: None,
                 stream: StreamKind::Kline {
@@ -499,14 +472,14 @@ impl DemoPipeline {
             });
         }
 
-        // 2. Deterministic orderbook depth (initial snapshot, then incremental updates).
+        // 2. Orderbook depth (initial snapshot, then incremental updates).
         let depth_next_seq = self.depth_seq.saturating_add(1);
         let (depth_prev, depth_coverage) = if !self.depth_snapshot_sent {
             (None, UpdateCoverage::Snapshot)
         } else {
             (Some(self.depth_seq), UpdateCoverage::Complete)
         };
-        let depth = Arc::new(deterministic_depth(step, ticker));
+        let depth = Arc::new(market::book(event_ms, ticker));
         if self.enqueue_depth(DemoDepthUpdate {
             pane_id: None,
             stream: depth_stream,
@@ -528,13 +501,8 @@ impl DemoPipeline {
             }
         }
 
-        // 3. Deterministic trades queued individually (never coalesced).
-        // Live trades stay in the forming bar; the seven zone trades are
-        // historical seed data for the previous bar (see
-        // `take_startup_zone_seed`), so the zone bar's footprint stays
-        // exact instead of blending with live prints.
-        let trades = deterministic_trades(step, ticker, event_time);
-        for trade in trades {
+        // 3. The slot's trades, queued individually (never coalesced).
+        for trade in market::slot_trades(slot, ticker) {
             let trade_next_seq = self.trade_seq.saturating_add(1);
             let trade_prev = (self.trade_seq > 0).then_some(self.trade_seq);
             if self.enqueue_trades(DemoTradeBatch {
@@ -572,18 +540,18 @@ pub fn fulfill_fetch_requests(
         };
 
         let data = match req.fetch {
-            FetchRange::Kline(from, to) => {
+            FetchRange::Kline(from, _) => {
                 let timeframe = match stream {
                     StreamKind::Kline { timeframe, .. } => timeframe,
                     _ => Timeframe::M5,
                 };
-                let bars = deterministic_historical_klines(
+                let bars = historical_klines(
                     stream.ticker_info(),
                     timeframe,
                     from,
-                    to,
                     anchor_ms,
                     DEMO_MAX_HISTORY_BARS,
+                    false,
                 );
                 FetchedData::Klines {
                     has_data: !bars.is_empty(),
@@ -593,17 +561,15 @@ pub fn fulfill_fetch_requests(
                 }
             }
             FetchRange::ProfileKline {
-                timeframe,
-                from,
-                to,
+                timeframe, from, ..
             } => {
-                let bars = deterministic_historical_klines(
+                let bars = historical_klines(
                     stream.ticker_info(),
                     timeframe,
                     from,
-                    to,
                     anchor_ms,
                     DEMO_MAX_PROFILE_BARS,
+                    true,
                 );
                 FetchedData::Klines {
                     has_data: !bars.is_empty(),
@@ -613,19 +579,11 @@ pub fn fulfill_fetch_requests(
                 }
             }
             FetchRange::Trades(from, to) => {
-                let timeframe = ready_streams
-                    .iter()
-                    .find_map(|ready| match ready {
-                        StreamKind::Kline { timeframe, .. } => Some(*timeframe),
-                        _ => None,
-                    })
-                    .unwrap_or(Timeframe::M5);
-                let trades = deterministic_historical_trades(
-                    stream.ticker_info(),
-                    timeframe,
-                    from,
-                    to,
+                let trades = market::history_trades(
+                    from.as_u64(),
+                    to.as_u64(),
                     anchor_ms,
+                    stream.ticker_info(),
                 );
                 FetchedData::Trades {
                     has_data: !trades.is_empty(),
@@ -636,7 +594,7 @@ pub fn fulfill_fetch_requests(
                 }
             }
             FetchRange::OpenInterest { from, to } => {
-                let points = deterministic_open_interest(from, to);
+                let points = open_interest_points(from, to);
                 FetchedData::OpenInterest {
                     series: OpenInterestSeries::from_points(points),
                     req_id: Some(req.req_id),
@@ -685,338 +643,47 @@ fn tick_step(ticker: TickerInfo) -> f64 {
     ticker.min_ticksize.as_f64().max(0.01)
 }
 
-fn deterministic_mid(step: u64, ticker: TickerInfo) -> f64 {
-    let tick = tick_step(ticker);
-    let wave = match step % 8 {
-        0 => 0.0,
-        1 => 2.0,
-        2 => 4.0,
-        3 => 3.0,
-        4 => 1.0,
-        5 => -2.0,
-        6 => -3.0,
-        _ => -1.0,
-    };
-    DEMO_BASE_PRICE + wave * tick
-}
-
-fn deterministic_kline_at(step: u64, bar_time: UnixMs, ticker: TickerInfo) -> Kline {
-    let tick = tick_step(ticker);
-    let mid = deterministic_mid(step, ticker);
-    let open = Price::from_f64(DEMO_BASE_PRICE);
-    let close = Price::from_f64(mid);
-    let high = Price::from_f64(DEMO_BASE_PRICE + 6.0 * tick);
-    let low = Price::from_f64(DEMO_BASE_PRICE - 5.0 * tick);
-    let buy = demo_qty(12.5 + ((step % 5) as f64) * 1.5, mid);
-    let sell = demo_qty(10.0 + ((step % 4) as f64) * 1.25, mid);
-
-    Kline {
-        time: bar_time,
-        open,
-        high,
-        low,
-        close,
-        volume: Volume::BuySell(buy, sell),
-    }
-}
-
-/// Whether a demo wall is on the book at `step`.
-fn demo_wall_active(step: u64) -> bool {
-    let phase = step % DEMO_WALL_CYCLE_STEPS;
-    (DEMO_WALL_START_STEP..DEMO_WALL_START_STEP + DEMO_WALL_STEPS).contains(&phase)
-}
-
-/// Size of one demo level in base units, deterministic in level and step.
-fn demo_book_qty(level: u64, step: u64, side_offset: u64, wall: bool) -> f64 {
-    if wall {
-        return DEMO_BOOK_TYPICAL_QTY * DEMO_WALL_MULTIPLE;
-    }
-    let spread = ((level * 7 + step * 3 + side_offset) % 7) as f64;
-    DEMO_BOOK_TYPICAL_QTY * (0.8 + spread * 0.1)
-}
-
-/// A full demo book: `DEMO_BOOK_LEVELS` levels a side on the tick grid,
-/// reaching past 30 bp from mid, with one wall per side on the cycle above.
-fn deterministic_depth(step: u64, ticker: TickerInfo) -> Depth {
-    let tick = tick_step(ticker);
-    let mid = deterministic_mid(step, ticker);
-    let wall = demo_wall_active(step);
-    let mut bids = BTreeMap::new();
-    let mut asks = BTreeMap::new();
-
-    let mut ticks = 0u64;
-    for level in 1..=DEMO_BOOK_LEVELS {
-        ticks += DEMO_BOOK_TICK_GAPS[((level - 1) % DEMO_BOOK_TICK_GAPS.len() as u64) as usize];
-        let offset = ticks as f64 * tick;
-        let bid_price = Price::from_f64(mid - offset);
-        let ask_price = Price::from_f64(mid + offset);
-        let bid_wall = wall && level == DEMO_BID_WALL_LEVEL;
-        let ask_wall = wall && level == DEMO_ASK_WALL_LEVEL;
-        bids.insert(
-            bid_price,
-            demo_qty(demo_book_qty(level, step, 0, bid_wall), bid_price.to_f64()),
-        );
-        asks.insert(
-            ask_price,
-            demo_qty(demo_book_qty(level, step, 3, ask_wall), ask_price.to_f64()),
-        );
-    }
-
-    Depth { bids, asks }
-}
-
-fn deterministic_trades(step: u64, ticker: TickerInfo, base_time: UnixMs) -> Vec<Trade> {
-    let tick = tick_step(ticker);
-    let mid = deterministic_mid(step, ticker);
-    let t0 = base_time.as_u64();
-
-    vec![
-        Trade::native(
-            UnixMs::from_millis(t0),
-            false,
-            Price::from_f64(mid + tick),
-            demo_qty(1.25 + ((step % 3) as f64) * 0.25, mid + tick),
-        ),
-        Trade::native(
-            UnixMs::from_millis(t0.saturating_add(40)),
-            true,
-            Price::from_f64(mid - tick),
-            demo_qty(0.90 + ((step % 4) as f64) * 0.20, mid - tick),
-        ),
-        Trade::native(
-            UnixMs::from_millis(t0.saturating_add(80)),
-            false,
-            Price::from_f64(mid + 2.0 * tick),
-            demo_qty(1.60 + ((step % 2) as f64) * 0.30, mid + 2.0 * tick),
-        ),
-        Trade::native(
-            UnixMs::from_millis(t0.saturating_add(120)),
-            true,
-            Price::from_f64(mid),
-            demo_qty(1.10 + ((step % 5) as f64) * 0.15, mid),
-        ),
-    ]
-}
-
-/// Start time of the stacked-zone bar for a pipeline anchor: the bar
-/// immediately before the anchor bar. It is already closed whenever the
-/// anchor (successor) bar is present, at any anchor offset inside the
-/// anchor period — no waiting for a boundary crossing.
-fn demo_stacked_zone_bar_ms(anchor_ms: u64, timeframe: Timeframe) -> u64 {
-    let dt = timeframe.to_milliseconds().max(1);
-    UnixMs::from_millis(anchor_ms)
-        .floor_to(timeframe)
-        .as_u64()
-        .saturating_sub(dt)
-}
-
-/// The seven real trades of the stacked-zone bar, one second apart: a
-/// diagonal sell one tick below the lowest buy level, then alternating
-/// 3.5-lot buys and 0.5-lot sells at the three adjacent buy levels
-/// (base −8/−7/−6 ticks). Open/high/low/close of the matching kline are
-/// exactly the first/last extremes of this sequence.
-fn demo_stacked_zone_trades(bar_ms: u64, tick: f64) -> Vec<Trade> {
-    let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
-    let at = |offset_ms: u64, is_sell: bool, ticks: f64, base: f64| {
-        let trade_price = price(ticks);
-        Trade::native(
-            UnixMs::from_millis(bar_ms.saturating_add(offset_ms)),
-            is_sell,
-            trade_price,
-            demo_qty(base, trade_price.to_f64()),
-        )
-    };
-    let (buy, sell) = (DEMO_STACKED_ZONE_BUY_QTY, DEMO_STACKED_ZONE_SELL_QTY);
-    vec![
-        at(0, true, -9.0, sell),
-        at(1_000, false, -8.0, buy),
-        at(2_000, true, -8.0, sell),
-        at(3_000, false, -7.0, buy),
-        at(4_000, true, -7.0, sell),
-        at(5_000, false, -6.0, buy),
-        at(6_000, true, -6.0, sell),
-    ]
-}
-
-/// Kline matching [`demo_stacked_zone_trades`] exactly: open 63999.1,
-/// high/close 63999.4, low 63999.1 for the demo ticker's 0.1 tick, with
-/// buy/sell volume 10.5 / 2.0 summed from those trades.
-fn demo_stacked_zone_kline(bar_ms: u64, tick: f64) -> Kline {
-    let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
-    // Summed from the seven trades, so the bar volume matches them exactly
-    // in whichever unit volume is reported.
-    let (mut buy, mut sell) = (Qty::ZERO, Qty::ZERO);
-    for trade in demo_stacked_zone_trades(bar_ms, tick) {
-        if trade.is_sell {
-            sell += trade.qty;
-        } else {
-            buy += trade.qty;
-        }
-    }
-    Kline {
-        time: UnixMs::from_millis(bar_ms),
-        open: price(-9.0),
-        high: price(-6.0),
-        low: price(-9.0),
-        close: price(-6.0),
-        volume: Volume::BuySell(buy, sell),
-    }
-}
-
-/// OHLC offsets (open, high, low, close), in demo ticks from
-/// `DEMO_BASE_PRICE`, of the deterministic displacement sequence ending
-/// just before the stacked-zone bar. This is real demo market data the
-/// Scanner's production order-block scan detects through its normal
-/// kline ingest: the confirming bar (two bars before the stacked zone)
-/// closes above the prior five-bar range high after a tight
-/// consolidation, its last opposing bar (three bars before) becomes the
-/// order-block origin at [base-14t, base-10t], and the following bar
-/// plus the stacked-zone bar (low base-9t, close base-6t) stay above
-/// both the zone's mitigation midpoint (base-12t) and its distal low,
-/// so the zone reaches the end of the seeded series Fresh. The generic
-/// wave bars alone never satisfy the production displacement gates
-/// (range multiplier / breakout beyond the prior range), so without
-/// this sequence the DEMO scanner would seed no zone at all.
-fn demo_scanner_displacement_ticks(
-    bar_ms: u64,
-    stacked_zone_ms: u64,
-    dt: u64,
-) -> Option<(f64, f64, f64, f64)> {
-    let before = stacked_zone_ms.checked_sub(bar_ms)?;
-    match before {
-        x if x == dt.saturating_mul(7) => Some((-8.0, -6.0, -10.0, -7.0)),
-        x if x == dt.saturating_mul(6) => Some((-7.0, -5.0, -9.0, -8.0)),
-        x if x == dt.saturating_mul(5) => Some((-8.0, -6.0, -11.0, -9.0)),
-        x if x == dt.saturating_mul(4) => Some((-9.0, -7.0, -12.0, -10.0)),
-        // Order-block origin (last opposing bar).
-        x if x == dt.saturating_mul(3) => Some((-12.0, -10.0, -14.0, -13.0)),
-        // Bullish confirming/displacement bar.
-        x if x == dt.saturating_mul(2) => Some((-12.0, 1.0, -13.0, 0.0)),
-        x if x == dt => Some((-2.0, -1.0, -4.0, -3.0)),
-        _ => None,
-    }
-}
-
-fn deterministic_historical_klines(
+/// Historical klines from `from` up to the anchor's forming bar, at most
+/// `max_bars` bars. The forming bar is always the last one, cut at the
+/// anchor, so no bar past the anchor is ever returned. `sampled` uses the
+/// cheaper sampled kline for every bar (profile requests).
+fn historical_klines(
     ticker: TickerInfo,
     timeframe: Timeframe,
     from: UnixMs,
-    to: UnixMs,
     anchor_ms: u64,
     max_bars: u64,
+    sampled: bool,
 ) -> Vec<Kline> {
     let dt = timeframe.to_milliseconds().max(1);
-    let anchor_bar_ms = UnixMs::from_millis(anchor_ms).floor_to(timeframe).as_u64();
-    let end_ms = to.floor_to(timeframe).as_u64().max(anchor_bar_ms);
+    let end_ms = UnixMs::from_millis(anchor_ms).floor_to(timeframe).as_u64();
     let requested_start = from.floor_to(timeframe).as_u64();
-    let max_span = max_bars.saturating_mul(dt);
-    let start_ms = requested_start.max(end_ms.saturating_sub(max_span));
+    let start_ms = requested_start.max(end_ms.saturating_sub(max_bars.saturating_mul(dt)));
 
-    let tick = tick_step(ticker);
     let mut bars = Vec::new();
     let mut cur = start_ms;
-    let mut idx = 0u64;
-
-    let stacked_zone_ms = demo_stacked_zone_bar_ms(anchor_ms, timeframe);
-
     while cur <= end_ms {
-        let bar = if cur == stacked_zone_ms {
-            demo_stacked_zone_kline(cur, tick)
-        } else if let Some((open_t, high_t, low_t, close_t)) =
-            demo_scanner_displacement_ticks(cur, stacked_zone_ms, dt)
-        {
-            let price = |ticks: f64| Price::from_f64(DEMO_BASE_PRICE + ticks * tick);
-            let buy = demo_qty(8.0 + ((idx % 6) as f64) * 1.1, price(close_t).to_f64());
-            let sell = demo_qty(7.5 + ((idx % 5) as f64) * 1.1, price(close_t).to_f64());
-            Kline {
-                time: UnixMs::from_millis(cur),
-                open: price(open_t),
-                high: price(high_t),
-                low: price(low_t),
-                close: price(close_t),
-                volume: Volume::BuySell(buy, sell),
-            }
+        let until = cur.saturating_add(dt).min(anchor_ms);
+        bars.push(if sampled {
+            market::kline_sampled(cur, dt, until, ticker, 6)
         } else {
-            let open_px = deterministic_mid(idx, ticker);
-            let close_px = deterministic_mid(idx + 1, ticker);
-            let high_px = open_px.max(close_px) + 4.0 * tick;
-            let low_px = open_px.min(close_px) - 4.0 * tick;
-            let buy = demo_qty(8.0 + ((idx % 6) as f64) * 1.1, close_px);
-            let sell = demo_qty(7.5 + ((idx % 5) as f64) * 1.1, close_px);
-            Kline {
-                time: UnixMs::from_millis(cur),
-                open: Price::from_f64(open_px),
-                high: Price::from_f64(high_px),
-                low: Price::from_f64(low_px),
-                close: Price::from_f64(close_px),
-                volume: Volume::BuySell(buy, sell),
-            }
-        };
-        bars.push(bar);
-        idx = idx.saturating_add(1);
+            market::kline(cur, dt, until, ticker)
+        });
         cur = cur.saturating_add(dt);
     }
 
     bars
 }
 
-fn deterministic_historical_trades(
-    ticker: TickerInfo,
-    timeframe: Timeframe,
-    from: UnixMs,
-    to: UnixMs,
-    anchor_ms: u64,
-) -> Vec<Trade> {
-    let from_ms = from.as_u64();
-    let to_ms = to.as_u64().max(from_ms);
-    let span = to_ms.saturating_sub(from_ms).max(1);
-    let count = DEMO_MAX_HISTORY_TRADES;
-    let tick = tick_step(ticker);
-    let stacked_zone_ms = demo_stacked_zone_bar_ms(anchor_ms, timeframe);
-    let mut trades = Vec::with_capacity(count as usize);
-
-    for idx in 0..count {
-        let time = from_ms.saturating_add(span.saturating_mul(idx) / count);
-        // The stacked-zone (previous, already-closed) bar carries only
-        // its seven seeded trades (appended below), so its footprint
-        // quantities, delta summary and matching kline volume stay exact
-        // instead of being blended with generic historical prints.
-        if UnixMs::from_millis(time).floor_to(timeframe).as_u64() == stacked_zone_ms {
-            continue;
-        }
-        let price = deterministic_mid(idx, ticker) + if idx % 2 == 0 { tick } else { -tick };
-        let qty = demo_qty(0.5 + ((idx % 5) as f64) * 0.25, price);
-        trades.push(Trade::native(
-            UnixMs::from_millis(time),
-            idx % 2 == 1,
-            Price::from_f64(price),
-            qty,
-        ));
-    }
-
-    // Actual historical zone trades when the requested range covers the
-    // zone bar, merged back into time order so bar runs and the ordered
-    // delta path stay chronological.
-    let zone_end_ms = stacked_zone_ms.saturating_add(timeframe.to_milliseconds().max(1));
-    if from_ms < zone_end_ms && to_ms >= stacked_zone_ms {
-        trades.extend(demo_stacked_zone_trades(stacked_zone_ms, tick));
-        trades.sort_by_key(|trade| trade.time.as_u64());
-    }
-
-    trades
-}
-
-fn deterministic_open_interest(from: UnixMs, to: UnixMs) -> Vec<(UnixMs, f64)> {
+fn open_interest_points(from: UnixMs, to: UnixMs) -> Vec<(UnixMs, f64)> {
     let from_ms = from.as_u64();
     let to_ms = to.as_u64().max(from_ms);
     let step = ((to_ms.saturating_sub(from_ms)) / 16).max(60_000);
     let mut points = Vec::new();
     let mut cur = from_ms;
-    let mut idx = 0u64;
-    while cur <= to_ms && points.len() < 32 {
-        points.push((UnixMs::from_millis(cur), 12_500.0 + (idx as f64) * 25.0));
+    while cur <= to_ms && points.len() < DEMO_MAX_OPEN_INTEREST_POINTS {
+        points.push((UnixMs::from_millis(cur), market::open_interest(cur)));
         cur = cur.saturating_add(step);
-        idx = idx.saturating_add(1);
     }
     points
 }
@@ -1025,45 +692,251 @@ fn deterministic_open_interest(from: UnixMs, to: UnixMs) -> Vec<(UnixMs, f64)> {
 mod tests {
     use super::*;
     use crate::screen::dashboard::{Dashboard, pane::Content};
-    use data::chart::Basis;
-    use data::chart::kline::footprint::StackedImbalanceSide;
+    use data::chart::kline::LiquidityMarks;
+    use data::chart::kline::liquidity_marks::MarkKind;
     use data::layout::pane::ContentKind;
-    use data::snapshot::TradeSideBreakdown;
+    use exchange::unit::PriceStep;
+    use exchange::{Volume, unit::Price};
+    use std::collections::BTreeMap;
     use std::time::Instant;
 
-    /// Startup proof through the production DEMO path: Open DEMO
-    /// construction plus a single `step_demo` (exactly what
-    /// `Dashboard::demo()` does) at arbitrary mid-period anchors, with the
-    /// real 25× display grouping in place and the renderer's zone
-    /// derivation at the base tick step. No step is taken across a bar
-    /// boundary: the zone origin is the already-closed previous bar and
-    /// its successor is present from the first load.
-    #[test]
-    fn demo_stacked_zone_visible() {
-        use exchange::TickMultiplier;
+    /// 2026-01-01 00:00 UTC, the start of a six-minute iceberg cycle, plus
+    /// offsets that stay on 250 ms slot boundaries.
+    const EPOCH_2026: u64 = 1_767_225_600_000;
+    const ANCHORS: [u64; 3] = [
+        EPOCH_2026 + 1_000,
+        EPOCH_2026 + 86_250,
+        EPOCH_2026 + 299_750,
+    ];
 
+    fn buy_sell(trades: &[Trade]) -> (Qty, Qty) {
+        trades
+            .iter()
+            .fold((Qty::ZERO, Qty::ZERO), |(buy, sell), trade| {
+                if trade.is_sell {
+                    (buy, sell + trade.qty)
+                } else {
+                    (buy + trade.qty, sell)
+                }
+            })
+    }
+
+    /// Each five-minute bar of the startup seed, and the forming bar, has
+    /// footprint trades inside its low..high, and their summed quantity is
+    /// the kline volume.
+    #[test]
+    fn demo_footprint_trades_fit_their_bars_and_sum_to_the_volume() {
+        let ticker = demo_ticker();
         let dt = Timeframe::M5.to_milliseconds();
-        // 86s in is the captured case (03:34 left in the forming bar); the
-        // near-start and near-end offsets pin arbitrary mid-period anchors.
+        for anchor in ANCHORS {
+            let anchor_bar = anchor - anchor % dt;
+            let trades = market::startup_trades(anchor, dt, STARTUP_TRADE_BARS, ticker);
+            let bars = (anchor_bar - STARTUP_TRADE_BARS * dt..anchor_bar)
+                .step_by(dt as usize)
+                .chain(std::iter::once(anchor_bar));
+            for bar in bars {
+                let until = (bar + dt).min(anchor);
+                let kline = market::kline(bar, dt, until, ticker);
+                let in_bar: Vec<Trade> = trades
+                    .iter()
+                    .filter(|t| (bar..until).contains(&t.time.as_u64()))
+                    .copied()
+                    .collect();
+                assert!(!in_bar.is_empty(), "bar {bar} has no footprint trades");
+                for trade in &in_bar {
+                    assert!(
+                        trade.price >= kline.low && trade.price <= kline.high,
+                        "trade at {:?} outside bar {bar} low {:?} high {:?}",
+                        trade.price,
+                        kline.low,
+                        kline.high
+                    );
+                }
+                let (buy, sell) = buy_sell(&in_bar);
+                assert_eq!(kline.volume, Volume::BuySell(buy, sell), "bar {bar}");
+            }
+        }
+    }
+
+    /// Over 160 five-minute bars the median range is $40 to $250, and no
+    /// close is more than $15 from the next open.
+    #[test]
+    fn demo_five_minute_bars_have_real_ranges_and_no_gaps() {
+        let ticker = demo_ticker();
+        let dt = Timeframe::M5.to_milliseconds();
+        let anchor = ANCHORS[1];
+        let bars = historical_klines(
+            ticker,
+            Timeframe::M5,
+            UnixMs::from_millis(anchor - DEMO_MAX_HISTORY_BARS * dt),
+            anchor,
+            DEMO_MAX_HISTORY_BARS,
+            false,
+        );
+        assert!(bars.len() >= 160, "got {} bars", bars.len());
+
+        let mut ranges: Vec<f64> = bars
+            .iter()
+            .map(|bar| bar.high.to_f64() - bar.low.to_f64())
+            .collect();
+        ranges.sort_by(f64::total_cmp);
+        let median = ranges[ranges.len() / 2];
+        assert!(
+            (40.0..=250.0).contains(&median),
+            "median 5m range {median} outside $40..250"
+        );
+
+        for pair in bars.windows(2) {
+            let gap = (pair[1].open.to_f64() - pair[0].close.to_f64()).abs();
+            assert!(gap <= 15.0, "gap {gap} at {:?}", pair[1].time);
+        }
+    }
+
+    fn side_median(side: &BTreeMap<Price, Qty>) -> f64 {
+        let mut sizes: Vec<f64> = side.values().map(|q| q.to_f64()).collect();
+        sizes.sort_by(f64::total_cmp);
+        sizes[sizes.len() / 2]
+    }
+
+    /// The book is never empty and never crossed. A level of at least five
+    /// times the median side size stands for five seconds or more within a
+    /// ten-minute run. The size at a fixed grid price moves slowly.
+    #[test]
+    fn demo_book_is_uncrossed_and_walls_stand_and_levels_move_slowly() {
+        let ticker = demo_ticker();
+        let start = ANCHORS[0];
+        let mid0 = market::price(start, ticker);
+        let fixed = Price::from_f64((mid0 / 2.5).round() * 2.5 - 50.0);
+
+        let mut wall_run: BTreeMap<(bool, Price), u32> = BTreeMap::new();
+        let mut longest_wall_steps = 0u32;
+        let mut previous_fixed: Option<f64> = None;
+        let mut max_relative_move = 0.0f64;
+
+        for step in 0..2_400u64 {
+            let ms = start + step * DEMO_STEP_INTERVAL_MS;
+            let depth = market::book(ms, ticker);
+            assert!(!depth.bids.is_empty() && !depth.asks.is_empty());
+            let best_bid = *depth.bids.keys().next_back().expect("bid");
+            let best_ask = *depth.asks.keys().next().expect("ask");
+            assert!(best_bid < best_ask, "crossed book at {ms}");
+
+            let mut walls = BTreeSet::new();
+            for (is_bid, side) in [(true, &depth.bids), (false, &depth.asks)] {
+                let threshold = 5.0 * side_median(side);
+                for (price, qty) in side {
+                    if qty.to_f64() >= threshold {
+                        walls.insert((is_bid, *price));
+                    }
+                }
+            }
+            wall_run.retain(|key, _| walls.contains(key));
+            for key in walls {
+                let run = wall_run.entry(key).or_insert(0);
+                *run += 1;
+                longest_wall_steps = longest_wall_steps.max(*run);
+            }
+
+            if let Some(qty) = depth.bids.get(&fixed) {
+                let size = qty.to_f64();
+                if size < 5.0 * side_median(&depth.bids) {
+                    if let Some(prev) = previous_fixed {
+                        max_relative_move = max_relative_move.max((size - prev).abs() / prev);
+                    }
+                    previous_fixed = Some(size);
+                }
+            }
+        }
+
+        // 21 samples 250 ms apart span five seconds.
+        assert!(
+            longest_wall_steps >= 21,
+            "longest wall stood {longest_wall_steps} steps"
+        );
+        assert!(
+            max_relative_move <= 0.5,
+            "a level at a fixed price moved {max_relative_move} in one step"
+        );
+    }
+
+    /// Ten minutes of book and trades, fed to the liquidity marks the chart
+    /// uses, list at least one wall and one iceberg.
+    #[test]
+    fn demo_ten_minutes_of_book_and_trades_give_a_wall_and_an_iceberg() {
+        let ticker = demo_ticker();
+        let step = PriceStep {
+            units: Price::from_f64(0.1).units,
+        };
+        let mut marks = LiquidityMarks::new(step, 500, 5);
+        for n in 0..2_400u64 {
+            let ms = EPOCH_2026 + n * DEMO_STEP_INTERVAL_MS;
+            marks.on_book(&market::book(ms, ticker), UnixMs::from_millis(ms));
+            marks.on_trades(&market::slot_trades(ms / DEMO_STEP_INTERVAL_MS, ticker));
+            // The chart refreshes the marks on every update; a listed mark is
+            // kept only while it is seen.
+            marks.refresh();
+        }
+        marks.refresh();
+
+        let walls = marks
+            .marks()
+            .filter(|mark| matches!(mark.kind, MarkKind::Wall { .. }))
+            .count();
+        let icebergs = marks
+            .marks()
+            .filter(|mark| matches!(mark.kind, MarkKind::Iceberg { .. }))
+            .count();
+        assert!(walls >= 1, "no wall listed");
+        assert!(icebergs >= 1, "no iceberg listed");
+    }
+
+    /// The market is a pure function: the same inputs give the same values.
+    #[test]
+    fn demo_market_gives_the_same_values_on_every_call() {
+        let ticker = demo_ticker();
+        let ms = ANCHORS[1] + 123_000;
+        let a = market::book(ms, ticker);
+        let b = market::book(ms, ticker);
+        assert!(a.bids == b.bids && a.asks == b.asks);
+        let slot = ms / DEMO_STEP_INTERVAL_MS;
+        assert_eq!(
+            market::slot_trades(slot, ticker),
+            market::slot_trades(slot, ticker)
+        );
+        let hourly = |m: u64| market::kline(m, 3_600_000, m + 60_000, ticker);
+        assert_eq!(hourly(ms), hourly(ms));
+        assert_eq!(market::price(ms, ticker), market::price(ms, ticker));
+    }
+
+    /// Startup through the production DEMO path: the footprint pane holds
+    /// trades in the last twelve bars and the forming bar, and the tape is
+    /// populated.
+    #[test]
+    fn demo_startup_footprints_cover_the_recent_bars() {
+        let dt = Timeframe::M5.to_milliseconds();
         for offset_ms in [1_000_u64, 86_000, 299_000] {
             let bar_start = UnixMs::now().floor_to(Timeframe::M5).as_u64();
             let anchor_ms = bar_start.saturating_add(offset_ms);
             let mut dash = Dashboard::demo_with_anchor(anchor_ms);
             let main = crate::window::Id::unique();
             dash.step_demo(main, Instant::now());
-
-            let (_, tape_state) = dash
-                .panes
-                .iter()
-                .find(|(_, state)| state.content.kind() == ContentKind::TimeAndSales)
-                .expect("DEMO tape pane");
-            let tape = tape_state
-                .content
-                .tape_snapshot()
-                .expect("DEMO tape snapshot");
+            // A slot can hold no trades, so the tape may take a few steps.
+            let tape_rows = |dash: &Dashboard| {
+                dash.panes
+                    .iter()
+                    .find(|(_, state)| state.content.kind() == ContentKind::TimeAndSales)
+                    .and_then(|(_, state)| state.content.tape_snapshot())
+                    .map_or(0, |tape| tape.rows.len())
+            };
+            for _ in 0..8 {
+                if tape_rows(&dash) > 0 {
+                    break;
+                }
+                dash.step_demo(main, Instant::now());
+            }
             assert!(
-                !tape.rows.is_empty(),
-                "tape must be populated on startup (anchor offset {offset_ms}ms)"
+                tape_rows(&dash) > 0,
+                "tape must be populated shortly after startup (anchor offset {offset_ms}ms)"
             );
 
             let (_, state) = dash
@@ -1072,292 +945,55 @@ mod tests {
                 .find(|(_, state)| state.content.kind() == ContentKind::CandlestickChart)
                 .expect("DEMO footprint pane");
             assert_eq!(state.feed_source(), FeedSource::Demo);
-            assert_eq!(state.source_badge_label(), Some("DEMO"));
             let Content::Kline {
                 chart: Some(chart), ..
             } = &state.content
             else {
                 panic!("DEMO footprint chart must be initialized");
             };
-
-            let footprint = chart.footprint_config();
-            assert!(footprint.visible, "DEMO footprint must be visible");
-            assert!(
-                footprint.imbalance.show,
-                "DEMO preset must enable diagonal imbalance markers"
-            );
-            assert_eq!(footprint.imbalance.threshold_percent, 200);
-            assert!(footprint.imbalance.ignore_zeros);
-            assert_eq!(chart.basis(), Basis::Time(Timeframe::M5));
-            assert_eq!(
-                chart.tick_multiplier(),
-                TickMultiplier(25),
-                "real DEMO display grouping stays 25x the minimum tick"
-            );
-
-            // Mirror the renderer's derivation: stacked config from the
-            // footprint imbalance config, minimum run of three levels.
-            let mut stacked_config = footprint.imbalance.stacked_imbalance_config();
-            stacked_config.min_consecutive_levels = 3;
-            assert_eq!(stacked_config.min_ratio, 3.0);
-            assert_eq!(stacked_config.diagonal_steps, 1);
-
             let series = chart.series().first().expect("DEMO base series");
-            assert_eq!(series.ticker_info, demo_ticker());
-            // Despite the 25x display grouping above, no tick-size/coalescing
-            // change is applied here: `stacked_imbalance_zones` derives zones
-            // at the base tick step (the demo ticker's minimum tick, 0.1),
-            // exactly as the renderer calls it, and the seeded trades are
-            // spaced by that real tick.
-
-            let anchor_bar_time = UnixMs::from_millis(anchor_ms).floor_to(Timeframe::M5);
-            let origin_time = UnixMs::from_millis(anchor_bar_time.as_u64().saturating_sub(dt));
-            let origin_index = series
+            let anchor_bar = UnixMs::from_millis(anchor_ms)
+                .floor_to(Timeframe::M5)
+                .as_u64();
+            let recent: Vec<_> = series
                 .points()
-                .find(|point| point.kline.time == origin_time)
-                .map(|point| point.index)
-                .expect("stacked-zone bar must be in the DEMO series");
-            assert!(
-                origin_index + 1 < series.point_count(),
-                "successor bar must be present from first load, closing the zone bar"
-            );
-            let successor = series
-                .point_at(origin_index + 1)
-                .expect("zone successor point");
-            assert_eq!(
-                successor.kline.time, anchor_bar_time,
-                "successor is the forming anchor bar at anchor offset {offset_ms}ms"
-            );
-
-            let point = series.point_at(origin_index).expect("zone origin point");
-            assert_eq!(point.kline.open, Price::from_f64(63_999.1));
-            assert_eq!(point.kline.high, Price::from_f64(63_999.4));
-            assert_eq!(point.kline.low, Price::from_f64(63_999.1));
-            assert_eq!(point.kline.close, Price::from_f64(63_999.4));
-            let zone_trades =
-                demo_stacked_zone_trades(point.kline.time.as_u64(), tick_step(demo_ticker()));
-            let (buy, sell) =
-                zone_trades
-                    .iter()
-                    .fold((Qty::ZERO, Qty::ZERO), |(buy, sell), trade| {
-                        if trade.is_sell {
-                            (buy, sell + trade.qty)
-                        } else {
-                            (buy + trade.qty, sell)
-                        }
-                    });
-            assert_eq!(
-                point.kline.volume,
-                Volume::BuySell(buy, sell),
-                "zone kline volume is the sum of its seven trades"
-            );
-            // Quantities in the reported unit: one base unit at a level's
-            // price is `demo_qty(1.0, price)`, so these hold in base and in
-            // quote value alike.
-            let tick = tick_step(demo_ticker());
-            let at = |base: f64, ticks: f64| demo_qty(base, DEMO_BASE_PRICE + ticks * tick);
-            let zone_buy = at(3.5, -8.0) + at(3.5, -7.0) + at(3.5, -6.0);
-            let zone_sell = at(0.5, -8.0) + at(0.5, -7.0) + at(0.5, -6.0);
-            let sell_total = zone_sell + at(0.5, -9.0);
-            let summary = point.bar_delta_summary();
-            assert_eq!(summary.event_count, 7);
-            assert_eq!(summary.total_qty, zone_buy + sell_total);
-            assert_eq!(summary.buy_qty, zone_buy);
-            assert_eq!(summary.sell_qty, sell_total);
-            assert_eq!(summary.delta, zone_buy - sell_total);
-            assert_eq!(summary.buy_count, 3);
-            assert_eq!(summary.sell_count, 4);
-            assert!(!summary.incomplete);
-            assert!(summary.ordered_extrema);
-
-            let zones: Vec<_> = (0..series.point_count())
-                .flat_map(|index| series.stacked_imbalance_zones(index, &stacked_config))
+                .filter(|point| {
+                    let t = point.kline.time.as_u64();
+                    t <= anchor_bar && t + 12 * dt >= anchor_bar
+                })
                 .collect();
-            assert_eq!(
-                zones.len(),
-                1,
-                "expected one DEMO stacked zone, got {zones:?}"
-            );
-            let zone = &zones[0];
-            assert_eq!(zone.side, StackedImbalanceSide::Buy);
-            assert_eq!(zone.low_price, Price::from_f64(63_999.2));
-            assert_eq!(zone.high_price, Price::from_f64(63_999.4));
-            assert_eq!(
-                zone.prices().collect::<Vec<_>>(),
-                vec![
-                    Price::from_f64(63_999.2),
-                    Price::from_f64(63_999.3),
-                    Price::from_f64(63_999.4),
-                ]
-            );
-            for level in &zone.levels {
-                assert_eq!(
-                    level.side_qty,
-                    demo_qty(3.5, level.price.to_f64()),
-                    "buy level {:?}",
-                    level.price
-                );
-                // The opposing sell is the diagonal one tick below the level.
-                assert_eq!(
-                    level.opposite_qty,
-                    demo_qty(0.5, level.price.to_f64() - tick)
-                );
+            assert_eq!(recent.len(), 13, "twelve bars and the forming bar");
+            for point in recent {
                 assert!(
-                    level.side_qty.to_f64()
-                        > level.opposite_qty.to_f64() * stacked_config.min_ratio,
-                    "buy level {:?} must clear the production threshold",
-                    level.price
-                );
-            }
-            assert_eq!(
-                zone.side_breakdown,
-                TradeSideBreakdown {
-                    native_buy: zone_buy,
-                    native_sell: zone_sell,
-                    inferred_buy: Qty::ZERO,
-                    inferred_sell: Qty::ZERO,
-                    unknown: Qty::ZERO,
-                }
-            );
-            let buy_qty =
-                zone.side_breakdown.native_buy.to_f64() + zone.side_breakdown.inferred_buy.to_f64();
-            let sell_qty = zone.side_breakdown.native_sell.to_f64()
-                + zone.side_breakdown.inferred_sell.to_f64();
-            let volume = buy_qty + sell_qty + zone.side_breakdown.unknown.to_f64();
-            let delta = buy_qty - sell_qty;
-            assert!((volume - (zone_buy + zone_sell).to_f64()).abs() < 1e-6);
-            assert!((delta - (zone_buy - zone_sell).to_f64()).abs() < 1e-6);
-            assert!((delta / volume * 100.0 - 75.0).abs() < 1e-9);
-
-            // Open zone: every later bar holds at or above the zone low, so
-            // none mitigates a buy zone (strictly below the low) immediately.
-            for index in origin_index + 1..series.point_count() {
-                let later = series.point_at(index).expect("later bar");
-                assert!(
-                    later.kline.low >= zone.low_price,
-                    "later bar {index} low {:?} must not mitigate buy zone low {:?}",
-                    later.kline.low,
-                    zone.low_price
+                    point.bar_delta_summary().event_count > 0,
+                    "bar {:?} has no footprint trades (offset {offset_ms}ms)",
+                    point.kline.time
                 );
             }
         }
+    }
 
-        // Actual Open DEMO entry (preset -> `Dashboard::demo()`): a single
-        // internal startup step at whatever the current mid-period anchor
-        // happens to be must already show the closed zone.
+    /// The default demo chart shows big trades from its first hour of trades.
+    #[test]
+    fn the_demo_chart_has_big_trade_bubbles() {
         let dash = Dashboard::demo();
-        let (_, state) = dash
+        let chart = dash
             .panes
             .iter()
-            .find(|(_, state)| state.content.kind() == ContentKind::CandlestickChart)
-            .expect("DEMO footprint pane");
-        let Content::Kline {
-            chart: Some(chart), ..
-        } = &state.content
-        else {
-            panic!("DEMO footprint chart must be initialized");
-        };
-        assert_eq!(chart.tick_multiplier(), TickMultiplier(25));
-        let mut stacked_config = chart
-            .footprint_config()
-            .imbalance
-            .stacked_imbalance_config();
-        stacked_config.min_consecutive_levels = 3;
-        let series = chart.series().first().expect("DEMO base series");
-        let zones: Vec<_> = (0..series.point_count())
-            .flat_map(|index| series.stacked_imbalance_zones(index, &stacked_config))
-            .collect();
-        assert_eq!(
-            zones.len(),
-            1,
-            "expected one DEMO stacked zone, got {zones:?}"
-        );
-        assert_eq!(zones[0].side, StackedImbalanceSide::Buy);
-        assert_eq!(zones[0].low_price, Price::from_f64(63_999.2));
-        assert_eq!(zones[0].high_price, Price::from_f64(63_999.4));
-        let origin_index = series
-            .points()
-            .find(|point| {
-                point.kline.open == Price::from_f64(63_999.1)
-                    && point.kline.volume
-                        == demo_stacked_zone_kline(
-                            point.kline.time.as_u64(),
-                            tick_step(demo_ticker()),
-                        )
-                        .volume
+            .find_map(|(_, state)| match &state.content {
+                Content::Kline {
+                    chart: Some(chart), ..
+                } => Some(chart),
+                _ => None,
             })
-            .map(|point| point.index)
-            .expect("zone origin bar on actual DEMO startup");
+            .expect("demo chart");
+        let series = chart.series().first().expect("base series");
+        let bubbles = series.big_trades_in_time_range(UnixMs::new(0), UnixMs::new(u64::MAX));
         assert!(
-            origin_index + 1 < series.point_count(),
-            "actual startup must include the zone successor bar"
+            (5..=60).contains(&bubbles.len()),
+            "{} {:?}",
+            bubbles.len(),
+            series.big_trades_auto_status()
         );
-    }
-
-    /// Size of the largest level on a side, if it is at least five times the
-    /// side's median: the wall rule the liquidity tracker applies.
-    fn wall_levels(side: &BTreeMap<Price, Qty>) -> usize {
-        let mut sizes: Vec<f64> = side.values().map(|qty| qty.to_f64()).collect();
-        sizes.sort_by(f64::total_cmp);
-        let median = sizes[sizes.len() / 2];
-        sizes.iter().filter(|size| **size >= 5.0 * median).count()
-    }
-
-    #[test]
-    fn demo_book_is_deep_uneven_on_the_tick_grid_and_deterministic() {
-        let ticker = demo_ticker();
-        let tick = tick_step(ticker);
-        let mid = deterministic_mid(0, ticker);
-        let depth = deterministic_depth(0, ticker);
-        assert_eq!(depth.bids.len(), DEMO_BOOK_LEVELS as usize);
-        assert_eq!(depth.asks.len(), DEMO_BOOK_LEVELS as usize);
-
-        // Both sides reach past the 25 bp far band, so near and far
-        // liquidity are measured rather than "n/a".
-        let thirty_bp = mid * 0.0030;
-        let furthest_bid = depth.bids.keys().next().expect("bid levels").to_f64();
-        let furthest_ask = depth.asks.keys().next_back().expect("ask levels").to_f64();
-        assert!(mid - furthest_bid >= thirty_bp, "bid depth {furthest_bid}");
-        assert!(furthest_ask - mid >= thirty_bp, "ask depth {furthest_ask}");
-
-        // Every price sits on the tick grid, and the gaps are uneven.
-        let mut gaps = BTreeSet::new();
-        let mut previous = mid;
-        for price in depth.asks.keys() {
-            let ticks = (price.to_f64() - mid) / tick;
-            assert!((ticks - ticks.round()).abs() < 1e-6, "off grid: {price:?}");
-            gaps.insert(((price.to_f64() - previous) / tick).round() as i64);
-            previous = price.to_f64();
-        }
-        assert!(gaps.len() >= 4, "gaps must vary: {gaps:?}");
-
-        let again = deterministic_depth(0, ticker);
-        assert!(depth.bids == again.bids && depth.asks == again.asks);
-    }
-
-    #[test]
-    fn demo_book_walls_hold_past_the_minimum_then_go() {
-        let ticker = demo_ticker();
-        let mut wall_steps = Vec::new();
-        for step in 0..DEMO_WALL_CYCLE_STEPS {
-            let depth = deterministic_depth(step, ticker);
-            let bid_walls = wall_levels(&depth.bids);
-            let ask_walls = wall_levels(&depth.asks);
-            assert_eq!(bid_walls, ask_walls, "one wall per side at step {step}");
-            assert!(bid_walls <= 1, "at most one wall a side at step {step}");
-            if bid_walls == 1 {
-                wall_steps.push(step);
-            }
-        }
-
-        // One contiguous stretch, long enough to pass the 5 s minimum, then
-        // gone for the rest of the cycle.
-        assert_eq!(wall_steps.len() as u64, DEMO_WALL_STEPS);
-        assert_eq!(wall_steps[0], DEMO_WALL_START_STEP);
-        assert_eq!(
-            wall_steps.last().copied(),
-            Some(DEMO_WALL_START_STEP + DEMO_WALL_STEPS - 1)
-        );
-        const { assert!(DEMO_WALL_STEPS * DEMO_STEP_INTERVAL_MS >= 5_000) };
     }
 }

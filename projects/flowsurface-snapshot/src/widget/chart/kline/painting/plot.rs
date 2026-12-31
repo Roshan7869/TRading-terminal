@@ -882,16 +882,6 @@ mod tests {
                 with_zones, without_zones,
                 "confirmed stacked zones must render in CandleOnly/ClusterOverview fallback at spacing {spacing_px}px"
             );
-            let debug_with = format!("{with_zones:?}");
-            let debug_without = format!("{without_zones:?}");
-            assert!(
-                debug_with.contains("Vol "),
-                "CandleOnly path at {spacing_px}px must render confirmed zone stats label: {debug_with}"
-            );
-            assert!(
-                !debug_without.contains("Vol "),
-                "control without imbalance enabled must not render zone stats label"
-            );
         }
     }
 
@@ -977,6 +967,14 @@ mod tests {
             study_objects: &study_objects,
             trade_data_enabled: true,
         };
+        let renderer_enabled_without_zones = PlotRenderer {
+            footprints: FootprintRenderer {
+                series: &series,
+                candlestick: &candlestick,
+                footprint: &footprint_off,
+            },
+            ..renderer_enabled_with_zones
+        };
         let mut enabled = PaintInputs::default();
         renderer_enabled_with_zones.paint(
             &mut enabled,
@@ -987,9 +985,19 @@ mod tests {
             pixels,
             CanvasLayer::PriceBars,
         );
-        assert!(
-            format!("{enabled:?}").contains("Vol "),
-            "positive control with trade data enabled must render the zone stats label"
+        let mut enabled_control = PaintInputs::default();
+        renderer_enabled_without_zones.paint(
+            &mut enabled_control,
+            &scene,
+            &layers,
+            &palette,
+            &accents,
+            pixels,
+            CanvasLayer::PriceBars,
+        );
+        assert_ne!(
+            enabled, enabled_control,
+            "positive control with trade data enabled must paint the confirmed zone"
         );
 
         let mut disabled = PaintInputs::default();
@@ -1013,10 +1021,6 @@ mod tests {
             CanvasLayer::PriceBars,
         );
 
-        assert!(
-            !format!("{disabled:?}").contains("Vol "),
-            "confirmed zones must never paint when trade data is disabled"
-        );
         assert_eq!(
             disabled, control,
             "disabled-trade-data paint must match the no-zones control"

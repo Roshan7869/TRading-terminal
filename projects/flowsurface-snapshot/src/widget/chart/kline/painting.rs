@@ -515,7 +515,7 @@ impl PixelGeometry {
         self.physical_to_local(self.snap_axis_to_physical(x, self.origin.x), self.origin.x)
     }
 
-    fn centered_left(self, x: f32, width_phys: i32) -> f32 {
+    pub(super) fn centered_left(self, x: f32, width_phys: i32) -> f32 {
         let center_phys = self.snap_axis_to_physical(x, self.origin.x);
         self.physical_to_local(center_phys - width_phys / 2, self.origin.x)
     }

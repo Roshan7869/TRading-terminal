@@ -690,17 +690,24 @@ mod tests {
     }
 
     #[test]
-    fn auto_learning_uses_the_fixed_limit_and_turns_clustering_on() {
+    fn auto_learning_uses_a_first_estimate_and_turns_clustering_on() {
         let trades = long_tape();
-        // Ten minutes of trades cannot cover two hours.
+        // Ten minutes of trades cannot cover two hours, but they cover the
+        // first estimate's five minutes, so learning already has an estimated
+        // limit. Bubbles before any estimate exists keep the fixed limit.
         let cache = BigTradesCache::new(auto(AutoLevel::Low), &trades[..300], 0, &info(), BASIS);
         assert!(cache.cluster.enabled);
         assert!(!cache.entries.is_empty());
         assert!(
+            cache.entries.iter().any(|e| e.auto_limit),
+            "learning must use a first estimate once it has enough data"
+        );
+        assert!(
             cache
                 .entries
                 .iter()
-                .all(|e| !e.auto_limit && e.limit == 50_000.0)
+                .filter(|e| !e.auto_limit)
+                .all(|e| e.limit == 50_000.0)
         );
         assert!(matches!(
             cache.auto_status(),

@@ -578,6 +578,20 @@ impl KlineTrades {
             .unwrap_or_default()
     }
 
+    /// This bar's rows joined onto `step`, for drawing. Only the rows and their
+    /// point of control are filled in.
+    pub fn grouped_rows(&self, step: PriceStep) -> Self {
+        let mut rows = Self::default();
+        for (price, group) in &self.trades {
+            rows.trades
+                .entry(price.round_to_step(step))
+                .and_modify(|current| current.merge(group))
+                .or_insert_with(|| group.clone());
+        }
+        rows.calculate_poc();
+        rows
+    }
+
     /// Selects the highest-volume row and resets its fill status.
     /// For equal positive volumes, chooses the highest price. Sets `poc` to
     /// `None` when no row has positive volume.
@@ -1339,6 +1353,67 @@ mod tests {
         assert_eq!(regrouped.total_qty, Qty::from_f64(15.0));
         assert_eq!(regrouped.delta, Qty::from_f64(-1.0));
         assert!(!regrouped.ordered_extrema);
+    }
+
+    #[test]
+    fn grouped_rows_keeps_total_buy_and_sell_qty_and_sets_the_poc() {
+        let native = PriceStep::from(MinTicksize::new(0));
+        // Ten native ticks per row: 100 and 101 join the 100 row, 110 stands alone.
+        let row_step = PriceStep {
+            units: native.units * 10,
+        };
+        let trades = [
+            Trade::native(
+                UnixMs::new(1_000),
+                false,
+                Price::from_f32(100.0),
+                Qty::from_f64(5.0),
+            ),
+            Trade::native(
+                UnixMs::new(2_000),
+                false,
+                Price::from_f32(101.0),
+                Qty::from_f64(3.0),
+            ),
+            Trade::native(
+                UnixMs::new(3_000),
+                true,
+                Price::from_f32(110.0),
+                Qty::from_f64(4.0),
+            ),
+        ];
+
+        let mut kline_trades = KlineTrades::new();
+        for trade in &trades {
+            kline_trades.add_trade_to_nearest_bin(trade, native);
+        }
+        let grouped = kline_trades.grouped_rows(row_step);
+
+        // Totals are preserved when rows are joined.
+        let native_summary = kline_trades.bar_delta_summary();
+        let grouped_buy = grouped
+            .trades
+            .values()
+            .fold(Qty::ZERO, |acc, g| saturating_qty_add(acc, g.buy_qty));
+        let grouped_sell = grouped
+            .trades
+            .values()
+            .fold(Qty::ZERO, |acc, g| saturating_qty_add(acc, g.sell_qty));
+        assert_eq!(grouped_buy, native_summary.buy_qty);
+        assert_eq!(grouped_sell, native_summary.sell_qty);
+        assert_eq!(grouped_buy, Qty::from_f64(8.0));
+        assert_eq!(grouped_sell, Qty::from_f64(4.0));
+        assert_eq!(grouped.trades.len(), 2);
+
+        // The joined 100 row holds 8 bought, the largest row, so it is the POC.
+        let joined = grouped
+            .trades
+            .get(&Price::from_f32(100.0))
+            .expect("100 and 101 join the 100 row");
+        assert_eq!(joined.buy_qty, Qty::from_f64(8.0));
+        let poc = grouped.poc.expect("grouped rows must set a POC");
+        assert_eq!(poc.price, Price::from_f32(100.0));
+        assert_eq!(poc.volume, Qty::from_f64(8.0));
     }
 
     #[test]

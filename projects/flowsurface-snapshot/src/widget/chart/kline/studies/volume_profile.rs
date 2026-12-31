@@ -16,12 +16,15 @@ use data::chart::kline::{
     VolumeProfileColorConfig, VolumeProfileColorSlot, VolumeProfileSchedule,
 };
 use data::config::theme::ACCENT_COUNT;
-use exchange::unit::{PriceStep, Qty};
+use exchange::unit::{Price, PriceStep, Qty};
 use exchange::{Kline, TickerInfo, UnixMs};
 use iced::theme::palette::Extended;
 use iced::{Point, Size};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, sync::Arc};
+
+/// Shortest row a profile is drawn with.
+const PROFILE_ROW_MIN_PX: f32 = 6.0;
 
 pub enum ProfileBarSource<'a> {
     Empty,
@@ -209,22 +212,40 @@ impl<'a> VolumeProfileObject<'a> {
             && body_left + profile_width > plot.x
         {
             let profile_width = profile_width.max(min_row_height);
-            let rows =
-                footprint::coalesce_price_rows(scene, tick_size, anchor, pixels).then(|| {
-                    let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
-                    for level in &distribution.levels {
-                        rows.add(
-                            scene.map_primary_plot_with_anchor_f32(
-                                level.price.to_f32_lossy(),
-                                anchor,
-                            ),
-                            level.positive_qty,
-                            level.negative_qty,
-                            level.unknown_qty,
-                        );
-                    }
-                    rows
-                });
+            // Join rows until they are tall enough to read as a shape.
+            let row_step =
+                footprint::display_row_step(scene, tick_size, anchor, PROFILE_ROW_MIN_PX);
+            let mut joined: BTreeMap<Price, (Qty, Qty, Qty)> = BTreeMap::new();
+            if row_step != tick_size {
+                for level in &distribution.levels {
+                    let row = joined
+                        .entry(level.price.round_to_step(row_step))
+                        .or_default();
+                    row.0 += level.positive_qty;
+                    row.1 += level.negative_qty;
+                    row.2 += level.unknown_qty;
+                }
+            }
+            let rows = (joined.is_empty()
+                && footprint::coalesce_price_rows(scene, tick_size, anchor, pixels))
+            .then(|| {
+                let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
+                for level in &distribution.levels {
+                    rows.add(
+                        scene.map_primary_plot_with_anchor_f32(level.price.to_f32_lossy(), anchor),
+                        level.positive_qty,
+                        level.negative_qty,
+                        level.unknown_qty,
+                    );
+                }
+                rows
+            });
+            let max_qty = joined
+                .values()
+                .map(|row| (row.0 + row.1 + row.2).to_f64())
+                .reduce(f64::max)
+                .filter(|max| *max > 0.0)
+                .unwrap_or(max_qty);
             let max_qty = rows.as_ref().map_or(max_qty, |rows| {
                 let coalesced_max = rows.max_qty(ClusterKind::VolumeProfile).to_f64();
                 if coalesced_max > 0.0 {
@@ -292,7 +313,17 @@ impl<'a> VolumeProfileObject<'a> {
                         x += width;
                     }
                 };
-            if let Some(rows) = rows {
+            if !joined.is_empty() {
+                for (price, (positive, negative, unknown)) in joined {
+                    draw_row(
+                        scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor),
+                        footprint::row_height(scene, price, row_step, anchor),
+                        positive,
+                        negative,
+                        unknown,
+                    );
+                }
+            } else if let Some(rows) = rows {
                 for (y, positive, negative, unknown) in rows.rows() {
                     draw_row(y, rows.bucket_height, positive, negative, unknown);
                 }

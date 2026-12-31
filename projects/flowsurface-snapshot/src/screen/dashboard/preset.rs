@@ -121,8 +121,8 @@ impl WorkspacePreset {
 fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<pane::State> {
     let right_column = if feed_source == FeedSource::Demo {
         Configuration::Split {
-            axis: pane_grid::Axis::Vertical,
-            ratio: 0.34,
+            axis: pane_grid::Axis::Horizontal,
+            ratio: 0.4,
             a: Box::new(Configuration::Pane(pane::State::from_config(
                 pane::Content::Ladder(None),
                 Vec::new(),
@@ -131,8 +131,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
                 feed_source,
             ))),
             b: Box::new(Configuration::Split {
-                axis: pane_grid::Axis::Vertical,
-                ratio: 0.5,
+                axis: pane_grid::Axis::Horizontal,
+                ratio: 0.55,
                 a: Box::new(Configuration::Pane(pane::State::from_config(
                     pane::Content::TimeAndSales(None),
                     Vec::new(),
@@ -151,8 +151,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
         }
     } else {
         Configuration::Split {
-            axis: pane_grid::Axis::Vertical,
-            ratio: 0.5,
+            axis: pane_grid::Axis::Horizontal,
+            ratio: 0.55,
             a: Box::new(Configuration::Pane(pane::State::from_config(
                 pane::Content::Ladder(None),
                 Vec::new(),
@@ -170,8 +170,8 @@ fn orderflow_workspace_configuration(feed_source: FeedSource) -> Configuration<p
         }
     };
     Configuration::Split {
-        axis: pane_grid::Axis::Horizontal,
-        ratio: 0.68,
+        axis: pane_grid::Axis::Vertical,
+        ratio: 0.76,
         a: Box::new(Configuration::Pane(pane::State::from_config(
             pane::Content::Kline {
                 chart: None,
@@ -307,6 +307,13 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
             study.id() == KlineStudyId::VolumeProfileVisibleRange(StudyDataSource::Trades)
         })
         .expect("visible-range trade volume profile default exists");
+    // Liquidity (heatmap, walls, icebergs) and big trades are on from the
+    // start, so the first chart shows the whole order flow.
+    let studies = vec![
+        profile_study,
+        super::workspace_presets::liquidity_study(),
+        super::workspace_presets::auto_big_trades(),
+    ];
 
     Box::new(KlineConfig {
         settings: SettingsSnapshot {
@@ -328,8 +335,8 @@ pub fn orderflow_kline_config() -> Box<KlineConfig> {
             },
             panels,
             splits,
-            active_studies: vec![profile_study.id()],
-            study_configs: vec![profile_study],
+            active_studies: studies.iter().map(|study| study.id()).collect(),
+            study_configs: studies,
             indicator_instances: vec![
                 IndicatorInstance::new(volume_id, volume_kind),
                 IndicatorInstance::new(cvd_id, cvd_kind),

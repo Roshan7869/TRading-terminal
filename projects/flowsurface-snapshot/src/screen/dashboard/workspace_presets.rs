@@ -543,7 +543,7 @@ fn footprint_configuration(feed: FeedSource) -> Configuration<pane::State> {
 
 /// Big trades with an automatic limit (about 20 bubbles per hour) and the
 /// size written in each bubble.
-fn auto_big_trades() -> KlineStudy {
+pub(super) fn auto_big_trades() -> KlineStudy {
     match find_study(|study| study.big_trades().is_some()) {
         KlineStudy::BigTrades {
             threshold,
@@ -587,7 +587,7 @@ fn auction_configuration(feed: FeedSource) -> Configuration<pane::State> {
 }
 
 /// The liquidity heatmap, on, with walls and iceberg candidates from its defaults.
-fn liquidity_study() -> KlineStudy {
+pub(super) fn liquidity_study() -> KlineStudy {
     find_study(|study| study.liquidity().is_some()).with_visibility(true)
 }
 

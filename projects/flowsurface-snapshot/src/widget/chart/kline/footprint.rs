@@ -77,13 +77,6 @@ impl PixelRows {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.touched.iter().all(|&index| {
-            let (buy, sell, unknown) = self.quantities[index];
-            buy.is_zero() && sell.is_zero() && unknown.is_zero()
-        })
-    }
-
     pub(super) fn max_qty(&self, kind: ClusterKind) -> Qty {
         self.touched
             .iter()
@@ -611,12 +604,14 @@ fn confirmed_footprint_zones(
         };
         let origin_summary = point.bar_delta_summary();
         if config.min_volume_percent > 0 {
-            let mean_row_volume = point
-                .footprint
-                .mean_row_volume(footprint_zone_native_step(series));
+            let mean_row_volume = point.footprint.mean_row_volume(footprint_zone_step(series));
             stacked_config.min_volume = Qty::from_f64(config.min_volume(mean_row_volume));
         }
-        for zone in series.stacked_imbalance_zones(origin_index, &stacked_config) {
+        for zone in series.stacked_imbalance_zones_at_step(
+            origin_index,
+            footprint_zone_step(series),
+            &stacked_config,
+        ) {
             let last_needed = origin_index
                 .saturating_add(FOOTPRINT_ZONE_MAX_EXTENSION_BARS)
                 .saturating_add(1)
@@ -676,6 +671,55 @@ impl FootprintLane {
     }
 }
 
+/// Width of the candle beside the footprint rows, and the gap between them.
+const FOOTPRINT_CANDLE_SHARE: f32 = 0.09;
+const FOOTPRINT_CANDLE_MIN_PX: f32 = 3.0;
+const FOOTPRINT_CANDLE_MAX_PX: f32 = 9.0;
+const FOOTPRINT_CANDLE_GAP_PX: f32 = 3.0;
+/// Widest body of a candle that has no footprint rows.
+const PLAIN_CANDLE_MAX_PX: f32 = 18.0;
+
+/// Row height that holds a number, and the one used where columns are too
+/// narrow for numbers.
+const FOOTPRINT_ROW_READABLE_PX: f32 = 14.0;
+const FOOTPRINT_ROW_COMPACT_PX: f32 = 4.0;
+
+/// The price a drawn row covers: the smallest round multiple of the chart's
+/// row at which a row is `target` tall. Zooming in splits rows, zooming out
+/// joins them, and every bar shares the same rows.
+pub(super) fn display_row_step(
+    scene: &Scene,
+    tick_size: PriceStep,
+    anchor: Option<f32>,
+    target: f32,
+) -> PriceStep {
+    let (low, high) = scene.primary_domain_value_range();
+    let middle = Price::from_f64((low.to_f64() + high.to_f64()) * 0.5);
+    let mut multiple = tick_size;
+    for decade in 0..8u32 {
+        for factor in [1, 2, 5] {
+            multiple = PriceStep {
+                units: tick_size.units.saturating_mul(factor * 10_i64.pow(decade)),
+            };
+            let height = row_height(scene, middle, multiple, anchor);
+            if !height.is_finite() || height >= target {
+                return multiple;
+            }
+        }
+    }
+    multiple
+}
+
+/// The row step of the footprint at this zoom.
+fn footprint_row_step(scene: &Scene, series: &KlineSeries, anchor: Option<f32>) -> PriceStep {
+    let target = if scene.logical_bar_spacing() >= FOOTPRINT_NUMBERS_FROM_PX {
+        FOOTPRINT_ROW_READABLE_PX
+    } else {
+        FOOTPRINT_ROW_COMPACT_PX
+    };
+    display_row_step(scene, series.tick_size(), anchor, target)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FootprintColumnLayout {
     sell_cluster: FootprintLane,
@@ -700,21 +744,28 @@ impl FootprintColumnLayout {
             0.0
         };
         let left = x_center - width * 0.5;
-        let cluster_left = left + marker_width + marker_gap;
+        // A thin solid candle stands left of the rows, never over them.
+        let candle = FootprintLane {
+            left,
+            width: (width * FOOTPRINT_CANDLE_SHARE)
+                .clamp(FOOTPRINT_CANDLE_MIN_PX, FOOTPRINT_CANDLE_MAX_PX)
+                .min(width),
+        };
+        let rows_left = (candle.right() + FOOTPRINT_CANDLE_GAP_PX).min(left + width);
+        let rows_width = left + width - rows_left;
         let profile_cluster = FootprintLane {
-            left: cluster_left,
-            width: (width - 2.0 * (marker_width + marker_gap)).max(0.0),
+            left: rows_left + marker_width + marker_gap,
+            width: (rows_width - 2.0 * (marker_width + marker_gap)).max(0.0),
         };
         let cluster_width = profile_cluster.width * 0.5;
         let sell_marker = (marker_width > 0.0).then_some(FootprintLane {
-            left,
+            left: rows_left,
             width: marker_width,
         });
         let sell_cluster = FootprintLane {
             left: profile_cluster.left,
             width: cluster_width,
         };
-        let candle = FootprintLane { left, width };
         let buy_cluster = FootprintLane {
             left: sell_cluster.right(),
             width: profile_cluster.right() - sell_cluster.right(),
@@ -734,12 +785,19 @@ impl FootprintColumnLayout {
         }
     }
 
-    fn candle_center(self) -> f32 {
-        self.candle.left + self.candle.width * 0.5
+    /// A bar without rows: an ordinary candle in the middle of its slot.
+    fn plain_candle(x_center: f32, width: f32) -> Self {
+        let body = (width * 0.6).clamp(1.0, PLAIN_CANDLE_MAX_PX);
+        let mut layout = Self::new(x_center, width, false);
+        layout.candle = FootprintLane {
+            left: x_center - body * 0.5,
+            width: body,
+        };
+        layout
     }
 
-    fn candle_width(self) -> f32 {
-        self.candle.width
+    fn candle_center(self) -> f32 {
+        self.candle.left + self.candle.width * 0.5
     }
 
     fn minimum_cluster_width(self) -> f32 {
@@ -869,12 +927,19 @@ fn draw_footprint_bid_ask_row(
     let text_y = y + text_size.unwrap_or_default() * 0.08;
     let sell_ratio = (sell_qty / max_side_qty).clamp(0.0, 1.0) as f32;
     let buy_ratio = (buy_qty / max_side_qty).clamp(0.0, 1.0) as f32;
-    let bar_alpha = text_mode.bar_alpha();
+    // With numbers, a whole cell is shaded by its size, so the figures read as
+    // a table. Without them, the length of a bar tells more.
+    let shaded = text_size.is_some();
+    let cell = |full: f32, ratio: f32| {
+        if shaded {
+            (full, 0.10 + 0.55 * ratio)
+        } else {
+            ((full * ratio).max(min_row_height).min(full), 1.0)
+        }
+    };
 
     if sell_qty > 0.0 && layout.sell_cluster.width > 0.0 {
-        let width = (layout.sell_cluster.width * sell_ratio)
-            .max(min_row_height)
-            .min(layout.sell_cluster.width);
+        let (width, bar_alpha) = cell(layout.sell_cluster.width, sell_ratio);
         frame.fill_rectangle(
             Point::new(layout.sell_cluster.right() - width, row_top),
             Size::new(width, cell_height),
@@ -882,9 +947,7 @@ fn draw_footprint_bid_ask_row(
         );
     }
     if buy_qty > 0.0 && layout.buy_cluster.width > 0.0 {
-        let width = (layout.buy_cluster.width * buy_ratio)
-            .max(min_row_height)
-            .min(layout.buy_cluster.width);
+        let (width, bar_alpha) = cell(layout.buy_cluster.width, buy_ratio);
         frame.fill_rectangle(
             Point::new(layout.buy_cluster.left, row_top),
             Size::new(width, cell_height),
@@ -1367,7 +1430,7 @@ fn draw_footprint_incomplete_delta_marker(
 ) {
     let primary_plot_bottom = primary_plot.y + primary_plot.height;
     let visual_bar_top = bar_top - top_row_half_height;
-    if !layout.candle_center().is_finite()
+    if !layout.profile_cluster.left.is_finite()
         || !visual_bar_top.is_finite()
         || !bar_bottom.is_finite()
         || bar_bottom < primary_plot.y
@@ -1379,10 +1442,10 @@ fn draw_footprint_incomplete_delta_marker(
     const MARKER_GLYPH: &str = "Δ?";
     const MARKER_CHARS: f32 = 2.0;
     let width_per_size = MARKER_CHARS * (CHAR_W / TEXT_SIZE);
-    let max_size_for_column = ((layout.candle_width() - FOOTPRINT_TEXT_HORIZONTAL_INSET_PX * 2.0)
-        .max(0.0)
-        / width_per_size)
-        .min(TEXT_SIZE);
+    let max_size_for_column =
+        ((layout.profile_cluster.width - FOOTPRINT_TEXT_HORIZONTAL_INSET_PX * 2.0).max(0.0)
+            / width_per_size)
+            .min(TEXT_SIZE);
     let marker_size = text_mode
         .size()
         .unwrap_or(TEXT_SIZE * 0.75)
@@ -1404,20 +1467,21 @@ fn draw_footprint_incomplete_delta_marker(
     draw_footprint_text(
         frame,
         MARKER_GLYPH.to_owned(),
-        Point::new(layout.candle_center(), marker_y),
+        Point::new(
+            layout.profile_cluster.left + layout.profile_cluster.width * 0.5,
+            marker_y,
+        ),
         marker_size,
         palette.warning.base.color,
         iced::Alignment::Center,
     );
 }
 
-/// Native (base) tick step of a series: the minimum tick from its ticker
-/// info, the same step [`KlineSeries::stacked_imbalance_zones`] derives zone
-/// identities at. This is deliberately not `KlineSeries::tick_size`, which
-/// follows the grouped display step and would inflate zone boundaries
-/// whenever trades are regrouped (e.g. 25x tick multiplier).
-fn footprint_zone_native_step(series: &KlineSeries) -> PriceStep {
-    series.ticker_info.tick_step()
+/// Price step zones are found at: one chart row, so a run of three means three
+/// rows a trader can see. At the exchange's own tick a liquid market makes
+/// dozens of three-tick runs in every bar.
+fn footprint_zone_step(series: &KlineSeries) -> PriceStep {
+    series.tick_size()
 }
 
 /// Price-space edges of a confirmed zone: half a native tick beyond the
@@ -1504,7 +1568,7 @@ fn confirmed_footprint_zone_rect(
         return None;
     }
 
-    let native_step = footprint_zone_native_step(series);
+    let native_step = footprint_zone_step(series);
     footprint_zone_price_edges(
         zone.identity.low_price,
         zone.identity.high_price,
@@ -1572,423 +1636,14 @@ fn draw_confirmed_footprint_zone_bands(
             continue;
         };
         let color = footprint_zone_color(zone, palette);
-        frame.fill_rectangle(origin, size, color.scale_alpha(0.18));
+        frame.fill_rectangle(origin, size, color.scale_alpha(0.10));
         frame.stroke_rectangle(
             origin,
             size,
             canvas::Stroke::default()
-                .with_color(color.scale_alpha(0.55))
+                .with_color(color.scale_alpha(0.35))
                 .with_width(pixels.quantized_stroke_width(1.0).0),
         );
-    }
-}
-
-/// Label position for a confirmed zone, anchored on its visible portion.
-/// Returns `(label_x, available_width)` where `label_x` is the text start
-/// and `available_width` is the width left for the text inside both the
-/// zone rectangle and the plot. The anchor bar is the first visible active
-/// bar, so when the origin bar has scrolled offscreen the label starts at
-/// the visible portion (clamped to the plot edge) instead of clipping away
-/// with the origin. Returns `None` when the zone has no visible active bar.
-fn footprint_zone_label_anchor(
-    zone: &ConfirmedFootprintZone,
-    visible_range: Range<usize>,
-    anchor_bar_left: f32,
-    zone_right: f32,
-    plot_left: f32,
-    plot_right: f32,
-) -> Option<(f32, f32)> {
-    let anchor_index = visible_range.start.max(zone.identity.origin_index);
-    if anchor_index >= visible_range.end
-        || !zone.is_active_at(anchor_index)
-        || !anchor_bar_left.is_finite()
-    {
-        return None;
-    }
-    let label_x = anchor_bar_left.max(plot_left) + FOOTPRINT_TEXT_HORIZONTAL_INSET_PX;
-    let visible_right = zone_right.min(plot_right);
-    Some((label_x, (visible_right - label_x).max(0.0)))
-}
-
-/// Minimum readable size for confirmed-zone statistics. Labels are never
-/// shrunk below this to fit a short or narrow zone.
-pub(super) const FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX: f32 = 11.0;
-const FOOTPRINT_ZONE_CALLOUT_GAP_PX: f32 = 4.0;
-const FOOTPRINT_ZONE_CALLOUT_PAD_X_PX: f32 = 6.0;
-const FOOTPRINT_ZONE_CALLOUT_PAD_Y_PX: f32 = 3.0;
-const FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX: f32 = 2.0;
-const FOOTPRINT_ZONE_CALLOUT_LINE_GAP_PX: f32 = 3.0;
-
-/// Placement of a confirmed zone's statistics label. `Inline` sits inside
-/// the band at its left edge; a callout sits in the gap just outside the
-/// band (above, or below when there is no room above), anchored at the
-/// same x, so it never overlaps the cells inside the band and the band
-/// itself is never expanded to make room for text.
-#[derive(Clone, Copy, Debug)]
-enum FootprintZoneLabelPlacement {
-    Inline {
-        text_x: f32,
-        text_y: f32,
-        size: f32,
-    },
-    CalloutAbove {
-        panel: Rectangle,
-        text_x: f32,
-        text_y: f32,
-        size: f32,
-        lines: usize,
-    },
-    CalloutBelow {
-        panel: Rectangle,
-        text_x: f32,
-        text_y: f32,
-        size: f32,
-        lines: usize,
-    },
-}
-
-/// Word-wraps a zone label to `max_width` at `size`. Returns `None` when a
-/// single token is wider than `max_width` at that size, so no readable
-/// wrapping exists without breaking a token or overflowing the panel.
-fn footprint_zone_wrap_label(label: &str, max_width: f32, size: f32) -> Option<Vec<String>> {
-    if !max_width.is_finite() || max_width <= 0.0 || size <= 0.0 {
-        return None;
-    }
-    let char_width = CHAR_W / TEXT_SIZE * size;
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for token in label.split_whitespace() {
-        let token_width = token.chars().count() as f32 * char_width;
-        if token_width > max_width {
-            return None;
-        }
-        if current.is_empty() {
-            current = token.to_owned();
-        } else if (current.chars().count() + 1 + token.chars().count()) as f32 * char_width
-            <= max_width
-        {
-            current.push(' ');
-            current.push_str(token);
-        } else {
-            lines.push(std::mem::replace(&mut current, token.to_owned()));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    (!lines.is_empty()).then_some(lines)
-}
-
-/// Chooses the placement for one zone `label`.
-/// The label is drawn inline only if it fits at at least
-/// [`FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX`] both horizontally (inside the
-/// visible zone portion starting at `label_x`) and vertically (glyphs no
-/// taller than the band). Otherwise a compact callout panel at 12px, or
-/// 11px when 12px does not fit the plot width, is anchored just outside
-/// the band: above it if that fits inside the plot, else below it, clamped
-/// horizontally inside the plot. When even the 11px single-line callout is
-/// wider than a narrow plot, the label wraps onto multiple 11px lines in
-/// the same outside-the-band callout instead of being dropped. Returns
-/// `None` only when no readable placement fits the plot at all (including
-/// a wrapped callout); the band rect is an input and is never modified.
-fn footprint_zone_label_layout(
-    zone_rect: Rectangle,
-    label_x: f32,
-    available_inline_width: f32,
-    plot: Rectangle,
-    label: &str,
-) -> Option<FootprintZoneLabelPlacement> {
-    let label_chars = label.chars().count();
-    if label_chars == 0
-        || !zone_rect.x.is_finite()
-        || !zone_rect.y.is_finite()
-        || !zone_rect.width.is_finite()
-        || !zone_rect.height.is_finite()
-        || zone_rect.width <= 0.0
-        || zone_rect.height <= 0.0
-        || !label_x.is_finite()
-        || !available_inline_width.is_finite()
-        || !plot.x.is_finite()
-        || !plot.y.is_finite()
-        || !plot.width.is_finite()
-        || !plot.height.is_finite()
-        || plot.width <= 0.0
-        || plot.height <= 0.0
-    {
-        return None;
-    }
-    let width_per_size = label_chars as f32 * (CHAR_W / TEXT_SIZE);
-    if width_per_size <= 0.0 {
-        return None;
-    }
-
-    let inline_size = (available_inline_width / width_per_size)
-        .min(TEXT_SIZE)
-        .min(zone_rect.height)
-        .max(0.0);
-    let inline_size =
-        (inline_size / FOOTPRINT_TEXT_SIZE_STEP_PX).floor() * FOOTPRINT_TEXT_SIZE_STEP_PX;
-    if inline_size >= FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX {
-        return Some(FootprintZoneLabelPlacement::Inline {
-            text_x: label_x,
-            text_y: zone_rect.y + zone_rect.height * 0.5,
-            size: inline_size,
-        });
-    }
-
-    let plot_right = plot.x + plot.width;
-    let plot_bottom = plot.y + plot.height;
-    for size in [TEXT_SIZE, FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX] {
-        let panel_width = width_per_size * size + FOOTPRINT_ZONE_CALLOUT_PAD_X_PX * 2.0;
-        let panel_height = size + FOOTPRINT_ZONE_CALLOUT_PAD_Y_PX * 2.0;
-        if panel_width + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX * 2.0 > plot.width
-            || panel_height + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX * 2.0 > plot.height
-        {
-            continue;
-        }
-        let panel_x = (label_x - FOOTPRINT_ZONE_CALLOUT_PAD_X_PX).clamp(
-            plot.x + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX,
-            plot_right - FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX - panel_width,
-        );
-        let text_x = panel_x + FOOTPRINT_ZONE_CALLOUT_PAD_X_PX;
-        let above_y = zone_rect.y - FOOTPRINT_ZONE_CALLOUT_GAP_PX - panel_height;
-        if above_y >= plot.y + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX {
-            return Some(FootprintZoneLabelPlacement::CalloutAbove {
-                panel: Rectangle {
-                    x: panel_x,
-                    y: above_y,
-                    width: panel_width,
-                    height: panel_height,
-                },
-                text_x,
-                text_y: above_y + panel_height * 0.5,
-                size,
-                lines: 1,
-            });
-        }
-        let below_y = zone_rect.y + zone_rect.height + FOOTPRINT_ZONE_CALLOUT_GAP_PX;
-        if below_y + panel_height <= plot_bottom - FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX {
-            return Some(FootprintZoneLabelPlacement::CalloutBelow {
-                panel: Rectangle {
-                    x: panel_x,
-                    y: below_y,
-                    width: panel_width,
-                    height: panel_height,
-                },
-                text_x,
-                text_y: below_y + panel_height * 0.5,
-                size,
-                lines: 1,
-            });
-        }
-    }
-
-    // Wrapped fallback for narrow panes: the single-line 11px callout is
-    // wider than the plot, so wrap the stats onto multiple 11px lines in
-    // a callout anchored just outside the band, like the single-line
-    // callouts above. The label renders readable instead of being dropped.
-    let size = FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX;
-    let max_text_width = plot.width
-        - FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX * 2.0
-        - FOOTPRINT_ZONE_CALLOUT_PAD_X_PX * 2.0;
-    let lines = footprint_zone_wrap_label(label, max_text_width, size)?;
-    let line_count = lines.len();
-    let max_line_width = lines
-        .iter()
-        .map(|line| line.chars().count() as f32 * (CHAR_W / TEXT_SIZE) * size)
-        .fold(0.0, f32::max);
-    let panel_width = max_line_width + FOOTPRINT_ZONE_CALLOUT_PAD_X_PX * 2.0;
-    let panel_height = FOOTPRINT_ZONE_CALLOUT_PAD_Y_PX * 2.0
-        + line_count as f32 * size
-        + line_count.saturating_sub(1) as f32 * FOOTPRINT_ZONE_CALLOUT_LINE_GAP_PX;
-    if panel_height + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX * 2.0 > plot.height {
-        return None;
-    }
-    let panel_x = (label_x - FOOTPRINT_ZONE_CALLOUT_PAD_X_PX).clamp(
-        plot.x + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX,
-        plot_right - FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX - panel_width,
-    );
-    let text_x = panel_x + FOOTPRINT_ZONE_CALLOUT_PAD_X_PX;
-    let above_y = zone_rect.y - FOOTPRINT_ZONE_CALLOUT_GAP_PX - panel_height;
-    if above_y >= plot.y + FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX {
-        return Some(FootprintZoneLabelPlacement::CalloutAbove {
-            panel: Rectangle {
-                x: panel_x,
-                y: above_y,
-                width: panel_width,
-                height: panel_height,
-            },
-            text_x,
-            text_y: above_y + FOOTPRINT_ZONE_CALLOUT_PAD_Y_PX + size * 0.5,
-            size,
-            lines: line_count,
-        });
-    }
-    let below_y = zone_rect.y + zone_rect.height + FOOTPRINT_ZONE_CALLOUT_GAP_PX;
-    if below_y + panel_height <= plot_bottom - FOOTPRINT_ZONE_CALLOUT_PLOT_INSET_PX {
-        return Some(FootprintZoneLabelPlacement::CalloutBelow {
-            panel: Rectangle {
-                x: panel_x,
-                y: below_y,
-                width: panel_width,
-                height: panel_height,
-            },
-            text_x,
-            text_y: below_y + FOOTPRINT_ZONE_CALLOUT_PAD_Y_PX + size * 0.5,
-            size,
-            lines: line_count,
-        });
-    }
-    None
-}
-
-/// Paints each zone's statistics label (volume, delta, delta percent, origin
-/// trades count, and coverage). Labels that fit inside the band at a
-/// readable size are drawn inline at the zone's left edge; short two-bar
-/// zones and zoomed-out/coalesced views, where an inline label would have
-/// to shrink below 11px or spill out of the band onto neighbouring cells,
-/// get a compact callout panel anchored just outside the band instead.
-/// In narrow panes the callout wraps the stats onto multiple 11px lines
-/// rather than dropping the label. The band is never expanded for the label.
-#[allow(clippy::too_many_arguments)]
-fn draw_confirmed_footprint_zone_labels(
-    frame: &mut PaintInputs,
-    zones: &[ConfirmedFootprintZone],
-    visible_range: Range<usize>,
-    scene: &Scene,
-    series: &KlineSeries,
-    anchor: Option<f32>,
-    pixels: PixelGeometry,
-    footprint_width: f32,
-    palette: &Extended,
-) {
-    let plot = *scene.primary_plot();
-    for zone in zones {
-        let Some((origin, size)) =
-            confirmed_footprint_zone_rect(zone, scene, series, anchor, footprint_width)
-        else {
-            continue;
-        };
-        let anchor_index = visible_range.start.max(zone.identity.origin_index);
-        if anchor_index >= visible_range.end {
-            continue;
-        }
-        let Some(anchor_unit) = series.bar_unit_at_index(scene.x.axis, anchor_index) else {
-            continue;
-        };
-        let anchor_bar_left = scene.map_x_plot(anchor_unit) - footprint_width * 0.5;
-        let Some((label_x, available_width)) = footprint_zone_label_anchor(
-            zone,
-            visible_range.clone(),
-            anchor_bar_left,
-            origin.x + size.width,
-            plot.x,
-            plot.x + plot.width,
-        ) else {
-            continue;
-        };
-        let label = zone.stats.label();
-        let zone_rect = Rectangle {
-            x: origin.x,
-            y: origin.y,
-            width: size.width,
-            height: size.height,
-        };
-        let Some(placement) =
-            footprint_zone_label_layout(zone_rect, label_x, available_width, plot, &label)
-        else {
-            continue;
-        };
-        match placement {
-            FootprintZoneLabelPlacement::Inline {
-                text_x,
-                text_y,
-                size,
-            } => {
-                draw_footprint_text(
-                    frame,
-                    label,
-                    Point::new(text_x, text_y),
-                    size,
-                    palette.background.weakest.text,
-                    iced::Alignment::Start,
-                );
-            }
-            FootprintZoneLabelPlacement::CalloutAbove {
-                panel,
-                text_x,
-                text_y,
-                size,
-                lines,
-            }
-            | FootprintZoneLabelPlacement::CalloutBelow {
-                panel,
-                text_x,
-                text_y,
-                size,
-                lines,
-            } => {
-                let color = footprint_zone_color(zone, palette);
-                let stroke_width = pixels.quantized_stroke_width(1.0).0;
-                // Short connector in the gap between panel and band edge:
-                // it starts and ends at the edges, so it never crosses the
-                // cells inside the band.
-                let (line_top, line_bottom) = if panel.y + panel.height <= zone_rect.y {
-                    (panel.y + panel.height, zone_rect.y)
-                } else {
-                    (zone_rect.y + zone_rect.height, panel.y)
-                };
-                if line_bottom > line_top {
-                    frame.stroke(
-                        &canvas::Path::line(
-                            Point::new(text_x, line_top),
-                            Point::new(text_x, line_bottom),
-                        ),
-                        canvas::Stroke::default()
-                            .with_width(stroke_width)
-                            .with_color(color.scale_alpha(0.75)),
-                    );
-                }
-                frame.fill_rectangle(
-                    Point::new(panel.x, panel.y),
-                    Size::new(panel.width, panel.height),
-                    palette.background.strong.color,
-                );
-                frame.stroke_rectangle(
-                    Point::new(panel.x, panel.y),
-                    Size::new(panel.width, panel.height),
-                    canvas::Stroke::default()
-                        .with_width(stroke_width)
-                        .with_color(color.scale_alpha(0.75)),
-                );
-                // `lines == 1` is the single-line callout (text_y centres
-                // the one line); wrapped narrow-pane callouts carry one
-                // text_y per line from the first line centre downward.
-                let wrapped_lines = if lines > 1 {
-                    footprint_zone_wrap_label(
-                        &label,
-                        panel.width - FOOTPRINT_ZONE_CALLOUT_PAD_X_PX * 2.0,
-                        size,
-                    )
-                    .unwrap_or_else(|| vec![label.clone()])
-                } else {
-                    vec![label.clone()]
-                };
-                for (index, line) in wrapped_lines.into_iter().enumerate() {
-                    draw_footprint_text(
-                        frame,
-                        line,
-                        Point::new(
-                            text_x,
-                            text_y + index as f32 * (size + FOOTPRINT_ZONE_CALLOUT_LINE_GAP_PX),
-                        ),
-                        size,
-                        palette.background.strong.text,
-                        iced::Alignment::Start,
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -2010,26 +1665,19 @@ fn draw_footprint_candle(
     }
     let body = pixels.snapped_y_span(y_open, y_close);
     let wick = pixels.snapped_y_span(y_high, y_low);
-    let stroke_width = pixels.quantized_stroke_width(1.0).0;
-
-    frame.stroke(
-        &canvas::Path::rectangle(
-            Point::new(layout.candle.left, body.start),
-            Size::new(layout.candle_width(), body.size),
-        ),
-        canvas::Stroke::default()
-            .with_width(stroke_width)
-            .with_color(color),
-    );
-    frame.stroke(
-        &canvas::Path::line(
-            Point::new(layout.candle_center(), wick.start),
-            Point::new(layout.candle_center(), wick.start + wick.size),
-        ),
-        canvas::Stroke::default()
-            .with_width(stroke_width)
-            .with_color(color.scale_alpha(0.6)),
-    );
+    let lane = layout.candle;
+    let body_px = ((lane.width * pixels.ratio()).round() as i32).max(1) | 1;
+    let wick_px = (pixels.ratio().floor() as i32).max(1) | 1;
+    for (span, width_px) in [(wick, wick_px), (body, body_px)] {
+        frame.fill_rectangle(
+            Point::new(
+                pixels.centered_left(layout.candle_center(), width_px),
+                span.start,
+            ),
+            Size::new(pixels.logical_width_from_physical(width_px), span.size),
+            color,
+        );
+    }
 }
 
 /// Visible point range of the first series in scene units, shared by the
@@ -2197,17 +1845,6 @@ impl FootprintRenderer<'_> {
                 footprint_width,
                 palette,
             );
-            draw_confirmed_footprint_zone_labels(
-                frame,
-                &zones,
-                visible_range.clone().unwrap_or_default(),
-                scene,
-                base_series,
-                anchor,
-                pixels,
-                footprint_width,
-                palette,
-            );
         });
     }
 
@@ -2246,6 +1883,7 @@ impl FootprintRenderer<'_> {
             .copied()
             .flatten();
         let width = (scene.logical_bar_spacing() - FOOTPRINT_CELL_INSET_PX * 2.0).max(1.0);
+        let row_step = footprint_row_step(scene, series, anchor);
         let longest_tag = 3.0;
         let text_size = (width / (longest_tag * (CHAR_W / TEXT_SIZE))).min(TEXT_SIZE * 0.85);
         let shows_text = text_size >= ORDER_FLOW_TAG_MIN_SIZE_PX;
@@ -2268,7 +1906,7 @@ impl FootprintRenderer<'_> {
                 }
                 let x = scene.map_x_plot(x_unit);
                 // Footprint rows reach past the wick, plain candles do not.
-                let step = series.tick_size();
+                let step = row_step;
                 let has_rows = !point.footprint.trades.is_empty();
                 let half_row = if has_rows {
                     row_height(scene, point.kline.high, step, anchor) * 0.5
@@ -2295,8 +1933,8 @@ impl FootprintRenderer<'_> {
                     let color = if signal.kind == OrderFlowSignalKind::UnfinishedAuction {
                         frame.fill_rectangle(
                             Point::new(x - width * 0.5, edge_y),
-                            Size::new(width, pixels.logical_width_from_physical(2)),
-                            palette.warning.base.color,
+                            Size::new(width, pixels.logical_width_from_physical(1)),
+                            palette.warning.base.color.scale_alpha(0.7),
                         );
                         palette.warning.base.color
                     } else if signal.favours_buyers() {
@@ -2342,7 +1980,6 @@ impl FootprintRenderer<'_> {
         let Some(base_series) = self.series.first() else {
             return;
         };
-        let tick_size = base_series.tick_size();
         let anchor = scene
             .primary
             .series_percent_anchors
@@ -2352,55 +1989,31 @@ impl FootprintRenderer<'_> {
         let min_row_height = pixels.logical_width_from_physical(1);
         let in_visible_range =
             |x_unit: i64| x_unit >= scene.x.min_unit && x_unit <= scene.x.max_unit;
-        let coalesce = draw_clusters && coalesce_price_rows(scene, tick_size, anchor, pixels);
-
-        let mut pixel_rows = BTreeMap::new();
-        if coalesce {
-            scene.for_each_bar(self.series, |series_index, index, _, _, point| {
-                if series_index != 0 || point.footprint.trades.is_empty() {
-                    return;
-                }
-                let mut rows = PixelRows::new(*scene.primary_plot(), pixels);
-                for (price, group) in &point.footprint.trades {
-                    let y = scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
-                    rows.add(y, group.buy_qty, group.sell_qty, group.unknown_qty);
-                }
-                if !rows.is_empty() {
-                    pixel_rows.insert(index, rows);
+        let tick_size = footprint_row_step(scene, base_series, anchor);
+        let mut rows_by_bar: BTreeMap<usize, KlineTrades> = BTreeMap::new();
+        if draw_clusters {
+            scene.for_each_bar(self.series, |series_index, index, _, x_unit, point| {
+                if series_index == 0
+                    && in_visible_range(x_unit)
+                    && !point.footprint.trades.is_empty()
+                {
+                    rows_by_bar.insert(index, point.footprint.grouped_rows(tick_size));
                 }
             });
         }
         let visible_point_range = footprint_visible_point_range(scene, base_series);
-        let max_cluster_qty = if coalesce {
-            pixel_rows
-                .values()
-                .map(|rows| rows.max_qty(self.footprint.cluster_kind))
-                .max()
-                .unwrap_or_default()
-                .to_f64()
-        } else if draw_clusters {
-            let (lowest, highest) = scene.primary_domain_value_range();
-            visible_point_range
-                .clone()
-                .map(|point_range| {
-                    base_series
-                        .max_cluster_qty_in_point_range(
-                            self.footprint.cluster_kind,
-                            point_range,
-                            lowest,
-                            highest,
-                        )
-                        .to_f64()
-                })
-                .unwrap_or_default()
-        } else {
-            0.0
-        };
+        let (lowest, highest) = scene.primary_domain_value_range();
+        let max_cluster_qty = rows_by_bar
+            .values()
+            .map(|rows| rows.max_cluster_qty(self.footprint.cluster_kind, highest, lowest))
+            .max()
+            .unwrap_or_default()
+            .to_f64();
 
         let primary_plot = *scene.primary_plot();
         let footprint_width =
             (scene.logical_bar_spacing() - FOOTPRINT_CELL_INSET_PX * 2.0).max(1.0);
-        let imbalance = (self.footprint.imbalance.show && !coalesce).then(|| {
+        let imbalance = self.footprint.imbalance.show.then(|| {
             (
                 self.footprint.imbalance.threshold_percent,
                 self.footprint.imbalance.ignore_zeros,
@@ -2414,14 +2027,9 @@ impl FootprintRenderer<'_> {
         let primary_plot_bottom = primary_plot.y + primary_plot.height;
         let mut minimum_row_height: Option<f32> = None;
         let mut maximum_content_chars = 0;
-        if draw_clusters && !coalesce {
-            scene.for_each_bar(self.series, |series_index, _, _series, x_unit, point| {
-                if series_index != 0 || !in_visible_range(x_unit) {
-                    return;
-                }
-
-                let footprint = point.footprint;
-                for (price, group) in &footprint.trades {
+        {
+            for rows in rows_by_bar.values() {
+                for (price, group) in &rows.trades {
                     let row_height =
                         row_height(scene, *price, tick_size, anchor).max(min_row_height);
                     let y = scene.map_primary_plot_with_anchor_f32(price.to_f32_lossy(), anchor);
@@ -2449,7 +2057,7 @@ impl FootprintRenderer<'_> {
 
                     maximum_content_chars = maximum_content_chars.max(row_max_chars);
                 }
-            });
+            }
         }
         let text_mode = resolve_footprint_text_mode(
             footprint_width,
@@ -2461,11 +2069,9 @@ impl FootprintRenderer<'_> {
             && matches!(scene.primary.mark, MarkKind::Candle | MarkKind::Bar(_));
 
         // Confirmed zones reuse the diagonal-imbalance configuration and are
-        // derived from pre-coalescing profiles, so they render identically
-        // under zoom and screen coalescing (unlike the per-row diagonal
-        // markers above, which stay hidden while coalesced). The origin scan
-        // reaches back one maximum extension so zones born just before the
-        // viewport still highlight into it.
+        // found at the chart's own row step. The origin scan reaches back one
+        // maximum extension so zones born just before the viewport still
+        // highlight into it.
         let footprint_zones = if draw_clusters && self.footprint.imbalance.show {
             visible_confirmed_footprint_zones(
                 base_series,
@@ -2516,37 +2122,15 @@ impl FootprintRenderer<'_> {
                         point.kline.close.to_f32_lossy(),
                         series_anchor,
                     );
-                    let footprint = point.footprint;
+                    let rows = rows_by_bar.get(&index);
                     let x_center = scene.map_x_plot(x_unit);
-                    let layout = FootprintColumnLayout::new(
-                        x_center,
-                        footprint_width,
-                        imbalance.is_some() && !footprint.trades.is_empty(),
-                    );
+                    let layout = if rows.is_some() {
+                        FootprintColumnLayout::new(x_center, footprint_width, imbalance.is_some())
+                    } else {
+                        FootprintColumnLayout::plain_candle(x_center, footprint_width)
+                    };
 
-                    if let Some(rows) = pixel_rows.get(&index) {
-                        let scale = self.footprint.cluster_scaling.effective_qty(
-                            max_cluster_qty,
-                            rows.max_qty(self.footprint.cluster_kind),
-                        );
-                        for (y, buy, sell, unknown) in rows.rows() {
-                            draw_footprint_cluster_row(
-                                frame,
-                                self.footprint.cluster_kind,
-                                layout,
-                                y,
-                                rows.bucket_height,
-                                min_row_height,
-                                sell.to_f64(),
-                                buy.to_f64(),
-                                unknown.to_f64(),
-                                scale,
-                                FootprintTextMode::Hidden,
-                                palette,
-                                None,
-                            );
-                        }
-                    } else if draw_clusters && !coalesce {
+                    if let Some(footprint) = rows {
                         let cluster_scale = self.footprint.cluster_scaling.effective_qty(
                             max_cluster_qty,
                             footprint.max_cluster_qty_all(self.footprint.cluster_kind),
@@ -2596,6 +2180,21 @@ impl FootprintRenderer<'_> {
                         }
                     }
 
+                    if let Some(poc) = rows
+                        .and_then(KlineTrades::poc_price)
+                        .filter(|_| self.footprint.poc.show_poc && text_mode.size().is_some())
+                    {
+                        let y = scene.map_primary_plot_with_anchor_f32(poc.to_f32_lossy(), anchor);
+                        let height = row_height(scene, poc, tick_size, anchor) - min_row_height;
+                        frame.stroke_rectangle(
+                            Point::new(layout.profile_cluster.left, y - height * 0.5),
+                            Size::new(layout.profile_cluster.width, height),
+                            canvas::Stroke::default()
+                                .with_color(palette.warning.base.color.scale_alpha(0.9))
+                                .with_width(pixels.quantized_stroke_width(1.0).0),
+                        );
+                    }
+
                     if draw_candlesticks {
                         draw_footprint_candle(
                             frame,
@@ -2618,13 +2217,10 @@ impl FootprintRenderer<'_> {
                     // collapsed-extrema bars stay unmarked per F012 A1 / MODELS.md.
                     let delta_summary = point.bar_delta_summary();
                     if draw_clusters && should_mark_incomplete_delta(delta_summary) {
-                        let top_row_half_height = if coalesce {
-                            min_row_height * 0.5
-                        } else {
+                        let top_row_half_height =
                             row_height(scene, point.kline.high, tick_size, series_anchor)
                                 .max(min_row_height)
-                                * 0.5
-                        };
+                                * 0.5;
                         draw_footprint_incomplete_delta_marker(
                             frame,
                             layout,
@@ -2637,17 +2233,6 @@ impl FootprintRenderer<'_> {
                         );
                     }
                 },
-            );
-            draw_confirmed_footprint_zone_labels(
-                frame,
-                &footprint_zones,
-                visible_point_range.clone().unwrap_or_default(),
-                scene,
-                base_series,
-                anchor,
-                pixels,
-                footprint_width,
-                palette,
             );
         });
     }
@@ -2709,19 +2294,25 @@ impl FootprintRenderer<'_> {
         let primary_plot = *scene.primary_plot();
         let tick_size = base_series.tick_size();
         let min_row_height = pixels.logical_width_from_physical(1);
+        // Lines start beside a footprint column, not across its numbers.
+        let line_inset = if scene.logical_bar_spacing() >= FOOTPRINT_MIN_COLUMN_WIDTH_PX {
+            scene.logical_bar_spacing() * 0.5
+        } else {
+            0.0
+        };
         let naked_line_end = primary_plot.x + primary_plot.width;
         let npoc_color = crate::widget::resolve_theme_color(
             config.colors.color_for(FootprintPocColorSlot::Npoc),
             palette,
             generated_accents,
         )
-        .scale_alpha(0.7);
+        .scale_alpha(0.4);
         let poc_color = crate::widget::resolve_theme_color(
             config.colors.color_for(FootprintPocColorSlot::Poc),
             palette,
             generated_accents,
         )
-        .scale_alpha(0.85);
+        .scale_alpha(0.3);
         let anchor = scene
             .primary
             .series_percent_anchors
@@ -2755,7 +2346,7 @@ impl FootprintRenderer<'_> {
                     XAxis::Time { .. } => x_for_time(line.start),
                     XAxis::Tick { .. } => x_for_tick_start(line.start),
                 };
-                let Some(start_x) = start_x else {
+                let Some(start_x) = start_x.map(|x| x + line_inset) else {
                     continue;
                 };
                 let (end_x, color) = match line.poc.status {
@@ -2801,6 +2392,33 @@ impl FootprintRenderer<'_> {
                 );
             }
         });
+    }
+
+    /// The confirmed zone under the cursor, if the bar is inside one.
+    fn zone_at_cursor(
+        &self,
+        scene: &Scene,
+        series: &KlineSeries,
+        index: usize,
+        y: f32,
+    ) -> Option<ConfirmedFootprintZone> {
+        let anchor = scene
+            .primary
+            .series_percent_anchors
+            .first()
+            .copied()
+            .flatten();
+        visible_confirmed_footprint_zones(
+            series,
+            &Some(index..index + 1),
+            &self.footprint.imbalance,
+        )
+        .into_iter()
+        .filter(|zone| zone.is_active_at(index))
+        .find(|zone| {
+            confirmed_footprint_zone_rect(zone, scene, series, anchor, 1.0)
+                .is_some_and(|(origin, size)| y >= origin.y && y <= origin.y + size.height)
+        })
     }
 
     /// Paints a compact hover tooltip near the hovered footprint bar showing
@@ -2906,7 +2524,13 @@ impl FootprintRenderer<'_> {
 
         // O(1) summary read once per frame for the hovered bar.
         let summary = point.bar_delta_summary();
-        let readout = FootprintHoverReadout::from_summary(summary);
+        let mut readout = FootprintHoverReadout::from_summary(summary);
+        if self.footprint.imbalance.show
+            && let Some(zone) =
+                self.zone_at_cursor(scene, base_series, global_index, cursor_y - plot_origin.y)
+        {
+            readout.secondary_text = Some(format!("Stacked zone: {}", zone.stats.label()));
+        }
 
         const H_PAD: f32 = 8.0;
         const V_PAD: f32 = 5.0;
@@ -3020,6 +2644,8 @@ impl FootprintRenderer<'_> {
 
 pub(crate) const FOOTPRINT_CELL_INSET_PX: f32 = 2.0;
 pub(crate) const FOOTPRINT_MIN_COLUMN_WIDTH_PX: f32 = 24.0;
+/// Columns at least this wide are given rows tall enough for numbers.
+const FOOTPRINT_NUMBERS_FROM_PX: f32 = 58.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FootprintHoverReadout {
@@ -3348,7 +2974,7 @@ mod tests {
     }
 
     #[test]
-    fn three_adjacent_buy_levels_form_one_confirmed_zone_across_coalescing() {
+    fn three_adjacent_buy_levels_form_one_confirmed_zone_on_their_chart_row() {
         use data::chart::kline::FootprintImbalanceConfig;
         use exchange::unit::MinTicksize;
 
@@ -3388,31 +3014,6 @@ mod tests {
             "label must show coverage: {label}"
         );
 
-        // Screen/tick coalescing (regrouping onto a 10x step) must not change
-        // zone identity, boundaries, extent, or zone-level stats. The origin
-        // bar's coverage honestly degrades to collapsed extrema after a
-        // regroup (the ordered path cannot be reconstructed), so it is
-        // asserted separately rather than claimed invariant.
-        series.set_tick_size(PriceStep::from(MinTicksize::new(1)));
-        let zones_after = confirmed_footprint_zones(&series, 0..series.point_count(), &config);
-        assert_eq!(zones_after.len(), 1);
-        assert_eq!(zones_after[0].identity, zones_before[0].identity);
-        assert_eq!(zones_after[0].extent, zones_before[0].extent);
-        assert_eq!(zones_after[0].stats.volume, zones_before[0].stats.volume);
-        assert_eq!(zones_after[0].stats.delta, zones_before[0].stats.delta);
-        assert_eq!(
-            zones_after[0].stats.delta_percent,
-            zones_before[0].stats.delta_percent
-        );
-        assert_eq!(
-            zones_after[0].stats.origin_trade_count,
-            zones_before[0].stats.origin_trade_count
-        );
-        assert_eq!(
-            zones_after[0].stats.coverage,
-            FootprintZoneCoverage::CollapsedExtrema
-        );
-
         // A zoomed viewport whose visible range starts after the origin still
         // resolves the same zone through the lookback origin range.
         let visible = 2..3;
@@ -3421,6 +3022,16 @@ mod tests {
         let zones_cropped = confirmed_footprint_zones(&series, origin_range, &config);
         assert_eq!(zones_cropped.len(), 1);
         assert_eq!(zones_cropped[0].identity, zones_before[0].identity);
+
+        // Zones follow the chart row: regrouping onto a 10x row merges the
+        // three 1x levels into one row, so the three-row run no longer exists
+        // and no zone is found at that row.
+        series.set_tick_size(PriceStep::from(MinTicksize::new(1)));
+        let zones_regrouped = confirmed_footprint_zones(&series, 0..series.point_count(), &config);
+        assert!(
+            zones_regrouped.is_empty(),
+            "a 10x chart row must not find a three-row zone built from 1x levels"
+        );
         assert_eq!(
             footprint_zone_origin_range(60..70, 60),
             9..60,
@@ -3838,76 +3449,7 @@ mod tests {
     }
 
     #[test]
-    fn footprint_zone_label_anchor_stays_on_visible_portion() {
-        let zone = ConfirmedFootprintZone {
-            identity: FootprintZoneIdentity {
-                origin_index: 0,
-                side: StackedImbalanceSide::Buy,
-                low_price: Price::from_f64(100.0),
-                high_price: Price::from_f64(102.0),
-            },
-            extent: FootprintZoneExtent {
-                closure: FootprintZoneClosure::Open,
-                last_active_index: 10,
-            },
-            stats: FootprintZoneStats {
-                volume: 120.0,
-                delta: 90.0,
-                delta_percent: Some(75.0),
-                origin_trade_count: 7,
-                coverage: FootprintZoneCoverage::Complete,
-            },
-        };
-
-        // Origin scrolled offscreen left: the first visible active bar is
-        // partially offscreen (left edge 40 < plot left 100), so the label
-        // anchors at the plot edge instead of clipping with the origin.
-        assert_eq!(
-            footprint_zone_label_anchor(&zone, 5..20, 40.0, 400.0, 100.0, 1000.0),
-            Some((102.0, 298.0))
-        );
-
-        // Origin visible: the label keeps its usual inset from the origin bar.
-        assert_eq!(
-            footprint_zone_label_anchor(&zone, 0..20, 200.0, 400.0, 100.0, 1000.0),
-            Some((202.0, 198.0))
-        );
-
-        // The available width is clamped to the visible plot portion when
-        // the zone extends past the right edge.
-        assert_eq!(
-            footprint_zone_label_anchor(&zone, 0..20, 200.0, 2000.0, 100.0, 1000.0),
-            Some((202.0, 798.0))
-        );
-
-        // No visible active portion: the zone already ended before the
-        // visible range, or starts after it.
-        let ended = ConfirmedFootprintZone {
-            extent: FootprintZoneExtent {
-                closure: FootprintZoneClosure::Mitigated { index: 4 },
-                last_active_index: 3,
-            },
-            ..zone.clone()
-        };
-        assert_eq!(
-            footprint_zone_label_anchor(&ended, 5..20, 300.0, 400.0, 100.0, 1000.0),
-            None
-        );
-        let later = ConfirmedFootprintZone {
-            identity: FootprintZoneIdentity {
-                origin_index: 25,
-                ..zone.identity
-            },
-            ..zone
-        };
-        assert_eq!(
-            footprint_zone_label_anchor(&later, 5..20, 900.0, 1000.0, 100.0, 1000.0),
-            None
-        );
-    }
-
-    #[test]
-    fn footprint_zone_native_edges_identical_at_1x_and_25x_grouping() {
+    fn footprint_zone_follows_the_chart_row_step() {
         use data::chart::kline::FootprintImbalanceConfig;
         use exchange::unit::MinTicksize;
 
@@ -3915,51 +3457,48 @@ mod tests {
         let mut series = zone_test_series(&buy_zone_trades(), &[(102.0, 101.0), (103.0, 102.0)]);
         let native_step = PriceStep::from(MinTicksize::new(0));
 
-        // 1x grouping: the display step and the native step coincide.
+        // 1x: the chart row is the native tick, so the zone is found at the
+        // native step and its edges are half a native tick beyond the extremes.
         assert_eq!(series.tick_size(), native_step);
-        assert_eq!(footprint_zone_native_step(&series), native_step);
+        assert_eq!(footprint_zone_step(&series), native_step);
         let zones_1x = confirmed_footprint_zones(&series, 0..series.point_count(), &config);
         assert_eq!(zones_1x.len(), 1);
         let identity_1x = zones_1x[0].identity;
         let edges_1x = footprint_zone_price_edges(
             identity_1x.low_price,
             identity_1x.high_price,
-            footprint_zone_native_step(&series),
+            footprint_zone_step(&series),
         )
         .expect("native price edges at 1x");
         // Half a native tick (1.0) beyond each extreme level: 100 - 0.5, 102 + 0.5.
         assert_eq!(edges_1x, (99.5, 102.5));
 
-        // 25x grouping: the display step is 25 native ticks, but the zone
-        // identity and its price edges must be byte-identical to 1x.
+        // 25x: zones follow the chart row, which is now 25 native ticks. The
+        // three native levels share one 25-tick row, so no three-row run
+        // remains and no zone is found at this row.
         let grouped_25x = PriceStep {
             units: native_step.units * 25,
         };
         series.set_tick_size(grouped_25x);
         assert_eq!(series.tick_size(), grouped_25x);
         assert_eq!(
-            footprint_zone_native_step(&series),
-            native_step,
-            "native step must not follow the grouped display step"
+            footprint_zone_step(&series),
+            grouped_25x,
+            "zone step must follow the chart row"
         );
-        let zones_25x = confirmed_footprint_zones(&series, 0..series.point_count(), &config);
-        assert_eq!(zones_25x.len(), 1);
-        assert_eq!(zones_25x[0].identity, identity_1x);
-        let edges_25x = footprint_zone_price_edges(
-            identity_1x.low_price,
-            identity_1x.high_price,
-            footprint_zone_native_step(&series),
-        )
-        .expect("native price edges at 25x");
-        assert_eq!(edges_25x, edges_1x);
+        assert!(
+            confirmed_footprint_zones(&series, 0..series.point_count(), &config).is_empty(),
+            "three native levels in one 25-tick row must not form a zone"
+        );
 
-        // Negative control: edges derived from the grouped step would be
-        // visibly inflated, so this test would catch that regression.
+        // Edges are a pure function of the step they are given: at the chart
+        // row they are visibly inflated relative to the native edges, which is
+        // why zone detection and edges must use the same row.
         let grouped_edges =
             footprint_zone_price_edges(identity_1x.low_price, identity_1x.high_price, grouped_25x)
                 .expect("grouped price edges");
         assert_eq!(grouped_edges, (87.5, 114.5));
-        assert_ne!(grouped_edges, edges_25x);
+        assert_ne!(grouped_edges, edges_1x);
     }
 
     #[test]
@@ -4003,197 +3542,6 @@ mod tests {
         assert_eq!(
             footprint_zone_vertical_edges(f32::INFINITY, 216.0, 8.0, 8.0),
             None
-        );
-    }
-
-    #[test]
-    fn footprint_zone_narrow_label_uses_callout_outside_short_band() {
-        let stats = FootprintZoneStats {
-            volume: 120.0,
-            delta: 90.0,
-            delta_percent: Some(75.0),
-            origin_trade_count: 7,
-            coverage: FootprintZoneCoverage::Complete,
-        };
-        let label = stats.label();
-        let chars = label.chars().count();
-        assert!(chars > 20, "fixture label unexpectedly short: {label}");
-
-        let plot = Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 400.0,
-        };
-
-        // Short two-bar zone, 6px tall: the label fits neither horizontally
-        // at a readable size nor vertically inside the band. It must move
-        // to a callout above the band at >= 11px, leaving the band rect
-        // (and the cells inside it) untouched and unoverlapped.
-        let zone_rect = Rectangle {
-            x: 100.0,
-            y: 200.0,
-            width: 48.0,
-            height: 6.0,
-        };
-        let placement = footprint_zone_label_layout(zone_rect, 102.0, 46.0, plot, &label)
-            .expect("short zone must still show readable stats via callout");
-        let (panel, text_x, size) = match placement {
-            FootprintZoneLabelPlacement::CalloutAbove {
-                panel,
-                text_x,
-                size,
-                ..
-            } => (panel, text_x, size),
-            other => panic!("expected callout above short band, got {other:?}"),
-        };
-        assert!(
-            size >= FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX,
-            "callout text below readable minimum: {size}"
-        );
-        assert!(
-            (panel.y + panel.height + FOOTPRINT_ZONE_CALLOUT_GAP_PX - zone_rect.y).abs() < 0.001,
-            "callout must sit in the gap above the band, not on it: panel={panel:?}"
-        );
-        assert!(
-            panel.y + panel.height < zone_rect.y,
-            "callout must not overlap the band/cells inside it"
-        );
-        assert_eq!(zone_rect.height, 6.0, "band height must never be expanded");
-        let expected_text_width = chars as f32 * (CHAR_W / TEXT_SIZE) * size;
-        assert!(
-            (panel.width - expected_text_width - FOOTPRINT_ZONE_CALLOUT_PAD_X_PX * 2.0).abs()
-                < 0.01,
-            "callout panel must fit the label at its chosen size"
-        );
-        assert!(
-            (text_x - (panel.x + FOOTPRINT_ZONE_CALLOUT_PAD_X_PX)).abs() < 0.001,
-            "callout text must be inset inside its panel"
-        );
-        assert!(panel.x >= plot.x && panel.x + panel.width <= plot.x + plot.width);
-
-        // Wide but still short (zoomed-out/coalesced band): width alone must
-        // not force an 11px+ label into a band shorter than the glyphs.
-        let wide_short_rect = Rectangle {
-            height: 3.0,
-            ..zone_rect
-        };
-        let wide_short_width_rect = Rectangle {
-            width: 600.0,
-            ..wide_short_rect
-        };
-        let placement =
-            footprint_zone_label_layout(wide_short_width_rect, 102.0, 598.0, plot, &label)
-                .expect("wide short zone must use callout");
-        assert!(
-            matches!(placement, FootprintZoneLabelPlacement::CalloutAbove { .. }),
-            "wide short band must not get an inline glyph-overflowing label: {placement:?}"
-        );
-
-        // No room above (band at the plot top): the callout goes below the
-        // band instead, still disjoint from it.
-        let top_rect = Rectangle {
-            y: 10.0,
-            ..zone_rect
-        };
-        let placement = footprint_zone_label_layout(top_rect, 102.0, 46.0, plot, &label)
-            .expect("top-edge zone must use callout below");
-        let (panel, size) = match placement {
-            FootprintZoneLabelPlacement::CalloutBelow { panel, size, .. } => (panel, size),
-            other => panic!("expected callout below top-edge band, got {other:?}"),
-        };
-        assert!(size >= FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX);
-        assert!(
-            (panel.y - (top_rect.y + top_rect.height + FOOTPRINT_ZONE_CALLOUT_GAP_PX)).abs()
-                < 0.001,
-            "callout below must sit in the gap under the band: panel={panel:?}"
-        );
-
-        // Anchored near the right plot edge: the panel is clamped inside
-        // the plot instead of running offscreen.
-        let right_rect = Rectangle {
-            x: 700.0,
-            ..zone_rect
-        };
-        let placement = footprint_zone_label_layout(right_rect, 702.0, 46.0, plot, &label)
-            .expect("right-edge zone must use clamped callout");
-        let panel = match placement {
-            FootprintZoneLabelPlacement::CalloutAbove { panel, .. } => panel,
-            other => panic!("expected clamped callout above, got {other:?}"),
-        };
-        assert!(
-            panel.x >= plot.x && panel.x + panel.width <= plot.x + plot.width,
-            "callout panel must stay inside the plot: {panel:?}"
-        );
-
-        // A tall, wide band keeps the inline label at a readable size
-        // inside the band (no callout needed, band unchanged).
-        let tall_rect = Rectangle {
-            y: 200.0,
-            width: 600.0,
-            height: 30.0,
-            ..zone_rect
-        };
-        let placement = footprint_zone_label_layout(tall_rect, 102.0, 598.0, plot, &label)
-            .expect("tall wide zone must show inline label");
-        let (text_y, size) = match placement {
-            FootprintZoneLabelPlacement::Inline { text_y, size, .. } => (text_y, size),
-            other => panic!("expected inline label in tall wide band, got {other:?}"),
-        };
-        assert!(
-            size >= FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX,
-            "inline label below readable minimum: {size}"
-        );
-        assert!(
-            (text_y - 215.0).abs() < 0.001,
-            "inline label must centre in band"
-        );
-        assert_eq!(tall_rect.height, 30.0);
-
-        // Narrow plot: the single-line 11px callout is wider than the
-        // plot, so the label wraps onto multiple >= 11px lines in a
-        // callout above the band instead of being dropped or shrunk.
-        let narrow_plot = Rectangle {
-            width: 100.0,
-            ..plot
-        };
-        let placement = footprint_zone_label_layout(zone_rect, 102.0, 46.0, narrow_plot, &label)
-            .expect("narrow plot must show wrapped readable stats");
-        let (panel, size, lines) = match placement {
-            FootprintZoneLabelPlacement::CalloutAbove {
-                panel, size, lines, ..
-            } => (panel, size, lines),
-            other => panic!("expected wrapped callout above in narrow plot, got {other:?}"),
-        };
-        assert!(
-            size >= FOOTPRINT_ZONE_LABEL_MIN_SIZE_PX,
-            "wrapped callout text below readable minimum: {size}"
-        );
-        assert!(lines > 1, "narrow-plot callout must wrap: {lines} lines");
-        assert!(
-            panel.x >= narrow_plot.x && panel.x + panel.width <= narrow_plot.x + narrow_plot.width,
-            "wrapped callout panel must stay inside the narrow plot: {panel:?}"
-        );
-        assert!(
-            panel.y + panel.height < zone_rect.y,
-            "wrapped callout must not overlap the band/cells inside it"
-        );
-
-        // No readable placement exists only when a band filling the whole
-        // plot height leaves no room above or below for any callout,
-        // wrapped or not; the label hides rather than expanding the band.
-        let full_plot = Rectangle {
-            height: 30.0,
-            ..plot
-        };
-        let full_rect = Rectangle {
-            y: 2.0,
-            height: 26.0,
-            ..zone_rect
-        };
-        assert!(
-            footprint_zone_label_layout(full_rect, 102.0, 46.0, full_plot, &label).is_none(),
-            "label must hide rather than overlap cells when the band fills the plot"
         );
     }
 
@@ -4334,40 +3682,70 @@ mod tests {
     }
 
     #[test]
-    fn footprint_zone_narrow_pane_shows_readable_label() {
-        use crate::window::PixelRatio;
+    fn display_row_step_keeps_chart_row_when_tall_and_joins_on_1_2_5_when_not() {
+        use exchange::unit::MinTicksize;
 
-        let config = FootprintImbalanceConfig::default().with_show(true);
-        let series = zone_test_series(&buy_zone_trades(), &[(102.0, 101.0), (103.0, 102.0)]);
-        let zones = confirmed_footprint_zones(&series, 0..series.point_count(), &config);
-        assert_eq!(zones.len(), 1);
-        let series_slice = [series];
-        let palette = *iced::Theme::Dark.extended_palette();
-        let pixels = PixelGeometry::new(PixelRatio::default(), Point::ORIGIN);
+        let series = [zone_test_series(
+            &buy_zone_trades(),
+            &[(102.0, 101.0), (103.0, 102.0)],
+        )];
+        // 300px over the 95..=110 domain is 20px per price unit, so a
+        // native-tick row is 20px tall.
+        let scene = zone_test_scene(&series, 400.0, 300.0, 30.0, false);
+        let native = PriceStep::from(MinTicksize::new(0));
 
-        for plot_width in [200.0_f32, 100.0_f32] {
-            let scene = zone_test_scene(&series_slice, plot_width, 400.0, 12.0, false);
-            let mut inputs = PaintInputs::default();
-            draw_confirmed_footprint_zone_labels(
-                &mut inputs,
-                &zones,
-                0..series_slice[0].point_count(),
-                &scene,
-                &series_slice[0],
-                None,
-                pixels,
-                8.0,
-                &palette,
-            );
-            let debug = format!("{inputs:?}");
-            assert!(
-                debug.contains("Text("),
-                "narrow pane ({plot_width}px) must render readable zone stats instead of dropping the label: {debug}"
-            );
-            assert!(
-                debug.contains("120") && debug.contains("+90") && debug.contains("7"),
-                "narrow pane ({plot_width}px) label must retain volume, delta, and trades count: {debug}"
-            );
+        // Rows already at least the target height keep the chart's own step.
+        assert_eq!(display_row_step(&scene, native, None, 14.0), native);
+
+        // Rows too short are joined to the smallest 1/2/5 multiple that reaches
+        // the target: 2 ticks is 40px (>= 30), 5 ticks is 100px (>= 50).
+        assert_eq!(
+            display_row_step(&scene, native, None, 30.0),
+            PriceStep {
+                units: native.units * 2
+            }
+        );
+        assert_eq!(
+            display_row_step(&scene, native, None, 50.0),
+            PriceStep {
+                units: native.units * 5
+            }
+        );
+    }
+
+    #[test]
+    fn candle_lane_never_overlaps_the_row_area() {
+        let x_center = 100.0_f32;
+        for width in [24.0_f32, 60.0, 125.0] {
+            for reserve_marker_lanes in [false, true] {
+                let layout = FootprintColumnLayout::new(x_center, width, reserve_marker_lanes);
+                let slot_left = x_center - width * 0.5;
+                let slot_right = x_center + width * 0.5;
+                assert!(
+                    layout.candle.left >= slot_left && layout.candle.right() <= slot_right,
+                    "candle must sit inside its slot at width {width}"
+                );
+                let row_lanes = [
+                    layout.sell_marker,
+                    Some(layout.sell_cluster),
+                    Some(layout.buy_cluster),
+                    layout.buy_marker,
+                ];
+                for lane in row_lanes.into_iter().flatten() {
+                    assert!(
+                        layout.candle.right() <= lane.left,
+                        "candle [{}, {}] overlaps row lane starting at {} (width {width}, markers {reserve_marker_lanes})",
+                        layout.candle.left,
+                        layout.candle.right(),
+                        lane.left
+                    );
+                    assert!(
+                        lane.right() <= slot_right,
+                        "row lane ends at {} past slot edge {slot_right} (width {width})",
+                        lane.right()
+                    );
+                }
+            }
         }
     }
 
