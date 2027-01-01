@@ -5,7 +5,7 @@
 //! feed are therefore a lower bound on real liquidation volume.
 
 use super::BinanceHandle;
-use super::stream::{WsTrafficKind, binance_heartbeat_policy, connect_stream_socket};
+use super::stream::{WsTrafficKind, binance_heartbeat_policy, subscription};
 use crate::adapter::Exchange;
 use crate::adapter::MarketKind;
 use crate::adapter::hub::liquidation_feed::{
@@ -124,12 +124,13 @@ struct ForceOrders {
 
 impl LiquidationVenue for ForceOrders {
     async fn connect(&mut self) -> Result<LiveFeed, String> {
-        let transport = connect_stream_socket(
+        let transport = subscription(
             MarketKind::LinearPerps,
             WsTrafficKind::Market,
             FORCE_ORDER_STREAM,
-            self.proxy_cfg.as_ref(),
+            self.proxy_cfg.clone(),
         )
+        .open()
         .await?;
 
         let (frames_tx, frames) = mpsc::unbounded();

@@ -1069,6 +1069,14 @@ impl WsTransport {
         url: &str,
         proxy_cfg: Option<&Proxy>,
     ) -> Result<Self, AdapterError> {
+        #[cfg(test)]
+        let (local, domain) = match super::hub::golden::local_url(url) {
+            Some(local) => (local, "127.0.0.1"),
+            None => (url.to_owned(), domain),
+        };
+        #[cfg(test)]
+        let url = local.as_str();
+
         let parsed = Url::parse(url).map_err(|e| AdapterError::InvalidRequest(e.to_string()))?;
 
         let url_host = parsed.host_str().ok_or_else(|| {
@@ -1376,10 +1384,6 @@ impl TradeBuffer {
             TradeFingerprint::from(trade),
             Self::MAX_RECENT_SEQS,
         );
-    }
-
-    pub(super) fn push(&mut self, ticker: Ticker, trade: Trade) {
-        let _ = self.push_with_seq(ticker, trade, None);
     }
 
     /// Buffers a trade. A trade whose sequence was already seen is a repeated
