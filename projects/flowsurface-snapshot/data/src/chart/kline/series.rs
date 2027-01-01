@@ -11,7 +11,9 @@ use crate::chart::kline::footprint::{
 };
 use crate::chart::kline::indicators::OpenInterestSeries;
 use crate::chart::kline::orderflow::ValueAreaCache;
-use crate::chart::kline::poc::{NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl};
+use crate::chart::kline::poc::{
+    NPoc, NakedPocIndex, PocFillAt, PocLineTracker, PointOfControl, busiest_row,
+};
 use crate::chart::kline::studies::analysis::base_amount;
 pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::{AutoStatus, BigTradesCache, BigTradesSetup};
@@ -506,15 +508,6 @@ impl VisibleTradeProfileCache {
             for (&price, row) in &self.rows {
                 let volume = row.buy_qty + row.sell_qty + row.unknown_qty;
                 distribution.max_qty = distribution.max_qty.max(volume);
-                if distribution.poc.is_none_or(|poc| {
-                    volume > poc.volume || (volume == poc.volume && price > poc.price)
-                }) {
-                    distribution.poc = Some(PointOfControl {
-                        price,
-                        volume,
-                        status: NPoc::None,
-                    });
-                }
                 distribution.levels.push(ProfileLevel {
                     price,
                     positive_qty: row.buy_qty,
@@ -522,6 +515,17 @@ impl VisibleTradeProfileCache {
                     unknown_qty: row.unknown_qty,
                 });
             }
+            distribution.poc = busiest_row(
+                distribution
+                    .levels
+                    .iter()
+                    .map(|level| (level.price, level.total_qty())),
+            )
+            .map(|(price, volume)| PointOfControl {
+                price,
+                volume,
+                status: NPoc::None,
+            });
             self.snapshot = Some(Arc::new(distribution));
         }
         self.snapshot.clone()
@@ -4058,6 +4062,7 @@ mod tests {
             price: Price::from_f64(100.0),
             qty: Qty::from_f64(qty),
             side: exchange::AggressorSide::NativeBuy,
+            off_book: Qty::ZERO,
         };
         // 2024-01-15 (Monday, winter time): 14:25Z out, 14:30Z in, 20:55Z in, 21:00Z out.
         let monday_1425 = 1_705_328_700_000;
@@ -4099,6 +4104,7 @@ mod tests {
             price: Price::from_f64(100.0),
             qty: Qty::from_f64(7.0),
             side: exchange::AggressorSide::Unknown,
+            off_book: Qty::ZERO,
         };
         let mut cursor = PeriodCursor::new(projection.period);
         let start = projection

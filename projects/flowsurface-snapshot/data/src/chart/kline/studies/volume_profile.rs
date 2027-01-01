@@ -1,6 +1,6 @@
 use super::{MAX_PROFILE_PRICE_ROWS, StudyDataSource};
 use crate::chart::Basis;
-use crate::chart::kline::poc::{NPoc, PocLineTracker, PocProfile, PointOfControl};
+use crate::chart::kline::poc::{NPoc, PocLineTracker, PocProfile, PointOfControl, busiest_row};
 use crate::chart::kline::studies::analysis::NodeSettings;
 use crate::config::theme::{ThemeColor, ThemeColorRole, ThemeColorShade};
 use crate::session::{self, SessionKind};
@@ -500,18 +500,15 @@ impl ProfileDistribution {
             MIN_VOLUME_PROFILE_VALUE_AREA_PERCENT,
             MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT,
         );
+        let (poc_price, _) = busiest_row(
+            self.levels
+                .iter()
+                .map(|level| (level.price, level.total_qty())),
+        )?;
         let poc_index = self
             .levels
             .iter()
-            .enumerate()
-            .filter(|(_, level)| level.total_qty() > Qty::ZERO)
-            .max_by(|(left_idx, left), (right_idx, right)| {
-                left.total_qty()
-                    .cmp(&right.total_qty())
-                    .then_with(|| left.price.cmp(&right.price))
-                    .then_with(|| left_idx.cmp(right_idx))
-            })
-            .map(|(index, _)| index)?;
+            .position(|level| level.price == poc_price)?;
 
         let total_units: i128 = self
             .levels
@@ -650,6 +647,8 @@ pub(crate) struct ProfileAccumulator {
     levels: BTreeMap<Price, (Qty, Qty, Qty)>,
     max_qty: Qty,
     poc: Option<PointOfControl>,
+    /// Another row holds as much as the POC row, so `poc` must be settled.
+    tied: bool,
     price_step: PriceStep,
 }
 
@@ -659,6 +658,7 @@ impl ProfileAccumulator {
             levels: BTreeMap::new(),
             max_qty: Qty::ZERO,
             poc: None,
+            tied: false,
             price_step,
         }
     }
@@ -684,9 +684,8 @@ impl ProfileAccumulator {
 
         let total_qty = level.0 + level.1 + level.2;
         self.max_qty = self.max_qty.max(total_qty);
-        if self.poc.is_none_or(|current| {
-            total_qty > current.volume || (total_qty == current.volume && price > current.price)
-        }) {
+        if self.poc.is_none_or(|current| total_qty > current.volume) {
+            self.tied = false;
             self.poc = Some(PointOfControl {
                 price,
                 volume: total_qty,
@@ -696,7 +695,26 @@ impl ProfileAccumulator {
             && let Some(poc) = self.poc.as_mut()
         {
             poc.volume = total_qty;
+        } else if self.poc.is_some_and(|current| current.volume == total_qty) {
+            self.tied = true;
         }
+    }
+
+    fn settled_poc(&self) -> Option<PointOfControl> {
+        let poc = self.poc?;
+        if !self.tied {
+            return Some(poc);
+        }
+        let rows = self
+            .levels
+            .iter()
+            .map(|(price, (buy, sell, unknown))| (*price, *buy + *sell + *unknown));
+        let (price, volume) = busiest_row(rows)?;
+        Some(PointOfControl {
+            price,
+            volume,
+            status: poc.status,
+        })
     }
 
     pub(crate) fn distribution(&self) -> ProfileDistribution {
@@ -714,7 +732,7 @@ impl ProfileAccumulator {
                 )
                 .collect(),
             max_qty: self.max_qty,
-            poc: self.poc,
+            poc: self.settled_poc(),
             price_step: self.price_step,
         }
     }
@@ -724,6 +742,7 @@ impl ProfileAccumulator {
             return None;
         }
 
+        let poc = self.settled_poc();
         let levels = self
             .levels
             .into_iter()
@@ -739,7 +758,7 @@ impl ProfileAccumulator {
         Some(ProfileDistribution {
             levels,
             max_qty: self.max_qty,
-            poc: self.poc,
+            poc,
             price_step: self.price_step,
         })
     }
@@ -804,7 +823,7 @@ impl PocProfile for ProfileAccumulator {
     }
 
     fn poc(&self) -> Option<PointOfControl> {
-        self.poc
+        self.settled_poc()
     }
 
     fn set_poc_status(&mut self, status: NPoc) {
@@ -1373,8 +1392,8 @@ mod tests {
         );
         assert_eq!(dist.max_qty, Qty::from_f64(100.0));
         assert_eq!(dist.total_volume(), Qty::from_f64(400.0));
-        // Equal volumes: the higher price wins the POC tie.
-        assert_eq!(dist.poc.map(|poc| poc.price), Some(Price::from_f64(103.0)));
+        // Evenly spread volume has its POC in the middle row.
+        assert_eq!(dist.poc.map(|poc| poc.price), Some(Price::from_f64(102.0)));
     }
 
     #[test]

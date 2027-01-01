@@ -536,7 +536,12 @@ pub fn fulfill_fetch_requests(
         };
 
         let data = match req.fetch {
-            FetchRange::Kline(from, _) => {
+            FetchRange::Kline(from, to) => {
+                // Requests are made by the clock. An anchor behind it gets the
+                // same span of history, ending at the anchor.
+                let from = from.min(UnixMs::from_millis(
+                    anchor_ms.saturating_sub(to.saturating_diff(from)),
+                ));
                 let timeframe = match stream {
                     StreamKind::Kline { timeframe, .. } => timeframe,
                     _ => Timeframe::M5,

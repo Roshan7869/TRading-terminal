@@ -148,6 +148,7 @@ fn to_trade(
         price: Price::from_f64(price).round_to_min_tick(ticker_info.min_ticksize),
         qty: qty_norm.normalize_qty(size, price),
         side,
+        off_book: crate::unit::Qty::ZERO,
     }
 }
 

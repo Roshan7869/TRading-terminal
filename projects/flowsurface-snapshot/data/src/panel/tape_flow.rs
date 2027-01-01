@@ -425,6 +425,7 @@ mod tests {
             price: Price::from_f64(price),
             qty: Qty::from_f64(qty),
             side,
+            off_book: Qty::ZERO,
         };
         TapeTrade::new(source, info, trade, SizeUnit::Base)
     }
@@ -467,6 +468,7 @@ mod tests {
                 price: Price::from_f64(price),
                 qty: Qty::from_f64(price),
                 side: BUY,
+                off_book: Qty::ZERO,
             };
             grouper.push(&TapeTrade::new(0, info, trade, SizeUnit::Quote));
         }

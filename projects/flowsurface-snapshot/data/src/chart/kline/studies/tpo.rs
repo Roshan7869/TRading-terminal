@@ -1,4 +1,5 @@
 use super::MAX_PROFILE_PRICE_ROWS;
+use crate::chart::kline::poc::busiest_row;
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 use chrono::{Datelike, Months, NaiveDate};
 use exchange::unit::price::{Price, PriceStep};
@@ -1052,16 +1053,8 @@ pub(super) fn value_area_indexes(
     rows: &[TpoRow],
     value_area_percent: u8,
 ) -> (Option<usize>, Option<usize>, Option<usize>) {
-    let Some(poc) = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.count() > 0)
-        .max_by(|(left_index, left), (right_index, right)| {
-            left.count()
-                .cmp(&right.count())
-                .then_with(|| left_index.cmp(right_index))
-        })
-        .map(|(index, _)| index)
+    let Some(poc) = busiest_row(rows.iter().map(|row| (row.price, row.count())))
+        .and_then(|(price, _)| rows.iter().position(|row| row.price == price))
     else {
         return (None, None, None);
     };

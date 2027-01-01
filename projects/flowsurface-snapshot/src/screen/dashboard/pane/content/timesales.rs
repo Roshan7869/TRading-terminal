@@ -1390,6 +1390,7 @@ mod tests {
             price: Price::from_f64(100.0),
             qty: Qty::from_f64(1.0),
             side,
+            off_book: Qty::ZERO,
         }
     }
 

@@ -1,4 +1,4 @@
-use super::poc::{NPoc, PointOfControl};
+use super::poc::{NPoc, PointOfControl, busiest_row};
 use crate::snapshot::TradeSideBreakdown;
 use exchange::{
     AggressorSide, Trade, UnixMs,
@@ -593,38 +593,17 @@ impl KlineTrades {
     }
 
     /// Selects the highest-volume row and resets its fill status.
-    /// For equal positive volumes, chooses the highest price. Sets `poc` to
+    /// Equal rows are settled by [`busiest_row`]. Sets `poc` to
     /// `None` when no row has positive volume.
     pub fn calculate_poc(&mut self) {
-        if self.trades.is_empty() {
-            self.poc = None;
-            return;
-        }
-
-        let mut max_volume = Qty::ZERO;
-        let mut poc_price = None;
-
-        for (price, group) in &self.trades {
-            let total_volume = group.total_qty();
-            if total_volume <= Qty::ZERO {
-                continue;
-            }
-            if total_volume > max_volume
-                || (total_volume == max_volume && poc_price.is_none_or(|current| *price > current))
-            {
-                max_volume = total_volume;
-                poc_price = Some(*price);
-            }
-        }
-
-        let Some(poc_price) = poc_price else {
-            self.poc = None;
-            return;
-        };
-
-        self.poc = Some(PointOfControl {
-            price: poc_price,
-            volume: max_volume,
+        self.poc = busiest_row(
+            self.trades
+                .iter()
+                .map(|(price, group)| (*price, group.total_qty())),
+        )
+        .map(|(price, volume)| PointOfControl {
+            price,
+            volume,
             status: NPoc::default(),
         });
     }

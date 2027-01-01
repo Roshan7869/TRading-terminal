@@ -111,6 +111,7 @@ impl Venue for Bybit {
                     time: trade.time,
                     price: trade.price,
                     qty: trade.qty,
+                    book_qty: None,
                     side,
                     seq: None,
                 },

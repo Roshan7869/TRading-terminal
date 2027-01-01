@@ -463,6 +463,7 @@ mod tests {
             price: Price::from_f64(price),
             qty: Qty::from_f64(qty),
             side,
+            off_book: Qty::ZERO,
         }
     }
 

@@ -5463,17 +5463,19 @@ impl PaperEngine {
                 };
                 let filled = fills.get(&order.order_id).copied().unwrap_or(0);
                 let left = order.remaining_qty.units - filled;
+                // Hidden retail fills take nothing from the queue in the book.
+                let traded = trade.book_qty().units;
                 let volume = if trade.price == limit_price {
                     let own = taken.entry(limit_price).or_insert(0);
-                    let past = (trade.qty.units - spot.ahead_units - *own).clamp(0, left);
+                    let past = (traded - spot.ahead_units - *own).clamp(0, left);
                     *own += past;
-                    spot.ahead_units = (spot.ahead_units - trade.qty.units).max(0);
+                    spot.ahead_units = (spot.ahead_units - traded).max(0);
                     past
                 } else {
                     let own = taken.entry(limit_price).or_insert(0);
-                    let past = trade.qty.units.saturating_sub(*own).clamp(0, left);
+                    let past = traded.saturating_sub(*own).clamp(0, left);
                     *own += past;
-                    spot.ahead_units = (spot.ahead_units - trade.qty.units).max(0);
+                    spot.ahead_units = (spot.ahead_units - traded).max(0);
                     past
                 };
                 if volume > 0 {

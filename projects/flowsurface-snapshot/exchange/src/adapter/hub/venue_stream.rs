@@ -54,6 +54,8 @@ pub(super) struct RawTrade {
     pub time: u64,
     pub price: f64,
     pub qty: f64,
+    /// Part of `qty` that filled orders shown in the book, where reported.
+    pub book_qty: Option<f64>,
     pub side: AggressorSide,
     /// Trade number, where the exchange numbers trades without holes.
     pub seq: Option<u64>,
@@ -255,6 +257,11 @@ impl TradeFeed {
             price: Price::from_f64(raw.price).round_to_min_tick(ticker_info.min_ticksize),
             qty: qty_norm.normalize_qty(raw.qty, raw.price),
             side: raw.side,
+            off_book: crate::unit::Qty::ZERO,
+        };
+        let trade = match raw.book_qty {
+            Some(shown) => trade.with_book_qty(qty_norm.normalize_qty(shown, raw.price)),
+            None => trade,
         };
         Some(self.buffer.push_with_seq(ticker, trade, raw.seq))
     }

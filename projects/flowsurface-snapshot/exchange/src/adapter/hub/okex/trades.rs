@@ -203,6 +203,7 @@ fn to_trade(raw: &HistoryTrade, ticker_info: TickerInfo, qty_norm: QtyNormalizat
         price: Price::from_f64(raw.price).round_to_min_tick(ticker_info.min_ticksize),
         qty: qty_norm.normalize_qty(raw.size, raw.price),
         side,
+        off_book: crate::unit::Qty::ZERO,
     }
 }
 

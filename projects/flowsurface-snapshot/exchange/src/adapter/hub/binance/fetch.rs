@@ -3,7 +3,7 @@ use crate::{
     Volume,
     depth::{DeOrder, DepthPayload},
     serde_util,
-    serde_util::de_string_to_number,
+    serde_util::{de_opt_string_to_number, de_string_to_number},
     unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
 };
 
@@ -59,6 +59,10 @@ struct DeTrade {
     price: f64,
     #[serde(rename = "q", deserialize_with = "de_string_to_number")]
     qty: f64,
+    /// `qty` without trades against Retail Price Improvement orders, which the
+    /// depth stream leaves out. Futures only.
+    #[serde(rename = "nq", default, deserialize_with = "de_opt_string_to_number")]
+    book_qty: Option<f64>,
     #[serde(rename = "m")]
     is_sell: bool,
 }
@@ -576,12 +580,16 @@ async fn fetch_intraday_trades(
     let trades = de_trades
         .into_iter()
         .map(|de_trade| {
-            Trade::native(
+            let trade = Trade::native(
                 de_trade.time.into(),
                 de_trade.is_sell,
                 Price::from_f64(de_trade.price).round_to_min_tick(ticker_info.min_ticksize),
                 qty_norm.normalize_qty(de_trade.qty, de_trade.price),
-            )
+            );
+            match de_trade.book_qty {
+                Some(shown) => trade.with_book_qty(qty_norm.normalize_qty(shown, de_trade.price)),
+                None => trade,
+            }
         })
         .collect();
 

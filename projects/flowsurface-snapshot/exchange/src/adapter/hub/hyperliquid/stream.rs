@@ -197,6 +197,7 @@ impl Venue for Hyperliquid {
                     time: trade.time,
                     price: trade.px,
                     qty: trade.sz,
+                    book_qty: None,
                     side,
                     seq: None,
                 },
