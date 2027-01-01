@@ -17,6 +17,7 @@ use super::{
     SimulatedTrade, SplitMix64, TradeDirection, apply_multiple_test_correction,
     derive_baseline_seed, execute_trade,
 };
+use crate::aggr::time::MAX_BAR_HISTORY;
 use crate::chart::Basis;
 use crate::chart::kline::SeriesColor;
 use crate::chart::kline::orderflow::{
@@ -25,9 +26,10 @@ use crate::chart::kline::orderflow::{
 use crate::chart::kline::series::KlineSeries;
 use exchange::adapter::Exchange;
 use exchange::unit::{PriceStep, Qty};
-use exchange::{Kline, Ticker, TickerInfo, UnixMs, Volume};
+use exchange::{Kline, Ticker, TickerInfo, Timeframe, UnixMs, Volume};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Bars held per trade, counting the entry bar.
 pub const HOLD_BARS: usize = 10;
@@ -163,24 +165,7 @@ pub fn measure_chart_signals(
     let splits = flow_splits(bars, flow);
     let flow_bars = splits.iter().flatten().count();
 
-    let series = candle_series(dataset, &splits);
-    let count = series.point_count();
-    let overlay = order_flow_overlay(&series, 0..count, count, &chart_config());
-
-    // Signals per kind as (dataset position, goes long).
-    let mut by_kind: Vec<Vec<(usize, bool)>> = vec![Vec::new(); OrderFlowSignalKind::ALL.len()];
-    for signal in &overlay.signals {
-        let Some(kind) = kind_index(signal.kind) else {
-            continue;
-        };
-        let Some(pos) = series
-            .time_at_index(signal.index)
-            .and_then(|time| position_of(bars, time))
-        else {
-            continue;
-        };
-        by_kind[kind].push((pos, signal.favours_buyers()));
-    }
+    let by_kind = signals_by_kind(dataset, &splits, MAX_BAR_HISTORY);
 
     let measure = Measure {
         bars,
@@ -233,6 +218,42 @@ pub fn measure_chart_signals(
         flow_bars,
         rows,
     })
+}
+
+/// Signals per kind as (dataset position, goes long).
+///
+/// A chart series keeps its latest `series_bars` candles only, so a longer
+/// dataset is read in pieces. Each piece starts early enough to hold the
+/// lookback and the whole previous session that its first signals read.
+fn signals_by_kind(
+    dataset: &ResearchDataset,
+    splits: &[Option<(f64, f64)>],
+    series_bars: usize,
+) -> Vec<Vec<(usize, bool)>> {
+    let bars = &dataset.bars;
+    let config = chart_config();
+    let two_days = 2 * Timeframe::D1.to_milliseconds() / dataset.timeframe.to_milliseconds();
+    // Bars of a few seconds do not fit two days, and have no value area either.
+    let warm_up = (two_days as usize + 2 * usize::from(config.lookback)).min(series_bars / 2);
+    let piece = (series_bars - warm_up).max(1);
+
+    let mut by_kind = vec![Vec::new(); OrderFlowSignalKind::ALL.len()];
+    for start in (0..bars.len()).step_by(piece) {
+        let end = (start + piece).min(bars.len());
+        let from = start.saturating_sub(warm_up);
+        let series = candle_series(dataset, splits, from..end);
+        let count = series.point_count();
+        for signal in order_flow_overlay(&series, 0..count, count, &config).signals {
+            let position = series
+                .time_at_index(signal.index)
+                .and_then(|time| position_of(bars, time))
+                .filter(|&position| position >= start);
+            if let Some((kind, position)) = kind_index(signal.kind).zip(position) {
+                by_kind[kind].push((position, signal.favours_buyers()));
+            }
+        }
+    }
+    by_kind
 }
 
 fn chart_config() -> OrderFlowSignalConfig {
@@ -331,7 +352,11 @@ fn flow_candidates(splits: &[Option<(f64, f64)>]) -> Option<(usize, usize)> {
     Some(((first + 1).min(len), (last + 2).min(len)))
 }
 
-fn candle_series(dataset: &ResearchDataset, splits: &[Option<(f64, f64)>]) -> KlineSeries {
+fn candle_series(
+    dataset: &ResearchDataset,
+    splits: &[Option<(f64, f64)>],
+    range: Range<usize>,
+) -> KlineSeries {
     let tick = scanner_price_step(dataset);
     let ticker_info = TickerInfo::new(
         Ticker::new("BTCUSDT", Exchange::BinanceLinear),
@@ -342,10 +367,9 @@ fn candle_series(dataset: &ResearchDataset, splits: &[Option<(f64, f64)>]) -> Kl
     let step = PriceStep::from(ticker_info.min_ticksize);
     let basis = Basis::Time(dataset.timeframe);
     let mut series = KlineSeries::new_with_basis(ticker_info, SeriesColor::default(), basis, step);
-    let klines: Vec<Kline> = dataset
-        .bars
+    let klines: Vec<Kline> = dataset.bars[range.clone()]
         .iter()
-        .zip(splits)
+        .zip(&splits[range])
         .map(|(bar, split)| Kline {
             time: bar.time,
             open: bar.open,
@@ -651,7 +675,7 @@ fn interval_lower(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exchange::{InstrumentId, Timeframe};
+    use exchange::InstrumentId;
     use std::path::PathBuf;
 
     const START: u64 = 1_767_225_600_000;
@@ -787,6 +811,35 @@ mod tests {
             assert_ne!(row.verdict, SignalVerdict::BeatsRandom, "{}", row.label);
             assert!(row.trades <= row.signals, "{}", row.label);
         }
+    }
+
+    #[test]
+    fn signals_read_in_pieces_equal_those_read_at_once() {
+        let candles = walk(3000, 11);
+        let mut rng = SplitMix64::new(5);
+        let share: Vec<f64> = (0..candles.len()).map(|_| uniform(&mut rng)).collect();
+        let temp = Temp::new("pieces");
+        let flow = load_buys(&temp, &candles, &share);
+        let ds = dataset(&candles, None);
+        let splits = flow_splits(&ds.bars, Some(&flow));
+
+        let whole = signals_by_kind(&ds, &splits, MAX_BAR_HISTORY);
+
+        let initiative = kind_index(OrderFlowSignalKind::Initiative).unwrap();
+        assert!(!whole[initiative].is_empty());
+        assert_eq!(signals_by_kind(&ds, &splits, 700), whole);
+    }
+
+    #[test]
+    fn candles_beyond_one_chart_series_are_measured() {
+        let len = MAX_BAR_HISTORY + 2000;
+        let ds = dataset(&planted(len), None);
+
+        let found = signals_by_kind(&ds, &vec![None; len], MAX_BAR_HISTORY);
+
+        let sweeps = &found[kind_index(OrderFlowSignalKind::Sweep).unwrap()];
+        assert_eq!(sweeps.len(), len / 40);
+        assert_eq!(sweeps[0].0, 20);
     }
 
     #[test]
