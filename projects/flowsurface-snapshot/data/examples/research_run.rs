@@ -258,6 +258,21 @@ fn print_run(run: &LabRun) {
             walk.report.oos_trades.len()
         );
     }
+    println!("Chart signals: {}", run.chart_signals.summary());
+    for row in &run.chart_signals.rows {
+        println!(
+            "  {:<28} {:>6} signals {:>6} trades  win {:>5}% (random {:>5}%)  net {:>8} bps (random {:>8})  corr. p {:>6}  {}",
+            row.label,
+            row.signals,
+            row.trades,
+            num(row.win_rate.map(|w| w * 100.0), 1),
+            num(row.random_win_rate.map(|w| w * 100.0), 1),
+            num(row.net_bps, 2),
+            num(row.random_net_bps, 2),
+            num(row.corrected_p, 3),
+            row.verdict.label()
+        );
+    }
     println!("Order flow: {}", run.flow_note);
     for item in &run.skipped {
         println!("Skipped: {} ({})", item.file, item.reason);
