@@ -1,0 +1,151 @@
+::meta
+format: objectgraph-local-v1
+title: T14 file assignments
+base: 1853a74
+::end
+::index
+T14-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/trade_read.rs
+T14-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/shadow_log.rs
+T14-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper.rs
+T14-F04 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/journal.rs
+T14-F05 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/orderflow.rs
+T14-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+T14-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/ticket_panel.rs
+T14-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+T14-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T14-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+T14-F11 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/lib.rs
+T14-F12 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/config/state.rs
+::end
+::node T14-F01
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/trade_read.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T14.1 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F02
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/shadow_log.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T14.2 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F03
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/paper.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T10-F02
+Use T14.4 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F04
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/journal.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T16-F08
+Use T14.5 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F05
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/orderflow.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T14.6 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F06
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T10-F11
+Use T14.7 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F07
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/ticket_panel.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T07-F05
+Use T14.8 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F08
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T12-F10
+Use T14.9 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F09
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T13-F05
+Use T14.10 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F10
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T16-F09
+Use T14.11 in parts/T14-trade-evidence.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F11
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/lib.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T10-F09
+Use T14.2 in parts/T14-trade-evidence.og for the detailed algorithm. Export evidence modules and version saved settings with legacy defaults.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T14-F12
+type: procedure
+requires: OPEN-T14
+content:
+path | projects/flowsurface-snapshot/data/src/config/state.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T07-F07
+Use T14.2 in parts/T14-trade-evidence.og for the detailed algorithm. Export evidence modules and version saved settings with legacy defaults.
+Verify under T14 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

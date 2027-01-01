@@ -1,0 +1,39 @@
+::meta
+format: objectgraph-local-v1
+title: Visual verification and release evidence
+status: procedure; checks describe intended behavior, not proof it exists
+::end
+::index
+VISUAL | procedure | releases R1-R5 | requires D03 | ready
+::end
+::node VISUAL
+type: procedure
+requires: D03
+content:
+Paths below are repository-relative. Inspect the listed existing entry points and any new files introduced by the relevant part; paths do not assert implementation or completion.
+file | projects/flowsurface-snapshot/src/screen/dashboard.rs | check | R1 drawer height remains steady when opening replay and results; menus close and chart content stays visible.
+file | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/ladder.rs | check | R1 ladder titles and columns align at normal and narrow pane widths.
+file | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs | check | R1 chosen date is displayed, replay advances, and results correspond to that run.
+file | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs | check | R1 heatmap uses a consistent size scale and thin rows; after save and reopen, historical liquidity appears in the same place.
+file | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs | check | R2 paper bracket lines appear at the correct prices, follow a drag, and disappear on cancellation.
+file | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs | check | R2 stopped closed trade displays R and a risk lock displays the time trading resumes.
+file | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/settings.rs | check | R2 row hover, distinct imbalance colours, study preview and preset controls remain legible and reflect the selected setting.
+file | projects/flowsurface-snapshot/src/widget/chart/kline/studies/liquidity.rs | check | R2 added and pulled liquidity marks are distinguishable and anchored to their correct price and time.
+file | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs | check | R3 pattern editor and simulation expose in-sample and out-of-sample results; chart marks align with the selected pattern.
+file | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs | check | R3 replay proof report visibly states not proved below 200 trades.
+file | projects/flowsurface-snapshot/src/widget/chart/kline/footprint.rs | check | R3 session boundaries and range delta align with the correct bars; chart extras survive reopen.
+file | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/layout.rs | check | R4 size and venue views are labelled, chart overlays align with their bars, and a disabled or unavailable feed is visibly unknown.
+file | projects/flowsurface-snapshot/src/screen/dashboard/trade_snapshots.rs | check | R4 saved trade evidence retains its original values after the market and settings change.
+file | projects/flowsurface-snapshot/src/screen/dashboard/strategy_link.rs | check | R5 strategy bridge shows eligibility and remains blocked before both prerequisites are satisfied.
+
+GUI evidence protocol:
+For each release run the built desktop app at the candidate commit using paper trading. Record commit, build, OS, display scale, window size, timezone, fixture or venue, symbol, date range, steps, expected and observed behavior. Attach unedited screenshots to the PR with visible labels and timestamps; use a short recording for drag, alert firing and replay motion. Capture before and after state and include a saved/reopened state where persistence is claimed. Do not substitute tests or mockups for an actual GUI observation. Mark inaccessible live feeds or missing features blocked, never pass by inference.
+R1: owner records Binance and Bybit live check sheets; capture chosen-date replay, its results, ladder and reopened heatmap history. Show the date and symbol for each.
+R2: capture a bracket before, during and after move and cancel; a stopped trade with R; lock and resume time; level alert firing once; distinguishable added/pulled marks. Record T17 backfill after an outage.
+R3: capture pattern definition, simulation inputs and in-sample/out-of-sample results, plus proof report under 200 trades saying not proved; show sessions and chart extras.
+R4: capture CVD by size, multi-venue view with one venue off shown unknown, liquidation marks and evidence before and after market movement.
+R5: record the same setup's 200 replay trades and four weeks of paper evidence before enabling the strategy gate; capture blocked and eligible states with supporting dates and counts. Do not claim readiness if prerequisites are unverified.
+Every release: measure frame work p95 <= 16 ms, input-to-paint p95 <= 50 ms and memory growth <= 5 percent per hour during a 30-minute run for each of 1, 4 and 8 panes. Attach raw measurements, method and environment alongside screenshots; report missing measurement as blocked.
+Negative controls: disconnect a book feed and show book-dependent views pause or unknown while candles and footprint continue; disable a venue and verify unknown is not zero; trigger a level once then hold price at the level and verify no duplicate alert; open a report with fewer than 200 trades and verify not proved; attempt R5 before either prerequisite and verify blocked; compare a closed bar and frozen evidence before and after later data to verify no revision.
+Rollback: preserve the candidate evidence and record the failing check, commit and reproduction. Stop release promotion, restore the last known-good build and compatible backed-up layout/journal, reopen and visually verify chart, paper state and feeds. Record restored version and outcome; do not overwrite the evidence or claim release success until the corrected candidate passes again.
+::end

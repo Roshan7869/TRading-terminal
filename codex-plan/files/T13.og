@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: T13 file assignments
+base: 1853a74
+::end
+::index
+T13-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/liquidation_marks.rs
+T13-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/chart_data.rs
+T13-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/market_intel.rs
+T13-F04 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/studies.rs
+T13-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T13-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies/liquidation_marks.rs
+T13-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies.rs
+T13-F08 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline.rs
+T13-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+T13-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/layout.rs
+T13-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline.rs
+::end
+::node T13-F01
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/liquidation_marks.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T13.1 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F02
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/chart_data.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T12-F03
+Use T13.2 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F03
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/market_intel.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T08-F03
+Use T13.3 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F04
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/studies.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T12-F02
+Use T13.4 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F05
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T12-F14
+Use T13.5 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F06
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies/liquidation_marks.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T13.6 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F07
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T05-F10
+Use T13.7 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F08
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T12-F13
+Route symbol-filtered events from main and connect the liquidation study to chart layout and rendering.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F09
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T08-F10
+Route symbol-filtered events from main and connect the liquidation study to chart layout and rendering.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F10
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/layout.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T13.6 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Route symbol-filtered events from main and connect the liquidation study to chart layout and rendering.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T13-F11
+type: procedure
+requires: OPEN-T13
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T08-F09
+Use T13.6 in parts/T13-liquidations-on-chart.og for the detailed algorithm. Route symbol-filtered events from main and connect the liquidation study to chart layout and rendering.
+Verify under T13 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

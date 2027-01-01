@@ -1,0 +1,410 @@
+::meta
+format: objectgraph-local-v1
+title: T05 added and pulled order rings on the chart, sized against the coin's own past hours
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 2
+needs: T04
+::end
+::node T05
+type: part
+title: Rings show large resting orders added and pulled on the candle chart, one ring per big cluster, sized against the coin's own recent trading.
+size: L
+files: data/src/panel/liquidity.rs, data/src/chart/kline/liquidity_marks.rs, data/src/chart/kline/flow_bubbles.rs, data/src/chart/kline.rs, data/src/chart/kline/studies/big_trades/auto_threshold.rs, src/widget/chart/kline/studies/flow_rings.rs, src/widget/chart/kline/studies/liquidity.rs, src/widget/chart/kline/studies.rs, src/screen/dashboard/pane/content/kline/liquidity.rs, src/screen/dashboard/workspace_presets.rs, src/screen/dashboard/pane/settings/kline.rs
+content:
+WHAT THE TRADER GETS
+On the candle chart, a solid ring marks a large resting order that was added at a price in one second. A dashed ring marks one that was pulled without a trade at that price. Size is set against the coin's own last 24 hours, so a ring is large for that coin, not for every coin the same. About 20 rings an hour show, so the chart stays readable. Hovering a ring shows its amount, side, time and the limit it met. The feature is off by default and is on in the Auction workspace. Nothing is drawn while the app is still learning the coin.
+
+ON MAIN TODAY
+- Pulled and added are already computed. data/src/panel/liquidity.rs: LevelFlow { added, removed, traded } (:66) with pulled() = removed - traded (:75). The tracker keeps a window of FlowEvent { time, side, price, flow } (:86) in events: VecDeque (:264) with first_event as the absolute index (:265). trade attribution: MATCH_TOLERANCE_MS = 500 (:17); trades printed ahead of their book are kept (on_trades, :543).
+- expire (:810) drops events older than the window (set by PullWindow, :39; 5 s, 15 s or 60 s). clear_flow (:310) and reset (:318) and clear (:328) also drop events. set_window (:295) calls clear_flow.
+- The tracker is private to LiquidityMarks: data/src/chart/kline/liquidity_marks.rs:69 (field tracker: LiquidityTracker). LiquidityMarks::new (:100), on_book (:191), on_trades (:220), break_now (:226), refresh (:242).
+- The chart layer (src/screen/dashboard/pane/content/kline/liquidity.rs) holds marks: Option<LiquidityMarks> (LiquidityLayer :60). sync_marks (:100) creates marks only while walls or icebergs are on. Without marks there is no tracker, so flow would be missing. This is a trap for this part.
+- AutoThreshold (data/src/chart/kline/studies/big_trades/auto_threshold.rs): AutoLevel { Low 60/h, Medium 20/h, Strong 6/h } (:21-35). AutoStatus { Learning { covered_hours, samples }, Ready } (:54). AutoThreshold (:81): observe_time (:110), insert_sample (:132), status(now) (:144), limit_at(time, level) (:159), reset (:188). MIN_COVERED_HOURS = 2.0 and MIN_SAMPLES = 1000 (:8-9). Estimates while learning: ESTIMATE_COVERED_HOURS 5/60 and ESTIMATE_SAMPLES 100 (:12-13).
+- BUG on main (confirmed by reading): frozen: BTreeMap<u64, Option<f64>> (:87) is keyed by hour only. hour_limit (:176) returns the cached value for the hour whatever level is asked. estimates (:89) is keyed by step only. So the first level asked in an hour fixes the answer for the other two levels. Trade bubbles use one level, so the bug is hidden there; rings need three levels.
+- Auction workspace: auction_configuration (src/screen/dashboard/workspace_presets.rs:579-595) is a 5m footprint chart with liquidity_study(), session_profile_new_york() and auto_big_trades(), plus a ladder and a tape. The liquidity study is on in this preset, so rings go on its chart.
+- Chart drawing of liquidity: src/widget/chart/kline/studies/liquidity.rs (fill_liquidity :42). Trade bubbles are in src/widget/chart/kline/studies/big_trades.rs.
+
+GAP
+- No final flow events leave the tracker: nothing hands out a finished added or pulled item.
+- No bucket by second and price, no USD sizing of flow.
+- No ring model, no ring drawing, no hover.
+- The auto limit caches one level per hour (bug above).
+- Nothing draws rings yet; the flow tracker runs only while walls or icebergs are on (LiquidityMarks is created only then, see T05.5).
+
+DECISIONS (from the brief, with the code fixed to match)
+- Rings: solid outline for added, dashed outline for pulled. Radius by size against the coin's own limit.
+- Ring rule: a bucket makes a ring only when its USD size is at or above the Medium limit of its hour (Medium = 20 per hour, the target of about 20 rings an hour). Low (60/h) and Strong (6/h) only change the radius and the hover text. This keeps the count near 20 an hour.
+- Size unit: USD by MarketKind::qty_in_quote_value (exchange/src/adapter.rs:44, as the old spec says; check the exact name in the repo). Never price times coins.
+- Buckets: 1 s per price per side per kind (added or pulled).
+- Pulled: LevelFlow::pulled (removed minus traded). A removal explained by trades at that price is not pulled.
+- Only levels within 40 rows of mid. Mid = midpoint of the best bid and best ask at the tracker's row step.
+- No ring across a book gap: incomplete seconds produce no ring (flow_bubbles, below).
+- Learning: no ring until AutoStatus::Ready for that kind. Samples still count while learning.
+- Rings are part of the candle chart's liquidity study (DECIDED). Off by default. On in the Auction workspace.
+- The tracker must run when only rings are on (walls and icebergs off). Turning rings on creates LiquidityMarks; walls stay hidden.
+- Hover: kind, side, price, amount in USD, time (bucket second), the level met (Medium or Strong) and its frozen limit, and the caveat text (flow_bubbles::CAVEAT).
+- Limits frozen per hour and per level (the bug fix). A ring never changes after it is drawn.
+
+OUT OF SCOPE
+- Wall and iceberg rules (T08 alerts reuse them later). Replay fill model (T10). Rings on the standalone heatmap pane (moved to T19).
+
+DECIDED
+- Rings are part of the candle chart's liquidity study. Off by default, on in the Auction workspace.
+- Finality: an event is handed out 500 ms of stream time after it (MATCH_TOLERANCE_MS): a trade can only explain a removal within that window (panel/liquidity.rs:832-835 expire pending decreases and early trades at MATCH_TOLERANCE_MS). A bucket waits until its second + 1 s + 500 ms (1_500 ms) so every event in it is final.
+- Rings on the standalone heatmap pane move to part T19.
+::end
+::node T05.1
+type: file_change
+path: data/src/panel/liquidity.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- PullWindow (:39-64). LevelFlow { added: Qty, removed: Qty, traded: Qty } (:66-80) with pulled(). FlowEvent { time: UnixMs, side: usize, price: Price, flow: LevelFlow } (:86).
+- LiquidityTracker (:259-293): synced, window, wall_multiple, books: [BTreeMap<Price, Qty>; 2], events: VecDeque<FlowEvent>, first_event: u64, totals, pending, walls, ended_walls, episodes.
+- on_book (:380) pushes new events (around :455-463 push_back); index of the event = first_event + len - 1.
+- on_trades (:543) updates event.flow.traded (around :626-630).
+- set_window (:295) -> clear_flow (:310-315): first_event += events.len(); events.clear(); totals reset.
+- reset (:318), clear (:328).
+- expire(time) (:810-830): pops front events older than the window (or when MAX_FLOW_EVENTS is hit); updates totals.
+- Constants: MATCH_TOLERANCE_MS 500 (:17), MAX_FLOW_EVENTS 200_000 (:19).
+
+CHANGE
+- New pub struct FinalFlowItem (new): time: UnixMs (the event time), side: Side (data::panel::ladder::Side, already used by this file), price: Price, added: Qty, pulled: Qty (LevelFlow::pulled at the moment of the hand-out).
+- New pub enum FlowItem (new): Event(FinalFlowItem), Incomplete { second: UnixMs }.
+- New fields on LiquidityTracker (new): final_cursor: u64 (absolute index of the next event not yet handed out, starts 0), dropped_seconds: Vec<UnixMs> (new, capped by MAX_DROPPED_SECONDS = 256, new const).
+- New pub fn take_final_flow(&mut self, now: UnixMs, out: &mut Vec<FlowItem>) (new): see ALGORITHM. Pass the Vec in (no allocation per call).
+- expire: when popping an event whose absolute index >= final_cursor (not yet handed out), push its second (floor to 1 s) to dropped_seconds, and set final_cursor = index + 1.
+- clear_flow: for each event index from max(final_cursor, first_event) to the end, push its second to dropped_seconds (same cap). Then as today. final_cursor = first_event after the clear.
+- Callers must call take_final_flow before set_window, reset, clear (the layer does this; see T05.4).
+
+ALGORITHM
+take_final_flow(now, out):
+1. Drain dropped_seconds: sort, dedup; push FlowItem::Incomplete { second } for each; clear dropped_seconds.
+2. If final_cursor < first_event: final_cursor = first_event. (Events already dropped by expire are not handed out.)
+3. i = final_cursor. While i < first_event + events.len():
+   a. ev = events[i - first_event].
+   b. Final rule: the event is final when ev.time + MATCH_TOLERANCE_MS <= now (500 ms). Trades that can explain the removal arrive within that window (expire, panel/liquidity.rs:832-835). If not final: stop the loop (later events are not final either, because events are in time order).
+   c. Filter: if the price is more than 40 rows from mid (mid from books at the current row step), skip the event. If there is no mid (one side empty), skip the event too.
+   d. If ev.flow.added > 0 or pulled > 0: push FlowItem::Event with added = ev.flow.added, pulled = ev.flow.pulled().
+   e. i += 1.
+4. final_cursor = i.
+5. Edge: no events: out stays empty.
+6. Edge: events arrive out of order by time (a late book): the event is final only when its own time is final. Use the first non-final event as the stop point, so no later event is skipped.
+7. Edge: a trade attributed after the hand-out (rare): the item keeps its pulled value. Its trade still counts in the totals. Document as the one known limit.
+
+COST
+- take_final_flow: O(new events) per call. Events are pushed at book rate (about 10 per second per active level). MAX_FLOW_EVENTS 200_000 is the ceiling.
+- Memory: dropped_seconds at most 256 entries.
+
+DO NOT CHANGE
+- on_book, on_trades matching, the wall and iceberg rules, episodes.
+- The existing tests in this file.
+::end
+::node T05.2
+type: file_change
+path: data/src/chart/kline/flow_bubbles.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- File does not exist. New file (new). Add pub mod flow_bubbles; to data/src/chart/kline.rs (line 1-12 list of pub mod lines).
+- Needed from main: AutoThreshold, AutoLevel, AutoStatus (data/src/chart/kline/studies/big_trades/auto_threshold.rs:21, 54, 81 on main), FinalFlowItem and FlowItem (T05.1), Side (data/src/panel/ladder.rs:311), MarketKind::qty_in_quote_value (exchange/src/adapter.rs:44), SizeUnit (exchange::unit::qty::volume_size_unit, used in instance.rs:~330).
+
+CHANGE
+- pub enum FlowKind { Added, Pulled } (new). pub struct BucketKey { kind, side, price: Price, second: UnixMs } (new), Ord.
+- pub struct Ring (new) { kind: FlowKind, side: Side, price: Price, second: UnixMs, notional_usd: f64, level: AutoLevel, limit_usd: f64 }.
+- pub enum FlowStatus (new) { Learning(AutoStatus), Ready }.
+- pub struct FlowBubbles (new) { buckets: BTreeMap<BucketKey, f64>, incomplete: BTreeSet<UnixMs>, rings: VecDeque<Ring>, thresholds: [AutoThreshold; 2] }.
+- Constants (new): RING_RETENTION_MS = 6 * 3_600_000; MAX_RINGS = 5_000; RING_MIN_LEVEL = AutoLevel::Medium; CAVEAT (new text, same wording as the old spec: "Inferred from aggregated depth. Orders added and cancelled between two book updates are not visible.").
+- Thresholds are AutoThreshold::new(0.0) (no floor for rings).
+
+ALGORITHM
+push_item(item, market, size_in_quote):
+1. Incomplete { second }: incomplete.insert(second). Return.
+2. Event: second = time floored to 1 s. For each part (added if > 0, pulled if > 0): usd = market.qty_in_quote_value(qty, price, size_in_quote). If usd is not finite or < 0: skip this part. Else buckets[(kind, side, price, second)] += usd.
+3. Edge: zero quantity: nothing.
+
+observe_book(t): for each threshold: observe_time(t). Called once per book update (before push_item of that update's items).
+
+finalize(now) -> ring count:
+1. For each bucket in ascending key order where key.second + 1_500 <= now: remove it.
+   a. If incomplete contains key.second: drop it. Continue.
+   b. th = thresholds[kind index]. Ask the limits BEFORE the sample: [_, limit, strong] = th.limits_at(key.second) (new, T05.3; Low, Medium, Strong). Medium is the ring minimum (RING_MIN_LEVEL) and Strong is the higher level. The per-hour, per-level cache (T05.3) makes the three values consistent.
+   c. th.insert_sample(key.second, usd).
+   d. If status is Learning: no ring (samples still count). Continue.
+   e. If limit is None or usd < limit: no ring. Continue.
+   f. level = Strong if strong is Some and usd >= strong; else Medium.
+   g. push_back Ring { kind, side, price, second, notional_usd: usd, level, limit_usd: limit or strong by level }. Truncate the front to MAX_RINGS.
+2. Retention: pop front rings while now - ring.second > RING_RETENTION_MS.
+3. Return the number of rings created.
+
+status(now): Ready when both thresholds are Ready (AutoThreshold::status(now)), else Learning with the Added threshold's covered_hours and samples.
+
+rings(): iterator in time order.
+
+COST
+- push_item: O(log buckets). finalize: O(buckets final now) plus one limit lookup per bucket (cached per hour and level). Buckets: at most a few hundred open at once.
+- Rings: 5,000 max; each ring about 48 bytes (about 240 KB cap).
+
+INVARIANTS
+- A ring is created at most once per bucket, only after the bucket is final.
+- Rings are in ascending second order and never change after push.
+- No ring in an incomplete second. No ring while Learning.
+- The limit is read before the sample of the same bucket is inserted.
+- notional_usd comes from qty_in_quote_value only.
+
+DO NOT CHANGE
+- AutoThreshold maths. The caveat of the liquidity panel.
+
+NOT STORED
+- FlowBubbles is runtime state. Nothing is serialized.
+::end
+::node T05.3
+type: file_change
+path: data/src/chart/kline/studies/big_trades/auto_threshold.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- AutoLevel (:21), AutoStatus (:54), HourStats (:69), AutoThreshold (:81) with fields floor_usd, hours, last_seen, frozen: BTreeMap<u64, Option<f64>> (:87), estimates: BTreeMap<u64, Option<f64>> (:89).
+- limit_at(time, level) (:159-163): hour_limit(time, level).or_else(estimate_at(time, level)).
+- estimate_at (:166-183): keyed by step (ESTIMATE_STEP_MS = 5 min).
+- hour_limit (:176-186): frozen.get(&hour) returns the cached value for ANY level. Then limit_from(hour, level, is_ready). Then prune(newest), frozen.insert(hour, value).
+- prune (:233): split_off on hours and frozen by oldest_needed (u64 keys).
+- Tests in this file use one level per instance mostly (around :295-370). Test at :343 asks Low at 24 h, a different hour from the earlier MEDIUM call, so the bug is not caught.
+
+CHANGE
+- Key frozen by (hour, level index): BTreeMap<(u64, u8), Option<f64>> (new key type). The index: Low = 0, Medium = 1, Strong = 2 (new fn level_index(level: AutoLevel) -> u8).
+- Key estimates by (step, level index) too: BTreeMap<(u64, u8), Option<f64>>.
+- prune: split_off on the tuple key using (oldest_needed, 0).
+- New pub fn limits_at(&mut self, time) -> [Option<f64>; 3] (new): one call for all three levels (Low, Medium, Strong). Same rule per level as limit_at. Used by flow rings to read the three limits in one step.
+- limit_at keeps its signature and meaning. Only the cache key changes.
+
+ALGORITHM
+1. hour_limit(time, level): key = (hour_of(time), level_index(level)). If frozen has key: return its value. Else value = limit_from(hour, level, is_ready). prune(newest). frozen.insert(key, value). Return value.
+2. estimate_at(time, level): key = (step, level_index). Same pattern.
+3. limits_at(time): [limit_at(time, Low), limit_at(time, Medium), limit_at(time, Strong)]. Each level freezes its own key; the first call in the hour fixes all three in the same call.
+4. prune(newest): drop hour keys older than oldest_needed (both maps).
+5. Edge: the same hour asked with two levels in two different calls: each level gets its own correct value (the bug fix).
+6. Edge: a level never asked in an hour: no entry; asked later it computes from the hour's window as of that moment (it is frozen at that point). Document: the limit is frozen the first time any caller asks for that level in that hour. Flow rings ask all three on every bucket, so all three freeze together.
+
+COST
+- Up to three entries per hour instead of one. Negligible (24 hours).
+
+DO NOT CHANGE
+- observe_time, insert_sample, status, limit_from, window_totals, QuantileSketch use, the floor rule.
+- Public signature of limit_at.
+- The trade bubble auto limit behaviour for its own single level (must stay the same; the existing tests prove it).
+::end
+::node T05.4
+type: file_change
+path: data/src/chart/kline/liquidity_marks.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- LiquidityMarks (:69) fields include tracker: LiquidityTracker, step, min_tick, rows: Option<PriceStep>, range_bps, wall_multiple, iceberg_first, marks, last_time, version.
+- new(step, range_bps, wall_multiple) (:100); with_min_tick (:121); row_step (:129).
+- on_book (:191-217): BookRange::from_book; regroup bids and asks into self.bids and self.asks (GroupedDepth); tracker.on_book(&bids.orders, &asks.orders, time).
+- on_trades (:220): tracker.on_trades(trades, row_step).
+- break_now (:226), refresh (:242).
+- MAX_MARKS 2_000 (:20).
+
+CHANGE
+- New method pub fn take_flow(&mut self, now: UnixMs, out: &mut Vec<FlowItem>) (new): calls tracker.take_final_flow(now, out).
+- New method pub fn drop_flow(&mut self, now: UnixMs) (new): calls take_flow into a scratch Vec and discards it (used when flow is off but marks are on, to keep the tracker bounded).
+- New method pub fn mid(&self) -> Option<Price> (new): midpoint of best bid and best ask from the tracker books (or from self.bids and self.asks, whichever is the grouped view). Used by the 40-row rule.
+- New field: flow_on: bool? No. The owner of the layer decides; this file only exposes the methods.
+
+ALGORITHM
+- take_flow: delegate. drop_flow: take_flow into a reused Vec, then clear it.
+- mid: best bid = largest key in bids.orders; best ask = smallest key in asks.orders; mid = (bid + ask) / 2 as Price; None when either side is empty.
+
+COST
+- O(events) per call, same as the tracker. mid: O(log n).
+
+DO NOT CHANGE
+- on_book, on_trades, marks rules, icebergs, walls.
+- break_now semantics: after a break, flow events in the broken window are dropped by the tracker, which is the intended incomplete marking (dropped seconds).
+::end
+::node T05.5
+type: file_change
+path: src/screen/dashboard/pane/content/kline/liquidity.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- LiquidityLayer (:60) with marks: Option<LiquidityMarks>, marks_seen, grid, and others (see T04.3).
+- sync_marks(settings: Option<MarkSettings>) (:100-130): None drops marks; Some creates or updates LiquidityMarks::new(settings.step, settings.range_bps, settings.wall_multiple) (:112-125).
+- MarkSettings struct (src/screen/dashboard/pane/content/kline/liquidity.rs:45): step, range_bps, wall_multiple.
+- ingest_live (:170) calls feed_book (:323) then marks on_book; ingest_trades (:163); ingest_replay (:251).
+- clear (:136) and clear_marks (:346).
+
+CHANGE
+- New field flow: Option<FlowBubbles> (new) on LiquidityLayer. Some only while the flow setting is on.
+- New fn set_show_added_pulled(&mut self, on: bool) (new): on -> flow = Some(FlowBubbles::default()) and ensure marks exist (create LiquidityMarks with the current settings if none; walls stay hidden unless walls are on). off -> flow = None; marks dropped unless walls or icebergs are on.
+- New fn flow_take(&mut self, t: UnixMs) (new): if marks is None: return. Let items = Vec (reused field flow_scratch: Vec<FlowItem>); marks.take_flow(t, &mut items). If flow is Some: for each item: Event -> push_item; Incomplete -> push_item. Else (flow None): drop them.
+- Call flow_take before every on_book, on_trades, set_pull_window, reset, clear, and set_window. Put it at the top of those functions (they are in this file and in the marks path).
+- After a book update in ingest_live: call observe_book(time) and then flow_take(time) so finalize runs on each book update. Also call flow_take on each trade batch (ingest_trades) with the trade time.
+- set_show_added_pulled must also keep sync_marks working: when walls are off and flow is on, marks run without wall drawing (the study checks the wall flag).
+
+ALGORITHM
+1. On each book (ingest_live, after marks.on_book):
+   a. flow.observe_book(t) if flow Some.
+   b. flow_take(t).
+2. On each trade batch: flow_take(last trade time).
+3. set_pull_window(window, t): flow_take(t) first (C8 rule), then tracker.set_window.
+4. Edge: replay (ingest_replay): same calls, but flow_take uses replay time; no wall clock.
+5. Edge: book break (mark_disconnected, break_marks): flow_take before the break so events are kept; the tracker's break drops unfinal events and their seconds become incomplete.
+6. Edge: flow on and no book yet: nothing to take.
+
+COST
+- flow_take per book: O(new events). Scratch Vec reused. No allocation in steady state.
+
+DO NOT CHANGE
+- feed_book, the sequence rules, and the memo and redraw limit.
+- Walls and icebergs logic (only the marks lifetime changes).
+::end
+::node T05.6
+type: file_change
+path: src/widget/chart/kline/studies/flow_rings.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- File does not exist. New file (new). The studies directory: src/widget/chart/kline/studies/ (liquidity.rs, liquidity_marks.rs, big_trades.rs, ...). Module registration: src/widget/chart/kline/studies.rs (add mod flow_rings; the writer checks the file's existing mod lines).
+- Paint dispatch for the liquidity study: studies/liquidity.rs (fill_liquidity :42). Big trade bubbles are painted in studies/big_trades.rs; rings paint before them.
+- Colours: palette.success.base (bid), palette.danger.base (ask), as in studies/liquidity.rs.
+- Plot mapping helpers: x_for_time (studies/liquidity.rs:168), cell bounds (:134), span_x (:162).
+
+CHANGE
+- pub struct RingStyle (new) with constants: min_radius_px 4.0, max_radius_px 14.0, base_radius_px 4.0, stroke_px 1.5, cross_half_px 3.0 (starting values; plan, not tuned).
+- pub fn ring_radius(ring: &Ring, style: &RingStyle) -> f32 (new): r = base * sqrt(notional / limit) with limit > 0 (else ratio 1); clamp to [min, max].
+- pub fn paint_rings(rings: &[Ring], frame, scene, palette, style) (new): draws circle outlines; solid for Added, dashed for Pulled (iced canvas stroke with a line dash: check the iced version API in Cargo.lock); no fill.
+- pub fn ring_at(rings, cursor, scene, style) -> Option<&Ring> (new): topmost (newest) ring whose circle contains the cursor.
+- pub fn fill_ring_hover(frame, scene, palette, ring) (new): text lines: kind (added or pulled), side (bid or ask) and price, amount in USD with thousands separators (data::util::format_with_commas(f64), data/src/util.rs:112), time (bucket second in the chart's time format), level and its limit, and the caveat wrapped at 60 characters.
+- pub fn learning_text() -> &'static str (new): "Learning" (shown in the legend row while FlowStatus is Learning).
+
+ALGORITHM
+1. paint_rings: if rings empty return. For each ring oldest first: x = x of the bar containing second (x_for_time, studies/liquidity.rs:168). y = y of price (scene price-to-y). If x is outside the plot by more than the radius: skip. r = ring_radius. colour by side. Circle outline with stroke_px. Added: solid. Pulled: dashed. No fill.
+2. ring_at: for rings newest first, if distance(cursor, center) <= r: return it. None otherwise.
+3. Learning: the caller passes no rings (empty slice) and draws the legend text.
+4. Edge: limit 0 or not finite: ratio 1 (radius base).
+5. Edge: ring off the top or bottom of the plot: skip.
+
+COST
+- O(rings in view) per frame, cap 5,000 total. Each ring one circle; dashed rings a few more segments.
+
+DO NOT CHANGE
+- Trade bubbles and their hover (big_trades.rs). Studies other than liquidity.
+
+TESTS IN THIS FILE
+- See T05.tests 6-8.
+::end
+::node T05.7
+type: file_change
+path: src/widget/chart/kline/studies/liquidity.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- fill_liquidity (:42) paints unknown hatch, then rects, then (walls and icebergs are in the marks painter, not in this file's lines read). Rings are not painted here.
+- The layer's view data comes from LiquidityLayer (src/screen/dashboard/pane/content/kline/liquidity.rs).
+
+CHANGE
+- Pass the rings into the paint call: new optional parameter rings: Option<&[Ring]> (new) on the paint input struct (or a new field in the existing context struct). None when flow is off.
+- Call flow_rings::paint_rings after the rect and wall painting, and before the big trade bubbles (AfterIndicators phase, same as walls). Call only when rings is Some and not empty.
+- Hover: when the cursor is over a ring, flow_rings::fill_ring_hover is drawn in the overlay phase (the same place as the liquidity hover).
+- Legend row: when the status is Learning, show "Learning" (flow_rings::learning_text).
+
+ALGORITHM
+1. If rings is None: skip.
+2. paint_rings(rings).
+3. Overlay: ring_at(cursor). If Some: fill_ring_hover.
+4. Edge: the study is disabled: nothing drawn (existing enabled check).
+
+COST
+- One extra pass over visible rings per frame.
+
+DO NOT CHANGE
+- Rect colours, unknown hatch, wall drawing.
+::end
+::node T05.8
+type: file_change
+path: src/screen/dashboard/pane/settings/kline.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- Kline settings view kline_cfg_view (src/screen/dashboard/pane/settings/kline.rs:12). The liquidity study config is LiquidityConfig (data/src/chart/kline/studies.rs:84).
+- Owner of the layer: KlineChart (src/screen/dashboard/pane/content/kline.rs:117), field liquidity (:157).
+
+CHANGE
+- New setting on the liquidity study config LiquidityConfig (data/src/chart/kline/studies.rs:84, next to show_walls): #[serde(default)] show_added_pulled: bool (new), default false.
+- Add a toggle "Added and pulled rings" in the settings UI. It calls set_show_added_pulled on the layer.
+- Auction workspace: in src/screen/dashboard/workspace_presets.rs (auction_configuration :579-595), the liquidity study gets show_added_pulled: true. Default in the study struct stays false.
+
+ALGORITHM
+- On toggle: send the setting; layer calls set_show_added_pulled.
+- Edge: old saved studies: field missing -> false (off by default).
+
+COST
+- None.
+
+DO NOT CHANGE
+- Other study settings.
+::end
+::node T05.9
+type: file_change
+path: data/src/chart/kline.rs
+action: change
+source: T05
+content:
+CODE TODAY
+- Module list at lines 1-12 (pub mod bar, chart_data, composition, drawing, fetch_plan, footprint, indicators, liquidity_grid (:8), liquidity_marks, orderflow, poc, series, ...).
+- Re-exports for liquidity at about :47-48.
+
+CHANGE
+- Add pub mod flow_bubbles; (new) in alphabetical order, after fetch_plan (before footprint).
+- Re-export FlowBubbles, Ring, FlowKind, FlowStatus, and the caveat only if the widget imports them through this module. Otherwise import by path.
+
+COST
+- None.
+
+DO NOT CHANGE
+- Existing modules and exports.
+::end
+::node T05.tests
+type: tests
+source: T05
+content:
+1. Bucket sum. Two Added events of 500 USD each at the same price and second: one bucket of 1,000 USD. Bucket second 100 s: at now = 101_499 ms not final; at now = 101_500 ms final (second + 1_500). File: data/src/chart/kline/flow_bubbles.rs tests. Fails before: yes (no module).
+2. Incomplete second. Second 100 s is marked incomplete, bucket of 5,000 USD in it: finalize makes no ring and removes the bucket. Fails before: yes.
+3. Medium rule. Thresholds Ready with Medium limit 800 USD and Strong limit 5,000 USD for the hour. Bucket 900 USD: ring level Medium, limit_usd 800. Bucket 6,000 USD: ring level Strong. Bucket 500 USD: no ring. Fails before: yes.
+4. Final time and trades. A pulled event at t = 100_000 ms with a trade at t = 100_400 ms (within MATCH_TOLERANCE_MS 500): take_final_flow at 100_500 gives the event with pulled 0 (trade explains it). A trade at 100_900 ms cannot explain it (outside the 500 ms window, decrease already expired), so a second take_final_flow at 100_900 or later leaves the item as handed out. Fails before: yes. File: data/src/panel/liquidity.rs tests.
+5. Mid filter. Price 41 rows from mid is not handed out; price 40 rows is. Fails before: yes.
+6. Ring radius. ring_radius with notional = limit: 4 px. notional = 9 x limit: 12 px. notional = 100 x limit: 14 px (clamp). notional 0.25 x limit: 4 px (clamp). File: src/widget/chart/kline/studies/flow_rings.rs tests. Fails before: yes.
+7. Outline style. Added ring draws one stroke with no dash; Pulled ring draws a dashed stroke (test on the stroke spec, not pixels). Fails before: yes.
+8. Learning. Status Learning: rings slice empty; no circle strokes; legend text "Learning". Fails before: yes.
+9. Limit per level (bug fix). In one hour, limit_at(t, Low) then limit_at(t, Strong) gives the Low limit and the Strong limit (different values where the data has them). On main the second call returns the Low limit. File: data/src/chart/kline/studies/big_trades/auto_threshold.rs tests. Fails before: yes.
+10. Trade bubbles unchanged. The existing auto_threshold tests (around :262-370) pass unchanged. Fails before: no (guard).
+11. Marks on with flow only. Layer with walls off, icebergs off and rings on: marks exist, flow_take hands events to the bubble layer, walls are not drawn. Turn rings off with walls and icebergs off: marks None. Fails before: yes. File: src/screen/dashboard/pane/content/kline/liquidity.rs tests.
+12. Replay clock. In replay, take_final_flow uses the replay time from the caller: a book at replay time 500 s with no wall-clock change produces no finals until replay time 501.5 s. Fails before: yes (no function).
+::end
+::node T05.done
+type: acceptance
+source: T05
+content:
+Done when:
+- Tests 1-9, 11 and 12 pass (failed before). Test 10 passes unchanged. Test 4 records the 500 ms trade window in the PR text.
+- On screen, the Auction workspace (DEMO): the candle chart's liquidity study, switch "Added and pulled rings" on. Solid rings appear for large adds, dashed rings for large pulls. Hover one: kind, side, price, USD amount, time, level and limit are shown, plus the caveat.
+- On screen: within the first minutes of a new coin the legend says "Learning" and no ring is drawn.
+- On screen: about 20 rings per hour per side over a quiet hour (count with the hover list or a log line; the writer adds a debug counter in the test build only).
+- Live check (owner only): on a live Binance coin with a known large resting order, the ring appears at the same price and time as the wall marker. Compare with the exchange depth view.
+- Settings or saved files: show_added_pulled is an optional key, default off. No stored ring data.
+- Rollback: revert the commit. Old builds ignore the new key.
+- Paper journal: no change.
+::end

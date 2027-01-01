@@ -1,0 +1,37 @@
+::meta
+format: objectgraph-local-v1
+title: PR36 verification
+base: 1853a74
+::end
+::index
+STREAM | procedure | codex | plan | Five exchanges
+::end
+::node STREAM
+type: procedure
+requires: none
+content:
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub.rs | compile/module wiring | shared venue_stream module is exported and all venue modules resolve
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/liquidations.rs | liquidation integration | liquidation stream still compiles and its unit tests pass
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream.rs | Binance stream adapter | run Binance unit/golden tests for subscribe, parse, snapshots, depth, trades and klines
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream/golden.rs | Binance fixtures | generated deterministic transcript matches golden/binance.txt
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream.rs | Bybit stream adapter | run Bybit unit/golden tests for trade, depth, kline and missing-snapshot behavior
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream/golden.rs | Bybit fixtures | generated deterministic transcript matches golden/bybit.txt
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/golden.rs | shared golden harness | fixture recording/check helpers preserve subscriptions and normalized message output
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream.rs | Hyperliquid stream adapter | run Hyperliquid unit/golden tests for supported channels and message parsing
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream/golden.rs | Hyperliquid fixtures | generated deterministic transcript matches golden/hyperliquid.txt
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream.rs | MEXC stream adapter | run MEXC unit/golden tests covering trade, depth, kline, snapshot and parsing paths
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream/golden.rs | MEXC fixtures | generated deterministic transcript matches golden/mexc.txt
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream.rs | OKX stream adapter | run OKX unit/golden tests for trade, depth, kline and depth-hole behavior
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream/golden.rs | OKX fixtures | generated deterministic transcript matches golden/okex.txt
+file | projects/flowsurface-snapshot/exchange/src/adapter/hub/venue_stream.rs | shared stream implementation | cargo test --locked -p flowsurface-exchange validates shared connection, subscription, dispatch and channel behavior
+file | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs | WebSocket transport adaptation | exchange crate test build confirms transport interface compatibility
+file | projects/flowsurface-snapshot/exchange/tests/golden/binance.txt | Binance expected transcript | exact golden comparison passes
+file | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt | Bybit expected transcript | exact golden comparison passes
+file | projects/flowsurface-snapshot/exchange/tests/golden/hyperliquid.txt | Hyperliquid expected transcript | exact golden comparison passes
+file | projects/flowsurface-snapshot/exchange/tests/golden/mexc.txt | MEXC expected transcript | exact golden comparison passes
+file | projects/flowsurface-snapshot/exchange/tests/golden/okex.txt | OKX expected transcript | exact golden comparison passes
+command | projects/flowsurface-snapshot | test | cargo test --locked -p flowsurface-exchange; exercises actual exchange crate unit tests, including venue golden transcript tests
+command | projects/flowsurface-snapshot | lint | cargo fmt --all -- --check
+acceptance | PR36 stream change | cargo test --locked -p flowsurface-exchange passes; all five deterministic golden transcripts match; cargo fmt --all -- --check passes
+Run alternate unbounded-channel tests too. Require nonzero matches per venue. Never regenerate expected transcripts to cure a failure. On failure hold promotion and isolate differences against d921454 in a disposable checkout.
+::end

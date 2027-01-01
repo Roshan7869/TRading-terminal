@@ -1,0 +1,353 @@
+::meta
+format: objectgraph-local-v1
+title: T13 Liquidations on the chart: marks by price and time, size in USD, coverage strip, liquidation volume bars
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 4
+needs: none
+::end
+::node T13
+type: part
+title: Liquidation marks on the chart: each forced close at its price and time, with the feed's coverage shown
+size: M
+files: data/src/chart/kline/liquidation_marks.rs (new), data/src/chart/kline.rs, data/src/chart/kline/studies.rs, data/src/chart/kline/chart_data.rs, src/market_intel.rs, src/main.rs, src/screen/dashboard.rs, src/widget/chart/kline/studies/liquidation_marks.rs (new), src/widget/chart/kline/studies.rs, src/widget/chart/kline/layout.rs, src/widget/chart/kline.rs
+content:
+WHAT THE TRADER GETS
+On a perp chart the trader sees where longs and shorts were force-closed, at which price and time, sized in USD. Long and short are told apart by shape, not only colour. A coverage strip shows the time when the feed was off, so a gap is never read as "no liquidations". A bar panel shows the liquidation volume per bar. The labels say the totals are a lower bound, because the exchange feeds are throttled.
+
+ON MAIN TODAY
+- Exchange types are ready: exchange/src/derivatives.rs :78 enum LiquidatedSide {Long, Short}; :84 struct Liquidation { ticker, time, side, price, notional_usd } (USD already); :92-94 LIQUIDATION_VENUES = [Binance, Bybit, Okex]; :1302 enum LiquidationCoverage {All, Only(Arc<HashSet<Ticker>>)}; :1317-1329 enum LiquidationEvent {Connected{since, coverage}, Disconnected(String), Liquidations(Vec<Liquidation>)}.
+- Feed throttle: exchange/src/adapter/hub/binance/liquidations.rs lines 1-4 say the feed is all-market USD-M (`!forceOrder@arr`) and that only the largest liquidation per symbol in each window is sent. Constant FORCE_ORDER_STREAM at :22. Other feeds: not checked in this plan. Label all as lower bounds.
+- Feed queue: exchange/src/adapter/hub/liquidation_feed.rs :18 bounded queue drops batches; after a drop the consumer gets Disconnected(GAP_REASON) before later batches (:91-93).
+- Routing today: src/market_intel.rs. :57 liquidation_covered(exchange) (BinanceLinear, BybitLinear, OkexLinear). :140 enum Message; :165 Message::Liquidation(Venue, LiquidationEvent). :192-194 enum Action has only OpenTicker(Ticker). :213 struct Context { drawer, demo, ticker_info }. :281 struct LiquidationFeed { connected, error }. :400-416 liquidation_subscription (one stream per venue in self.liquidations). :629-635 liquidation_wanted(venue) = !demo && LIQUIDATION_VENUES.contains(venue) && ((drawer == MarketScan && enabled venue) || rules_use_liquidations(venue)). So a chart does NOT make the feed open today. :896 update(message, now) -> Option<Action>. :973-996 Message::Liquidation handler: `self.liquidations.get_mut(&venue)?` (events from unwanted venues are dropped here), Connected sets the scanner feed, Disconnected clears it, Liquidations are clamped to the clock (clamp_to_clock) and sent to scanner.ingest_liquidation_as_of(event, now).
+- Scanner: data/src/market_scan.rs :258 liquidation_feeds map, :462 ingest_liquidation, :471 ingest_liquidation_as_of. Keep this path working.
+- App: src/main.rs :622 handles Action::OpenTicker only. :872 builds market_intel::Context.
+- Chart studies: data/src/chart/kline/studies.rs :192 enum KlineStudy (serde defaults used on fields), :342 enum KlineStudyId, :352 KlineStudy::ALL: [Self; 10].
+- Chart widgets: src/widget/chart/kline/studies/ has liquidity_marks.rs, big_trades.rs and others. No liquidation widget exists.
+- Chart data: data/src/chart/kline/chart_data.rs :40 KlineData (base_ticker: TickerInfo).
+- Hyperliquid has no market-wide liquidation feed (derivatives.rs :93). Its chart study is disabled with a reason.
+- The old spec (PR 16) is the design base. Its market_intel changes were not on main. This plan covers them.
+
+GAP
+- Chart cannot get liquidation events: the feed is opened only for the scanner or alerts, and the chart does not receive events.
+- No per-chart store, no coverage record for a chart, no widget, no study.
+
+DECISIONS
+- Only LIQUIDATION_VENUES (Binance, Bybit, OKX linear). Hyperliquid and MEXC: the study is disabled with the reason "no market-wide liquidation feed on this exchange".
+- Marks are drawn for events with notional_usd at or above the study's min_usd (default 10,000, saved). Events below stay stored and are counted in the bar panel only if the user asks (not in this release: the bar panel uses the same min_usd).
+- Long = long positions force-sold (LiquidatedSide::Long). Shape: long = downward triangle, short = upward triangle. Colour is a second cue only.
+- The total text always starts with "at least".
+- Coverage: a chart shows its own coverage. A gap (feed off, disconnected, hidden layout, or events dropped by the cap) is hatched on the strip.
+- Only the active layout gets events (no feed cost for hidden layouts). A hidden chart's time is a gap.
+- Retention: 24 h and at most 5,000 events in memory per chart (starting values from the old spec). Not saved to disk in this release.
+- No new dependency.
+
+OUT OF SCOPE
+- Saved history on disk. Liquidation alerts (already in the alerts module). Hyperliquid per-user liquidations. Order routing of any kind.
+
+::end
+::node T13.1
+type: file_change
+path: data/src/chart/kline/liquidation_marks.rs
+action: new
+source: T13
+content:
+CODE TODAY
+new file. Pattern reference for a chart-level store: data/src/chart/kline/liquidity_marks.rs (exists on main; not read in this plan, check before coding).
+
+CHANGE
+- pub const MAX_EVENTS: usize = 5_000 (new).
+- pub const RETENTION_MS: u64 = 24 * 3_600_000 (new).
+- pub const DEFAULT_MIN_USD: u64 = 10_000 (new).
+- pub struct Span { pub from: UnixMs, pub to: Option<UnixMs> } (new). to = None: still connected.
+- pub struct LiquidationMarks (new) { events: VecDeque<Liquidation>, coverage: Vec<Span>, retained_from: Option<UnixMs>, ticker: Ticker }. Lower-bound flag is a constant, not a field.
+- pub struct SideBar (new) { pub count: u32, pub sum_usd: f64, pub largest: Option<(f64, f64)> } (largest = (notional_usd, price)).
+- pub struct BarLiquidations (new) { pub bar: UnixMs, pub long: SideBar, pub short: SideBar }.
+- pub enum CoverageState (new) { Known, Unknown }.
+- pub fn on_event(&mut self, event: LiquidationEvent, now: UnixMs) (new).
+- pub fn on_hidden(&mut self, now) (new). pub fn reset(&mut self) (new). pub fn coverage_at(t, now) -> CoverageState (new). pub fn unknown_ranges(from, to, now) -> Vec<(UnixMs, UnixMs)> (new). pub fn bars(from, to, bar_ms, min_usd) -> Vec<BarLiquidations> (new). pub fn singles(from, to, min_usd) -> impl Iterator<Item=&Liquidation> (new). pub fn total_text(sum_usd: f64) -> String (new).
+
+ALGORITHM
+fn on_event(event, now):
+ 1. Connected{since, coverage}:
+      if coverage is Only(set) and ticker not in set: return (no coverage for us).
+      if the last span is open: keep it. Else push Span{from: since, to: None}.
+ 2. Disconnected(_): if the last span is open: last.to = Some(now).
+ 3. Liquidations(list): for l in list with l.ticker == self.ticker and l.notional_usd finite and > 0:
+      insert in time order (push_back when l.time >= last time; else binary insert).
+ 4. trim(now).
+
+fn trim(now):
+ 1. cutoff = now - RETENTION_MS.
+ 2. while front.time < cutoff: pop; retained_from = max(retained_from, its time).
+ 3. while len > MAX_EVENTS: pop front; retained_from = max(retained_from, its time).
+ 4. drop spans with to < cutoff; cut a span that starts before cutoff to from = cutoff.
+
+fn coverage_at(t, now):
+ 1. if retained_from = Some(r) and t <= r: Unknown.
+ 2. for span in coverage: end = span.to or now; if span.from <= t < end: Known.
+ 3. Unknown.
+
+fn unknown_ranges(from, to, now):
+ 1. Walk known spans within [from, to]. Return the gaps between them, and the gap before retained_from if it falls inside the range.
+
+fn bars(from, to, bar_ms, min_usd):
+ 1. For each event e with from <= e.time < to and e.notional_usd >= min_usd:
+      bar = e.time floored to bar_ms.
+      side = long if LiquidatedSide::Long else short.
+      count += 1; sum_usd += notional; if largest is None or notional > largest.0: largest = (notional, price). Ties keep the earlier event.
+ 2. Return bars in ascending order.
+ Edge: empty range or no events: empty Vec.
+
+fn singles(from, to, min_usd): events in range with notional >= min_usd. Used only when a bar is wider than BAR_EXPAND_PX (24 px) at the current zoom.
+
+fn total_text(sum): "at least $" + abbreviated sum (1,234,567 -> "1.2M"; 1,500 -> "1.5K"). Always the prefix.
+
+EDGE CASES
+- Event before since (connected later): kept, its time is Unknown (coverage_at).
+- Disconnected with no open span: no change.
+- Connect/disconnect at the same instant: zero-length span is allowed (from == to); it covers nothing.
+- Ticker change: reset(); old spans not reused.
+- Event notional 0, negative, NaN: not stored.
+- Hidden layout: on_hidden closes the span. Later Connected opens a new one.
+- Feed gap marker (Disconnected(GAP_REASON)): closes the span. Next Connected opens a new one.
+
+COST
+- Memory: at most 5,000 Liquidation values (about 60 bytes each) plus a few spans.
+- bars(): O(events in view). Zoomed out: aggregate; a per-bar cache is optional (not in this release).
+- singles(): only when the bar width is at least 24 px.
+- Per event: O(log n) insert in the usual case (push_back), trim O(popped).
+
+DO NOT CHANGE
+- The scanner path (market_scan.rs). Events for the scanner keep their current route.
+
+::end
+::node T13.2
+type: file_change
+path: data/src/chart/kline/chart_data.rs
+action: change
+source: T13
+content:
+CODE TODAY
+- :40 pub struct KlineData { series, indicator_host, base_ticker: TickerInfo, ... }. Constructor sets fields.
+
+CHANGE
+- New field liquidations: Option<LiquidationMarks> (new). None until the study is visible and the venue is in LIQUIDATION_VENUES.
+- pub fn ingest_liquidation(&mut self, venue: Venue, event: LiquidationEvent, now: UnixMs) (new): if liquidations is Some, call on_event(event, now). Ignore events when the chart ticker is not this one (the store also checks, L1).
+- pub fn set_liquidation_study(&mut self, enabled: bool, ticker: Ticker) (new): create or drop the store. Drop means no coverage is claimed.
+
+ALGORITHM
+1. Study on: create LiquidationMarks { ticker, empty, retained_from None }. The feed must also be asked for by market_intel (T13.3).
+2. Study off: drop the store. Tell market_intel to stop wanting the venue (if no other chart wants it).
+
+EDGE CASES
+- Two charts for the same ticker: each has its own store. Both get the same events (fan-out in dashboard, T13.5).
+
+COST
+- One store per chart with the study on.
+
+DO NOT CHANGE
+- Base series and its indicator frame.
+
+::end
+::node T13.3
+type: file_change
+path: src/market_intel.rs
+action: change
+source: T13
+content:
+CODE TODAY
+- :192-194 enum Action { OpenTicker(Ticker) }.
+- :213 struct Context<'a> { drawer: Option<DrawerKind>, demo: bool, ticker_info: &'a dyn Fn(&Ticker) -> Option<TickerInfo> }.
+- :629-635 fn liquidation_wanted(&self, venue) -> bool.
+- :973-996 update: Message::Liquidation handler: get_mut on self.liquidations (returns None for unwanted venues), Connected/Disconnected set the scanner feed, Liquidations go to scanner.ingest_liquidation_as_of.
+- :400-416 liquidation_subscription opens one stream per venue in self.liquidations.
+- :57 liquidation_covered(exchange).
+
+CHANGE
+- Context gets chart_liquidations: &'a [Ticker] (new): tickers of charts with the liquidation study on, in the active layout.
+- MarketIntel gets chart_liquidations: Vec<Ticker> (new), copied from Context in tick() (see :494).
+- liquidation_wanted(venue): add an OR term: chart_liquidations has any ticker whose exchange maps to this venue (use liquidation_covered and exchange().venue()).
+- Action gets a variant Liquidations { venue: Venue, event: LiquidationEvent } (new).
+- update, Message::Liquidation handler: keep the scanner call. Also return Some(Action::Liquidations { venue, event: event.clone() }) for the chart route. Clone cost: a Vec of events per batch (small; batches are small).
+- Note: the chart route must also run for venues only charts want. The `get_mut(&venue)?` at :975 already passes because liquidation_wanted now includes charts (tick creates the entry).
+- main.rs:622: handle Action::Liquidations by calling dashboard.ingest_liquidation(venue, event, now) (T13.5).
+- main.rs:872: fill chart_liquidations in the Context.
+
+ALGORITHM
+1. tick(now, ctx): self.chart_liquidations = ctx.chart_liquidations.to_vec(). Then the existing wanted loop adds or removes self.liquidations entries.
+2. Message::Liquidation: Connected/Disconnected: same as today (scanner). Liquidations: scanner as today, and return the chart Action.
+3. main.rs routes the Action to the dashboard. The dashboard routes to charts (T13.5).
+
+EDGE CASES
+- Demo mode: liquidation_wanted returns false (existing !demo). Charts get no events, and the study shows "no live feed in demo".
+- Replay mode: no live events. The study shows Unknown coverage.
+- Clock clamp: the chart gets events after clamp_to_clock, same as the scanner.
+- Venue not in LIQUIDATION_VENUES: no entry, no events.
+
+COST
+- One extra clone per batch (only when a chart wants the venue).
+
+DO NOT CHANGE
+- Scanner state, alert rules, market scan drawer behaviour.
+- LiquidationFeed fields.
+
+::end
+::node T13.4
+type: file_change
+path: data/src/chart/kline/studies.rs
+action: change
+source: T13
+content:
+CODE TODAY
+- :192 pub enum KlineStudy with variants (VolumeProfile, TpoProfile, ...). Fields use #[serde(default = ...)] or #[serde(default)].
+- :342 pub enum KlineStudyId. :352 KlineStudy::ALL: [Self; 10].
+
+CHANGE
+- Add variant KlineStudy::Liquidations { #[serde(default = "default_study_visible")] visible: bool, #[serde(default = "default_liquidation_min_usd")] min_usd: u64 } (new). default_liquidation_min_usd returns liquidation_marks::DEFAULT_MIN_USD (T13.1).
+- Add KlineStudyId::Liquidations (new).
+- KlineStudy::ALL: length 11, add the new variant with its defaults.
+- Study is disabled with a reason when the exchange is not in LIQUIDATION_VENUES (Hyperliquid, MEXC). The reason text: "no market-wide liquidation feed on this exchange".
+
+ALGORITHM
+- Saved settings: unknown variant in an old file: a load of an old file has no Liquidations variant, so nothing changes. A new file read by an old build: not supported (no downgrade promise).
+
+EDGE CASES
+- Old saved layouts load (serde defaults).
+- min_usd 0: all events shown. Clamp to at least 1,000 USD on load.
+
+COST
+- none.
+
+DO NOT CHANGE
+- Existing variants and their order. Existing KlineStudyId variants.
+
+::end
+::node T13.5
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T13
+content:
+CODE TODAY
+- :3061 ingest_live_trades (trade fan-out to panes). The fan-out for panes in the active layout is the model.
+- Dashboard holds the panes; the kline panes are in pane/content/kline.rs (KlineChart at :117).
+
+CHANGE
+- New fn ingest_liquidation(&mut self, venue: Venue, event: LiquidationEvent, now: UnixMs) (new). For each kline pane in the active layout whose base ticker's exchange venue is venue, call its chart.data.ingest_liquidation(venue, event.clone(), now) (T13.2). Only the active layout (D7). Not in demo or replay.
+- New fn liquidation_tickers(&self) -> Vec<Ticker> (new): tickers of kline panes in the active layout with the liquidation study on. Feeds Context.chart_liquidations (T13.3).
+
+ALGORITHM
+1. liquidation_tickers: collect base tickers of panes with the study visible, active layout only.
+2. ingest_liquidation: for each such pane whose base ticker matches the event ticker (the store checks anyway), call ingest.
+
+EDGE CASES
+- Two panes with the same ticker: both get the event.
+- Layout switch: the hidden pane's store on_hidden is called once (time of switch becomes a gap).
+
+COST
+- O(panes) per batch.
+
+DO NOT CHANGE
+- The trade and kline ingest paths.
+
+::end
+::node T13.6
+type: file_change
+path: src/widget/chart/kline/studies/liquidation_marks.rs
+action: new
+source: T13
+content:
+CODE TODAY
+new file. Sibling examples in src/widget/chart/kline/studies/ (big_trades.rs, liquidity_marks.rs) show the widget pattern. Read them before coding.
+
+CHANGE
+- fn paint_marks(frame, view, marks, min_usd): for each single event (zoomed in, bar width >= 24 px) draw a triangle at (time x, price y). Long: downward triangle. Short: upward triangle. Size: radius grows with sqrt(notional_usd), capped (starting values: min 3 px, max 18 px). Colour: long and short colour slots from the theme.
+- fn paint_bar_totals(frame, view, bars): zoomed out, one marker per bar: label with total_text(sum) and two small stacked triangles (count only in tooltip).
+- fn paint_coverage_strip(frame, view, marks): a thin strip under the chart. Known: plain. Unknown ranges (unknown_ranges): hatched. Label "feed off" in the hatch.
+- fn paint_volume_panel(frame, view, bars): the liquidation bar panel. Exact layout: src/widget/chart/kline/layout.rs :33 enum KlinePanelKind { PrimaryChart, Indicator }; :78 PanelLayoutTree::from_layout builds one PanelLayoutNode per panel; :94-100 panel_kind_for_index maps a PanelSpec to a kind. Add KlinePanelKind::Liquidations (new) at :33 and map the liquidation panel to it in :94-100. Its paint arm goes in src/widget/chart/kline.rs, next to the Indicator arm at :1357 (match on KlinePanelKind; :1124-1125 for mark kinds, :1496 and :1690 for panel filters: skip Liquidations where only Indicator panels are wanted). Panel spec: data/src/chart/kline/composition.rs :455 PanelSpec, with PanelId (:16) and PanelPresentation (:58, Plot|Table). Long and short stacked as sum_usd per bar, same time axis.
+- fn hover(view, pos, marks) -> Option<Tooltip>: nearest mark within 8 px: shows USD, side, time, price, and the note "lower bound: feed is throttled".
+- Legend line: "Liquidations: at least $X in view; feed throttled, totals are a lower bound".
+
+ALGORITHM
+1. Compute view from/to and bar_ms from the chart.
+2. If bar width < 24 px: singles() and paint_marks. Else: bars() and paint_bar_totals.
+3. Always paint the coverage strip.
+4. Paint the volume panel if the study has its panel on.
+
+EDGE CASES
+- No events in view and full coverage: legend "no liquidations in view" (not "zero"). Hatched strip shows coverage.
+- No coverage at all (feed never on): legend "no feed for this chart" and nothing painted.
+- Many events (5,000): bars() aggregates; no per-event paint above 2,000 marks (drop the smallest and say so in the legend).
+
+COST
+- Paint: O(marks in view). Cap 2,000 per frame. Bars: O(events in view).
+
+DO NOT CHANGE
+- The existing liquidity and big trade marks.
+
+::end
+::node T13.7
+type: file_change
+path: src/widget/chart/kline/studies.rs
+action: change
+source: T13
+content:
+CODE TODAY
+- Module list for chart study widgets (src/widget/chart/kline/studies.rs). Submodules include big_trades, liquidity_marks, nodes, readout, tpo, volume_profile.
+
+CHANGE
+- Add mod liquidation_marks; and wire the paint calls for KlineStudy::Liquidations in the study paint dispatch (the match on study kinds in this file).
+
+ALGORITHM
+- Dispatch: when the study is visible and the chart has a store, call the T13.6 functions.
+
+EDGE CASES
+- Study hidden: no paint, no cost.
+
+COST
+- none beyond T13.6.
+
+DO NOT CHANGE
+- Other study dispatch arms.
+
+::end
+::node T13.tests
+type: tests
+title: Liquidations on the chart tests
+content:
+T1. liquidation_marks.rs. Three events in one bar, all long, notionals 1,000, 2,000, 3,000 USD at prices 100, 101, 99: bars() gives count 3, sum 6,000, largest = (3,000, 99).
+T2. liquidation_marks.rs. An event 25 h old, now = event + 25 h: trim drops it; retained_from is set to its time.
+T3. liquidation_marks.rs. 5,001 events inside retention: len 5,000; the oldest is dropped; retained_from is the dropped one's time.
+T4. liquidation_marks.rs. Connected since 10:00. An event at 09:59 is kept; coverage_at(09:59) is Unknown; coverage_at(10:00) is Known.
+T5. liquidation_marks.rs. Disconnected at 10:05, Connected at 10:10: coverage_at(10:06) is Unknown; coverage_at(10:11) is Known.
+T6. liquidation_marks.rs. Events of 9,999 and 10,001 USD with min 10,000: bars() counts only the second; both stay in events.
+T7. liquidation_marks.rs. Connected with coverage Only({ETHUSDT}) while the store is for BTCUSDT: no span; coverage_at is Unknown everywhere.
+T8. liquidation_marks.rs. total_text(1_234_567.0) == "at least $1.2M"; total_text(1_500.0) == "at least $1.5K".
+T9. market_intel.rs (test). Chart wants BTCUSDT on Binance linear and no market-scan drawer: liquidation_wanted(Binance) is true; with demo true it is false.
+T10. market_intel.rs (test). A Liquidations batch for a venue wanted by the chart returns Some(Action::Liquidations) and still updates the scanner (existing scanner tests pass unchanged).
+T11. kline studies (test). Old saved settings with no Liquidations study load; the Liquidations study with min_usd 0 loads with min 1,000.
+T12. dashboard test. Two panes on BTCUSDT in the active layout get the event; a pane in a hidden layout gets none and its store records on_hidden time as a gap.
+
+::end
+::node T13.done
+type: acceptance
+title: Liquidations on the chart done when
+content:
+DONE WHEN
+- cargo test passes for data and the app crate. Clippy with no warnings. No function over 16 arguments.
+- Existing scanner and market scan liquidation tests pass unchanged.
+- Hyperliquid and MEXC charts show the study disabled with the reason. No events.
+- A layout saved before this change loads.
+- ON SCREEN (demo market): demo mode has no feed. Open a demo BTC chart, add the Liquidations study. Legend says "no live feed in demo". Coverage strip is hatched across the whole view. No marks.
+- ON SCREEN (live): open a Binance linear BTCUSDT chart in the Liquidity workspace, add Liquidations. Within 10 min, marks appear as triangles at the price and time of liquidations. Long marks point down, short marks point up. Legend starts with "at least". Zoom out: bars show totals with the "at least" prefix. Drag the strip: hatched areas match times when the feed was off.
+- LIVE CHECK (owner only): on a live feed for 2 hours, compare 3 liquidation events in the chart with the exchange's liquidation list for the same minute. Each event shown must exist on the exchange (count of shown events never higher than the exchange count). Disconnect the network for 60 s and return: the strip shows a hatched gap for those 60 s plus the reconnect delay.
+ROLLBACK
+- Turn the study off: the store is dropped, the venue is no longer wanted, the feed closes if no other chart or scanner wants it. Revert the commit: the new Action variant, study variant and widget file are removed; the scanner path stays.
+SETTINGS AND SAVED FILES
+- New saved study: KlineStudy::Liquidations { visible, min_usd } with serde defaults. Old files load.
+- Events are not saved to disk in this release.
+- No change to paper journal, config checksum or risk settings.
+
+::end

@@ -1,0 +1,410 @@
+::meta
+format: objectgraph-local-v1
+title: T09 Pattern Builder: rule-based signals on closed bars, paper-cost simulation, Signal Performance
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 3
+needs: T02, T08
+::end
+::node T09
+type: part
+title: Pattern Builder: rule-based signals on closed bars, paper-cost simulation, Signal Performance
+size: L
+files: data/src/pattern.rs (new), data/src/pattern/expr.rs (new), data/src/pattern/eval.rs (new), data/src/pattern/simulate.rs (new), data/src/lib.rs, src/screen/dashboard/pane/content/kline/pattern_editor.rs (new), src/widget/chart/kline/studies/pattern_marks.rs (new), src/screen/dashboard/pane/content/kline.rs, src/screen/dashboard/pane/content/kline/liquidity.rs (no change; see T08), data/src/performance_report.rs (from T02 patch, not on main), src/screen/dashboard/performance_view.rs (from T02 patch, not on main)
+content:
+WHAT THE TRADER GETS
+Build a signal from up to four conditions. Each condition compares two inputs (bar values, indicator outputs, constants, or the previous day or week profile POC and value area) with a maths step and a comparison. The conditions combine with AND, OR or groups, and can add an order-flow filter (stacked imbalance). The signal marks the chart and can raise a T08 alert. A simulation runs the signal over history with the paper account's fees and slippage, and shows the result in the results window as "Signal Performance", split into in-sample and last 30 percent out-of-sample. Nothing is traded and no order is sent. Signals use closed bars only, so the first trade is always the bar after the signal.
+
+ON MAIN TODAY
+- No pattern code exists (a grep for pattern in data/src and src finds only regex helpers and unrelated words).
+- Indicator outputs: data/src/chart/kline/indicators/core/runtime.rs IndicatorHost::output_value_for(id, channel_id, index) (558). Output identity: data/src/chart/kline/indicators/core/output.rs IndicatorOutputRef { instance_id, channel_id } (67). OutputValue (30: Number, Boolean, Ohlc, Range). OutputChannelSpec (15) has offset_bars: i32. A channel with offset_bars != 0 is drawn shifted; a positive shift would read the future, so the pattern refuses those channels (see GAP).
+- Warmup: indicator-engine/src/lib.rs warmup_bars (236).
+- Bar data: exchange/src/lib.rs Kline (1033: time, open, high, low, close, volume: Volume). Footprint: data/src/chart/kline/footprint.rs KlineTrades (336: trades map, poc, gapped), GroupedTrades (43: buy_qty, sell_qty, native_*, inferred_*). KlineDataPoint (data/src/chart/kline/bar.rs 11: kline, footprint). Trade count per bar: not stored on main (grep: none). KlineTrades.gapped (footprint.rs 342) is private; read it through the existing summary (footprint.rs 380, field incomplete).
+- Stacked imbalance: footprint.rs StackedImbalanceSide (726: Buy, Sell), StackedImbalanceLevel (782), StackedImbalanceConfig (751: min_ratio f64, min_volume Qty, min_consecutive_levels, diagonal_steps, zero_denominator_policy, include_inferred), stacked_imbalance_zones (1003). Series accessor: data/src/chart/kline/series.rs 553.
+- Profiles: data/src/chart/kline/studies/volume_profile.rs ProfilePeriod (254: Fixed(Timeframe), Session(SessionKind)), ProfileLevel (410), value_area(percent) (498) returns ProfileValueArea { vah, val, percent, volume, total_volume } (1021). Timeframe has D1 (exchange/src/lib.rs 88) and no W1. Weekly: SessionKind::Week (data/src/session.rs 26).
+- Costs: data/src/paper.rs PaperConfig (261): maker_fee_bps, taker_fee_bps, slippage_bps, spread_bps, order_latency_ms, ambiguous_bar_tie_break: PaperBarTieBreak (246: StopFirstPessimistic default, CancelAmbiguousExits, RejectBarOnAmbiguity). Contract multiplier: TickerInfo.contract_size (exchange/src/lib.rs 521, Option).
+- Research signals (Python/Freqtrade side): data/src/research/signals.rs has LookaheadStatus (71), evaluate_signals (863) and simulate (770). They use f64 money (CostModel in data/src/research.rs 144, ResearchBar::new takes f64 at research.rs 532). Do not reuse their money path. The lookahead status idea is reused.
+- Raw trades for replay fills: src/screen/dashboard/replay.rs and data/src/replay.rs (NormalizedEvent 372). T01 replay-from-date feeds old trades.
+- Results window: not on main. Created by T02 (patch: data/src/performance_report.rs with build(episodes, excursions, initial_cash_cents) and PerformanceReport; src/screen/dashboard/performance_view.rs with Tab enum). T09 needs T02 merged.
+- Journal episode type: data/src/journal.rs TradeEpisode (52), Excursion (173), EpisodeExcursion (182). Not touched by T09.
+- ATR: no helper on main (grep: none in data/src).
+- Pane settings are saved in layouts (src/screen/dashboard/pane/content/kline.rs). New fields need serde defaults.
+
+GAP
+- No condition language, no pattern type, no simulation, no pattern markers.
+- Indicator outputs with offset_bars != 0 are not refused anywhere (they are only drawn shifted).
+- No trade count per bar on main.
+- No ATR helper.
+
+DECISIONS
+- Closed bars only. Evaluate on the bar that just closed. Calculate on close is always on in simulation and alerts. The UI shows the switch locked on, with the reason, and the live forming bar shows a preview labelled "not a signal".
+- Profiles: the POC and value area used at bar i are those of the previous completed UTC day (daily) or previous completed week (weekly, SessionKind::Week). The current period is never used, because it is incomplete (look-ahead).
+- Edge trigger: each condition has On change (fires on false to true) or level mode. The first evaluated bar only primes, as in the alert engines.
+- Expression number types: Price and Qty inputs compare in integer atomic units (i64). Indicator outputs and percentages are f64. Money (P&L, fees, slippage) is integer cents. This is the only f64 exception and it never touches money.
+- Equality "=" on f64 uses tolerance 1e-9 times max(1, |a|, |b|).
+- Division by zero or a missing input: the condition is false for that bar, and the bar is counted as "no data".
+- Indicator outputs with offset_bars != 0 are refused at validation.
+- Trade count is not an input in this release. It is shown as "not available" in the picker (adding a counter to KlineTrades is a separate change).
+- Stops in ATR: ATR(14) Wilder on closed bars at the signal bar.
+- Simulation ignores live risk locks (T07) and does not call PaperEngine. It reads the PaperConfig numbers only. It is history, not a live account.
+- In-sample is the first 70 percent of bars by time, out-of-sample the last 30 percent. Entries are assigned to the part that holds their entry bar.
+- No parameter search in this part. If a user changes settings after seeing out-of-sample results, the run is flagged "tuned after out-of-sample".
+- Exits: stop, target, trailing stop, time window end, data gap. No exit signal.
+
+OUT OF SCOPE
+- Exit conditions, parameter optimisation, live order sending, trade count input, Python strategies (T18), OS notifications.
+
+::end
+::node T09.1
+type: file_change
+path: data/src/pattern.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub struct PatternDef (new, Serialize, Deserialize, Clone, PartialEq, #[serde(default)] on every field) { id: u64, name: String, conditions: [ConditionDef; 4] (slots may be disabled), combination: Combination, price_filter: Option<PriceFilter>, imbalance: Option<ImbalanceFilter>, plot: PlotSettings, alert: Option<AlertSettings>, simulation: SimulationSettings }.
+- pub struct ConditionDef (new) { enabled: bool, side: EventSide (new default Buy; EventSide is from data/src/event_alerts.rs, T08.1), input_a: Input, math_1: MathOp, input_b: Input, abs_ab: bool, logic: LogicOp, input_c: Input, math_2: MathOp, input_d: Input, abs_cd: bool, on_change: bool }.
+- pub enum Combination (new) { All, Any, Groups(Vec<Vec<u8>>) } (Groups: outer OR, inner AND, slot indexes 0 to 3).
+- pub struct PriceFilter (new) { min: Option<Price>, max: Option<Price> } (both optional, min <= max).
+- pub struct ImbalanceFilter (new) { side: Option<StackedImbalanceSide> (None = either), min_ratio_pct: u32 (default 300), min_volume_diff: Qty, include_zero: bool, min_levels: u32 (default 3), include_inferred: bool }.
+- pub struct PlotSettings (new) { shape: MarkerShape (new: ArrowUp, ArrowDown, Circle, Diamond), buy_colour: [u8; 4], sell_colour: [u8; 4] } (colours as the chart's existing colour type, name it before build).
+- pub struct AlertSettings (new) { enabled: bool, cooldown_ms: u64, repeat: bool }. Sends T08 Signal events.
+- pub struct SimulationSettings (new) in pattern/simulate.rs, referenced here.
+- pub struct PatternSet (new, Default) { defs: Vec<PatternDef>, next_id: u64 }. Limit 8 patterns per pane (new constant MAX_PATTERNS = 8).
+- pub fn validate(def: &PatternDef, ctx: &ValidationContext) -> Result<(), PatternError> (new). PatternError (new enum) variants: NoEnabledCondition, InputOff, MissingIndicator(IndicatorInstanceId), FutureOffset(channel), BadPriceRange, BadRatio, BadLevels, BadSimulation(String).
+- ValidationContext (new) { indicators: &dyn Fn(IndicatorOutputRef) -> Option<IndicatorOutputInfo> } where IndicatorOutputInfo { offset_bars: i32, value_type: OutputValueType }.
+
+ALGORITHM (validate)
+1. At least one enabled condition, else NoEnabledCondition.
+2. Each enabled condition: every input is not Off. Else InputOff.
+3. Every IndicatorOutput input resolves to a channel: missing -> MissingIndicator. offset_bars != 0 -> FutureOffset. value_type must be Number, else refuse.
+4. Combination Groups: every slot index is an enabled condition, no empty group.
+5. Price filter min <= max. Ratio pct 100 to 10,000. min_levels 1 to 10. min_volume_diff >= 0.
+6. Simulation settings validated by simulate.rs.
+
+COST
+- Validation runs on edit only. Storage: a few hundred bytes per pattern.
+
+DO NOT CHANGE
+- Any other pane or chart type. The PatternSet is one field of the kline pane config.
+
+::end
+::node T09.2
+type: file_change
+path: data/src/pattern/expr.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file. Reference enums: data/src/chart/kline/indicators/core/output.rs (OutputValueType 6). IndicatorInstanceId (data/src/chart/kline.rs 357).
+
+CHANGE
+- pub enum Input (new, Clone, PartialEq, serde) {
+    Off,
+    Reference { field: RefField, offset_bars: u16 },   // 0 = this bar, N = N bars back (max 500)
+    Indicator { output: IndicatorOutputRef, offset_bars: u16 },  // offset_bars here is a look-back, never forward
+    Constant(f64),
+    DailyProfile(ProfileField),
+    WeeklyProfile(ProfileField),
+  }
+- pub enum RefField (new, Copy) { Open, High, Low, Close, Volume, Delta, AskVolume, BidVolume }. TradesCount is not in this release.
+- pub enum ProfileField (new, Copy) { Poc, Vah, Val }.
+- pub enum MathOp (new, Copy) { None, Add, Sub, Mul, Div }.
+- pub enum LogicOp (new, Copy) { Lt, Le, Eq, Ge, Gt, Ne }.
+- pub enum Value (new, Copy) { Price(i64 units), Qty(i64 units), Number(f64) }. Price and Qty as integer units for exact comparison; Number for indicators, constants and ratios.
+
+ALGORITHM (type rules)
+1. Reference Open, High, Low, Close: Value::Price.
+2. Reference Volume, AskVolume, BidVolume: Value::Qty. Delta: Value::Qty, signed (buy minus sell).
+3. Indicator and Constant: Value::Number.
+4. Profile fields: Value::Price.
+5. Math between like types:
+   - Price with Price: Add, Sub give Price (units checked for overflow; overflow = no data). Mul, Div give Number (units as f64 ratio).
+   - Qty with Qty: same as Price.
+   - Number with anything: Number (converts Price and Qty units to f64 by the unit scale).
+   - Mixed Price and Qty: not allowed in validation (refused as a type error). Pattern builder shows it under Input A.
+6. MathOp None: the input value unchanged.
+7. Div by zero: no data (see eval).
+8. Abs applies after the math step: value = |value| when abs flag set.
+9. Comparison: both sides must have the same type family after math (Price vs Price, Qty vs Qty, or Number vs Number). Else type error at validation.
+10. Eq with Number: |a - b| <= 1e-9 * max(1, |a|, |b|). With Price or Qty: exact integer equality.
+
+COST
+- O(1) per evaluation. The enum is a few words.
+
+DO NOT CHANGE
+- Price and Qty types (exchange/src/unit). Use their existing accessors for units and scale.
+
+::end
+::node T09.3
+type: file_change
+path: data/src/pattern/eval.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub struct BarInput (new, Copy) { time: UnixMs, open, high, low, close: Price, volume: Qty, delta: Qty, ask: Qty, bid: Qty, footprint_present: bool, gapped: bool }. Read from KlineDataPoint (bar.rs 11) and GroupedTrades sums (footprint.rs 43). gapped comes from the footprint summary (footprint.rs 380), since the field is private.
+- pub struct BarHistory (new) holds the last 501 BarInput values (ring) and the indicator lookup (IndicatorHost::output_value_for, closed index only) and the profile lookup (ProfileLevels per completed day and week, precomputed, read by bar time).
+- pub struct ProfileLevels (new, Copy) { poc, vah, val: Option<Price> } for the completed period.
+- pub struct PatternState (new, Default) { per condition: prev_holds: bool, primed: bool; last_bar: Option<UnixMs>; last_fire: Option<UnixMs> }.
+- pub enum BarOutcome (new) { Signal { side: EventSide, price: Price, bar_time: UnixMs }, None, NoData { reason: &'static str } }.
+- pub fn evaluate_closed_bar(def: &PatternDef, hist: &BarHistory, state: &mut PatternState, now_bar_index: usize) -> BarOutcome (new).
+- pub fn check_no_lookahead(def, bars: &[BarInput], sample_indexes: &[usize]) -> LookaheadResult (new) { Clean, Failed { bar: usize }, NotRun }.
+
+ALGORITHM (evaluate_closed_bar)
+1. bar = hist.bar(now_bar_index). If bar.gapped or !footprint_present while an order-flow input or the imbalance filter is used: NoData "no footprint on this bar". Price-only inputs still work.
+2. For each enabled condition slot k (0..3):
+   a. Resolve input_a..input_d for this bar index. Any input with no data (missing indicator value, warmup, missing profile, divide by zero, overflow) -> holds_now = false and mark no_data for the bar.
+   b. left = math_1(a, b) then abs if abs_ab. right = math_2(c, d) then abs if abs_cd.
+   c. holds_now = compare(left, logic, right).
+   d. If on_change: fire_k = holds_now && !state[k].prev_holds, only when state[k].primed. Else fire_k = holds_now.
+   e. state[k].prev_holds = holds_now; primed = true. Primed is set on the first call per condition, so the first bar only primes.
+3. Combine: All -> AND of fire_k for enabled k. Any -> OR. Groups -> OR over groups of AND over the group's slots.
+4. Price filter: signal requires bar.close inside [min, max] when set.
+5. Imbalance filter: when set, stacked_imbalance_zones (footprint.rs 1003) on this bar with the StackedImbalanceConfig built from the filter (min_ratio = min_ratio_pct / 100, min_volume = min_volume_diff, min_consecutive_levels = min_levels, include_inferred, zero policy qualifies zero opposite volume when include_zero). Require a zone on the wanted side (any side when side is None).
+6. If combined and filters pass: Signal. side = the side field of the first firing condition in slot order (ConditionDef.side, T09.1).
+7. Alert: a Signal outcome goes to T08 (SourceEvent::Signal { source_id: def.id, side, price, bar_time }) when alert.enabled, and cooldown applies (T08 engine handles it).
+8. Edge: the same closed bar evaluated twice (same bar_time, restart replay): return the same outcome, no state change (last_bar guard).
+
+ALGORITHM (check_no_lookahead)
+1. For each sampled index i (up to 200, spread evenly over the history, including the last 10 bars): evaluate on the full data and on data truncated at i (bars 0..=i only). Compare the outcome at i.
+2. Any difference: Failed { bar: i }.
+3. The run is trusted only when Clean. The result shows "look-ahead check failed at bar i; not evidence" otherwise (same idea as LookaheadStatus in research/signals.rs 71).
+
+COST
+- Per closed bar: O(enabled conditions) times a constant (4 inputs). Indicator and profile lookups O(1). Imbalance zones: O(levels in the bar).
+- Full history of 100,000 bars: about 4 times 100,000 condition evaluations, a few milliseconds in release.
+- Memory: BarHistory 501 bars (about 40 KB) plus profile table (one entry per day or week).
+
+DO NOT CHANGE
+- Footprint, indicator runtime and the chart's own drawing code.
+
+::end
+::node T09.4
+type: file_change
+path: data/src/pattern/simulate.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file. Costs source: data/src/paper.rs PaperConfig (261) and PaperBarTieBreak (246). Contract size: TickerInfo.contract_size (exchange/src/lib.rs 521). Results shape: performance_report.rs (T02 patch, not on main).
+
+CHANGE
+- pub struct SimulationSettings (new, Serialize, Deserialize, #[serde(default)]) {
+    entry: EntryMode (Market | Limit { offset_ticks: i32 (-20..=20), expiry_bars: u16 (1..=50) }),
+    window: Option<TimeWindow> (new) { start_min_utc: u16, end_min_utc: u16, clock: Clock (Utc | NewYork) },
+    stop: StopRule (Ticks(u32) | Percent(u32 bps) | Atr { mult_tenths: u16 }),
+    trail: Option<Trail> { trigger_ticks: u32, distance_ticks: u32 },
+    target: Option<TargetRule> (Ticks(u32) | RMultiple(u16 tenths)),
+    contracts: Qty,
+    tie_break: PaperBarTieBreak (default StopFirstPessimistic),
+  }
+- pub struct SimulatedTrade (new) { side, entry_time: UnixMs, entry_price: Price, exit_time, exit_price: Price, qty: Qty, gross_pnl_cents: i64, fees_cents: i64, slippage_cents: i64, net_pnl_cents: i64, planned_risk_cents: i64, r_multiple_tenths: i64, exit_reason: ExitReason (Stop, Trail, Target, Window, Gap), fill_mode: FillMode (Trades, Bar), sample: Sample (InSample, OutOfSample) }.
+- pub struct RunRecord (new) { source_note: String, range: (UnixMs, UnixMs), fee_bps_taker: u32, fee_bps_maker: u32, slippage_bps: u32, spread_bps: u32, settings_hash: u64, trusted: bool (true only when check_no_lookahead is Clean, T09.3), tuned_after_oos: bool, trades: Vec<SimulatedTrade>, warnings: Vec<String> }.
+- pub fn simulate(def_sim: &SimulationSettings, bars: &[BarInput], signals: &[(usize, EventSide, Price)], cfg: &PaperConfig, ticker: &TickerInfo, trades_for_bar: Option<&dyn Fn(usize) -> Option<&[Trade]>>, split_index: usize) -> RunRecord (new).
+- pub fn atr14(bars: &[BarInput]) -> Vec<Option<Price>> (new): Wilder ATR, index i uses bars 0..=i.
+- Signals list: produced by evaluate_closed_bar over the history (one signal per bar index at most).
+
+ALGORITHM (simulate)
+1. Validate settings: contracts > 0; stop > 0; target and trail values >= 1 tick; limit offset in range. Failure -> RunRecord with warnings and no trades.
+2. Ticks are converted to Price with TickerInfo.min_ticksize times the tick multiple (integer). Percent uses bps of entry price (integer). Contract size: TickerInfo.contract_size, None means 1.
+3. Walk closed bars in time order. State: flat or in position (side, qty, entry, stop, target, trail state, best price, entry bar index). One position at a time.
+4. Flat with a signal at bar s (closed): place the entry order at the close of bar s.
+   a. Market: fills at open of bar s+1 (first bar after the signal). Price = open + side slippage (slippage_bps) + half spread (spread_bps / 2), worse side. Fee = taker_fee_bps on notional.
+   b. Limit: buy price = close of s minus offset_ticks x tick; sell price = close plus offset_ticks x tick. A positive offset is a deeper pullback (better price, fewer fills). Working for expiry_bars bars starting at bar s+1. Fill on bar j when a buy limit has open <= L (fill at open) or low < L (fill at L). A bar that only touches L does not fill, because the queue is unknown. With trades for the bar, a trade below L is needed. Sell mirror. Fee = maker_fee_bps. No slippage on limit fills.
+   c. Expiry: unfilled after expiry_bars: cancel, no trade.
+5. Signals while in position: ignored (skipped counter in warnings).
+6. Window: an entry is allowed only when its fill bar time is inside the window. A position still open at the window end exits at the close of the last bar inside the window (exit_reason Window).
+7. Stop and target levels set at fill: stop = entry -/+ stop distance (Atr uses ATR14 at the signal bar s, not the fill bar). Target = entry +/- target distance. R = stop distance. planned_risk_cents = qty x stop distance x contract size, in cents.
+8. The fill bar itself: check the stop on it (when low <= stop for a long, exit at the stop on that bar). Never give the target on the fill bar of a limit entry from bar data, because the order inside the bar is unknown; with trades, walk the trades after the fill. Then each later bar j:
+   a. Trail: when best favourable excursion >= trigger_ticks, stop = max(stop, best - distance) for longs (min for shorts). Never loosens.
+   b. Both stop and target inside the bar range: resolve by tie_break. StopFirstPessimistic: stop fills. CancelAmbiguousExits: no exit on this bar, the position is closed at the bar close with exit_reason Stop and a warning counter. RejectBarOnAmbiguity: the run stops with a warning.
+   c. Stop only inside range: exit at stop, or at open when the bar gaps through it (worse price). Fee taker_fee_bps and slippage_bps on the exit.
+   d. Target only inside range: exit at target (limit, maker fee). A gap through the target fills at open (better price), as paper does.
+   e. Fill mode: when trades_for_bar gives trades for bar j, walk them in time order to find the first trade at or beyond the level. Use that trade price as the exit price and FillMode::Trades. Without trades, FillMode::Bar.
+9. Gap: when a bar index is missing (time gap larger than 2 bars of the timeframe), close the position at the last known close with exit_reason Gap and a warning. Entries are not placed across a gap.
+10. P&L: gross = (exit - entry) x qty x contract size for longs, reversed for shorts, in cents (integer, rounded half away from zero). fees = fee bps x notional each side. slippage_cents is the cost of slippage and spread vs the bar price. net = gross - fees - slippage (slippage is already included in the fill price, so it is reported, not subtracted again: net = gross - fees).
+11. r_multiple = net / planned_risk (tenths, integer). Planned risk 0: r is None.
+12. Sample: a trade is InSample when its entry bar index < split_index, else OutOfSample. split_index = 70 percent of the bar count.
+13. Warnings: fewer than 100 trades -> "under 100 trades: not evidence". Gaps, ambiguous bars and skipped signals are counted.
+14. Result: RunRecord with trades and warnings. The T02 window receives one adapter per sample: TradeEpisode values (journal.rs 52) with synthetic ledger indexes that are never written to the paper journal.
+
+COST
+- Per bar: O(1) for flat or in position, plus the trade walk only when trades exist for that bar.
+- Per run: O(bars). 100,000 bars: a few milliseconds in release.
+- Memory: the trade list (about 150 bytes per trade).
+
+DO NOT CHANGE
+- PaperEngine, PaperConfig fields, the paper ledger and its journal. The simulation reads numbers only.
+
+::end
+::node T09.5
+type: file_change
+path: data/src/lib.rs
+action: change
+source: T09
+content:
+CODE TODAY
+- pub mod alerts; (2), pub mod chart; (5), pub mod panel; (14), pub mod session; (23).
+
+CHANGE
+- Add pub mod pattern; with the other pub mod lines.
+
+ALGORITHM AND COST: none. DO NOT CHANGE: every other module line and public name.
+
+::end
+::node T09.6
+type: file_change
+path: src/screen/dashboard/pane/content/kline/pattern_editor.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file. The kline pane is src/screen/dashboard/pane/content/kline.rs. Drawing toolbar pattern: src/screen/dashboard/pane/content/kline/drawing.rs (DrawingMessage).
+
+CHANGE
+- pub enum PatternMessage (new) { Select(u64), Add, Remove(u64), Edit { id, change: PatternChange }, Validate(u64), RunSimulation(u64), Close }.
+- pub enum PatternChange (new) covers one field: ConditionEnabled(slot, bool), ConditionInput(slot, which: A|B|C|D, Input), ConditionMath(slot, which, MathOp), ConditionAbs(slot, which, bool), ConditionLogic(slot, LogicOp), ConditionOnChange(slot, bool), Combination(Combination), PriceFilter(Option<PriceFilter>), Imbalance(Option<ImbalanceFilter>), Plot(PlotSettings), Alert(Option<AlertSettings>), Simulation(SimulationSettings).
+- pub fn view(state: &PatternUiState (new), set: &PatternSet) -> Element (new). Left list: Condition 1 to 4 (Enable, Input A, Math operator 1 (None + - * /), Input B, Abs(AB), Logic operator (< <= = >= > !=), Input C, Math operator 2, Input D, Abs(CD), On change). Then Combination settings, Imbalance filter, Plot settings, Alert settings, Simulation. Each input picker lists: Off, Reference (field and this bar or N back), Indicator output (instance and plot), Constant, Daily profile (POC, VAH, VAL), Weekly profile (POC, VAH, VAL). Trades count is shown greyed as not available.
+- Calculate on close switch: shown on, disabled, with the text "Signals use closed bars only".
+- Messages are emitted to the pane; the pane applies them to PatternSet and validates (T09.1).
+
+ALGORITHM (editing)
+1. Each PatternChange replaces one field. Validate after every change (T09.1 validate). Errors show under the field; the pattern stays but its simulation is greyed out.
+2. Remove: deletes the pattern and its markers. Undo is not in this release.
+3. Max 8 patterns per pane. Add with 8 patterns: refused with a notice.
+4. Input picker: an indicator output list only shows channels with offset_bars = 0 and value_type Number.
+5. Edge: an indicator removed from the chart: the input shows "missing indicator" and the pattern is disabled until fixed.
+
+COST
+- Editing: validation O(1) per change. The panel is not drawn when closed.
+
+DO NOT CHANGE
+- The drawing toolbar and the chart's own studies panel.
+
+::end
+::node T09.7
+type: file_change
+path: src/widget/chart/kline/studies/pattern_marks.rs
+action: new
+source: T09
+content:
+CODE TODAY
+new file. Marker drawing pattern to follow: src/widget/chart/kline/studies/liquidity_marks.rs (existing study marks on the chart).
+
+CHANGE
+- pub struct PatternMarks (new) { list: Vec<(UnixMs, EventSide, Price, u64 pattern id)>, cap: usize (new, 2,000) }.
+- pub fn draw(...) (new): one marker per signal bar, placed at the bar high for sell and low for buy, shape and colour from PlotSettings. Simulation trades: entry arrow in the same colour, exit small square (win green, loss red) when shown.
+
+ALGORITHM
+1. A new closed bar produces at most one marker per pattern. The list is append-only in bar order, dropped from the start past cap (oldest first).
+2. Markers are rebuilt when the pattern changes or the series reloads (not every frame).
+3. Edge: a marker on a gapped bar is drawn with a hollow shape (no footprint). Simulated trades are shown only in the simulation view.
+
+COST
+- Draw: O(visible markers). Rebuild: O(bars) once per change. 2,000 markers at most.
+
+DO NOT CHANGE
+- Other studies (big trades, liquidity marks, footprint).
+
+::end
+::node T09.8
+type: file_change
+path: src/screen/dashboard/pane/content/kline.rs
+action: change
+source: T09
+content:
+CODE TODAY
+- KlineChart (src/screen/dashboard/pane/content/kline.rs 117) holds drawings: DrawingState (125). The saved chart config is data/src/chart/kline.rs Config (1307): serde with deny_unknown_fields, a settings snapshot, drawings, and other fields. Closed bars arrive through the pane's kline update path.
+
+CHANGE
+- New field patterns: PatternSet (new) on the saved chart Config (data/src/chart/kline.rs 1307), #[serde(default, skip_serializing_if = PatternSet::is_empty)] so old layouts load and a chart with no patterns saves exactly as today.
+- New pane field pattern_states: Vec<PatternState> (new, not saved), pattern_marks: PatternMarks (new, not saved).
+- On each closed bar (live or replay): for each pattern, evaluate_closed_bar (T09.3). Signal -> pattern_marks push, and dashboard.push_event(ticker, SourceEvent::Signal { ... }) (T08.11) when the alert is enabled.
+- Simulation: RunSimulation runs simulate (T09.4) on the loaded history and shows the result in the results window (T09.9).
+
+ALGORITHM
+1. On a closed bar: if the pattern set is empty, nothing runs (cost zero).
+2. For each enabled pattern: evaluate_closed_bar with the BarHistory of this pane. NoData: count, no marker.
+3. Live forming bar: a preview only (no marker, no alert, no state change). Shown in the editor as "preview".
+4. Replay: the same evaluation, but Signal events go to the alert engine only in live mode (T08 says replay never feeds event rules). Markers still draw in replay.
+5. Restart or series reload: pattern_states reset. The first closed bar primes (no signal from the priming bar).
+6. Edge: the pane changes ticker or timeframe: pattern_states and marks cleared, BarHistory reloaded.
+
+COST
+- Per closed bar: O(patterns x 4 conditions). Zero when no patterns.
+- Memory: BarHistory 501 bars per pane (T09.3).
+
+DO NOT CHANGE
+- Footprint rendering, DrawingState, the chart's other studies, the pane's saved fields that exist now.
+
+::end
+::node T09.9
+type: file_change
+path: data/src/performance_report.rs
+action: change
+source: T09
+content:
+CODE TODAY
+- Not on main. Created by the T02 results-window patch (/mnt/project-files/terminal-plan-2026-12-31/unfinished-code/results-window.patch): build(episodes, excursions, initial_cash_cents) -> PerformanceReport (closed trades, all, long, short, equity, by_symbol). Tabs in performance_view.rs: Tab enum with Statistics, Trades, Symbols, Chart, Time.
+
+CHANGE
+- Add an adapter (new): fn from_simulated(trades: &[SimulatedTrade], sample: Sample, initial_cash_cents: i64) -> PerformanceReport. It builds TradeEpisode values (journal.rs 52) with synthetic open_ledger_index values (a counter from 1). These are never written to the paper journal.
+- Add a Signal Performance tab to the T02 window: a Tab::Signals variant (new) in src/screen/dashboard/performance_view.rs. The tab shows: sample switch (In-sample, Out-of-sample, All), trust badge (Trusted or the failure text), warning line (under 100 trades), per-pattern table (N, win rate, average R, expectancy after costs), and the trade list.
+
+ALGORITHM
+1. from_simulated: one ClosedTrade per SimulatedTrade of the chosen sample. Excursion data: none (shown as "n/a").
+2. The tab hides numbers when trusted is false. It shows the failure text instead.
+3. Sample switch recomputes from the stored RunRecord (no new simulation).
+4. Edge: zero trades in a sample: the table shows "no trades" and no averages.
+
+COST
+- Adapter O(trades). Tab rebuild on switch only.
+
+DO NOT CHANGE
+- The T02 tabs (Statistics, Trades, Symbols, Chart, Time) and their columns.
+
+::end
+::node T09.tests
+type: tests
+source: T09
+content:
+1. Edge trigger. One condition: Close > constant 100.00 with On change, closes 99.0, 100.5, 101.0, 99.5, 100.2. Expected: signals on bars 2 and 5 only (prime on bar 1). File: data/src/pattern/eval.rs test module (new).
+2. Math and abs. A = Close 99.0, B = Open 101.0, math Sub, Abs(AB) on: left |99 - 101| = 2.00. C = Constant 2.00, D = Constant 0.00, math Add, logic Eq. Expected: holds true. File: data/src/pattern/expr.rs test module (new).
+3. Division by zero. A = Volume 0, B = Volume 0, math Div. Expected: holds false, bar counted as no data, no panic. File: data/src/pattern/eval.rs.
+4. Type refusal. A = Price Close, B = Volume (Qty). Math Add. Expected: validation error (type mismatch). File: data/src/pattern.rs test module (new).
+5. Future offset refusal. Indicator input with offset_bars 2. Expected: FutureOffset error. File: data/src/pattern.rs.
+6. Daily profile uses the completed day. Bars on day 1 and day 2. On day 2 bar 1, Daily POC must equal day 1 POC (not day 2 so far). Expected: value equals day-1 POC. File: data/src/pattern/eval.rs.
+7. Combination groups. Groups [[0,1],[2]] with slots 0 true, 1 false, 2 true: result true. With slot 2 false: result false. File: data/src/pattern/eval.rs.
+8. Imbalance filter. A bar with a buy stacked zone of 3 levels, min levels 3, min ratio 300 percent. Expected: signal. The same bar with 2 levels: no signal. File: data/src/pattern/eval.rs.
+9. Simulation, stop first. Tick 0.01. Long market entry at next open 100.00, stop at 99.99 (1 tick below), target at 100.01 (1 tick above). Next bar range 99.98 to 100.02 (both levels hit). Tie break StopFirstPessimistic. Expected: exit at stop, exit_reason Stop, fill_mode Bar. File: data/src/pattern/simulate.rs test module (new).
+10. Simulation, no look-ahead. A signal on the last bar of a truncated history gives no trade. Expected: no entry (no next bar). File: data/src/pattern/simulate.rs.
+11. Simulation, costs. Gross 500 cents, taker fee 10 bps on notional 10,000 cents each side. Expected: fees 20 cents, net 480 cents, r per planned risk. File: data/src/pattern/simulate.rs.
+12. Look-ahead check. A pattern that reads Close of bar i+1 (a forced test input) is caught: check_no_lookahead returns Failed at the first differing bar. Expected: Failed. File: data/src/pattern/eval.rs.
+::end
+::node T09.done
+type: acceptance
+source: T09
+content:
+Done when:
+- Tests 1 to 12 pass. All twelve fail before the change (no code exists).
+- Depends on T02 (results window), T08 (EventSide and Signal events), and T01 for replay trades (the trade-fill path can be off until T01 is in).
+- On screen, demo market: open the Liquidity workspace chart of the demo ticker. Open the pattern editor. Set Condition 1: Close > Constant 100, On change. Set the plot to a red down arrow. Markers appear on closed bars where the rule fires, and none on the forming bar except the "preview" label. Run the simulation with market entry and a 10-tick stop. Open the results window, tab Signal Performance: trust badge, sample switch, the warning "under 100 trades" when under 100.
+- Live check (owner only): on a live market, one pattern with a footprint filter. Markers appear only on closed bars. T08 alert fires once per signal within the cooldown.
+- Rollback: an older build refuses a chart config that has patterns, because Config uses deny_unknown_fields (chart kline.rs 1306). Old layouts still load in the new build. Owner decides: accept that rollback needs the patterns removed first, or add a version bump in a later part.
+settings or saved-file effects:
+- Chart config gains patterns (default empty). Layouts saved before T09 open with no patterns. A layout with patterns cannot be opened by a build from before T09 (see rollback).
+- No change to the paper journal or its checksum (the simulation uses synthetic indexes in memory only).
+- No change to the alerts file except the T08 Signal rules.
+open_points:
+- Trade count per bar is not on main. Decide whether to add the counter to KlineTrades (a footprint change) before a count input is offered.
+- The "On change" default for new conditions (on) and the default cooldown (60 s) to be tuned in the live check.
+- The weekly profile uses the Monday-start week (SessionKind::Week); confirm that the trader expects Monday, not Sunday.
+::end

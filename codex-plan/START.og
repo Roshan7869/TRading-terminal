@@ -1,0 +1,59 @@
+::meta
+format: objectgraph-local-v1
+title: FlowSurface Codex execution loop
+base: 1853a74f67a88fa224b03e4109e06b2fad450642
+status: planned
+::end
+::index
+START | procedure | supervisor | entry | Begin or resume
+LOOP | procedure | supervisor | execution | Dispatch and acceptance
+BUDGET | procedure | supervisor | models | Spend and escalation
+CORRECTIONS | decision | supervisor | overrides | Reconciliation with older specifications
+RECEIPT | procedure | supervisor | evidence | Durable handoff
+::end
+::node START
+type: procedure
+content:
+Codex supervisor prompt — Read START.og and queue.og. Run the earliest ready group using LOOP and BUDGET. Read REMAINING.og first. Resume at CLOSE36 when the recorded hashes match. On drift recheck affected STREAM cards. Continue through accepted groups until blocked or the requested milestone is complete. Report measured progress, remaining blockers and evidence paths. Planning alone grants no publication, real installation or trading authority.
+queue.og controls order. OPEN authorizes dispatch after all requires IDs pass. The paired acceptance node joins every listed in-scope file, including checks. Backfill has its own gate. files/<group>.og is the path allowlist. Read the corresponding detailed desktop.og, stream.og, visual.og or parts/T*.og sections. Earlier prerequisites in those sources are minimums. The serial queue adds conservative integration order. D08/D09 baseline checks are callable recipes, not prerequisites for starting D01.
+Pin git rev-parse HEAD, origin/main and working tree status. On drift compare changed files and revalidate affected anchors, tests and consumers before editing. Preserve original worktrees and user data. Work from an isolated branch with separate writer worktrees. Compare the old patches inside ~/Downloads/terminal-plan.zip only as references. Never apply either wholesale. Record all candidate SHA and diff hashes. No AGY dependency.
+::end
+::node LOOP
+type: procedure
+content:
+1. Supervisor maps callers, persisted formats, new modules and tests at pinned SHA. Mark already satisfied requirements verified only with evidence. For a missing path or unlisted necessary consumer, amend scope and dependencies before assigning. A check card is read-only. A new path already present becomes a review.
+2. Freeze interfaces and independent expected examples first. Assign one fixture author to demonstrate a failing case plus passing control. For baseline checks and performance work capture existing behavior instead. Record the exact test location. If the test needs a new file, add a card. No manufactured failures.
+3. Four active slots including supervisor. Run at most two disjoint writers and one independent verifier. Consult locks.og for the 168 path histories. Lock each canonical repo path, including tests, manifests and generated inputs. Keep overlapping paths with one owner. Group tightly coupled files under one task. Within a group implement data and compatibility first, producers next, UI consumers last. Wire modules in the same compiling patch. Serialize shared dashboard, paper, liquidity and journal edits. The previous writer field aids navigation. Always read the latest integrated version, including BACKFILL before R3.
+4. Worker prompt — At <sha> own only <IDs and paths>. Implement <specific requirement> preserving <invariants>. Read <nodes> and direct callers. Run <focused test> and negative control. Return RECEIPT and stop on scope drift. No other files, full builds, external actions or further delegation.
+5. Integrate one diff at a time into isolated candidate. Reject unlisted edits. One Cargo build group with two jobs. Require nonzero tests and check new ignores. Fresh reviewer receives frozen diff, original requirement and fixtures without writer conclusions. Try a counterexample and inspect all consumers. FIX returns only the failing trace to the writer. After two attempts escalate to Astra. On third failure quarantine, record blocker and invalidate downstream receipts. Never reset the user's checkout.
+6. Supervisor reruns focused checks on combined tree, git diff --check and applicable CI checks. Run full D08 at group freeze, measure D09 at release gates. Require screenshots for UI changes. Accept only CLEAN independent review plus evidence. Keep each feature as a separate reviewable change. Wait for merged prerequisites where required by the feature plan. On regression restore prior isolated candidate, keep journals and recordings read-only. Continue independent read-only preparations while blocked.
+::end
+::node BUDGET
+type: procedure
+content:
+Initial soft per-assignment planning budgets, total input plus output tokens including tools. These are estimates, not measured prices, runtime limits or claims about model throughput. Use short extracts and one diff per reviewer. Do not send full archives. Group adjacent low-risk checks. At 75% summarize remaining work and request supervisor reallocation. Never shorten correctness checks to meet budget.
+gpt-5.6-luna | 3000 | expected transcript and inventory checks
+gpt-6-luna | 5000 | caller mapping, fixtures and isolated verification
+gpt-6-sol | 7000 | regression scripts and deterministic negative controls
+gpt-6.1-sol | 9000 | bounded implementation after interface freeze
+gpt-6.1-terra | 8000 | screenshots, GUI comparison and interaction evidence
+gpt-6.2-sol | 14000 | cross-module code and escalated implementation
+gpt-6-astra | 12000 | independent regression and compatibility review
+gpt-6.2-astra | 18000 | design approval and independent review of financial state, concurrency, recovery, installers and migrations
+gpt-6.3-astra | 20000 | supervisor per group, arbitration, final acceptance
+Default to the file worker. Override to 6.2-sol for complex code including fill logic, exchange normalization, path ownership, statistical methods or serialization. Require both Astra reviews for these changes. Use different fresh contexts even on retries. If a model is unavailable, move up a tier and log the change. Track observed consumption separately from estimates, including rejected work. Use unknown when usage is unavailable. Review average tokens per accepted task and repair rate after each group. Shift routine tasks down only after two clean comparable trials. Escalate immediately on ambiguous invariants or repeated failures.
+::end
+::node CORRECTIONS
+type: decision
+content:
+Paper only. No real orders or exchange keys. Preserve prior layouts, checksum-compatible defaults, immutable closed bars, caller-supplied clocks, distinction between unknown and zero, and candle continuity through book gaps.
+parts/ is the original Dec 31 design at 1b51340. File cards resolve paths against #36. The new actions in files/ override old change labels in T04.2, T04.10, T05.2 and T05.6. Historical code statements, actions, line numbers and bug reports require fresh checks. T01 and T02 share dashboard edits. Integrate T03 first. Respect trade fetch Off. Restore practice state before backward seek synchronization and compare after fills at different speeds. T02 resolve originating pane and window explicitly. Test absent focus, detached and unlinked panes.
+T17 use nearest-rank p95. 100 frames at 12 ms and five at 40 ms give 12 ms. Six slow frames give 40 ms. Use master limits inclusive at 16 ms frame work and 50 ms input to paint. Record equality. Require growth at most 5 percent per hour. Separate demo, replay and public feed results. Binance and Bybit live evidence required for R1. Full T17 includes other venues, native packaging checks, CI, rollback and crash rehearsal. Confirm actual CI availability. No assumptions from historical billing reports. Run eight-hour soak on final frozen release. Do not classify missing hardware or evidence as a pass.
+::end
+::node RECEIPT
+type: procedure
+content:
+Store private evidence outside Git under ~/Documents/FlowSurface-runs/<run>/<group>/<attempt>/. Write one receipt per file ID and a group decision. Fields follow.
+id | prerequisites and accepted SHAs | base | model and effort | owner | estimate | actual input/output or unknown | paths and hashes | expected | observed | commands and exit codes | counts and skips | controls | evidence paths | reviewer and verdict | rollback | residuals | resulting SHA | pending/running/blocked/rejected/accepted
+On resume compare hashes and prerequisites before reusing results. Missing receipts mean pending. Invalidate changed nodes and all dependent approvals. Retain prior attempts.
+::end

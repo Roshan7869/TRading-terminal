@@ -1,0 +1,401 @@
+::meta
+format: objectgraph-local-v1
+title: T07 trading discipline: setup grades, planned risk in R, streak and week locks
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 2
+needs: T06
+::end
+::node T07
+type: part
+title: Setup grades with planned risk, results in R, losing-streak and weekly locks, breach preview, limit history
+size: L
+files: data/src/risk.rs, data/src/paper.rs, data/src/journal.rs, src/screen/dashboard/orders.rs, src/screen/dashboard/ticket_panel.rs (new in T06), src/screen/dashboard/paper_desk.rs, data/src/config/state.rs, data/tests/paper_risk.rs
+content:
+WHAT THE TRADER GETS
+The ticket gets a setup grade, A, B or C. Each grade sizes the order at a set share of the per-trade risk limit, 100%, 50% and 25% by default. Each entry order keeps its planned risk when it is placed. So every closed trade shows its result in R, and moving a stop later does not change the R. The account locks after a set number of losing trades in a row, until the next New York session or for a set time. It also locks on a weekly loss or a weekly profit (week starts Monday 00:00 UTC). A trailing loss limit can start only after a set profit. Every reject message says when entries open again. Before Save, the limits form says which limit the current state already breaks. Each change of limits is written to the ledger.
+
+ON MAIN TODAY
+- RiskLimits (data/src/risk.rs:46) has max_daily_loss_cents, max_drawdown_bps, max_open_positions, max_gross_exposure_cents, max_symbol_exposure_cents, max_risk_per_trade_bps, max_quote_age_ms, duplicate_window_ms, require_displayed_liquidity, max_daily_profit_cents, max_trailing_loss_cents, max_position_loss_cents, max_position_profit_cents, position_pause_ms, trading_hours (risk.rs:96, New York minutes only, no day mask) and flatten_on_lock. Daily loss, daily profit, trailing loss, position loss and profit, pause, trading hours and freeze are on main, as the brief says.
+- RiskLockReason (risk.rs:194): DailyLoss, Drawdown, Manual, DailyProfit, TrailingLoss, PositionLimit. RiskLock (risk.rs:204): reason, locked_at, until (None for Drawdown and Manual), detail. RiskState (risk.rs:224) holds day_index, day_start_equity_cents, peak_equity_cents, last_equity_cents, locks, day_peak_equity_cents (set only while a trailing limit is on) and limits_frozen_until.
+- RiskState::observe (risk.rs:243) rolls the UTC day, sets locks and sets each lock's until to the next UTC midnight. clear (risk.rs:386) refuses an active expiring lock; expiring_lock_name (risk.rs:32) lists the names. freeze_limits (risk.rs:408), lock_position_limit (risk.rs:422).
+- PaperEngine::commit (data/src/paper.rs:2999) calls risk.observe (paper.rs:3023), then stores companion.risk (paper.rs:3037). It also reads the folded open_episodes map (FoldedPaperState, paper.rs:6652; commit uses self.cache.open_episodes at about paper.rs:3025).
+- set_risk_limits (paper.rs:3062) validates, stores limits in PaperConfig.risk (paper.rs:288, serde default, skipped when unset) and refreshes companion.risk. It writes no ledger event. ensure_limits_unfrozen (paper.rs:3082) refuses while frozen.
+- evaluate_limit_rejection (paper.rs:7519) writes "risk locked (<reason>): <detail>" with no time. The trading-hours text is "outside trading hours HH:MM-HH:MM New York" with no next-open time.
+- risk_per_trade_rejection (paper.rs:7573) checks the loss at stop against equity times max_risk_per_trade_bps. It needs a stop.
+- loss_at_stop_cents (risk.rs:518), risk_based_qty (risk.rs:587), ExitCosts (risk.rs:454).
+- size_costs (src/screen/dashboard/paper_desk.rs:519) is the only place the entry and exit costs for sizing are chosen. It lives in the UI.
+- desk_size_from_risk (paper_desk.rs:1290) sizes from the typed Risk % only. There is no grade on main: no RiskGrade, no TradeGrade, no grade field anywhere in data/ or src/.
+- Limits form: LimitField (paper_desk.rs:72, 17 variants, ALL array of length 17 at paper_desk.rs:92), LimitInputs (paper_desk.rs:201), parse_limits (paper_desk.rs:735), limit_inputs_from (paper_desk.rs:827), desk_apply_limits (paper_desk.rs:1442), desk_clear_lock (paper_desk.rs:1409), lock_line (paper_desk.rs:932, one arm per lock reason).
+- Session: SessionKind (data/src/session.rs:23) has NewYorkCash and Week. session_containing (session.rs:51) returns SessionWindow (start, end). session_after (session.rs:72) returns the next session. new_york_offset_hours (session.rs:46).
+- Journal: TradeEpisode (data/src/journal.rs:52) with open_ledger_index, net_pnl_cents, setup. stats (journal.rs:579), stats_by_setup (journal.rs:591).
+- PaperCompanionState (paper.rs:2523): risk, excursions, annotations, funding_from. Journal checksum (compute_paper_journal_checksum, paper.rs:9000) hashes the companion JSON only when it is not default.
+- OrderFilled (paper.rs:826) carries order_id, fill_id, instrument, side, fill_price. PaperLedgerEventKind is at paper.rs:794.
+- Trading time: the engine clock is the caller's time (as_of). The data side never reads the wall clock.
+
+GAP
+1. No setup grade anywhere. No planned risk stored per order.
+2. No R on closed trades.
+3. No losing-streak lock. No weekly loss or weekly profit lock. No trailing-loss arm.
+4. Lock messages have no time to wait for. Trading-hours messages have no next open.
+5. The limits form does not preview breaches before Save.
+6. Limit changes leave no ledger trace.
+
+DECISIONS (brief, plus choices)
+- Grade shares: A 100%, B 50%, C 25% of max_risk_per_trade_bps. Stored in State (data/src/config/state.rs) as three whole numbers, not in the journal. If max_risk_per_trade_bps is not set, the grade has no risk; the typed Risk % is then used, as today.
+- Grade is a sizing choice and a label. Grade C is not refused on live (the brief does not ask for it; the old plan's refusal is dropped).
+- Planned risk is written once, on accepted entry orders with a stop. Its value is loss_at_stop_cents at the planned entry price with the same costs as the size button. A stop move later never changes it. A plain market order with no stop has no plan, and its R shows "-".
+- R of a closed trade = net_pnl_cents / planned risk_cents, in milli-R, integer, half away from zero. A trade with no plan has no R.
+- Losing streak: each closed trade with net below zero adds one. A net above zero resets to zero. A net of exactly zero changes nothing. The count is not reset at UTC midnight (it resets on a win and when the lock is set).
+- Losing-streak lock lasts until the next New York cash session starts (session_after(NewYorkCash, as_of).start), or for losses_pause_ms when that limit is set. If session_after returns None, the lock lasts 3 days (starting value).
+- Weekly loss and weekly profit: the week is the window that session_containing(SessionKind::Week, as_of) returns. The lock lasts to that window's end (Monday 00:00 UTC).
+- Trailing loss arm: trailing_loss_arm_cents. Until the day's gain since its start reaches the arm, the trailing lock cannot trigger. Unset means today's behaviour.
+- Lock messages show the time in UTC (the locks are UTC-day based). Trading-hours messages keep New York time, as now.
+- Breach preview is a warning. Save is still allowed after the preview. The preview is a pure function on the candidate limits and the current state.
+- Limit history: each applied limits change appends one ledger event RiskLimitsChanged (new) with the changed field names and the new limits as JSON text. Journals without a change have no such event.
+- Cleared locks: WeeklyLoss, WeeklyProfit and LossStreak cannot be cleared before they expire, like DailyLoss.
+
+OUT OF SCOPE
+- Break buttons (timed pause from the desk). Not in the brief.
+- Day-of-week trading hours. Not in the brief.
+- Strategy-level grading or any grade-based automatic order.
+- Real-money effects. This is paper only.
+
+::end
+::node T07.1
+type: file_change
+path: data/src/risk.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- RiskLimits (risk.rs:46), Copy, Default, Eq, serde default, every Option field skipped when None. is_unset (risk.rs:132), validate (risk.rs:137).
+- TradingHours (risk.rs:96) with contains (New York minutes).
+- RiskLockReason (risk.rs:194), RiskLock (risk.rs:204), RiskState (risk.rs:224), RiskState::observe (risk.rs:243), daily_pnl_cents, drawdown_bps, active_locks, active_lock, engage_manual, clear (risk.rs:386), freeze_limits (risk.rs:408), limits_frozen, lock_position_limit (risk.rs:422), add_lock (private).
+- ExitCosts (risk.rs:454). loss_at_stop_cents (risk.rs:518). risk_based_qty (risk.rs:587).
+- The file imports session::new_york_offset_hours (risk.rs:13).
+
+CHANGE
+- RiskLimits += max_weekly_loss_cents: Option<i64> (new), max_weekly_profit_cents: Option<i64> (new), max_losing_streak: Option<u32> (new), losing_streak_pause_ms: Option<u64> (new), trailing_loss_arm_cents: Option<i64> (new). Each with #[serde(skip_serializing_if = "Option::is_none")]. validate: each set value must be positive; max_losing_streak must be at least 1.
+- enum RiskGrade (new) { A, B, C }, derive Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize.
+- RiskLockReason += WeeklyLoss, WeeklyProfit, LossStreak (new). expiring_lock_name returns "a weekly loss lock", "a weekly profit lock", "a losing-streak lock".
+- RiskState += week_index: Option<u64> (new, skip if None), week_start_equity_cents: i64 (new, skip if 0), losses_in_a_row: u32 (new, skip if 0). All with #[serde(default, skip_serializing_if = ...)]. Old JSON loads with zeros.
+- PlannedRisk (new, in risk.rs): { grade: RiskGrade, risk_cents: i64, side: PaperOrderSide, entry: Price, stop: Price, target: Option<Price>, qty: Qty }. Derive Clone, Debug, PartialEq, Eq, Serialize, Deserialize. Stored by paper.rs (T07.2).
+- fn exit_costs_for(taker_fee_bps: u32, maker_fee_bps: u32, slippage_bps: u32, spread_bps: u32, entry_taker: bool) -> ExitCosts (new). Moves the rule out of paper_desk.rs size_costs (paper_desk.rs:519). Entry taker: entry fee taker, entry slip = slippage + spread/2. Maker: fee maker, slip 0. Exit: taker fee, slip = slippage + spread/2. Both sizing and planned risk call this one function.
+- fn risk_bps_for_grade(grade: RiskGrade, max_risk_bps: Option<u32>, shares_pct: [u32; 3]) -> Option<u32> (new). max_risk_bps x share / 100, integer, None when max_risk_bps is None.
+- fn on_episode_closed(&mut self, limits: &RiskLimits, as_of: UnixMs, net_cents: i64) (new, on RiskState).
+- fn next_open_after(hours: TradingHours, as_of: UnixMs) -> Option<UnixMs> (new). Scans forward in whole minutes, up to 7 days, for the first minute inside the window.
+- fn breaches_if_applied(limits: &RiskLimits, state: &RiskState, equity_cents: i64, open_positions: u32, gross_cents: i64) -> Vec<String> (new, pure). See ALGORITHM.
+- fn r_multiple_milli(net_cents: i64, planned_risk_cents: i64) -> Option<i64> (new). None when planned_risk_cents <= 0. Half away from zero.
+
+ALGORITHM
+1. observe(limits, as_of, equity) additions, after the UTC day roll and before the existing daily-loss and drawdown blocks:
+   a. window = session_containing(SessionKind::Week, as_of). key = window.start as u64 (ms). If week_index != Some(key): week_index = Some(key); week_start_equity_cents = last_equity_cents.unwrap_or(equity).
+   b. If max_weekly_loss_cents = Some(m) and week_start_equity - equity >= m: add_lock WeeklyLoss, until = window.end, detail "weekly loss X reached the limit of Y".
+   c. If max_weekly_profit_cents = Some(p) and equity - week_start_equity >= p: add_lock WeeklyProfit, until = window.end.
+   d. Trailing loss (existing block): trigger only when trailing_loss_arm_cents is None, or day_peak - day_start >= arm.
+   e. last_equity_cents is still set after (a) to (c), as today.
+2. on_episode_closed(limits, as_of, net):
+   a. net < 0: losses_in_a_row = saturating_add(1). net > 0: losses_in_a_row = 0. net == 0: no change.
+   b. If max_losing_streak = Some(n) and losses_in_a_row >= n: until = if losing_streak_pause_ms = Some(ms) then as_of + ms; else session_after(SessionKind::NewYorkCash, as_of).map(start) or as_of + 3 days when None. add_lock LossStreak (the one-lock rule keeps an active lock). Detail "<n> losses in a row". Then losses_in_a_row = 0, so after the lock ends the trader has n new losses before the next lock, not one.
+   c. Called once per closed episode, in ledger order, from paper.rs commit (T07.2).
+3. next_open_after(hours, as_of): for each whole minute m after as_of (up to 7 x 1440), return the first m where hours.contains(m). None if none is found.
+4. breaches_if_applied: returns one line per limit the current state already breaks:
+   a. max_daily_loss: daily loss (day_start - equity) >= limit.
+   b. max_daily_profit: daily profit >= limit.
+   c. max_trailing_loss: day_peak - equity >= limit (after the arm check, if the arm is set and reached).
+   d. max_drawdown_bps: drawdown_bps(equity) >= limit.
+   e. max_weekly_loss, max_weekly_profit: same test against week_start_equity.
+   f. max_losing_streak: losses_in_a_row >= n.
+   g. max_open_positions: open_positions > limit. max_gross_exposure_cents: gross > limit.
+   Each line: "<name> is already <value>, past the new limit <limit>".
+5. clear: the expiring-lock rule (existing code) covers the three new reasons once expiring_lock_name names them.
+
+COST
+- observe: O(locks), at most about 10 locks, plus one session_containing call per observe (constant time).
+- on_episode_closed: O(1).
+- next_open_after: at most 10,080 minute checks, once per rejected order (not per frame).
+- breaches_if_applied: O(limits), called only when the limits form is changed.
+
+DO NOT CHANGE
+- The UTC day rule, the daily-loss and drawdown rules, add_lock (one lock per reason), clear's refusal rule for existing reasons, lock_position_limit, RiskLimits::is_unset.
+- loss_at_stop_cents and risk_based_qty signatures and results.
+- Serde: every new field skipped when unset, zero or false (checksum compatibility).
+
+::end
+::node T07.2
+type: file_change
+path: data/src/paper.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- PaperConfig (paper.rs:261), with risk: RiskLimits (paper.rs:288). set_risk_limits (paper.rs:3062). ensure_limits_unfrozen (paper.rs:3082). freeze_risk_limits (paper.rs:3093).
+- commit (paper.rs:2999): folds the ledger, calls risk.observe (paper.rs:3023), then stores companion.risk (paper.rs:3037). It uses self.cache.open_episodes (the open-episode index per instrument) for excursions.
+- open_episodes: BTreeMap<InstrumentId, u64> in the folded state (paper.rs:6652).
+- submit_bracket (paper.rs:3437), submit_order_internal (paper.rs:3671), replace_order (paper.rs:3584).
+- evaluate_limit_rejection (paper.rs:7519) with LimitCheck (paper.rs:7504). risk_per_trade_rejection (paper.rs:7573).
+- PaperCompanionState (paper.rs:2523): risk, excursions, annotations, funding_from. Serde default; skipped when default.
+- PaperLedgerEventKind (paper.rs:794); OrderFilled (paper.rs:826) with order_id and fill_price.
+- try_cancel_all (paper.rs:3174) shows the commit pattern: clone the ledger, push events, call commit with start, as_of, ids and a risk copy.
+
+CHANGE
+- PaperCompanionState += planned: BTreeMap<u64, PlannedRisk> (new). #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]. Keyed by the entry order id. Never edited after insert.
+- PaperLedgerEventKind += RiskLimitsChanged { at_limits_json: String, changed_fields: Vec<String> } (new). Written by set_risk_limits only when the limits differ from the current ones.
+- fn submit_bracket_planned(&mut self, entry: PaperOrderRequest, entry_price: Price, stop: Price, target: Option<Price>, grade: RiskGrade, as_of: UnixMs) -> Result<u64, PaperError> (new, on PaperEngine). See ALGORITHM.
+- fn precheck (new, from T06.3) is reused. No change here.
+- evaluate_limit_rejection (paper.rs:7519): the lock text becomes "risk locked (<reason>): <detail>; entries open again at <UTC time>" when until is Some, or "...; clear it on the risk desk" when until is None. The trading-hours text gets "; next open <weekday> HH:MM New York" from next_open_after (risk.rs, T07.1).
+- The LimitCheck struct gets no new field; it receives the lock as today.
+- set_risk_limits (paper.rs:3062): before storing, compute changed_fields by comparing the old and new RiskLimits field by field (a fixed list of names). If any changed, commit a RiskLimitsChanged event through the commit pattern (no order change, same clock).
+- commit (paper.rs:2999): after the fold and risk.observe (paper.rs:3023), and before companion.risk is stored (paper.rs:3037), process each closed episode (ALGORITHM step 2).
+
+ALGORITHM
+1. submit_bracket_planned(entry, entry_price, stop, target, grade, as_of):
+   a. start = ledger.entries.len().
+   b. id = submit_bracket(entry, Some(stop), target, as_of)?  (existing; it returns Err on rejection, which is also returned.)
+   c. accepted = no OrderRejected or OrderCancelled for id in ledger.entries[start..].
+   d. If not accepted: return Ok(id) and store no plan.
+   e. risk_cents = loss_at_stop_cents(side, entry_price, stop, qty, contract_size, exit_costs_for(...)) (risk.rs, T07.1). contract_size from the instrument's TickerInfo (the caller passes it through entry_price's engine config; if unknown, use None).
+   f. companion.planned.insert(id, PlannedRisk { grade, risk_cents, side, entry: entry_price, stop, target, qty }).
+   g. Return Ok(id).
+   Edge: stop on the losing side is enforced by submit_bracket (existing). Edge: no stop: the caller uses submit_bracket, not this function.
+2. Closed-episode hook in commit:
+   a. prev_open = self.cache.open_episodes (before fold).
+   b. After fold: for each instrument in prev_open where the folded open index differs (closed, or flipped), the ended episode has open index prev_open[instrument].
+   c. net = sum over ledger entries with index >= that open index for this instrument of (OrderFilled.gross_realized_pnl_cents - fee_cents) plus FundingApplied.funding_cents (sign as in journal::build_episodes, journal.rs:453). Cost: O(entries since the open).
+   d. Process ended episodes in ledger index order: risk.on_episode_closed(&config.risk, as_of, net).
+   e. Check against journal::build_episodes in a test (T07 test 4).
+3. set_risk_limits(limits): validate (as today); compute changed_fields; store config.risk; refresh companion.risk; if changed_fields is not empty, append RiskLimitsChanged with at_limits_json = serde_json of the new limits (text), through commit.
+4. Restart: losses_in_a_row and locks are in companion.risk (persisted). planned is persisted in companion.planned. Nothing is rebuilt from memory.
+
+COST
+- submit_bracket_planned: one loss_at_stop_cents call (O(1)) plus the bracket submit.
+- commit hook: O(closed episodes x entries since open). Only ended episodes are walked, so most commits do no extra work.
+- set_risk_limits: O(fields), once per apply.
+
+DO NOT CHANGE
+- The fold, fills, OCO, brackets and replace_order logic.
+- Existing lock texts that tests match ("risk locked (" prefix stays).
+- compute_paper_journal_checksum (paper.rs:9000) logic. It already hashes the new companion field when present.
+- Ledger events are never removed or renumbered.
+
+::end
+::node T07.3
+type: file_change
+path: data/src/journal.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- TradeEpisode (journal.rs:52): instrument, side, open_ledger_index, open_time, close_time, entry_qty, avg_entry_price, avg_exit_price, gross_pnl_cents, fees_cents, funding_cents, net_pnl_cents, fill_count, setup (client tag), ambiguity_flags, strategy.
+- build_episodes (journal.rs:453), equity_curve (journal.rs:511), stats (journal.rs:579), stats_by_instrument (journal.rs:584), stats_by_setup (journal.rs:591), stats_by_session_hour_utc (journal.rs:602), PerformanceStats (journal.rs:203).
+- JournalAnnotations (journal.rs:117) with set_setup_override and apply_setup_overrides (journal.rs:154).
+
+CHANGE
+- fn planned_for_episode(ledger: &PaperLedger, plans: &BTreeMap<u64, PlannedRisk>, episode: &TradeEpisode) -> Option<&PlannedRisk> (new). Finds the OrderFilled at episode.open_ledger_index and returns plans.get(order_id).
+- fn r_for_episode(ledger, plans, episode) -> Option<i64> (new). r_multiple_milli(episode.net_pnl_cents, plan.risk_cents) (risk.rs, T07.1).
+- pub struct RStats (new) { with_plan: u64, average_r_milli: Option<i64>, expectancy_r_milli: Option<i64>, wins: u64, losses: u64 }. Derive Debug, Clone, PartialEq, Eq.
+- fn stats_r(ledger, plans, episodes: &[TradeEpisode]) -> RStats (new). Only episodes with a plan. Average and expectancy in milli-R, integer division half away from zero. Expectancy = average R (same value here, because the net already includes costs; kept as a separate label for the desk).
+- fn stats_by_grade(ledger, plans, episodes) -> BTreeMap<&'static str, RStats> (new): keys "A", "B", "C".
+- export_episodes_csv (journal.rs:796) gets one column "r_milli" (new), empty when no plan. The header row changes; old readers of the CSV keep working because the column is appended last.
+
+ALGORITHM
+1. planned_for_episode: O(ledger) scan is avoided by searching only the entry at open_ledger_index (direct index, O(1)); check the entry is OrderFilled; else None.
+2. stats_r: one pass over episodes; for each, planned_for_episode and r_for_episode.
+3. Average R = sum(r) / count, integer, half away from zero. count = 0 -> None.
+4. Edge: an episode closed by a flip has net from both sides; it is counted once (the episode's own net).
+5. Edge: a plan exists but the episode has no close (open) -> R is None; not counted.
+
+COST
+- Per episode O(1) lookup. stats_r O(episodes). Called only when the journal view is rebuilt (cached by ledger length, paper_desk.rs journal cache).
+
+DO NOT CHANGE
+- build_episodes, equity_curve, the existing stats functions and their numbers.
+- The existing CSV columns and their order.
+
+::end
+::node T07.4
+type: file_change
+path: src/screen/dashboard/orders.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- submit_bracket_with_replay_position (orders.rs:1313) calls engine submit_bracket (paper.rs:3437) and record_submit.
+- submit_ticket_with_replay_position (orders.rs:1238) builds the request from the ticket kind and calls the bracket path when stop or target is set (bracket_levels, paper_desk.rs:368).
+- PaperSession (orders.rs:457). setup tag: desk.setup_tag() (paper_desk.rs:345) from setup_input. stale_price (orders.rs:1450), STALE_PRICE_MS (orders.rs:558).
+- record_submit (orders.rs ~1355) sets the error text from the rejection reason.
+
+CHANGE
+- PaperSession += grade: RiskGrade (new, default B). Runtime only. Set from the ticket panel (T06.1 TicketMessage::Grade(RiskGrade) (new)).
+- fn grade_risk_bps(&self) -> Option<u32> (new): risk_bps_for_grade(self.grade, engine config max_risk_per_trade_bps, State shares). Used by the size path (T07.6).
+- submit_bracket_with_replay_position: when stop is Some, call engine submit_bracket_planned(entry, entry_price, stop, target, grade, as_of) (T07.2) instead of submit_bracket. entry_price is the ticket's price: limit or stop price for those kinds; the far side of the quote for market orders (the same rule desk_size_from_risk uses, paper_desk.rs:1290 to 1320).
+- Plain market with no stop: plain submit, no plan (unchanged).
+- The grade is not checked against the engine limits here. The engine checks (risk_per_trade_rejection, LimitCheck) run as today.
+- Setup tag: the grade letter is added to the client tag when no setup text is typed, so the journal shows it (e.g. tag "grade B"). A typed setup text is kept as typed.
+
+ALGORITHM
+1. Ticket submit with stop: entry_price = ticket price (limit, stop trigger, or market far side mark). If the price is missing: Err("enter a price to plan the risk") and no order.
+2. Call submit_bracket_planned. On Err: record_submit as today.
+3. On Ok: the plan is stored by the engine; nothing else to write.
+4. Changing the stop after submit (drag or breakeven): the plan is not touched. The R of the trade stays on the original plan.
+
+COST
+- One loss_at_stop_cents call per planned submit.
+
+DO NOT CHANGE
+- The shown-instrument guard (submit_paper_ticket_shown) and the stale-price rule for market orders.
+- The bracket shape (one OCO pair per fill).
+- Journal fill clicks and replay position capture (record_submit).
+
+::end
+::node T07.5
+type: file_change
+path: src/screen/dashboard/ticket_panel.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- New file from T06 (ticket_panel.rs): view and summary functions, TicketMessage (T06.1), TicketSummary (T06.1). The panel has no grade control in T06.
+- Blocked text comes from summary() (T06.1 step 7).
+
+CHANGE
+- TicketMessage += Grade(RiskGrade) (new).
+- A row of three buttons A, B, C above the order type, showing each grade's risk: "A 0.80%" etc. from grade_risk_bps (orders.rs, T07.4) when a per-trade limit is set. With no per-trade limit, the buttons show "A (typed Risk %)".
+- TicketSummary += grade: RiskGrade (new), next_allowed: Option<String> (new).
+- Blocked text: for a lock, the blocked text is the engine text from precheck (T06.3), which now includes "entries open again at <time>". For a lock with no until, the text says "clear it on the risk desk".
+- Blocked for a losing-streak or weekly lock shows the time, not only the reason.
+- After a fill: the realised today figure and the R of the last closed trade (from journal r_for_episode, T07.3) are shown below the panel summary. "R -" when no plan.
+
+ALGORITHM
+1. Grade button press: TicketMessage::Grade(g) sets PaperSession.grade (orders.rs, T07.4). Size is recalculated only on the next Size press (no automatic re-size).
+2. summary() adds next_allowed from the active lock: until formatted as "HH:MM UTC on Mon DD" (new helper, same format as the risk desk countdown in paper_desk.rs:897 countdown). None when no lock.
+3. Realised today and last R: read from cached journal rows (paper_desk.rs journal cache). No ledger walk per frame.
+
+COST
+- Three buttons. The last-R lookup is O(1) from the cache.
+
+DO NOT CHANGE
+- Warnings never block. Only blocked blocks.
+- Submit still sends Submit(shown instrument).
+
+::end
+::node T07.6
+type: file_change
+path: src/screen/dashboard/paper_desk.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- LimitField (paper_desk.rs:72) with 17 variants; LimitField::ALL (paper_desk.rs:92) is an array of length 17. LimitInputs (paper_desk.rs:201) holds the raw text of each field, and get/set (paper_desk.rs:224, 246) switch on the field.
+- parse_limits (paper_desk.rs:735) returns ParsedLimits (paper_desk.rs:727). limit_inputs_from (paper_desk.rs:827) builds the form from the engine. paper_desk_limits_form (paper_desk.rs:1624). desk_apply_limits (paper_desk.rs:1442) with ApplyLimits and ApplyAndFreezeLimits in Message (paper_desk.rs:40).
+- lock_line (paper_desk.rs:932): one arm per RiskLockReason. desk_clear_lock (paper_desk.rs:1409).
+- size_costs (paper_desk.rs:519) chooses ExitCosts for sizing.
+- desk_size_from_risk (paper_desk.rs:1290): typed Risk % only.
+- DeskState (paper_desk.rs:312): status, journal cache, costs cache.
+
+CHANGE
+- LimitField += WeeklyLoss, WeeklyProfit, LossStreak, LossStreakPause, TrailingArm (new). ALL becomes length 22 with the same order.
+- LimitInputs += the five text fields (new). get/set arms added.
+- parse_limits: parse the new fields with the existing parse_dollars (paper_desk.rs:582) for money, parse_count (paper_desk.rs:617) for the streak, parse_pause_ms (paper_desk.rs:669) for the pause. A bad field names itself, as today.
+- lock_line: three new arms for WeeklyLoss, WeeklyProfit, LossStreak. Text: "weekly loss lock: <detail>, until <UTC time>".
+- Breach preview: in paper_desk_limits_form, when the form differs from the engine limits, call breaches_if_applied (risk.rs, T07.1) on the parsed limits and the engine's RiskStatus. Show the lines above the Apply buttons. Save stays enabled.
+- Limit history view: a list of the RiskLimitsChanged events (ledger, T07.2): time (UTC), changed fields. Newest first, last 10 shown. A "Show all" is out of scope.
+- size_costs: calls exit_costs_for (risk.rs, T07.1) instead of its own rule. Same numbers as before.
+- desk_size_from_risk: when the ticket grade is set and a per-trade limit is set, uses grade_risk_bps; typed Risk % overrides when typed. Message: no new variant.
+- Journal view: a line "R by grade: A n trades, average R x.xx; B ...; C ..." from stats_by_grade (journal.rs, T07.3). "not enough" when with_plan < 30 (starting value).
+
+ALGORITHM
+1. Breach preview runs on each form edit (cheap: O(fields)). It does not write anything.
+2. Apply: as today (apply is all-or-nothing). A failed parse keeps the old limits.
+3. Changed limits are written as one ledger event (T07.2). Apply without change writes no event.
+
+COST
+- Preview O(fields). History list O(events), cached with the ledger length.
+
+DO NOT CHANGE
+- The existing 17 limit fields, their labels and their parse rules.
+- Kill switch, resume, freeze, close-all and notes controls.
+- Lock clear rules other than the three new reasons.
+
+::end
+::node T07.7
+type: file_change
+path: data/src/config/state.rs
+action: change
+source: T07
+content:
+CODE TODAY
+- State (data/src/config/state.rs:44) is the saved-state.json struct, #[serde(default)] at line 43. Fields include recording (line 59) and a flatten block (line 60).
+
+CHANGE
+- State += grade_share_pct: [u32; 3] (new, serde default [100, 50, 25]). Order A, B, C. Each value 1..=100; a value outside that range is clamped on load.
+- These are UI settings. They never enter the paper journal or the checksum. The per-trade limit itself stays in the journal config (PaperConfig.risk).
+
+ALGORITHM
+1. On load: a missing field gives [100, 50, 25]. A value of 0 or above 100 is set to the nearest bound.
+2. grade_risk_bps (T07.4) reads these shares and the engine's max_risk_per_trade_bps.
+
+COST
+- Three integers. No runtime cost.
+
+DO NOT CHANGE
+- Other State fields and the flatten block.
+- The journal file format.
+
+::end
+::node T07.tests
+type: tests
+source: T07
+content:
+T1. (data/src/risk.rs tests) Grade shares: max_risk_per_trade_bps 80 (0.80%), shares [100, 50, 25]. risk_bps_for_grade -> A 80, B 40, C 20. With no limit set, each returns None.
+T2. (data/tests/paper_risk.rs) Planned risk is fixed: equity 10,000.00, entry 100000, stop 99700, qty from risk_based_qty for grade B (40 bps). submit_bracket_planned stores risk_cents <= budget and > budget minus one lot's loss. Then replace_order moves the stop to 99850. companion.planned risk_cents is unchanged; the R of the closed trade uses the original value.
+T3. (data/tests/paper_risk.rs) Losing streak: max_losing_streak 3. Three losing closed trades of -$10.00 each (on separate episodes). After the third, risk.locks has LossStreak, until = session_after(NewYorkCash, as_of).start. A new long order is rejected with text containing "risk locked (LossStreak)" and "entries open again at".
+T4. (data/tests/paper_risk.rs) Streak counting: sequence loss, loss, win, loss -> losses_in_a_row = 1, no lock. Sequence loss, loss, break-even (net 0), -> losses_in_a_row = 2 (unchanged by the zero trade), no lock while the limit is 3.
+T5. (data/tests/paper_risk.rs) Streak pause: losing_streak_pause_ms = 3_600_000 and three losses at 2027-01-04 15:00 UTC: LossStreak until = 16:00 UTC that day.
+T6. (data/tests/paper_risk.rs) Weekly loss: starting equity 10,000.00 on Monday 2027-01-04 00:00 UTC; max_weekly_loss_cents 30_000. Equity 9,700.00 on Thursday 2027-01-07 12:00 UTC -> WeeklyLoss lock with until 2027-01-11 00:00 UTC (next Monday). clear(WeeklyLoss) while active -> Err("a weekly loss lock cannot be cleared before it expires").
+T7. (data/tests/paper_risk.rs) Trailing arm: max_trailing_loss_cents 20_000, trailing_loss_arm_cents 10_000. Case A: equity peak 10,100.00 (gain 100.00 from start 10,000.00), then equity 9,899.00: loss from peak 201.00 >= 200.00 and arm reached -> TrailingLoss lock. Case B: peak 10,050.00 (arm not reached), then equity 9,849.00: loss 201.00 but no lock.
+T8. (data/src/risk.rs tests) Breach preview: equity 9,880.00 from day start 10,000.00 (daily loss 120.00), new max_daily_loss_cents 10_000 -> one line naming daily loss 120.00 against 100.00. With max_daily_loss 15_000 -> no line.
+T9. (data/tests/paper_risk.rs) Limit history: set limits A (max_daily_loss 10_000), then set limits B (max_daily_loss 10_000, max_losing_streak 3). Two RiskLimitsChanged events are in the ledger; the second lists "max_losing_streak". Applying the same limits again writes no event.
+T10. (data/src/risk.rs tests) Old JSON: a RiskState JSON with the old fields only deserializes; re-serialising gives the same text (no new key appears). Same test for RiskLimits JSON from before this part.
+T11. (data/src/risk.rs tests) Next open: trading hours 09:30 to 16:00 New York; as_of Saturday 2027-01-02 15:00 UTC (10:00 New York). next_open_after -> Monday 2027-01-04 14:30 UTC (09:30 New York, winter offset -5).
+T12. (data/src/journal.rs tests) R: episode net -5_000 cents with planned risk 10_000 cents -> r_multiple_milli -500. Net +10_001 with risk 10_000 -> +1000 (half-up rule check at +10_000 gives +1000). Episode with no plan -> R None.
+
+::end
+::node T07.done
+type: acceptance
+source: T07
+content:
+DONE WHEN
+- A, B and C grades on the ticket size at 100%, 50% and 25% of the per-trade limit. Without a per-trade limit the typed Risk % is used.
+- Every entry with a stop has a planned risk; closed trades show R; moving a stop does not change R.
+- Three losing trades in a row lock entries until the next New York session (or the set pause). Exits still work.
+- A weekly loss or weekly profit lock lasts to Monday 00:00 UTC and cannot be cleared before then.
+- A trailing loss limit with an arm does not trigger before the arm is reached.
+- Every reject message from the lock or trading hours names a time, or says to clear on the desk.
+- The limits form shows breaches before Save; Save still works.
+- Each applied limits change appears as one ledger event, newest first in the desk history.
+- All tests in T07.tests pass. Journals and saved-state.json files from before this part load and re-save with the same bytes for unchanged data.
+- cargo clippy with no warnings; the function argument limit of 16 holds.
+
+ON SCREEN CHECK (demo market)
+Open the demo workspace (src/screen/dashboard/workspace_presets.rs). Start a paper session. Set Max loss per trade to 0.80%. On the ticket press grade A: Size gives a size whose loss at stop is about 0.80% of equity. Press grade C: about 0.20%. Enter three losing trades in the demo replay (or set losing-streak 3 with demo trades): the next Submit says "risk locked (LossStreak)" with a time. Open the limits form, set weekly loss below the current weekly loss: the breach line appears above Save.
+
+LIVE CHECK (owner only)
+With a small paper size on a live feed, place one grade B bracket. Confirm the R of the closed trade in the journal matches the planned risk shown on the ticket within 1 cent of the loss at stop. The owner decides the streak and week limits to use.
+
+DECIDED (the owner can change these before the build)
+- The losing-streak count does not reset at UTC midnight. It resets on a winning trade and when the lock is set.
+- Grade C on live: the brief does not ask for a refusal. The plan allows it.
+
+ROLLBACK
+- Hide the grade row and the new limit fields with a build that lacks T07.5 and T07.6. Journals written with the new fields and new lock reasons (WeeklyLoss, WeeklyProfit, LossStreak) cannot be read by a build without T07.1. Before rollback, the owner clears the three new locks (they expire by time) and removes the new limit values, or exports the journal and starts a new practice run.
+- An older build cannot read the new enum variants or the planned map; the same warning applies to RiskLimitsChanged events.
+
+SETTINGS AND SAVED FILES
+- State: grade_share_pct [100, 50, 25] (serde default). Old saved-state.json loads with the defaults.
+- Paper journal: new RiskLimits fields (skipped when unset), new companion map planned (skipped when empty), new RiskState fields (skipped when zero or None), new lock reasons (only written when they fire), new ledger event RiskLimitsChanged (only on limit change). A journal with none of these keeps its bytes and checksum.
+- CSV export: one new last column r_milli.
+
+::end

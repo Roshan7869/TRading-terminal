@@ -1,0 +1,55 @@
+::meta
+format: objectgraph-local-v1
+title: D09 file assignments
+base: 1853a74
+::end
+::index
+D09-F01 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/soak.sh
+D09-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+D09-F03 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/package-linux.sh
+D09-F04 | procedure | codex | plan | projects/flowsurface-snapshot/README.md
+::end
+::node D09-F01
+type: procedure
+requires: OPEN-D09
+content:
+path | projects/flowsurface-snapshot/scripts/soak.sh
+action | check
+worker | gpt-6-luna
+previous writer | none
+Run the 30-minute demo soak with FLOWSURFACE_BIN and external evidence per run. Independently run replay and public Binance/Bybit data with 1, 4 and 8 panes, scanner off and on, for 30 minutes per qualification scenario with no real orders.
+Verify under D09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D09-F02
+type: procedure
+requires: OPEN-D09
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | check
+worker | gpt-6-luna
+previous writer | D07-F01
+Collect the baseline at D01 and the first package milestone at D03. For candidate comparisons alternate five paired runs on the same laptop with fixed renderer, trace, layout and power setting. Measure first start separately, warm launch to responsive chart, 60-second idle CPU, RSS, event losses, p95 frame work and input-to-paint, and post-warmup memory slope. Record uninstrumented metrics as unverified.
+Verify under D09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D09-F03
+type: procedure
+requires: OPEN-D09
+content:
+path | projects/flowsurface-snapshot/scripts/package-linux.sh
+action | check
+worker | gpt-6-luna
+previous writer | D06-F01
+Produce before/after results, archive hash, retained and rejected candidates and missing evidence. Track executable under 60 MB, archive under 35 MB, dev target under 5 GB, median warm launch under 2 s, idle CPU under 5%, idle RSS under 500 MB, p95 frame work at most 16 ms, input-to-paint at most 50 ms and memory growth at most 5% per hour as targets.
+Verify under D09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D09-F04
+type: procedure
+requires: OPEN-D09
+content:
+path | projects/flowsurface-snapshot/README.md
+action | check
+worker | gpt-6-luna
+previous writer | D04-F04
+Final release requires frozen decisions D04-D07 and D08 pass. Block cutover for compilation on launch, unexplained event loss, changed trading results, user data damage, feature regression or repeatable slowdown beyond baseline variation. After separate owner approval, back up exact launcher and startup files, switch atomically and verify a fresh Bash and desktop launch use the same hash. Restore launcher files on failure and preserve journals.
+Verify under D09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

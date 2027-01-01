@@ -1,0 +1,321 @@
+::meta
+format: objectgraph-local-v1
+title: T02 results window for paper trades
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 1
+needs: T01, T03
+::end
+::node T02
+type: part
+title: A Results drawer that reports the paper account the way a trader expects: statistics, trades, symbols, chart and time.
+size: M
+files: data/src/performance_report.rs, data/src/lib.rs, data/src/config/state.rs, src/screen/dashboard/performance_view.rs, src/screen/dashboard.rs, src/screen/dashboard/paper_desk.rs, src/screen/dashboard/preset.rs, src/screen/dashboard/assistant.rs, src/screen/dashboard/tape_links.rs
+content:
+WHAT THE TRADER GETS
+A new Results drawer tab. It shows the paper account's closed trades as a report: five tabs (Statistics, Trades, Symbols, Chart, Time). Statistics has three columns (All, Long, Short) with the usual figures: net P&L, profit, loss, trade count, fees, closed drawdown, trade drawdown and run-up, win rate, best and worst trade, average win and loss, profit factor. Clicking a trade in the Trades tab moves the linked chart to that trade. Export CSV writes the trades. Day boundary for daily figures is UTC by default, or New York.
+
+ON MAIN TODAY
+- Paper journal and CSV export exist. src/screen/dashboard/paper_desk.rs: enum Message has ExportTradesCsv (line 67); desk_export_trades (1545) writes paper-trades-<ms>.csv from the journal episodes; the desk button "Export trades CSV" is at 1883. JournalCache (287) and the cached journal(engine) (405) exist.
+- Journal episodes: data/src/journal.rs:52 TradeEpisode (fields include open_ledger_index, open_time, close_time, entry_qty, avg_entry_price, avg_exit_price, gross_pnl_cents, fees_cents, net_pnl_cents, fill_count); is_closed (93); EpisodeExcursion (182: low, high, ...); build_episodes (453); excursion_for (729).
+- Excursions are stored in the paper companion state: data/src/paper.rs:2526 pub excursions: BTreeMap<u64, EpisodeExcursion>.
+- Engine accessors: data/src/paper.rs config() 2886, ledger() 2890, companion() 3388. Ledger has entries and ledger_checksum (struct at 918).
+- Formatting helpers: paper_desk.rs format_dollars (681), pct_from_bps (955), profit_factor_text (959).
+- Drawers: src/screen/dashboard.rs enum DrawerKind (175, 9 variants: Alerts, MarketScan, Options, Replay, PaperOrders, Positions, Journal, Research, Assistant); DrawerKind::ALL (188, length 9); workspace drawer push at 2217; fn workspace_drawer at 2278.
+- The patch's own test file assistant.rs (2376-2384) asserts DrawerKind::ALL.len() == 9 and the title "Assistant"; it needs an update when a tenth drawer is added.
+- Presets: src/screen/dashboard/preset.rs (477-481 in a test) lists drawer kinds.
+- Time zones: data/src/config/timezone.rs:8 UserTimezone { Utc (default), Local }. Stored in data/src/config/state.rs:51 (State.timezone). No New York choice.
+- Risk lock day: data/src/risk.rs:15 MS_PER_DAY, 249 "let day = as_of / MS_PER_DAY" (UTC day). Risk lock is UTC only.
+- New York offset helper: data/src/session.rs:46 new_york_offset_hours(utc) -> i64 hours (DST aware).
+- Trade jump exists: src/screen/dashboard/pane/content/kline/print_jump.rs:99 jump_to_print(instrument, time, price) -> bool (centres chart, marks it, false when the bar is not loaded). src/screen/dashboard/tape_links.rs jump_linked_charts (method at line ~29) loops linked panes and calls it, and shows the toast "That bar is not loaded on the linked chart".
+- Name clash to avoid: data/src/research/manual.rs:48 already has a SideStats struct. The patch's SideStats is in data/src/performance_report.rs (new). Use the module path, never a glob import.
+- The patch (/mnt/project-files/terminal-plan-2026-12-31/unfinished-code/results-window.patch, base 1b51340) adds: data/src/performance_report.rs (new, 585 lines: ClosedTrade, SideStats, TradeBar, PerformanceReport, BucketKind, TimeBucket, build, time_buckets, equity and drawdown series, daily P&L); src/screen/dashboard/performance_view.rs (new, about 1,500 lines: tabs, tables, canvas charts, time tab, ReportCache keyed by ledger entries, ledger checksum and note edits); edits to dashboard.rs, paper_desk.rs, preset.rs, assistant.rs.
+- Patch applies on main except 2 of 9 hunks in src/screen/dashboard.rs (the drawer signature). Resolution: see T01.8 (shared signature with timezone argument).
+- The equity chart already has a zero line: zero_line: true (patch line 1840) with value_range including zero. Bars are drawn from the zero line (column_rects). Keep.
+- Statistics rows: Net P&L, Profit, Loss, Trades, Fees paid, Closed drawdown, Max trade drawdown, Max trade run-up, Avg trade drawdown, Avg trade run-up, Win rate, Winning trades, Losing trades, Best trade, Worst trade, Avg win, Avg loss, Profit factor (patch stat_rows, line ~1149). Missing values print "n/a", never zero (the patch tests this).
+- Column choice: All, Long, Short (patch SideStats per side).
+
+GAP
+- Day boundary: the patch uses the user's timezone (UTC or Local) for time buckets and "Net P&L per UTC day" for daily_pnl. The brief asks for UTC or New York. Local is not what the brief asks for. Change needed.
+- Click a trade to go to its chart place: not in the patch (trade_row has no action). New.
+- Export CSV in the patch is the journal export (same file as the paper desk). Decision below.
+- Drawer height: T03 defines one shared drawer height (min 160, max 60 percent of window, default 300 px, saved in layout). The Results drawer uses it; so does the Replay drawer (T01). One value for every drawer tab: dragging it in either changes it for both.
+
+DECISIONS
+- Day boundary: new setting. enum DayBoundary { Utc (default), NewYork } (new) in data/src/performance_report.rs. Stored in State (data/src/config/state.rs) as a new field with #[serde(default)] (saved layouts and settings from before must load). Used by: daily P&L, the Day, Week and Month buckets of the Time tab, and the daily labels on the chart. The risk lock stays UTC. Do not change the risk lock here.
+  NewYork offset: session::new_york_offset_hours(close time) (session.rs:46). DST by rule. No new dependency.
+  DayBoundary applies to all time buckets, including hour of day: the hour is the hour on the chosen clock (UTC or New York). Daily labels, weekly and monthly buckets, and the daily P&L all use it. The user timezone (UTC or Local) is not used in the Results drawer. No owner question left.
+- Export CSV: writes all closed trades (the same export as the paper desk), not the filtered tab. CSV of the filtered tab is out of scope.
+- Click a trade: centres the linked kline charts on the trade's open bar (close bar for the exit) with jump_to_print, using the same rule as tape_links (linked panes, instrument match). If the bar is not loaded, show the existing toast text. If no kline chart of that instrument is linked, show "No linked chart shows <symbol>".
+- The Results drawer is read-only. No order is placed from it.
+- Report cache: recompute only when the ledger entry count, ledger checksum or note edits change (patch ReportKey). Keep.
+- No new dependency.
+
+OUT OF SCOPE
+- Signal Performance table (T09 uses this window later).
+- Replay report and verdict (T10).
+- Journal changes and notes (existing).
+- Stats beyond the list above (Sharpe, Sortino): not in the brief.
+- CSV of the filtered tab (only the full closed-trade export is in scope).
+
+::end
+::node T02.1
+type: file_change
+path: data/src/performance_report.rs
+action: new
+source: T02 (patch file results-window.patch, data/src/performance_report.rs, 585 lines)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main.
+
+CHANGE
+Take the patch file as written, with these changes:
+- Add pub enum DayBoundary { Utc, NewYork } (new), Default = Utc, serde rename_all = "snake_case", with #[serde(default)] on the State field (see file_change 2 of T02 and data/src/config/state.rs).
+- build(episodes, excursions, initial_cash_cents) keeps its signature. Add a parameter day: DayBoundary to the daily_pnl and time_buckets functions only (not to build), or pass an offset closure. Use the closure form that the patch's time_buckets already uses: offset_ms: impl Fn(UnixMs) -> i64.
+- daily_pnl(closed, day_offset) (new arg): bucket by (close_ms + offset(close)) / 86_400_000. For UTC the offset is 0. For NewYork the offset is -new_york_offset_hours(close) * 3_600_000.
+- Fix the comment "Net P&L per UTC day" to "Net P&L per day in the chosen day boundary".
+- Keep Money as integer cents. Keep no f64 for money.
+
+ALGORITHM (day bucket)
+1. For each closed trade: t = close_ms.
+2. offset = 0 (Utc) or -h * 3_600_000 with h = new_york_offset_hours(t) (NewYork). Edge: t = 0 (no close time): skip the trade.
+3. day_index = floor((t as i64 + offset) / 86_400_000). Use div_euclid for negatives.
+4. Sum net cents per day_index. Output ordered by day_index.
+5. Edge: trades on the DST change day: the offset is read per trade, so the day starts at local midnight of that trade's day. Test it.
+
+COST
+- O(closed trades). One offset lookup per trade (a few arithmetic ops).
+
+DO NOT CHANGE
+- The episode filter (is_closed), the sort key (close_ms, open_ledger_index), the drawdown and excursion rules in the patch.
+
+::end
+::node T02.2
+type: file_change
+path: data/src/config/state.rs
+action: change
+source: T02 (new setting)
+content:
+CODE TODAY
+- struct State (state.rs:5 area) has timezone: UserTimezone (line 51) and a Default impl that sets timezone: UserTimezone::default() (line 72).
+
+CHANGE
+- Add field results_day_boundary: DayBoundary (new) with #[serde(default)] (no skip). Default in the Default impl: DayBoundary::Utc.
+- Import data::performance_report::DayBoundary or define DayBoundary in data/src/config/timezone.rs (choose one place; prefer config/timezone.rs so the config module does not depend on the report module).
+
+ALGORITHM
+- Load: missing field gives Utc (serde default). Old settings files still load.
+- Save: field written as a string.
+
+COST
+- none.
+
+DO NOT CHANGE
+- The timezone field and its meaning.
+- The State version number (a field with a default does not need a version bump; check the version rule in state.rs before editing).
+
+::end
+::node T02.3
+type: file_change
+path: src/screen/dashboard/performance_view.rs
+action: new
+source: T02 (patch file, src/screen/dashboard/performance_view.rs, about 1,500 lines)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main.
+
+CHANGE
+Take the patch file as written, with these changes:
+- Tab enum keeps: Statistics, Trades, Symbols, Chart, Time.
+- Chart kinds keep the patch list (equity, daily bars, trade bars). The equity chart keeps zero_line true.
+- The Time tab takes the DayBoundary from the state for every bucket kind, Hourly included (see DECISIONS in T02). The user timezone is not used here.
+- Trades tab: each row is a button. Message::TradeClicked(open_ledger_index) (new). The dashboard handles it by calling jump_linked_charts (tape_links.rs) with the trade's instrument and its open time, and price avg_entry_price.
+- Export CSV button: emits paper_desk::Message::ExportTradesCsv (as in the patch). No new export code.
+- Statistics: use the patch's stat_rows exactly. Column headers All, Long, Short.
+- ReportCache and ReportKey as in the patch. Recompute on change only.
+
+ALGORITHM (trade click)
+1. Click row with open_ledger_index k.
+2. Find the episode in the report by k. If not found (the trade was removed), do nothing and show a toast "That trade is not in the journal".
+3. Call jump_linked_charts(main_window, window, pane, instrument, open_time, avg_entry_price).
+4. The chart centres on the open bar. If the bar is not loaded, the existing toast (tape_links.rs) shows.
+5. Edge: no linked chart: "No linked chart shows <symbol>" (new toast).
+6. Edge: an open trade (close_time None): the report does not list it (is_closed filter); not clickable.
+
+COST
+- Table: O(closed trades) per draw of the Trades tab. The Trades tab shows all rows with scrolling; the patch draws at most the last 60 trades in the trade analysis chart (test trade_analysis_draws_at_most_the_last_sixty_trades). Keep that cap.
+- Cache: one build per ledger change (ReportCache.get).
+- Canvas draw: one scene per frame per open chart; no per-frame rebuild of the report.
+
+DO NOT CHANGE
+- Money formatting (cents, n/a for missing values, never zero).
+
+::end
+::node T02.4
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T02 (patch hunks at 584-700; conflict resolution shared with T01.8)
+content:
+CODE TODAY
+- DrawerKind at 175 (9 variants). ALL at 188 (length 9).
+- workspace drawer push at 2217; fn workspace_drawer at 2278 (main has no timezone argument).
+- Test at 9548 (replay_drawer_content call) is in T01.
+
+CHANGE
+- Add mod performance_view; (as the patch does, next to paper_desk).
+- DrawerKind: add Results after Journal (patch order: Journal, Results, Research, Assistant). ALL length 10.
+- Message: add TradeClicked-wrapping variant for the results view (Message::Results(performance_view::Message)) and its update arm (calls the jump).
+- drawer content: else if kind == DrawerKind::Results { drawer = drawer.push(self.results_drawer_content(timezone)); }
+- Signature, shared with T01.8: workspace_drawer(main_window, timezone, intel, recording). The workspace drawer caller passes timezone. The replay arm passes timezone too.
+- Results drawer height: uses the shared drawer height from T03 (not a fixed number here).
+
+ALGORITHM
+- Opening the Results drawer does not change the paper account or the chart. Only view state.
+
+COST
+- none beyond the report cache.
+
+DO NOT CHANGE
+- Replay, paper, and journal drawers' behaviour.
+
+::end
+::node T02.5
+type: file_change
+path: src/screen/dashboard/paper_desk.rs
+action: change
+source: T02 (patch hunks around lines 8-24 and 816 of the patch)
+content:
+CODE TODAY
+- Module imports at the top (super::orders, super::Dashboard, data::journal, data::paper).
+- desk_export_trades at 1545; ExportTradesCsv in Message at 67.
+- pct_from_bps (955) and profit_factor_text (959) are private; format_dollars (681) is pub.
+- JournalCache (287); journal(engine) (405).
+
+CHANGE
+- Make pct_from_bps pub(super) (patch) so performance_view can use it.
+- Import data::performance_report and performance_view::ReportKey (patch). Remove any unused import.
+- Keep the desk's own Statistics view if present; the Results drawer does not replace it.
+- Do not change the export file name or format.
+
+ALGORITHM
+- Unchanged.
+
+COST
+- none.
+
+DO NOT CHANGE
+- The journal cache rules (note_edits, grouping).
+
+::end
+::node T02.6
+type: file_change
+path: src/screen/dashboard/preset.rs
+action: change
+source: T02
+content:
+CODE TODAY
+- Test around line 477 lists the drawer kinds (PaperOrders, Positions, Journal, Research, Assistant).
+
+CHANGE
+- Add DrawerKind::Results to the list (patch). No production code change.
+
+COST
+- none.
+
+DO NOT CHANGE
+- The preset format.
+
+::end
+::node T02.7
+type: file_change
+path: src/screen/dashboard/assistant.rs
+action: change
+source: T02
+content:
+CODE TODAY
+- Test assistant_is_the_ninth_drawer around line 2376: asserts DrawerKind::ALL.len() == 9 and drawer_surfaces().len() == 9.
+
+CHANGE
+- Update both asserts to 10 (patch). Rename the test to assistant_is_a_drawer_and_is_listed (the name "ninth" is no longer true). Keep the title check "Assistant".
+
+COST
+- none.
+
+DO NOT CHANGE
+- The Assistant panel itself.
+
+::end
+::node T02.8
+type: file_change
+path: src/screen/dashboard/tape_links.rs
+action: change
+source: T02 (reuse, no new logic)
+content:
+CODE TODAY
+- jump_linked_charts(...) at line ~29 (pub(super)): loops linked panes of the instrument, calls chart.jump_to_print(instrument, time, price), toasts when a bar is not loaded.
+- linked_panes(...) at line ~10 (private).
+
+CHANGE
+- Make jump_linked_charts pub(super) so performance_view can call it, if it is not already. No logic change.
+- Add the "No linked chart shows <symbol>" toast when no chart of the instrument was found (new branch). Keep the existing toast for unloaded bars.
+
+ALGORITHM
+- If no linked chart carries the instrument: toast "No linked chart shows <symbol>". Else as today.
+
+COST
+- O(panes). Fine.
+
+DO NOT CHANGE
+- The tape scroll path (scroll_linked_tapes).
+
+::end
+::node T02.tests
+type: tests
+source: T02
+content:
+1. Side split. Two closed longs (net +100, +50 cents) and one closed short (net -40). Result: All trade_count 3; Long 2; Short 1; All net 110; Short net -40. File: data/src/performance_report.rs tests (patch side_statistics_match_hand_checked_values).
+2. Max trade drawdown per side, signed as in the patch (drawdown is a negative number of cents). Use the patch fixture known_set. Expected: long max trade drawdown -3500, long average -1850, long max run-up 1200, short max trade drawdown -600 and run-up 300. A trade with no excursion is left out of the averages and shows n/a, not 0. File: data/src/performance_report.rs tests (patch drawdown_and_excursions_per_side, missing_excursions_are_none_not_zero).
+3. Daily bucket in New York. Trades closed at 2026-01-02 04:30 UTC and 2026-01-02 06:30 UTC. In New York these are 2026-01-01 23:30 and 2026-01-02 01:30 (EST, offset -5). Result: DayBoundary::Utc gives one bucket dated 2026-01-02; DayBoundary::NewYork gives two buckets, 2026-01-01 and 2026-01-02. Must fail before: yes (no NewYork setting). File: data/src/performance_report.rs tests (new).
+4. DST day. A trade at 2026-03-08 05:30 UTC is 2026-03-08 00:30 EST (offset -5). A trade at 2026-03-09 04:30 UTC is 2026-03-09 00:30 EDT (offset -4). Result: each trade lands on its own New York date, 2026-03-08 and 2026-03-09. A one-hour offset error would move the first trade to 2026-03-07. File: data/src/performance_report.rs tests (new). File: data/src/performance_report.rs tests (new).
+5. Empty report. No episodes: every tab builds; statistics show n/a for average and profit factor; no panic. File: performance_view.rs tests (patch empty_and_single_trade_reports_build, every_tab_builds_with_no_trades_and_with_trades).
+6. Zero line. Equity series from -20 to +30 cents: range includes 0; zero line is drawn at y of 0. Must fail before: no (patch behaviour). File: performance_view.rs tests (patch value_range tests).
+7. Cache. Ledger with 3 trades, report built; add one fill; report rebuilt once; same ledger twice: no rebuild. File: performance_view.rs tests (patch report_cache_recomputes_once_per_ledger_change).
+8. Trade click centres chart. Two linked charts with the instrument, bar loaded for one: click trade whose open bar is loaded; result: jump_to_print returns true on that chart; toast none. File: src/screen/dashboard/tape_links.rs tests (new). Must fail before: no branch for "no chart" (new test for that branch).
+9. Trade click with no linked chart: result toast "No linked chart shows BTCUSDT". File: tape_links.rs tests (new).
+10. Old settings load. A State JSON without results_day_boundary loads with Utc. File: data/src/config/state.rs tests (new). Must fail before: the field does not exist (test is new).
+11. Hour of day on the chosen clock. Trade closed 2026-01-02 04:30 UTC. With DayBoundary::Utc the hour bucket is 04; with DayBoundary::NewYork it is 23 (New York 2026-01-01 23:30 EST). Must fail before: yes (no NewYork hour). File: data/src/performance_report.rs tests (new).
+12. Export file unchanged. Export CSV from the Results drawer writes the same bytes as the paper desk export for the same ledger. File: performance_view.rs tests (new).
+
+::end
+::node T02.done
+type: acceptance
+source: T02
+content:
+Done when:
+- Tests 1-12 pass (3, 4, 8, 9, 10, 12 fail before).
+- cargo test, cargo clippy: no warnings. Clippy argument limit (16) holds for build and the view functions.
+- The Results drawer opens from the drawer tabs, and its height is the shared T03 height.
+
+On screen check (demo market):
+- Open the demo workspace. Make a 1 m candle chart on the demo ticker. Place three market orders and close them (two wins, one loss) from the paper ticket.
+- Open the Results drawer. Statistics tab: All, Long, Short columns. Net P&L All equals the paper desk's net. Trade count 3. Win rate shows a percentage. Short with no short trades shows "n/a" for averages, not 0.
+- The equity chart has a dark zero line. The curve starts at 0.
+- Trades tab: click the second row. The linked chart centres on that trade's open bar and marks it. If the bar is not loaded, the toast says so.
+- Time tab: switch the day boundary between UTC and New York in settings. Daily bars change only for a trade closed between 00:00 and 05:00 UTC (the New York day differs then). Check the demo trade times and say which case you saw.
+- Export CSV: a file paper-trades-<ms>.csv is written, same as the paper desk export.
+
+Live check (owner only):
+- On a paper account with real live-feed fills for two days: the Net P&L in the Results drawer equals the journal's net for the same period, to the cent. Owner checks one day by hand.
+- A trade closed across the New York midnight (after 00:00 New York) is on the correct day in the NewYork setting.
+
+Rollback:
+- Revert the commit set. The Results drawer disappears. The State field results_day_boundary is ignored by older builds (unknown field); no data loss.
+
+Settings or saved-file effects:
+- New State field results_day_boundary (default Utc), written to the settings file. Older builds ignore it.
+- DrawerKind::Results is not saved in layouts unless the layout stores the open drawer; check data/src/layout.rs before release (open question). If it is stored, the new variant must have a serde name and an old layout must still load.
+- Paper ledger, journal, checksums: unchanged. No new field goes into PaperConfig or the companion state.
+
+::end

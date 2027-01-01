@@ -1,0 +1,450 @@
+::meta
+format: objectgraph-local-v1
+title: T01 replay from a past date, from exchange trades
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 1
+needs: T03
+::end
+::node T01
+type: part
+title: Start a replay at any past date and time, built from the exchange's old trades, with no recording file.
+size: L
+files: data/src/replay_history.rs, data/src/lib.rs, data/src/replay.rs, data/src/paper.rs, src/connector/fetcher.rs, src/screen/dashboard.rs, src/screen/dashboard/replay.rs, src/screen/dashboard/replay_manager.rs, src/screen/dashboard/pane/content.rs, src/screen/dashboard/orders.rs, src/screen/dashboard/demo/market.rs, src/screen/dashboard/demo.rs
+content:
+WHAT THE TRADER GETS
+Pick a symbol on a time chart, a start date and time, and a length (1, 4, 8 or 24 hours). The app loads the exchange's past trades and the candles before the start, then plays from that moment. The trader can play, step, seek and run at up to 400x. Paper orders work in this replay. No recording has to exist first.
+
+ON MAIN TODAY
+- Replay runs only from recorded or imported segments. Entry points are the replay drawer (replay_drawer_content, src/screen/dashboard/replay.rs:1564) and the JSONL import (src/screen/dashboard/replay.rs:1531 replay_import_row). There is no start-at-date control.
+- Speeds stop at 16x. data/src/replay.rs:2655 enum ReplaySpeed has X0_25 to X16 (7 values). ALL is at 2667.
+- Past trades can already be fetched. src/connector/fetcher.rs:1527 fetch_trades_paged(server, handles, ticker_info, from_time, to_time, data_path) pages trades. src/connector/fetcher.rs:906 fetch_klines_paged is private (fn, not pub).
+- Trade fetch mode: data/src/config/network.rs:37 enum TradeFetchMode { Off, Exchange (default), Server }. src/connector/fetcher.rs:66 trade_fetch_mode(). exchange/src/adapter.rs:401 has_trade_history().
+- A trades-and-bars history kind already exists: data/src/replay.rs:34-41 HistoryKind::TradesAndBars ("trades and OHLCV bars without order-book depth"). supports_depth() is true only for FullDepthAndTrades.
+- Tick path: dashboard.rs:107 Message::ReplayTick(u64); handler at src/screen/dashboard.rs:1641. replay_tick_wall at src/screen/dashboard/replay.rs:1038 calls player.tick_with (feeds paper per event through feed_replay_tick, src/screen/dashboard/orders.rs:1086) and, when applied > 0 or the state changed, sync_replay_panes_only (src/screen/dashboard/replay.rs:1488).
+- sync_replay_panes_only calls player.snapshot() (replay.rs:1491) on every such tick. player.snapshot() (data/src/replay.rs:4471) calls the reducer snapshot (data/src/replay.rs:3679). That reducer clones the whole trade vector (data/src/replay.rs:3835, self.trades.clone()) and builds a footprint level list for every bar of every series (data/src/replay.rs:3722-3750). The trade vector is pushed without a cap at data/src/replay.rs:3561.
+- The kline pane clears its state and re-ingests all confirmed bars and all snapshot trades on every tick (src/screen/dashboard/pane/content.rs:394 apply_replay_snapshot, Kline branch: clear_state, apply_data HistoricalKlines, apply_data HistoricalTrades).
+- Paper reads the full snapshot too: orders.rs:1149 finish_batch -> data/src/paper.rs:5709 finish_replay_tick reads snapshot.trades.len(), the latest trade and the latest bar. data/src/paper.rs:5762 sync_from_replay_snapshot_with slices snapshot.trades from the previous count.
+- Time zone: data/src/config/timezone.rs:8 enum UserTimezone has Utc and Local. New York is not a UserTimezone choice. New York time exists elsewhere: data/src/session.rs:46 new_york_offset_hours(utc) (DST aware, hours) and TradingHours::contains (data/src/risk.rs:114) tests a UTC instant against trading hours.
+- The unfinished patch (/mnt/project-files/terminal-plan-2026-12-31/unfinished-code/replay-from-date.patch) applies to main on its own (checked with patch -p3 in a scratch copy of 1b51340). It adds data/src/replay_history.rs (545 lines), src/screen/dashboard/replay_manager.rs (734 lines), and changes dashboard.rs, dashboard/replay.rs, data/src/replay.rs (speeds), fetcher.rs (pub(crate) on fetch_klines_paged), demo.rs and demo/market.rs (pub on trades_in_range and the market module).
+- Patch build (data/src/replay_history.rs): build_history_stream (new in patch) filters trades to [bar_open_of_start, end), sorts them, merges equal prints (same time, side, price), caps at MAX_HISTORY_TRADES = 600_000 (cut at the start of the bar holding the last kept trade), keeps warm-up klines that close by start, then records through ReplayRecorder with HistoryKind::TradesAndBars.
+
+GAP
+- The patch is not finished. Missing from it: (a) the chart snapshot throttle at 40x and up; (b) incremental chart update (it clears and re-ingests every tick); (c) a lighter paper input (paper still needs the full snapshot each tick); (d) the message when the source gives bars only; (e) the exact text "no order book in this replay" (the patch says "History has no order book: ladder and heatmap need a recording.", replay_manager view, patch line 2153); (f) the Off-mode rule (see DECISIONS).
+- Speeds 40x to 400x are in the patch; the chart cannot keep up with them today (see COST).
+- Conflict with T02: both patches change the workspace_drawer signature in src/screen/dashboard.rs. Resolution is in file_change 5.
+
+DECISIONS
+- Finish the patch; do not rewrite it. Keep its stream builder, loader and panel layout.
+- Entry stays in the user's time zone (UserTimezone: UTC or Local). The setup panel also shows the same start moment in New York time as a read-only label, computed with session.rs:46 new_york_offset_hours (DST aware). No New York input and no change to UserTimezone.
+- Speeds: keep 40x, 100x, 200x, 400x. The chart is throttled above 40x (see ALGORITHM). Paper is never throttled.
+- Orders in a history replay use trades and bars only. No book is assumed.
+- Bars-only sources (no trades) are refused for the orders path, not for charts: show the bars and say "no trades in this range: footprint and paper fills are off".
+- Trade fetch mode Off blocks history replay with the message "Trade history is off in Network settings". (The patch fetches from the exchange even in Off mode. That is a bug in the patch.)
+- Heatmap, ladder and walls, in a history replay, show "no order book in this replay". Give the exact text on the pane and in the drawer.
+- Drawer height: the Replay drawer uses the shared drawer height from T03 (min 160, max 60 percent of window, default 300 px). Results (T02) uses the same value.
+
+OUT OF SCOPE
+- Book walking and fill model (T10). Replay report (T10).
+
+::end
+::node T01.1
+type: file_change
+path: data/src/replay_history.rs
+action: new
+source: T01 (patch file replay-from-date.patch, data/src/replay_history.rs, 545 lines)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main.
+
+CHANGE
+Take the patch file as written, with these changes:
+- pub const MAX_HISTORY_TRADES: usize = 600_000 (keep).
+- Add pub struct HistoryTradeStats (new) { trades_in_range: usize, merged_away: usize, capped: bool, bars_only: bool } so the UI can say what happened. Keep HistoryBuildInfo as in the patch and add `bars_only: bool` (true when the trade vector is empty but warm-up bars exist, see ALGORITHM 2). Use serde-free plain structs.
+- build_history_stream signature unchanged (ticker_info, timeframe, warmup, trades, start, end). Time is taken from the caller (start, end). No wall clock here (trap 3).
+- Error strings as in the patch. Add: "Trade history is off in Network settings" is NOT raised here; the loader raises it (file_change 4).
+
+ALGORITHM (as in patch, with the fixes marked FIX)
+1. tf_ms = timeframe.to_milliseconds(). If 0: error.
+2. If start >= end: error "Replay start must be before its end".
+3. bar_open = start.floor_to(timeframe).
+4. Keep trades with bar_open <= time < end. Sort by time (stable).
+5. Merge trades with equal time, side, aggressor and price: add qty. Count merged_away.
+6. If none left: error "No trades found from <start> to <end>; the source returned no trade history for this range". (Edge: a symbol with no trades in the range.)
+7. If merged.len() > cap: truncate to cap; cut = bar open of the last kept trade; keep only trades before cut; effective_end = cut; capped = true.
+8. If effective_end <= start, or (merged empty and capped): error "The trade cap of N leaves no complete bar after the start; choose a later start".
+9. Warm-up: keep klines with time + tf_ms <= start, sorted, no duplicate times.
+10. Recorder: ReplayRecorder::new(config with HistoryKind::TradesAndBars). Record each warm-up kline as a completed bar.
+11. Bars after start: for each bar from bar_open to effective_end, record a forming update at most every 1000 ms of market time (FORMING_UPDATE_MS, as in the patch) and the trades of that bar. The candle is taken from the trades only for the bar that holds start, and from the exchange bar otherwise. (Patch logic, unchanged.)
+12. FIX: bars-only. If the trade list is empty after step 4 but warm-up klines exist, do not fail. Return a stream of completed bars only with HistoryKind::BarOnly and info.bars_only = true. (Today the patch fails on step 6.) The caller then says "no trades in this range: footprint and paper fills are off".
+13. Return (stream, info) where info.loaded_until = effective_end (or end).
+
+COST
+- Sort: O(T log T), T up to 600k trades. About 60 to 120 ms on a laptop in release. Runs on the task thread (build_history_load runs in Task::perform), never on the UI thread.
+- Memory: merged vector, 600k trades, about 19 MB (Trade is about 32 bytes; check with size_of in a test). The raw input vector is dropped after the merge.
+
+DO NOT CHANGE
+- The merge rule, the cap rule and the bar-open rule for start. These are the tested behaviour.
+- The recorder (ReplayRecorder) and the event types.
+
+::end
+::node T01.2
+type: file_change
+path: data/src/replay.rs
+action: change
+source: T01 (patch hunks at data/src/replay.rs:2661-2740 for speeds; new hot-path methods here)
+content:
+CODE TODAY
+- enum ReplaySpeed at line 2655. Variants X0_25, X0_5, X1, X2, X4, X8, X16 (line 2656-2664). ALL at 2667 (length 7). numerator_denominator() ~2690. multiplier() ~2706. label() ~2735.
+- ReplayPlayerSnapshot struct at 2950 (fields include trades: Vec<Trade> at 2970, chart_series BTreeMap<u64, Vec<ReplayChartBar>>, confirmed_bars: Vec<ReplayBar>).
+- Reducer snapshot fn: line 3679 fn snapshot(&self, as_of). Trades clone at 3835. Chart series loop at 3722-3757 (footprint_levels built per bar).
+- Reducer trades push: line 3561 (self.trades.push(*trade)). No cap.
+- ReplayPlayer struct at 4083. snapshot() at 4471. tick() 4503, tick_with() 4508, advance_to() 4529, seek() 4640.
+- HistoryKind at 34.
+
+CHANGE
+- ReplaySpeed: add X40, X100, X200, X400 (from patch). ALL length 11. numerator_denominator: (40,1), (100,1), (200,1), (400,1). multiplier: 40.0 etc. label: "40x", "100x", "200x", "400x". Serde: enum is not stored in layouts as a number; check that saved layouts with "X16" still load (they do, the names do not change).
+- New method on ReplayPlayer: pub fn trade_count(&self) -> usize (new). Returns the reducer trade vector length.
+- New method on ReplayPlayer: pub fn trades_since(&self, index: usize) -> &[Trade] (new). Returns reducers.trades[index..] (index <= len; else empty).
+- New struct ReplayPaperView (new) {
+    pub instrument: InstrumentId,
+    pub as_of: UnixMs,
+    pub completeness: ReplayCompleteness,
+    pub open_gap: Option<UnixMs>,
+    pub trade_count: usize,
+    pub latest_trade: Option<Trade>,
+    pub latest_bar: Option<(UnixMs, ReplayKline)>,
+    pub best_bid: Option<Price>, pub best_ask: Option<Price>,
+    pub depth_available: bool,
+    pub fingerprint_inputs: (u64, u64),   // applied_event_count, last_sequence
+    pub new_trades: Vec<Trade>,           // trades since paper's last index (see below)
+  }
+  Built by ReplayPlayer::paper_view(paper_index: usize) (new). Cost O(new trades + 1). Does not clone the whole trade vector.
+- Reducer: keep snapshot() for tests, the scanner and the chart rebuild. Do not remove it.
+- The worker job clone at line 4713 (reducers.trades.clone()) is not changed by this part.
+
+ALGORITHM (paper_view)
+1. trade_count = reducers.trades.len().
+2. new_trades = reducers.trades[paper_index..] clone (paper_index <= trade_count; if paper_index > trade_count, return an error ReplayError (new) "paper index ahead of replay").
+3. latest_trade = last of reducers.trades, or None.
+4. latest_bar = last confirmed bar of the first timeframe with data (same rule as latest_replay_bar in data/src/paper.rs:9055).
+5. best bid and ask: as in snapshot_best_bid_ask (paper.rs:9036), from the reducer's raw book. None when the history kind has no depth.
+6. Edge: no trades yet: trade_count 0, latest_trade None, new_trades empty.
+7. Edge: restart or seek back: the caller sets paper_index to 0 and the paper gets a fresh view (see T01.4 ALGORITHM 3).
+
+COST
+- paper_view: O(new trades). At 400x with 100k trades per hour, about 1,100 new trades per 100 ms tick (27.8 trades per market second times 400 times 0.1 s). Target: under 0.5 ms.
+- snapshot(): unchanged, O(all trades + all bars + footprint levels). Used only on seek, on a state change, and at speeds below 40x (T01.5 ALGORITHM).
+
+DO NOT CHANGE
+- Playback clock math in tick_with (sub-millisecond remainder, integer rational speed). Drift-free.
+- Gap and damage logic (gap_event_count, active_gaps).
+
+::end
+::node T01.3
+type: file_change
+path: data/src/paper.rs
+action: change
+source: T01 (paper needs a light input each tick)
+content:
+CODE TODAY
+- on_replay_tick at line 5596: per event, called from feed_replay_tick (src/screen/dashboard/orders.rs:1086). This path already sees every event. No change needed for fills per event.
+- finish_replay_tick at line 5709 (pub). Reads: pending_replay_quote; snapshot.as_of; risk; enforce_risk_exits; snapshot_best_bid_ask (9036); latest_trade_after_gap (9043); latest_replay_bar (9055); compute_replay_snapshot_fingerprint (9069); last_replay_trade_count (insert snapshot.trades.len()); last_replay_bar_time; last_replay_snapshot_fingerprint.
+- sync_from_replay_snapshot_with at line 5762 (pub). Takes &ReplayPlayerSnapshot and a closure. Slices snapshot.trades[prev_trade_count..] (line ~5800). Errors on count regression (LedgerIntegrity).
+- evaluate_immediate_fill at 7621; quote_taker_base_price at 7318; effective_quote_bid_ask 7300; apply_slippage 7330.
+
+CHANGE
+- New pub fn finish_replay_view(&mut self, view: &ReplayPaperView) -> Result<Vec<PaperLedgerEntry>, PaperError> (new). Same steps as finish_replay_tick, reading view fields instead of the snapshot:
+  - trade count from view.trade_count (not snapshot.trades.len()).
+  - latest trade from view.latest_trade.
+  - bid/ask from view.best_bid/best_ask.
+  - latest bar from view.latest_bar.
+  - fingerprint from view.fingerprint_inputs plus the same fields.
+- Keep finish_replay_tick (snapshot) as is for tests and for the seek path.
+- sync_from_replay_snapshot_with: add a variant that takes view.new_trades (new). The new-trade slice comes from the view, so the count check uses view.trade_count.
+- Add field last_replay_trade_count is kept as today; it is the paper's index. Do not rename (it is in the checksum chain? Check before change: it is runtime state, not in the journal checksum; verify with grep before editing).
+
+ALGORITHM (finish_replay_view)
+1. Same as finish_replay_tick steps 1-7, with view fields.
+2. Edge: view.as_of < self.clock: return ClockRegression (as today).
+3. Edge: view.trade_count < last stored count: LedgerIntegrity error (as today). This happens only after a seek back; the seek path resets paper_index to 0 first.
+
+COST
+- O(1) plus the risk checks already there. Paper work per tick: unchanged except no full snapshot.
+
+DO NOT CHANGE
+- Fill math, fees, slippage, latency, risk exits, the displayed-liquidity check (paper.rs:4155).
+- Any struct that goes into the paper journal or the checksum (trap 1). If a new field is added to PaperConfig or the companion state, it needs #[serde(default, skip_serializing_if = ...)].
+- The checksum functions (compute_paper_journal_checksum at 9000).
+
+::end
+::node T01.4
+type: file_change
+path: src/screen/dashboard/orders.rs
+action: change
+source: T01
+content:
+CODE TODAY
+- feed_replay_tick at line 1086 (per event; fine).
+- finish_batch at line 1149 (takes &ReplayPlayerSnapshot, scanner, first_error).
+- sync_paper_account at 2791; replay_units at 3413; sync_paper_from_replay_snapshot at 3511 (takes &ReplayPlayerSnapshot).
+
+CHANGE
+- finish_batch_view(&mut self, view: &ReplayPaperView, scanner: Option<&ScannerSnapshot>, first_error: Option<String>) -> Result<usize, String> (new). Calls finish_replay_view. Same error rules as finish_batch.
+- Dashboard keeps paper_index: usize (new field on the replay session, src/screen/dashboard/replay.rs). Set to view.trade_count after each successful finish; set to 0 on seek, exit and load.
+
+ALGORITHM (paper input per tick)
+1. Every tick with applied > 0: build view = player.paper_view(paper_index).
+2. Call finish_batch_view(view). On Ok, paper_index = view.trade_count.
+3. On seek or backward step (clock decreases) or new load: paper_index = 0 and the paper is re-synced from the full snapshot once (sync_paper_from_replay_snapshot, as today). Edge: paper_index greater than trade_count: refuse, reset to 0, full sync.
+4. This runs on every tick, not throttled (paper must not miss fills).
+
+COST
+- O(new trades) per tick plus O(1). Replaces an O(all trades) clone per tick.
+
+DO NOT CHANGE
+
+::end
+::node T01.5
+type: file_change
+path: src/screen/dashboard/replay.rs
+action: change
+source: T01 (patch hunks in this file add the drawer and loader; the throttle is new)
+content:
+CODE TODAY
+- replay_tick_wall at line 1038. sync_replay_panes_only at 1488 (calls player.snapshot() at 1491, then per-pane state.apply_replay_snapshot, then self.replay.last_snapshot = Some(snapshot.clone()) at 1520 (second clone of the whole snapshot)).
+- replay_seek_with at 985 (seek path).
+- replay_drawer_content at 1564.
+- Drawer call sites: src/screen/dashboard.rs:2217 (workspace drawer).
+- The test that calls replay_drawer_content with no args is src/screen/dashboard.rs:9548 (not in this file). The T01.8 change updates it.
+
+CHANGE
+- Patch: replay_history_target, start_history_load, history_after_warmup, history_progress, history_build, history_loaded, replay_manager_reset, replay_manager_context (all in impl Dashboard in this file, patch lines 884-1323). Keep them.
+- New fields on the replay session (new): paper_index: usize; chart_debt_ms: u64; chart_cursor: ChartCursor (see below); last_chart_sync_state: Option<PlaybackState>.
+- New struct ChartCursor (new) { trades_applied: usize, tail_bar_time: Option<UnixMs>, timeframe_key: u64, reset_generation: u64 }.
+- replay_tick_wall: pass wall_elapsed_ms into the decision (below). Keep the existing order: paper first, then chart.
+- replay.last_snapshot: keep only for the scanner/paper reads that use the snapshot (paper_desk.rs:1237). Do not clone per tick; store the Arc or the last full snapshot only on a full sync.
+
+ALGORITHM (chart sync decision, per tick in replay_tick_wall)
+Inputs: speed (player.speed()), applied (events this tick), state change, entered_gap, seek_generation changed, wall_elapsed_ms.
+1. If state changed, or entered_gap, or a seek/step happened this tick, or a new load: do a FULL chart sync now (snapshot + apply_replay_snapshot full path), set chart_debt_ms = 0. Also set paper_index as in T01.4.
+2. Else if speed < 40x: do an INCREMENTAL chart sync when applied > 0 (see T01.6). This keeps today's frame rate at slow speeds.
+3. Else (40x or more): chart_debt_ms += wall_elapsed_ms. If chart_debt_ms >= 100: do an INCREMENTAL chart sync, chart_debt_ms = 0. Else skip the chart.
+4. When playback stops (state becomes Paused or Stopped): always a FULL chart sync on the state change (step 1). No stale chart after pause.
+5. Edge: first tick after play at 400x: debt starts at 0; first sync at 100 ms of wall time.
+6. Edge: wall_elapsed_ms is 0 (two ticks in one frame): no sync.
+7. Edge: the pane is not in scope (no linked pane): skip the chart work, as sync_replay_panes_only does today.
+
+COST
+- Chart sync at 40x and up: at most 10 per wall second. Budget per sync under 8 ms in release (see T01.6).
+- Paper: every tick (T01.4), O(new trades).
+- Removing the second clone at 1520: saves one full copy per full sync.
+
+DO NOT CHANGE
+
+::end
+::node T01.6
+type: file_change
+path: src/screen/dashboard/pane/content.rs
+action: change
+source: T01 (hot spot)
+content:
+CODE TODAY
+- apply_replay_snapshot at line 394. Kline branch (chart: Some): take_liquidity_layer; clear_state; restore_liquidity_layer; ingest_replay_book when liquidity layer exists (kline.rs:645 ingest_replay_book); then for each confirmed bar group by timeframe: apply_data(HistoricalKlines); then apply_data(HistoricalTrades with all snapshot.trades).
+- src/screen/dashboard/pane/state.rs:317 is the wrapper (apply_replay_snapshot on pane State).
+- kline.rs:523 and 1321 refresh_snapshot (chart UI snapshot).
+
+CHANGE
+- Add pane method apply_replay_increment(&mut self, view: &ReplayChartView, ticker_info) -> bool (new). Used on INCREMENTAL syncs only. ReplayChartView (new) = { new_trades: &[Trade] (since chart_cursor.trades_applied), tail_bars: per timeframe Vec<Kline> for bars with time >= tail_bar_time (the forming bar and the last closed bar), as_of }.
+- The full path (apply_replay_snapshot) is unchanged except that it is called only on FULL syncs.
+- ReplayChartView is built by a new ReplayPlayer::chart_view(chart_cursor) (new, in data/src/replay.rs) that uses trades_since and only the tail bars. Cost O(new trades + tail bars).
+
+ALGORITHM (incremental kline apply)
+1. For each timeframe in the chart: replace only the bars with time >= tail_bar_time with the new tail bars (replace by open time, as the chart does for HistoricalKlines). Earlier bars are untouched.
+2. Append new_trades to the footprint for the bars they belong to (the chart's HistoricalTrades path, but with the new slice only).
+3. Update chart_cursor.trades_applied += new_trades.len(); tail_bar_time = the open time of the newest bar.
+4. Edge: no new trades and no new bar: no work, return false.
+5. Edge: a bar closes inside the tail: it is replaced, not duplicated (same time key).
+6. Edge: trade count went down (seek back): the caller must do a FULL sync (T01.5 step 1). This function returns false and does nothing.
+7. Edge: the first incremental call after a full sync: trades_applied is the count the full sync applied (store it in the full path too).
+8. Edge: the trade list reached the 600k cap: no change, the stream is finite.
+
+COST
+- Per tick: O(new trades) footprint updates plus O(tail bars). At 400x with 100k trades per hour, about 1,100 trades per 100 ms sync. Target: under 8 ms per sync in release for 100k trades per hour at 400x.
+- Full sync (seek, pause, state change): O(all trades). Acceptable on a user action. Measure: at 600k trades, target under 250 ms in release (not on each tick).
+- Memory: chart keeps its own footprint; no extra copy of the trade vector.
+
+DO NOT CHANGE
+- The liquidity layer restore (take_liquidity_layer, restore_liquidity_layer).
+- Behaviour of apply_replay_snapshot for paused full syncs: the full path must still produce the same chart as today (test T01-T5).
+
+::end
+::node T01.7
+type: file_change
+path: src/screen/dashboard/replay_manager.rs
+action: new
+source: T01 (patch file, src/screen/dashboard/replay_manager.rs, 734 lines)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main. Contains the Replay panel: start text box, length choice (1h, 4h, 8h, 24h), speed, calendar popup, status row, progress, and the "Recordings and details" toggle. Patch function names: ReplayManagerState, Message, ManagerView, ReplayStatus, parse_start, parse_start_in, format_in_zone, default_start_text, progress_percent, date_part, time_part, with_date, month_cells, view.
+
+CHANGE
+Take the patch file as written, with these changes:
+- Keep START_FORMAT "%Y-%m-%d %H:%M" and the 13:30 default.
+- parse_start(raw, tz): the time zone is UserTimezone (UTC or Local). The patch test "parses_start_in_the_local_zone" stays.
+- New read-only label (new): ny_label(start) = format_in_zone with the New York offset from new_york_offset_hours(start), text "New York 2026-01-02 08:30 EST" (or EDT). Shown under the start box; not an input.
+- The "History has no order book" line (patch view, line 2153) becomes: "no order book in this replay: heatmap, ladder and walls are off. Orders use trades and bars." Show it when the history kind is TradesAndBars.
+- Add a line for bars-only: "no trades in this range: footprint and paper fills are off." Show it when info.bars_only.
+- Add a line for a capped history (from the patch note): "History stops at <time> (trade limit of 600000 reached); later trades are not loaded." (keep patch text).
+- Add a line when the trade source is Off: "Trade history is off in Network settings." Shown in place of Start.
+- Speed choice lists all 11 ReplaySpeed values.
+
+ALGORITHM (start text to start instant)
+1. Text is "YYYY-MM-DD HH:MM" in UserTimezone. Parse. Error text names the expected format.
+2. Edge: empty text: use default_start_text (yesterday 13:30 UTC, per the patch test default_start_is_yesterday_at_1330_utc).
+3. Edge: a future start: "Start must be in the past" (patch).
+4. Edge: start is in the past but the window end is in the future: end = now (patch rule).
+5. Edge: DST in Local zone: chrono resolves the local time; if the local time does not exist (spring gap), refuse with "that time does not exist in your time zone".
+
+COST
+- Calendar and text: O(1) per frame.
+
+DO NOT CHANGE
+- The month grid rule (calendar_grid_starts_on_the_right_weekday test).
+- Progress is a share of the window, capped at 100 (progress_is_share_of_window_capped test).
+
+::end
+::node T01.8
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T01 (patch hunks) and T02 (conflict)
+content:
+CODE TODAY
+- enum Message: ReplayTick(u64) at line 107; ReplayCancelScan near 122.
+- struct Dashboard field drawer_open at 682ish; replay: replay::ReplaySession at 685.
+- workspace_drawer_stack / push at 2217: .push(self.workspace_drawer(main_window.id, intel, recording)).
+- fn workspace_drawer at 2278 (signature: main_window, intel, recording).
+- DrawerKind at 175 (9 variants; ALL at 188).
+- tests: replay_drawer_content called in a test near 9548.
+
+CHANGE
+- Add: mod replay_manager; (after pub mod replay;). Message::ReplayManager(replay_manager::Message). Dashboard field replay_manager: replay_manager::ReplayManagerState. Arm: Message::ReplayManager(message) -> self.replay_manager_update(main_window.id, message, data_sources).
+- Conflict with T02 (results-window.patch): both change workspace_drawer. Resolution (agreed for both parts):
+  signature: fn workspace_drawer<'a>(&'a self, main_window: window::Id, timezone: UserTimezone, intel: &'a MarketIntel, recording: &'a RecordingView) -> Element<'a, Message>
+  call: .push(self.workspace_drawer(main_window.id, timezone, intel, recording))
+  T02 adds DrawerKind::Results and the arm: else if kind == DrawerKind::Results { drawer = drawer.push(self.results_drawer_content(timezone)); }
+  The replay arm uses timezone too: self.replay_drawer_content(main_window, timezone, recording).
+  Do not keep workspace_drawer_with_timezone (the results patch variant). Test helper: none needed.
+- Test call sites: pass (main, UserTimezone::Utc, &RecordingView::default()).
+- In exit_replay_session (patch line 1466): call self.replay_manager.clear_session().
+
+ALGORITHM
+- Dispatch only. No work in update() beyond the call.
+
+COST
+- none.
+
+DO NOT CHANGE
+- ReplayTick handling (line 1641) and its ordering.
+
+::end
+::node T01.9
+type: file_change
+path: src/connector/fetcher.rs
+action: change
+source: T01 (patch line 628-640)
+content:
+CODE TODAY
+- fn fetch_klines_paged at line 906 (private). fn fetch_trades_paged at 1527 (pub). trade_fetch_mode at 66. trade_fetch_enabled_for at 79: Off -> false; Server -> true; Exchange -> exchange.has_trade_history().
+
+CHANGE
+- fetch_klines_paged: pub(crate) (patch).
+- No change to fetch_trades_paged.
+
+ALGORITHM (history source choice; used by replay_manager start)
+1. mode = trade_fetch_mode().
+2. Off: refuse with "Trade history is off in Network settings." (No fetch.) Decision in T01 DECISIONS.
+3. Server: use the server client (data_sources.server). If none, refuse with "The trade server is not connected."
+4. Exchange: use the exchange API if has_trade_history(); else refuse with "Past trades are available from Binance, Bybit and OKX, or from the server; <venue> has none." (patch text).
+5. Edge: a venue fetch error mid-way (timeout 30 s, HISTORY_CALL_TIMEOUT at fetcher.rs:23): the loader stops with the error and keeps no partial stream.
+
+COST
+- Network. Paged. Unchanged.
+
+DO NOT CHANGE
+- The Arrow server path and the timeouts.
+
+::end
+::node T01.10
+type: file_change
+path: src/screen/dashboard/demo/market.rs
+action: change
+source: T01 (patch line 747-760)
+content:
+CODE TODAY
+- fn trades_in_range(from, to, ticker) at line 256 (private). Used by demo history.
+- demo.rs: mod market (private).
+
+CHANGE
+- pub fn trades_in_range (patch). demo.rs: pub(super) mod market (patch). Nothing else.
+
+ALGORITHM
+- Unchanged.
+
+COST
+
+DO NOT CHANGE
+- The demo slot seed. (T03 fixes a different demo bug in step_demo: the Auction timeframe. Do not mix them.)
+
+::end
+::node T01.tests
+type: tests
+source: T01
+content:
+1. Start in the future is refused. Start = now + 1 h. Result: error "Start must be in the past"; no load; no panes change. File: src/screen/dashboard/replay_manager.rs tests (patch test future_start_and_bad_text_are_refused_without_loading).
+2. Bad text is named. Text "2026-13-40 25:00". Result: error names the format; no load. File: replay_manager.rs tests (patch bad_start_text_is_named).
+3. Equal prints merge. Input: 3 trades at time 1000, same side, price 100.0, qty 0.5, 0.25, 0.25. Result: one trade qty 1.0; info.trade_count = 1. File: data/src/replay_history.rs tests (patch equal_prints_are_merged_and_cap_cuts_at_last_complete_bar, extended).
+4. Cap cuts at a bar edge. cap = 4; trades in three 1 m bars: 2, 2, 2 trades. Result: capped = true; loaded_until = start of the third bar; only the first two bars' trades kept. File: data/src/replay_history.rs tests (patch, capped build).
+5. Bars only. Warm-up klines 10 (1 m), trades empty, start after the last kline. Result: Ok, info.bars_only = true, stream has 10 completed bars, no trades. Must fail before: yes (today the build returns the "No trades found" error). File: data/src/replay_history.rs tests (new).
+6. Paper view is O(new). 1,000 trades recorded; paper_view(paper_index = 900). Result: new_trades.len() = 100; trade_count = 1,000; latest_trade = trade 1,000. Must fail before: yes (no such method). File: data/src/replay.rs tests (new).
+7. Incremental equals full. Play 2,000 trades to clock T at 40x with incremental syncs every 100 ms; compare chart footprint and kline list to one full sync at T. Result: identical bars, footprint buy and sell per level, bar volumes. File: src/screen/dashboard/pane/content.rs tests (new). Must fail before: yes.
+8. Chart debt. speed 400x; replay_tick_wall called with wall_elapsed_ms = 16 six times. Result: chart syncs happen on the 7th call only (96 ms is not 100; 7th call total 112 ms: one sync, debt reset to 12). Must fail before: yes (no throttle). File: src/screen/dashboard/replay.rs tests (new).
+9. Paper sees every event at 400x. The same 400x run with throttle on and off: paper ledger entries and fills identical. Result: equal ledger checksum (paper.rs ledger_checksum). File: src/screen/dashboard/replay.rs tests (new).
+10. Seek back forces full sync. After playing to T+10 s, seek to T. Result: paper_index reset to 0; chart equals full sync at T. Must fail before: no (behaviour kept). File: src/screen/dashboard/replay.rs tests (new).
+11. Off mode refuses. trade_fetch_mode = Off, start a history load. Result: error "Trade history is off in Network settings."; no fetch call made (counter 0). File: src/screen/dashboard/replay_manager.rs tests (new).
+12. New York label. Start 2026-01-02 08:30 in UTC zone. Result: New York label reads 2026-01-02 03:30 EST (offset -5). Start 2026-07-02 08:30 UTC: 2026-07-02 04:30 EDT (offset -4). The start value stays 08:30 UTC in both. File: src/screen/dashboard/replay_manager.rs tests (new). Must fail before: yes (no label).
+
+::end
+::node T01.done
+type: acceptance
+source: T01
+content:
+Done when:
+- Tests 1-12 pass (5, 6, 7, 8, 9, 12 fail before the change).
+- cargo test and cargo clippy with no warnings; no function over 16 arguments.
+- Release build: 400x on a 1 h window from the demo market, 100k trades per hour equivalent: sync time per 100 ms tick under 8 ms (measured with the perf counters in src/perf.rs; add one timer around sync_replay_panes_only when the throttle decides to sync).
+- The old full snapshot at 400x is no longer called per tick (count in a debug counter, zero during play at 400x except on full syncs).
+
+On screen check (demo market, no network):
+- Open the demo workspace. Set a 1 m candle chart on the demo ticker. Open the Replay drawer (the replay button on the top bar, or the drawer tab named Replay).
+- Start text: yesterday at 13:30 is filled in, and the New York label under it reads the same moment in New York time. Length 1 hour. Press Start (Load).
+- The chart shows candles from before the start and fills the footprint from trades as the clock moves. The status row shows the start, the clock and the loaded-until time.
+- Set speed 400x and press Play. The clock moves about 400 times faster. The chart keeps moving (about 10 updates per second). The price strip and ladder do not freeze.
+- Press Pause. The chart is complete at the paused clock (no half bar).
+- The pane with no order book shows "no order book in this replay" for the ladder and heatmap.
+- In the paper panel, place a market buy during play. It fills at the best ask of the trade stream with slippage, and the fill appears in the ledger.
+
+Live check (owner only):
+- With Binance or Bybit selected and Network trade history set to Exchange: start a history replay from a day ago on BTCUSDT 1 m, 4 h length. Confirm the trade count and loaded-until time shown match the exchange's own trade count for the window within 0.5 percent (owner compares with the exchange's public trades). Confirm the 600k cap message appears on a 24 h window of a busy symbol.
+
+Rollback:
+- Revert the commit set (data/src/replay_history.rs, replay_manager.rs and the edits). The replay drawer returns to the recording-only view. No saved data format changes except the new speeds, which older builds read as an unknown variant: note in release notes that layouts saved with 400x will not load in older builds.
+
+Settings or saved-file effects:
+- Network trade history setting: read, not changed.
+- Replay speed values saved in layouts: 4 new names. Older builds cannot read them. Release note needed.
+- No journal or checksum change in this part (paper.rs changes are read-only paths). If a new field is added to the companion state, it needs serde default and skip (trap 1); the plan does not add one.
+
+::end

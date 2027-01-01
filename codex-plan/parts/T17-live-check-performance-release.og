@@ -1,0 +1,451 @@
+::meta
+format: objectgraph-local-v1
+title: T17 live check, performance budget, release and rollback, trade backfill after an outage
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 1 (live check and release gate, before every release)
+needs: none
+::end
+::node T17
+type: part
+title: Gate every release with a live check sheet, a measured performance budget, a release and rollback rehearsal, and a trade backfill after a feed outage.
+size: L
+files: scripts/soak.sh, src/perf.rs, data/src/perf.rs, src/main.rs, src/screen/dashboard/demo.rs, src/connector/fetcher.rs, src/screen/dashboard/pane/state.rs, src/screen/dashboard/pane/content.rs, data/src/chart/kline/series.rs, data/src/chart/kline/chart_data.rs, scripts/rehearse-release.sh (new), Cargo.toml, scripts/build-macos.sh, scripts/build-windows.sh, scripts/package-linux.sh, scripts/package-macos.sh, scripts/package-windows.ps1, ../../.github/workflows/checks.yml (repo root file, two levels above ROOT)
+content:
+WHAT THE TRADER GETS
+Before each release: a sheet that shows each exchange works (connect, chart, footprint, ladder, heatmap, network cut, clock, paper order) with numbers. A performance result that says pass or fail for frame time, input delay, memory and 1, 4 and 8 panes. A release that can be rolled back, with settings and journal backed up. When the feed drops for a few seconds, the missed trades are loaded back, where the exchange still has them.
+
+ON MAIN TODAY (checked at 1b51340)
+- Soak harness: scripts/soak.sh. Demo mode only (line 10-11, usage at 55). Default 30 minutes (usage). Exit codes 0 pass, 1 target missed, 2 report failed, 3 not enough data, other = crash (header lines 17-25). --matrix and --fixture exit 64 (line 157).
+- Soak plan from env: src/perf.rs soak_plan_from_env (268); finish_soak (286); SOAK_ENV and SOAK_MODE_ENV (25-26); report file perf-report.json (27); LATENCY_QUEUE_CAPACITY 4096 (23).
+- App-side monitor: src/perf.rs Perf (109), on_frame (160), read_feed (213, once per second), log_report (234). Input-to-paint from TRACKER (input_subscription at 76; latency read in on_frame around 164-167). record_update is called from src/main.rs:316 (time of each message update).
+- Data-side monitor: data/src/perf.rs DurationHistogram (19), percentile (53), DurationSummary (85), Targets (106), Targets::default (123), Outcome (140), Report (148), RunContext (174), PerfMonitor (253), record_memory (279), memory_slope_bytes_per_sec (316), report (333), resident_memory_bytes (421).
+- Current budget (data/src/perf.rs:123-135): input-to-paint p95 100 ms; median FPS 30; memory growth 64 MiB/h absolute; peak RSS 2560 MiB; memory span 10 min; silent drops 0.
+- Gaps against the brief: no frame p95 gate (only median frame interval); input-to-paint target is 100 ms; memory target is absolute MiB/h; 1, 4, 8 panes cannot be set (pane_count is recorded at data/src/perf.rs:178 but no run sets it; --matrix exits 64); RSS is Linux-only (data/src/perf.rs:421-430); no exchange clock-skew code.
+- Packaging: scripts/build-macos.sh (cargo build --profile packaging --locked, two targets), build-windows.sh, package-linux.sh, package-macos.sh, package-windows.ps1, scripts/packaging/{linux,macos,windows}. Version: Cargo.toml line 13 (0.9.0).
+- CI: /tmp/src/.github/workflows/checks.yml (repo root, outside this project folder). Jobs: conflict-markers, fmt, clippy, test, release-build, python-tests. Runs on push to main and on pull requests. The billing lock is not visible in any file read here; the owner reports it.
+- Trade history: exchange/src/adapter.rs has_trade_history (about line 398): Binance, Bybit and Okex only. MEXC and Hyperliquid return false. Fetch paths: src/connector/fetcher.rs fetch_trades_paged (1527), TradeFetchMode and is_trade_fetch_enabled (57-79).
+- Trade gap today: KlineSeries::mark_trade_gap (data/src/chart/kline/series.rs:1599) records (from, resumed_at) in trade_gaps and flags footprints through apply_trade_gaps (series.rs:1619). It inserts no trades. Chart entry: chart_data.rs:551. Pane side: src/screen/dashboard/pane/state.rs (about 820-870; resume_if_repaired at 544).
+- Historical insert: chart_data.rs insert_historical_trades (629) calls KlineSeries::insert_time_trades (series.rs:1550). That path appends to raw_trades (append_raw_trades, series.rs:1870), so older trades cannot be placed in order. Backfill needs a separate path (T17.7a).
+
+GAP
+See the list above, plus: no live check sheet exists in the repo, no rehearsal script for rollback, no backfill.
+
+DECISIONS
+- Performance targets (replace the defaults in data/src/perf.rs Targets::default):
+  input_to_paint_p95 = 50 ms;
+  frame_work_p95 = 16 ms (new): time from the start of each update to the end of the view call, measured in src/main.rs, not the interval between frames;
+  frame interval p95 reported, not gated (a 60 Hz screen cannot show under 16 ms intervals);
+  memory_growth_percent_per_hour = 5.0 (new), computed as slope / first reading. The old absolute 64 MiB per hour stays as a second check; both must pass;
+  max_peak_rss_mib = 2560 (kept);
+  pane counts 1, 4, 8: three runs, each must pass.
+- Pane counts: an env var FLOWSURFACE_SOAK_PANES (new) read at start in the demo; the demo opens N copies of its demo pane. Values 1, 4 or 8 only.
+- RSS on macOS: run "ps -o rss= -p <pid>" (no new dependency). On Windows: PowerShell "Get-Process -Id <pid> | Select-Object -ExpandProperty WorkingSet64" (no new dependency). Sample every 30 seconds in soak runs only.
+- Clock skew: not gated in code. The live sheet records the exchange's own server time (from its public time endpoint, read by the owner) and the OS time. Pass if the difference is under 1 second. Adding a probe in the app is a later part.
+- Trade backfill (time bars only): when a gap closes, the trades of the gap's bars are fetched and those bars are rebuilt. Tick, volume and range bars keep the marker. See ALGORITHM.
+ALGORITHM (trade backfill, time bars)
+1. A gap is (from, resumed_at) in KlineSeries.trade_gaps. from = last trade time before the gap.
+2. Start only when the resume bar is closed: gap_bar = floor(from, interval); resume_bar = floor(resumed_at, interval); window = [gap_bar, resume_bar + interval). If the resume bar is still open, wait (the marker stays; status says "trades missing, loads at bar close").
+3. Venue without history (has_trade_history false): keep the marker. Stop.
+4. Fetch F = trades in window, with fetch_trades_paged (fetcher.rs:1527), up to BACKFILL_MAX_PAGES. complete = the last page reached window end.
+5. Not complete: discard F. The marker stays. Stop. No partial rebuild.
+6. Complete: KlineSeries::rebuild_time_span(window, F) (new, T17.7a):
+   a. raw_trades: drop trades with time in window; merge F in time order (both sorted; one linear merge).
+   b. raw_trade_runs: rebuild for the span (extend_raw_trade_runs at series.rs is append-only).
+   c. Bars whose key is in window: reset footprint, then insert their trades with insert_trades_into_buckets (new, extracted from insert_time_trades; no raw append).
+   d. trade_gaps: remove gaps fully inside window; trim partly covered gaps to the outside part.
+   e. apply_trade_gaps(); clear_profile_caches(); update_recurring_profile_caches(F); rebuild_footprint_pocs(); VwapMomentsCache::for_data over raw_trades; reset_big_trades_cache() and refold_big_trades_cache() as set_aggregation_basis does (series.rs:976-1005).
+7. Errors: retry at 5 s, then 15 s; after 3 failures keep the marker and show the notice (T17.6).
+8. Paper engine: not touched. Paper fills and ledger never change after a backfill (test 12).
+
+COST
+- One window of pages per gap. Rebuild touches only bars in window, plus one linear pass over raw_trades for the VWAP and run caches (retained trades only).
+
+DO NOT CHANGE
+- Gap detection (state.rs about 820-870), depth resync rules, paper fill rules across gaps (#25).
+
+::end
+::node T17.1
+type: file_change
+path: scripts/soak.sh
+action: change
+source: gap 4 (pane counts), gap 2 and 3 (budget names are read from the app report)
+content:
+CODE TODAY
+- Usage at lines 55-70. Options: --minutes, --mode demo, --output-dir, --dry-run, -h. --matrix and --fixture exit 64 (line 157).
+- Exit codes and their meaning in the header (lines 17-25).
+- Demo only: FLOWSURFACE_SOAK_MODE="$MODE" passed to the app (line 253).
+- Evidence judged from perf-report.json (read_feed_source at line 98).
+
+CHANGE
+- New option --panes N (new): N in {1, 4, 8}. Default 1 (the current demo pane count). Anything else exits 64.
+- Passes FLOWSURFACE_SOAK_PANES=N to the app (new env).
+- New script function run_panes_matrix (new) for the gate: runs 1, 4, 8 in order, each into its own evidence folder PATH/demo-panes-N, and exits with the worst code. (Evidence folder naming: the existing rule keeps PATH/demo; the new one is an addition, not a change to the manifest.)
+
+ALGORITHM (gate)
+1. For N in 1 4 8: run the soak with --panes N and --minutes M (30 by default).
+2. Exit code: 0 only if all three are 0. Otherwise the highest code. A crash in any run (other code) wins.
+3. Edge: one run gives code 3 (not enough data): the gate does not pass; it is "not proven".
+
+COST
+- Three runs back to back. About 90 minutes for 30 minute runs.
+
+DO NOT CHANGE
+- The DEMO evidence class and the INVALID rename rule (exit 67).
+- The data directory cleanup rule (cleanup() at line 44).
+::end
+::node T17.2
+type: file_change
+path: data/src/perf.rs
+action: change
+source: gap 1, 2, 3, 5 of the performance budget
+content:
+CODE TODAY
+- Targets (line 106) with fields listed in ON MAIN TODAY. Default at 123.
+- Outcome enum (140): Pass, Fail, NotMeasured.
+- Report (148) with outcome fields for input to paint, frame rate, silent drops, memory.
+- PerfMonitor (253): record_input_to_paint (267), record_frame_interval (271), record_update (275), record_memory (279), memory_slope_bytes_per_sec (316), report (333).
+- resident_memory_bytes (421): Linux only.
+
+CHANGE
+- Targets: input_to_paint_p95 = 50 ms. New: frame_work_p95 = 16 ms (new), memory_growth_percent_per_hour: f64 = 5.0 (new). Keep memory_growth_mib_per_hour = 64.0 as a second check. Keep max_peak_rss_mib = 2560.0.
+- PerfMonitor gains frame_work: DurationHistogram (new) and record_frame_work(duration) (new).
+- Report gains frame_work_p95_ms: Option<f64> and frame_work_outcome: Outcome (new); memory_growth_percent_per_hour: Option<f64> (new), memory_outcome uses it first.
+- resident_memory_bytes: keep Linux; add macOS and Windows arms as described in DECISIONS (pure parse functions below, new).
+- Pure parse fns (new, tested): parse_ps_rss(text: &str) -> Option<u64> (kilobytes from ps output, times 1024); parse_working_set(text: &str) -> Option<u64> (bytes from PowerShell output, one integer).
+
+ALGORITHM (memory growth percent)
+1. Readings (elapsed, bytes) after min_memory_span (10 minutes). Fewer than 3 readings or span below the minimum: NotMeasured.
+2. slope = least-squares slope of bytes over elapsed (existing memory_slope_bytes_per_sec).
+3. first = the first reading in bytes; if first is 0: NotMeasured.
+4. percent_per_hour = slope * 3600 / first * 100.
+5. Outcome: Pass when percent_per_hour <= 5.0; Fail otherwise.
+6. Edge: slope negative: Pass (memory fell).
+7. Edge: a reading missing on macOS or Windows: NotMeasured (never Pass).
+
+ALGORITHM (frame work)
+1. src/main.rs times each update and view: start = Instant::now() before the update, end after the view call returns.
+2. record_frame_work(end - start). p95 over at least 60 frames; fewer: NotMeasured.
+
+COST
+- Frame work: one Instant pair per frame. Histogram: fixed buckets (existing DurationHistogram), no growth per frame.
+- macOS and Windows RSS: one process spawn every 30 seconds in soak runs only. Not in normal use.
+
+DO NOT CHANGE
+- Silent drop rule (max_silent_dropped_events = 0), queue high-water rules, the NotMeasured rule (never counts as pass).
+::end
+::node T17.3
+type: file_change
+path: src/perf.rs
+action: change
+source: gap 1, 2, 4 (frame work, pane env, RSS on macOS and Windows)
+content:
+CODE TODAY
+- Constants LATENCY_QUEUE_CAPACITY (23), SOAK_ENV (25), SOAK_MODE_ENV (26), SOAK_REPORT_FILE (27).
+- Perf struct (109): monitor, started, last_frame, last_log, last_memory, soak, feed_last, feed_read_at.
+- on_frame (160): drains latency tracker, records frame interval (182), memory (193).
+- soak_plan_from_env (268), SoakPlan (243), SoakPlanError (248), finish_soak (286).
+
+CHANGE
+- New const SOAK_PANES_ENV: &str = "FLOWSURFACE_SOAK_PANES" (new).
+- SoakPlan gains panes: usize (new, default 1). soak_plan_from_env reads SOAK_PANES_ENV: "1", "4" or "8" accepted; empty or unset gives 1; anything else is a SoakPlanError::Panes (new variant).
+- Perf::record_frame_work(&mut self, duration: Duration) (new) forwards to the monitor.
+- Memory sampling interval in soak: 30 seconds (new const SOAK_MEMORY_EVERY).
+
+ALGORITHM (soak_plan_from_env, panes part)
+1. raw = env(SOAK_PANES_ENV). None or "" -> panes 1.
+2. Parse as integer. Not an integer, or not in {1, 4, 8}: Err(Panes).
+3. Return plan with panes.
+
+COST
+- None per frame beyond one Instant pair.
+
+DO NOT CHANGE
+- Latency tracker and input subscription.
+- The report file name and the feed counters.
+::end
+::node T17.4
+type: file_change
+path: src/screen/dashboard/demo.rs
+action: change
+source: gap 4 (pane counts)
+content:
+CODE TODAY
+- Demo workspace built in src/screen/dashboard/demo.rs (the demo market code is in src/screen/dashboard/demo/market.rs since #33). The demo opens one chart pane set at start.
+
+CHANGE
+- New fn soak_pane_count() -> usize (new): reads the plan's panes (from SoakPlan through perf::soak_plan_from_env, or the env var) and returns 1 when not in a soak run.
+- When panes > 1: after the demo workspace is built, add panes until the count equals N. Each new pane copies the first demo chart's streams (same ticker, same timeframe), so the load is the same per pane.
+- New pane placement: a grid of N cells (2 by 2 for 4, 4 by 2 for 8). Layout only; no saved file is written in a soak run.
+
+ALGORITHM
+1. If N == 1: do nothing (today's behaviour).
+2. Clone the first chart pane's stream set for each extra pane.
+3. Place them in the grid.
+4. Edge: a soak run must not save layouts: inhibit saves (existing flag in the dashboard state: the same one T-series uses for "Not saved"). Verify the flag exists before coding.
+
+COST
+- Eight chart panes: the load the gate measures. Memory and frame work are the outputs.
+
+DO NOT CHANGE
+- The demo market data and the default demo layout for normal runs.
+::end
+::node T17.5
+type: file_change
+path: src/connector/fetcher.rs
+action: change
+source: trade backfill (time bars)
+content:
+CODE TODAY
+- fetch_trades_paged(server, handles, ticker_info, from_time, to_time, data_path) at line 1527: pages a venue's history between two times.
+- TradeFetchMode and is_trade_fetch_enabled (57-79): user setting per venue.
+
+CHANGE
+- New fn backfill_trades(handles, ticker_info, window_start: UnixMs, window_end: UnixMs, max_pages: u32) -> impl Straw<(Vec<Trade>, bool), AdapterError> (new). Thin wrapper over fetch_trades_paged. Returns trades in time order and complete: bool.
+- New const BACKFILL_MAX_PAGES: u32 = 20 (new, starting value).
+- Obeys is_trade_fetch_enabled: when off, no request and the marker stays. Owner decides whether backfill gets its own switch; default follows the existing setting.
+
+ALGORITHM
+1. If !has_trade_history(venue): return unsupported.
+2. Page with fetch_trades_paged until the cursor reaches window_end or max_pages.
+3. complete = true only when the cursor reached window_end.
+
+COST
+- One page per request; at most BACKFILL_MAX_PAGES pages in memory.
+
+DO NOT CHANGE
+- The history fetch used when opening charts.
+::end
+
+::node T17.6
+type: file_change
+path: src/screen/dashboard/pane/state.rs
+action: change
+source: trade backfill (time bars)
+content:
+CODE TODAY
+- unresolved_trades: Vec<StreamKind> at 181; pause_analytics_on_gap at 512; resume_if_repaired at 544.
+- Trade gap branch in the live ingest path (about 820-870) calls self.content.mark_trade_gap(stream, buffer) at about 856.
+
+CHANGE
+- New field backfill: HashMap<StreamKind, BackfillState> (new). BackfillState { attempts: u8, next_try: Option<Instant> } (new).
+- When a gap closes on a time-bar basis and the venue has history: start backfill for each (from, resumed_at) gap of the stream. The window comes from KlineSeries (T17.7a).
+- Result handling:
+  - complete: content.backfill_trades(stream, window, F) (T17.7). Gap cleared inside the series. Analytics resume through resume_if_repaired.
+  - not complete or unsupported: marker stays; no retry for unsupported.
+  - error: attempts += 1; retry after 5 s (attempt 1) and 15 s (attempt 2). After 3 failures keep the marker and set the pane notice "trades missing".
+
+ALGORITHM
+1. Gap closed and time basis: for each gap in series.trade_gaps whose resume bar is closed: start backfill(window).
+2. Resume bar still open: schedule a check at the bar close. Do not fetch.
+3. Complete: pass F to the series; clear BackfillState.
+4. Edge: second gap while backfilling: queue it; run after the first completes.
+5. Edge: pane closed during backfill: cancel the request; drop state.
+6. Edge: basis changed to tick, volume or range: drop the request; marker stays.
+
+COST
+- One Option per stream and one timer. Requests bounded by BACKFILL_MAX_PAGES.
+
+DO NOT CHANGE
+- Depth resync rules (the trade gap leaves depth alone; comment at state.rs:846-848).
+::end
+
+::node T17.7
+type: file_change
+path: src/screen/dashboard/pane/content.rs
+action: change
+source: trade backfill (time bars)
+content:
+CODE TODAY
+- Content::mark_trade_gap(stream, resumed: &[Trade]) at line 343. Calls chart.mark_trade_gap (chart_data.rs:551) or ladder mark_trade_gap (ladder.rs:467).
+
+CHANGE
+- New fn backfill_trades(&mut self, stream, window, trades: Vec<Trade>) (new). Chart: forwards to ChartData::backfill_time_span (T17.7b). Ladder: no-op (the ladder keeps its marker; it has no bars).
+- mark_trade_gap unchanged.
+
+ALGORITHM
+1. Chart with time basis: forward. Any other basis: return Unchanged; caller keeps the marker.
+
+DO NOT CHANGE
+- The gap display rules of the chart and ladder.
+::end
+
+::node T17.7a
+type: file_change
+path: data/src/chart/kline/series.rs
+action: change
+source: trade backfill (time bars), replaces the earlier "merge before resumed" idea
+content:
+CODE TODAY
+- insert_time_trades at 1550 (appends raw trades, then inserts into buckets through the chunk_by loop at about 1563-1580).
+- mark_trade_gap at 1599; apply_trade_gaps at 1619; trade_gaps field at 637; trade_time_range at 631.
+- set_aggregation_basis at 976-1005 (rebuild steps: VwapMomentsCache::for_data, reset_big_trades_cache, refold_big_trades_cache, clear_profile_caches, rebuild_footprint_pocs, apply_trade_gaps).
+- append_raw_trades at 1870; clear_profile_caches near 1660; rebuild_footprint_pocs at 1811; update_recurring_profile_caches at 1850.
+
+CHANGE
+- Extract fn insert_trades_into_buckets(&mut self, trades: &[Trade]) (new) from insert_time_trades: the chunk_by loop and insert_trades_existing_buckets_report plus update_changed_footprint_pocs. insert_time_trades calls it after its raw append (unchanged behaviour).
+- New fn rebuild_time_span(&mut self, window: (UnixMs, UnixMs), fetched: &[Trade]) -> bool (new). Returns false when the basis is not time.
+- New fn trades_in_window(&self, window) -> range of raw_trades (new, binary search).
+
+ALGORITHM (rebuild_time_span)
+1. If not time basis: return false.
+2. Split raw_trades: before = times < window.start; after = times >= window.end. Discard the middle.
+3. raw_trades = merge(before, fetched sorted, after). Linear merge. Fetched trades outside window: drop.
+4. raw_trade_runs: rebuild from raw_trades (full pass).
+5. For each bar key in window: footprint = empty (keep the bar's kline). Then insert_trades_into_buckets with fetched trades of that bar.
+6. trade_gaps: remove gaps fully inside window; trim partly covered ones to the outside part.
+7. apply_trade_gaps(); clear_profile_caches(); update_recurring_profile_caches(fetched); rebuild_footprint_pocs(); VwapMomentsCache::for_data(&data, &raw_trades, reported_qty_unit); reset_big_trades_cache(); refold_big_trades_cache().
+8. Return true.
+
+COST
+- Bars in window: O(trades in window). Caches: one pass over retained raw_trades (VWAP, runs). Target under 50 ms for a 1 hour window at 10k trades per minute, measured in release.
+
+DO NOT CHANGE
+- insert_time_trades behaviour for live trades.
+- Tick, volume and range bar paths (rebuild_time_span does not run for them).
+::end
+
+::node T17.7b
+type: file_change
+path: data/src/chart/kline/chart_data.rs
+action: change
+source: trade backfill (time bars)
+content:
+CODE TODAY
+- insert_historical_trades at 629 (time basis only; calls insert_time_trades at about 650).
+- mark_trade_gap at 551 (forwards to series).
+
+CHANGE
+- New fn backfill_time_span(&mut self, ticker_info, window, fetched: &[Trade]) -> bool (new): finds the series by series_index (as mark_trade_gap does) and calls KlineSeries::rebuild_time_span. Returns true when rebuilt; then the caller repaints the chart and refreshes indicators (same scope rule as insert_historical_trades: IndicatorUpdateScope::From(first changed bar)).
+
+ALGORITHM
+1. Series missing: false.
+2. Basis not time: false.
+3. Else rebuild_time_span and return true.
+::end
+
+::node T17.8
+type: file_change
+path: scripts/rehearse-release.sh
+action: new
+source: release and rollback rehearsal
+content:
+CODE TODAY
+- New file.
+
+CHANGE
+- Bash script (new). Steps:
+  1. Copy the app data directory to a temp backup folder (settings, presets, journal and ledger files). Never overwrite the source.
+  2. Run the packaged build with a copy of the data directory in demo mode for 2 minutes.
+  3. Kill the process with SIGKILL (crash rehearsal). Check that the app restarts with the data intact (no settings loss, journal lines count unchanged).
+  4. Restore the old build binary and the backup copy into a fresh folder. Run once. Compare the settings and journal checksums with the backup.
+  5. Print a summary: pass or fail for each step, and the paths of the backup and logs.
+- Uses only the shell and standard tools (no new dependency).
+
+ALGORITHM
+1. Argument: path to the new build and path to the previous build.
+2. Check both exist; else exit 66 (binary not found, as in soak.sh).
+3. Backup: cp -R data dir to tmp/backup-<time>.
+4. Run new build in demo mode with FLOWSURFACE_SOAK_MODE=demo for 120 seconds (timeout).
+5. kill -9 the PID. Wait 5 s. Start again for 30 s.
+6. Verify files with sha256sum against the backup for settings and journal (journal lines may grow; check the first N lines unchanged).
+7. Run previous build against the same data dir for 30 s. Verify it starts.
+8. Exit 0 only when every step passes.
+
+COST
+- About 4 minutes per rehearsal.
+
+DO NOT CHANGE
+- The data directory layout. The script reads only.
+::end
+::node T17.9
+type: file_change
+path: Cargo.toml
+action: change
+source: release
+content:
+CODE TODAY
+- Workspace version "0.9.0" at line 13.
+
+CHANGE
+- Bump to the release version at release time only (owner decides the number). Not in this part's code changes.
+- The release commit updates the version. Check scripts/packaging for any version string it names.
+
+ALGORITHM
+1. Bump once. Run the release build. Check the version string the app shows (about dialog or log line at start).
+
+DO NOT CHANGE
+::end
+::node T17.10
+type: file_change
+path: ../../.github/workflows/checks.yml
+action: change
+source: release gate (repo root file, outside the project folder)
+content:
+CODE TODAY
+- Jobs: conflict-markers (line 24), fmt (47), clippy (61), test (88), release-build (112), python-tests (136). Working directory is projects/flowsurface-snapshot (defaults at line 17-18).
+
+CHANGE
+- New job perf-gate (new): runs cargo test for data perf and app perf modules, and scripts/soak.sh --dry-run --panes 1, --panes 4, --panes 8 (dry-run only; no live soak in CI).
+- No change to existing jobs.
+
+ALGORITHM
+1. perf-gate: after test. Needs the same toolchain setup as test.
+
+COST
+- Adds about 5 minutes to checks. The soak itself is not run in CI.
+
+DO NOT CHANGE
+- The conflict-marker scan and concurrency group.
+::end
+::node T17.tests
+type: tests
+source: T17
+content:
+1. p95 input to paint 50 ms. 100 samples: 99 at 20 ms, 1 at 200 ms: p95 is 20 ms: Pass. Then 90 at 20 ms, 10 at 80 ms: p95 is 80 ms: Fail. Files: data/src/perf.rs tests. Fails on main: yes (main's 100 ms target passes the 80 ms case).
+2. Frame work p95. 100 frames at 12 ms and 5 at 40 ms: p95 bucket is 40 ms: Fail. 100 frames at 12 ms only: Pass. Fewer than 60 frames: NotMeasured. Files: data/src/perf.rs tests. Fails on main: yes (no frame work).
+3. Memory percent. Readings from 10 to 60 minutes: 1000 MiB at 10 min rising to 1040 MiB at 60 min (40 MiB over 50 min = 48 MiB per hour = 4.8 percent per hour): Pass. Rising to 1100 MiB: 120 MiB per hour = 12 percent: Fail. Files: data/src/perf.rs tests. Fails on main: yes (percent check missing).
+4. ps parse. parse_ps_rss("  123456\n") = Some(123456 * 1024). Empty string: None. Files: data/src/perf.rs tests (cfg for test). Fails on main: yes (function new).
+5. PowerShell parse. parse_working_set("12582912\r\n") = Some(12582912). "abc": None. Files: data/src/perf.rs tests. Fails on main: yes.
+6. Panes env. FLOWSURFACE_SOAK_MODE=demo and FLOWSURFACE_SOAK_SECS=60: panes "4" gives panes 4; "" gives 1; "3" is refused; "9" is refused; "x" is refused. Files: src/perf.rs tests (extend the existing env tests at lines 388-430). Fails on main: yes.
+7. Rebuild, time bars, no double count. 1-minute bars. Last good trade 10:00:30; first resumed trade 10:02:10 (bar 10:02 closed at 10:03:00). Window [10:00, 10:03). Fetch returns 40 trades, complete. Live trades in the window held: 5 (dropped). Result: bars 10:00 to 10:02 hold exactly the fetched trades (volume equals the fetched total); the gap is removed; no bar is flagged gapped. Files: data/src/chart/kline/series.rs tests. Fails on main: yes.
+8. Partial fetch. Same gap, but the last page stops at 10:02:50 (complete false). Result: no bar changes; trade_gaps unchanged; bars still gapped. Files: data/src/chart/kline/series.rs tests. Fails on main: yes.
+9. Tick bars. 500-trade bars with the same gap. Result: no rebuild; marker kept; fetched trades not inserted. Files: data/src/chart/kline/series.rs tests. Fails on main: no (guard).
+10. Paper unchanged. A paper resting limit at 10:01 and a filled position before the gap. After backfill rebuilds the chart: paper ledger checksum and open orders are identical. Files: data/src/paper.rs tests (or src/screen/dashboard/pane/state.rs tests). Fails on main: no (guard).
+::end
+::node T17.done
+type: acceptance
+source: T17
+content:
+DONE WHEN
+- Live check sheet filled for each exchange (below), with pass or fail and the numbers in each row. Owner signs the sheet.
+- Performance gate: soak runs for pane counts 1, 4 and 8 pass on the release build: frame work p95 under 16 ms; input to paint p95 under 50 ms; memory growth under 5 percent per hour after the first 10 minutes; peak RSS under 2.5 GiB; zero silent drops. Each run is 30 minutes (60 before a major release).
+- Release build on macOS, Windows and Linux built with the packaging profile; rehearsal script passes for crash and rollback.
+- CI: the six existing jobs and perf-gate pass on the release commit. If the billing lock blocks GitHub checks, the owner fixes it; nothing in this plan works around it.
+- Trade backfill test: disconnect the network for 30 seconds on Binance and Bybit with a 1 minute chart. After the resume bar closes, the gap marker clears and the bars in the gap show the fetched trades (volume matches the venue's candle volume within 0.5 percent). A 1 minute chart on a tick or range basis keeps the marker. MEXC and Hyperliquid keep the marker with the notice.
+
+LIVE CHECK SHEET (owner runs it; each venue; record the numbers)
+Venues: Binance (BinanceLinear), Bybit (BybitLinear), OKX (OkexLinear), Hyperliquid (HyperliquidLinear), MEXC (MexcLinear, MexcInverse).
+Per venue, one row each:
+1. Connect: the chart shows data within 10 s of start. Pass: yes/no, seconds.
+2. Chart: a 1 minute chart for 30 minutes with no missing bar except real gaps marked by the app.
+3. Footprint against the exchange's own volume: for 10 one-minute bars, the bar's total volume is within 0.5 percent of the exchange's candle volume for the same minute. Pass: all 10 within 0.5 percent. (MEXC: if no candle volume is published in the same units, record "not comparable" and do not pass it.)
+4. Ladder: best bid and best ask within 1 tick of the exchange's book at the same second (take 5 samples).
+5. Heatmap: visible depth rows update continuously for 5 minutes; no frozen rows.
+6. Network cut: disconnect for 30 seconds. Gap is marked within 5 s. Feed returns within 10 s after reconnection. Depth resyncs (snapshot) within 15 s. Paper fills across the gap are not filled at the gap prices (check the journal).
+7. Clock: record the exchange server time and the OS time. Pass if the difference is under 1 s.
+8. Paper order: place a paper market buy of the minimum size and a paper stop. The ledger shows the fill at the touch with the fee. No real order is sent.
+9. Trade backfill (Binance, Bybit, OKX only): after the cut in row 6, on a 1 minute chart, the gap marker clears within 2 minutes of the bar close. Pass if it does and the bar volume matches the venue candles within 0.5 percent.
+10. Notes: any error line in the log.
+
+ROLLBACK
+- Keep the previous release artifacts for each platform until the new release has run for 7 days.
+- rehearse-release.sh (T17.8) proves that the previous build starts on the data directory of the new build.
+- Before each upgrade, copy the data directory (settings, presets, journal, ledger). Restore by copy.
+
+SETTINGS AND SAVED FILES
+- No new saved keys in this part, except the trade backfill setting if the owner adds one (see T17.5). Any new key uses serde default.
+- Paper journal and ledger: no change to format. Checksums are unchanged (the backfill inserts market trades only, not ledger entries).
+- No new dependency.
+::end

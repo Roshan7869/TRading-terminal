@@ -1,0 +1,175 @@
+::meta
+format: objectgraph-local-v1
+title: T12 file assignments
+base: 1853a74
+::end
+::index
+T12-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/venue_delta.rs
+T12-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/studies.rs
+T12-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/chart_data.rs
+T12-F04 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/frame.rs
+T12-F05 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/expressions.rs
+T12-F06 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/metadata.rs
+T12-F07 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/indicators/core/input.rs
+T12-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/state.rs
+T12-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content.rs
+T12-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+T12-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/layout.rs
+T12-F12 | procedure | codex | plan | projects/flowsurface-snapshot/data/indicators/sources/venue-delta.ind
+T12-F13 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline.rs
+T12-F14 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+::end
+::node T12-F01
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/venue_delta.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T12.1 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F02
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/studies.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T19-F05
+Use T12.3 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F03
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/chart_data.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T12.4 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F04
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/frame.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F05
+Use T12.5 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F05
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/expressions.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F06
+Use T12.6 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F06
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/metadata.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F07
+Use T12.7 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F07
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/indicators/core/input.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F08
+Use T12.8 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F08
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/state.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T12.9 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F09
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T01-F06
+Use T12.10 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F10
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F11
+Use T12.11 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F11
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/layout.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F09
+Use T12.12 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F12
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/indicators/sources/venue-delta.ind
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T12.14 in parts/T12-several-exchanges.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F13
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T11-F04
+Register venue delta in chart configuration with backward compatible defaults.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T12-F14
+type: procedure
+requires: OPEN-T12
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T08-F11
+Use T12.11 in parts/T12-several-exchanges.og for the detailed algorithm. Register venue delta in chart configuration with backward compatible defaults.
+Verify under T12 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

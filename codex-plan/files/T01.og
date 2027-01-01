@@ -1,0 +1,151 @@
+::meta
+format: objectgraph-local-v1
+title: T01 file assignments
+base: 1853a74
+::end
+::index
+T01-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/replay_history.rs
+T01-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/replay.rs
+T01-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper.rs
+T01-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+T01-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs
+T01-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content.rs
+T01-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/replay_manager.rs
+T01-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T01-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/connector/fetcher.rs
+T01-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/demo/market.rs
+T01-F11 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/lib.rs
+T01-F12 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/demo.rs
+::end
+::node T01-F01
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/data/src/replay_history.rs
+action | new
+worker | gpt-6.2-sol
+previous writer | none
+Use T01.1 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F02
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/data/src/replay.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T01.2 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F03
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/data/src/paper.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | D07-F07
+Use T01.3 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F04
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | D07-F05
+Use T01.4 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F05
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | D07-F06
+Use T01.5 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F06
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T01.6 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F07
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/replay_manager.rs
+action | new
+worker | gpt-6.2-sol
+previous writer | none
+Use T01.7 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F08
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T03-F01
+Use T01.8 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F09
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/connector/fetcher.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T01.9 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F10
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/demo/market.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T01.10 in parts/T01-replay-from-date.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F11
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/data/src/lib.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Export replay_history in lib. In demo isolate replay history from synthetic events.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T01-F12
+type: procedure
+requires: OPEN-T01
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/demo.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T17-F04
+Export replay_history in lib. In demo isolate replay history from synthetic events.
+Verify under T01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

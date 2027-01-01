@@ -1,0 +1,67 @@
+::meta
+format: objectgraph-local-v1
+title: D01 file assignments
+base: 1853a74
+::end
+::index
+D01-F01 | procedure | codex | plan | .hermes/plans/2027-01-01_150225-compact-desktop.md
+D01-F02 | procedure | codex | plan | projects/flowsurface-snapshot/rust-toolchain.toml
+D01-F03 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.toml
+D01-F04 | procedure | codex | plan | projects/flowsurface-snapshot/README.md
+D01-F05 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.lock
+::end
+::node D01-F01
+type: procedure
+requires: OPEN-D01
+content:
+path | .hermes/plans/2027-01-01_150225-compact-desktop.md
+action | check
+worker | gpt-6-luna
+previous writer | none
+Obtain owner go before execution. Reconcile plan pin d9214549a20b572ce5e55b8fae826c49f90f77cd with observed local 1853a74 and freshly verified origin/main before choosing a base. The newer commit changes all five exchange stream paths and golden fixtures. Freeze one agreed base in an isolated worktree. Inventory dirty d921454 candidates in flowsurface-compact-agy, flowsurface-compact-agy-helper, flowsurface-compact-codex-installer, flowsurface-compact-codex-packaging and flowsurface-compact-codex-tests. Treat their patches as evidence, preserve their worktrees and .swarm, and require scoped review and fresh verification before reuse. Codex executes each phase in the agreed isolated worktree with explicit file scope, invariants and focused checks. Codex reviews each frozen diff, runs supervisor checks, records path and binary hashes, and checkpoints one change at a time.
+Verify under D01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D01-F02
+type: procedure
+requires: OPEN-D01
+content:
+path | projects/flowsurface-snapshot/rust-toolchain.toml
+action | check
+worker | gpt-6-luna
+previous writer | none
+Record compiler, OS, renderer, resolution, power mode and free space. Use one run-local target, CARGO_BUILD_JOBS=2, at least 10 GiB free and sequential disposable clean targets. Archive evidence outside Git under the run/task/attempt path in the source plan.
+Verify under D01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D01-F03
+type: procedure
+requires: OPEN-D01
+content:
+path | projects/flowsurface-snapshot/Cargo.toml
+action | check
+worker | gpt-6-luna
+previous writer | none
+Build the agreed base with cargo build --locked --release -p flowsurface --bin flowsurface --timings. Record lock, executable and tree hashes, timing report and disk usage. Run D08 checks and D09 baseline measurements against this binary.
+Verify under D01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D01-F04
+type: procedure
+requires: OPEN-D01
+content:
+path | projects/flowsurface-snapshot/README.md
+action | check
+worker | gpt-6-luna
+previous writer | none
+Compare old preview source, manifests, assets, indicators and scripts by relative hash excluding generated files. Record unique features, installer collisions and data paths without reading credentials. Inspect ~/bin/trade and interactive type -a trade separately. Use disposable HOME, XDG and FLOWSURFACE_DATA_PATH.
+Verify under D01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D01-F05
+type: procedure
+requires: OPEN-D01
+content:
+path | projects/flowsurface-snapshot/Cargo.lock
+action | check
+worker | gpt-6-luna
+previous writer | none
+Accept only if provenance and feature gaps are explained and the baseline passes. On failure retain evidence and discard only disposable run artifacts. Preserve main, candidate worktrees, preview, shell files and user data.
+Verify under D01 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

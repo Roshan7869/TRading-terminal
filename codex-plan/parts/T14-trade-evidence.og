@@ -1,0 +1,450 @@
+::meta
+format: objectgraph-local-v1
+title: T14 trade evidence: seven yes/no reads frozen at order time, results by answer, shadow log
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 4
+needs: T05, T06, T07
+::end
+::node T14
+type: part
+title: Seven frozen yes/no/unknown reads per order, journal results by each answer, and a shadow log of reads not taken
+size: L
+files: data/src/trade_read.rs (new), data/src/shadow_log.rs (new), data/src/lib.rs, data/src/paper.rs, data/src/journal.rs, data/src/chart/kline/orderflow.rs, src/screen/dashboard/orders.rs, src/screen/dashboard/ticket_panel.rs (new in T06), src/screen/dashboard/pane/content/kline.rs, src/screen/dashboard.rs, src/screen/dashboard/paper_desk.rs, data/src/config/state.rs
+content:
+WHAT THE TRADER GETS
+When an order is placed, the app freezes seven facts about the trade. Each fact is yes, no or unknown, with its value: the entry sits against the previous session's value area; delta agrees with the trade; a wall sits ahead; absorption favours the trade; big trades back the trade; the higher-timeframe bar leans the same way; no news in the window. The seven answers are saved with the order and never change. The journal then shows the results of closed trades split by each answer, so the trader can see which facts line up with winners. A shadow log keeps reads the trader looked at but did not take, and follows what would have happened, so it can be compared with the real trades. The app does not score or recommend a trade.
+
+ON MAIN TODAY
+- Orderflow signals exist: OrderFlowSignalKind (data/src/chart/kline/orderflow.rs:137) with Absorption, TrappedTraders, FailedBreakout, Acceptance and others. OrderFlowSignal (orderflow.rs:232) with favours_buyers() (orderflow.rs:241). OrderFlowSignalConfig (orderflow.rs:47). order_flow_overlay (orderflow.rs:347) returns OrderFlowOverlay (orderflow.rs:334), built for a visible range, not for the last N bars.
+- Previous session value area: previous_value_area (data/src/chart/kline/orderflow/value_area.rs:31) is pub(super). Its ValueArea is a type alias for (Price, Price) (value_area.rs:19); the tuple order must be read from the code that builds it before use. KlineSeries::value_areas() (data/src/chart/kline/series.rs:642) returns the cache. ProfileValueArea (data/src/chart/kline/studies/volume_profile.rs:1021) has vah, val, percent, volume.
+- Walls: the kline pane's LiquidityLayer (src/screen/dashboard/pane/content/kline/liquidity.rs:60) holds marks: Option<LiquidityMarks>. Wall and WallState (data/src/panel/liquidity.rs:141, :115: Active, Consumed, Withdrawn, OutOfView, Outgrown). LiquidityTracker (liquidity.rs:259) is used by the ladder and heatmap panes, not the kline layer.
+- Big trades: BigTradesSetup (data/src/chart/kline/studies/big_trades.rs:151), BigTradeEntry (big_trades.rs:171) with time, price, qty, notional, is_sell, side, burst.
+- No news or economic-calendar feed on main (searched src/ and data/src/). Market intel (src/market_intel.rs) carries liquidations and scans only.
+- Journal path: journal_path (src/screen/dashboard/orders.rs:1481). The shadow file goes beside it.
+
+GAP
+1. No trade read, no per-order freeze, no answer store.
+2. No pub accessor for the previous session value area, for signals on the last N bars, for the big-trade list, for the wall list with a "book known" flag, or for a higher-timeframe bar. Each needs a small pub function (see T14.6 and T14.9).
+3. No news source. Q7 is unknown by default on main.
+4. No shadow log, no file for it, no record of reads not taken.
+5. No results-by-answer in the journal.
+
+DECISIONS (brief, plus choices)
+- Seven questions, as the brief lists them. Each is a fact at order time, not a score. Answer: Yes, No or Unknown. Value: an integer (bps, ticks, a count, or quantity units), never a float.
+- The old two-setup design (failed breakout and LVN continuation, with Supports/Against) is dropped. The brief does not ask for it. The old Q5 (venue delta) and Q6 (risk ratio) are not in this part: venue delta is T12, and the planned ratio is already on the ticket (T06).
+- Direction: the order side (long or short). Each question is written for a long; a short mirrors it (above and below swap, buy and sell swap). A mirror test is required.
+- Q1 Against profile: a long is "yes" when the entry price is at or below the previous session value area low (VAL). A short is "yes" when the entry is at or above VAH. Unknown when no previous session profile is loaded.
+- Q2 Delta agrees: sum of (buy volume minus sell volume) over the last 3 closed bars of the chart. Yes when the sum has the trade's sign (long: positive). Value: the sum in quantity units. Unknown when fewer than 3 closed bars are loaded.
+- Q3 Wall ahead: yes when an active opposing wall (for a long: an ask wall) of at least 3 times the median size of the visible levels sits within 20 ticks beyond the entry. Value: ticks to the nearest such wall. Unknown when the book is not known (no depth) or the liquidity layer is off. Starting values: 3x and 20 ticks.
+- Q4 Absorption: yes when an Absorption or TrappedTraders signal with favours_buyers() equal to the trade side sits on one of the last 6 closed bars. Value: count. Unknown when signals are not computed for the chart.
+- Q5 Big trades: yes when at least one big-trade cluster on the trade side (buy aggressors for a long) falls in the last 3 closed bars. Value: count. Unknown when the big-trade study is off on the chart.
+- Q6 Higher-timeframe side: yes when the last closed bar of the next timeframe up (starting value: 1 hour) closed above its open for a long (below for a short). Value: its close minus open in bps. Unknown when that bar is not loaded.
+- Q7 News none: no news source on main. Answer is unknown by default. The trader can tick "no news in window" (yes) or "news in window" (no) on the ticket; the tick is then the answer, with reason ManualYes or ManualNo. Value 0.
+- Freeze: the read is computed once, at the moment the order is accepted by the engine, and stored with that order id. A later Read press, a later bar or a later price never changes it.
+- The panel shows a live read (at most once per second, not stored). Only the Submit read is stored.
+- Inputs carry an age. A value older than its max age is Unknown with reason Stale. A value dated after "now" is Unknown with reason FutureValue. Max ages: bars 20 minutes, book 5 seconds, signals 20 minutes (starting values).
+- Shadow log: a "Read" press with entry, stop and target typed creates a pending candidate. If the trader submits an order for the same instrument and side within 5 minutes, the candidate is marked taken and is not logged. Otherwise it is promoted to a shadow trade. A shadow trade is resolved by later live trades. It never touches the paper account.
+- Shadow resolution rule: entry is the first live trade at or through the typed entry after promotion. Stop and target are the typed levels. Stop is checked first when a trade reaches both. Expiry 4 hours, marked at the last trade. Fees: taker on both sides at the paper account's taker rate, no slippage (starting values).
+- Shadow log is off by default. State.shadow_log_enabled (new) turns it on. Live feed only: never in replay or demo.
+
+OUT OF SCOPE
+- A news feed or economic calendar (a later part would add one).
+- Any score, rank or "take this trade" label.
+- Replay or demo shadow trades.
+- Venue delta (T12) and the planned risk ratio (in the ticket, T06).
+
+::end
+::node T14.1
+type: file_change
+path: data/src/trade_read.rs
+action: new
+source: T14
+content:
+CODE TODAY
+New file. Inputs: OrderFlowSignal (orderflow.rs:232), WallState (panel/liquidity.rs:115), BigTradeEntry (studies/big_trades.rs:171), Price (exchange).
+
+CHANGE
+- pub const RULE_VERSION: u32 = 1.
+- pub const MAX_AGE_BAR_MS: u64 = 1_200_000 (new; 20 min). MAX_AGE_BOOK_MS: u64 = 5_000 (new). MAX_AGE_SIGNAL_MS: u64 = 1_200_000 (new). MAX_AGE_HTF_MS: u64 = 4_500_000 (new; one closed hour plus margin, starting value).
+- pub const WALL_MULTIPLE: u32 = 3 (new). WALL_MAX_TICKS: i64 = 20 (new).
+- pub enum Answer (new) { Yes, No, Unknown }.
+- pub enum Direction (new) { Long, Short }.
+- pub enum ReasonCode (new, u8 repr, serde) { Fact, NoValue, Stale, FutureValue, NoProfile, NoBars, NoBook, NoSignals, NoBigTradeStudy, NoHigherBar, NoNewsFeed, ManualYes, ManualNo, Ahead, NotAhead, Found, NotFound }.
+- pub struct ReadItem (new) { pub question: u8, pub answer: Answer, pub value: i64, pub reason: ReasonCode }. Derive Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize.
+- pub struct TradeRead (new) { pub rule_version: u32, pub as_of: UnixMs, pub instrument: InstrumentId, pub direction: Direction, pub items: [ReadItem; 7] }. Same derives. No f64 field (G5).
+- pub struct Timed<T> (new) { pub value: T, pub as_of: UnixMs }.
+- pub struct ReadContext (new) with these fields, all Timed:
+    entry: Price, tick: Price,
+    value_area: Timed<Option<(Price, Price)>> (val, vah; the order is fixed by the code that builds it, see ON MAIN TODAY),
+    closed_bars: Timed<Vec<BarVolume>> (new; BarVolume { time, open, close, buy_qty, sell_qty } newest last, at most 6),
+    signals: Timed<Vec<(UnixMs, OrderFlowSignal)>>,
+    walls: Timed<Option<WallView>> (new; WallView { ahead_ticks: Option<i64>, median_level_qty: Qty }, None when the book is not known),
+    big_trades: Timed<Option<Vec<(UnixMs, AggressorSide)>>> (None when the study is off),
+    htf_bar: Timed<Option<HtfBar>> (new; HtfBar { open: Price, close: Price }),
+    news: Option<bool> (new; Some(true) = news in window, Some(false) = none, None = not ticked).
+- pub fn evaluate(ctx: &ReadContext, direction: Direction, now: UnixMs) -> TradeRead (new). Pure.
+- fn fresh<T>(t: &Timed<T>, now: UnixMs, max_age_ms: u64) -> Result<&T, ReasonCode> (new). FutureValue when t.as_of > now (debug_assert in tests only); Stale when now - t.as_of > max_age.
+
+ALGORITHM
+1. fresh(): as described in CHANGE. Returns a reason on failure.
+2. Q1 (profile): va = fresh(value_area, MAX_AGE_BAR_MS). Err -> Unknown with the reason (NoProfile when None). Long: yes when entry <= va.val. Short: yes when entry >= va.vah. Value: distance in bps from the edge, signed: negative when past the edge in the trade's direction. Reason Fact.
+3. Q2 (delta): bars = fresh(closed_bars). Fewer than 3 bars -> Unknown (NoBars). sum = last 3 bars of (buy_qty - sell_qty), i64. Long: yes when sum > 0; short: yes when sum < 0. Value = sum. Reason Fact. Zero sum: No.
+4. Q3 (wall): w = fresh(walls, MAX_AGE_BOOK_MS). None (book unknown) -> Unknown (NoBook). If ahead_ticks is Some(k) and k <= WALL_MAX_TICKS: yes, value k, reason Ahead. Else no, value 0, reason NotAhead. The wall list is built in T14.9 with the rule: opposing side, state Active, size >= WALL_MULTIPLE x median_level_qty.
+5. Q4 (absorption): sigs = fresh(signals, MAX_AGE_SIGNAL_MS). Count signals whose bar time falls in the last 6 closed bars and whose kind is Absorption or TrappedTraders and whose favours_buyers() equals (direction == Long). Count > 0: yes, value count, reason Found. Else no, value 0, reason NotFound. Stale -> Unknown with its reason.
+6. Q5 (big trades): bt = fresh(big_trades, MAX_AGE_BAR_MS). None -> Unknown (NoBigTradeStudy). Count entries on the trade side (AggressorSide::Buy for long) with time in the last 3 closed bars (use the bar times of closed_bars). Count > 0: yes, value count, Found; else no, NotFound.
+7. Q6 (higher timeframe): h = fresh(htf_bar, MAX_AGE_HTF_MS). None -> Unknown (NoHigherBar). Long: yes when close > open; short: yes when close < open. Value = (close - open) x 10000 / open, i64, bps, half away from zero. Reason Fact.
+8. Q7 (news): news None -> Unknown (NoNewsFeed). Some(false) -> yes (ManualYes), value 0. Some(true) -> no (ManualNo), value 0. Note: the question is "no news", so the tick "no news" is yes.
+9. Items are written in order question 1 to 7. TradeRead.as_of = now.
+10. Edge: direction short mirrors Q1, Q2, Q3, Q4, Q5, Q6 by swapping above and below, buy and sell. Q7 is the same.
+11. Edge: entry missing (market order with no price): Q1 and Q3 use the mark price passed in ReadContext.entry.
+12. The function never panics. Every missing input is a reason, not a number.
+
+COST
+- Seven checks over at most 6 bars, 3 bars, 6 bars of signals and 3 bars of big trades. No allocation; TradeRead is about 90 bytes.
+
+DO NOT CHANGE
+- orderflow.rs, liquidity.rs, the value area code and big_trades.rs (read only). No clock read: now is an argument.
+
+::end
+::node T14.2
+type: file_change
+path: data/src/shadow_log.rs
+action: new
+source: T14
+content:
+CODE TODAY
+New file. Inputs: TradeRead and Direction (T14.1), ticket levels (PaperSession, orders.rs), the paper taker fee and slippage from PaperConfig (data/src/paper.rs:261, fields taker_fee_bps and slippage_bps), Trade (exchange/src/lib.rs, struct Trade with time, price, qty, side).
+
+CHANGE
+- pub const FILE_NAME: &str = "shadow-log.jsonl" (new).
+- data/src/lib.rs (edited here, not a separate node): add pub mod shadow_log; and pub mod trade_read; in the module list (alphabetical, after scanner and after tickers_table).
+- data/src/config/state.rs: State += shadow_log_enabled: bool (new, serde default false). Off by default; gates the shadow log open (T14.10).
+- pub const TARGET_R_MILLI: i64 = 2_500 (new). pub const EXPIRY_MS: u64 = 14_400_000 (new; 4 h). pub const PROMOTE_AFTER_MS: u64 = 300_000 (new; 5 min). pub const PENDING_MAX_MS: u64 = 300_000 (new).
+- pub struct ShadowConfig (new) { taker_fee_bps: u32, slippage_bps: u32, tick: Price }.
+- pub enum Outcome (new) { TargetHit, StopHit, TimedOut, Unresolved }.
+- pub enum ShadowRecord (new) { Opened { id: u64, instrument: InstrumentId, direction: Direction, read: TradeRead, entry: Price, stop: Price, target: Price, at: UnixMs }, Closed { id: u64, outcome: Outcome, net_r_milli: i64, at: UnixMs } }. serde tagged, one per JSON line.
+- pub struct PendingRead (new, in memory) { instrument: InstrumentId, direction: Direction, read: TradeRead, entry: Price, stop: Price, target: Price, pressed_at: UnixMs }.
+- pub struct ShadowLog (new) { path: PathBuf, pending: Option<PendingRead>, open: Vec<OpenShadow>, next_id: u64, unparsed: u64 } with OpenShadow (new) { id, instrument, direction, entry, stop, target, opened_at, last_price: Price }.
+- pub fn open_file(path: &Path, now: UnixMs) -> Result<ShadowLog, String> (new).
+- pub fn press_read(&mut self, read: TradeRead, plan: (Price, Price, Price), now: UnixMs) (new). Replaces any pending read for the same instrument.
+- pub fn on_order_submitted(&mut self, instrument: InstrumentId, direction: Direction, now: UnixMs) (new). Clears a pending read for the instrument and side when it is within PENDING_MAX_MS: that read was taken.
+- pub fn feed_trade(&mut self, instrument: InstrumentId, trade: &Trade, now: UnixMs) -> Vec<ShadowRecord> (new).
+- pub fn on_gap(&mut self, instrument: InstrumentId, at: UnixMs) -> Vec<ShadowRecord> (new).
+
+ALGORITHM
+1. open_file(path): read all lines. A line that does not parse is counted in unparsed and skipped; the file is not rewritten. Every id with Opened and no Closed gets a Closed { outcome: Unresolved, net_r_milli: 0, at: now } appended (append only). next_id = max id + 1, or 0.
+2. press_read: pending = Some(PendingRead { ..., pressed_at: now }). Previous pending is replaced.
+3. on_order_submitted: if pending is for the same instrument and direction and now - pressed_at <= PENDING_MAX_MS: pending = None (taken, not logged).
+4. feed_trade(trade) (live feed only; the caller decides):
+   a. If pending is set and now - pressed_at >= PROMOTE_AFTER_MS and it was not taken: promote it. Its entry is not yet filled; it stays pending for entry. Store it in open with entry = typed entry and filled = false. Append Opened at promotion (entry field fixed to the typed price, read frozen at press time). Clear pending.
+   b. For each open shadow of this instrument:
+      if not filled: if trade touches the entry (long: trade.price <= entry; short: trade.price >= entry): filled = true, opened_at = trade.time. Continue.
+      if filled and trade.time - opened_at >= EXPIRY_MS: Closed TimedOut, exit = last_price.
+      long: if trade.price <= stop: Closed StopHit, exit = stop. Else if trade.price >= target: Closed TargetHit, exit = target. Short mirrored.
+      When closed: net_r_milli = net_r(direction, entry, exit, stop). Remove from open.
+   c. last_price = trade.price for the instrument (for the timeout mark).
+5. on_gap: every open shadow of the instrument is Closed Unresolved, net 0; a pending read for the instrument is dropped without a record.
+6. net_r_milli(direction, entry, exit, stop, cfg): R = |entry - stop| in price units (integer). fees = (entry + exit) x taker_fee_bps / 10000 (integer, half away). net = d x (exit - entry) - fees with d = +1 long, -1 short. Return round(net x 1000 / R), half away from zero. R = 0 -> the open shadow is dropped without a record (should not happen: entry and stop differ).
+7. Write: each record is appended as one JSON line, then flushed. A write error returns Err to the caller; the record stays in memory and is written again on the next call.
+8. Idempotence: a Closed is written once; an open shadow is removed on Closed, so a second Closed is never written.
+
+COST
+- feed_trade: O(open shadows of the instrument), at most one per instrument at a time (pending plus open is at most 1 per instrument in this design: a new press replaces the pending one).
+- File: about 2 lines per shadow trade. Memory: open shadows only.
+
+DO NOT CHANGE
+- The paper journal, the paper account and its checksum. This file never reads or writes them.
+- Replay and demo feeds never call this file.
+
+::end
+::node T14.4
+type: file_change
+path: data/src/paper.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- PaperCompanionState (data/src/paper.rs:2523): risk, excursions, annotations, funding_from. #[serde(default)]; is_default (paper.rs:2536).
+- compute_paper_journal_checksum (paper.rs:9000): hashes the companion JSON when it is not default.
+- submit_bracket (paper.rs:3437) and submit_order (paper.rs:3425) return the order id. record_submit is in orders.rs.
+- T07 adds companion.planned (BTreeMap<u64, PlannedRisk>) in the same struct.
+
+CHANGE
+- PaperCompanionState += reads: BTreeMap<u64, TradeRead> (new). Keyed by the entry order id. #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]. Each value is written once, never edited.
+- fn store_read(&mut self, order_id: u64, read: TradeRead) -> Result<(), PaperError> (new, on PaperEngine). Errors if the order id is not an accepted order (not in the ledger as OrderSubmitted without a later rejection). Writes through the companion only; no ledger event.
+- fn read_for_order(&self, order_id: u64) -> Option<&TradeRead> (new).
+- Note: store_read is called after submit_bracket or submit_order returns Ok. If it fails, the order is still placed and the read is lost for that order; the orders.rs caller shows an error line.
+
+ALGORITHM
+1. store_read: a. If reads already contains the id: Err (never overwrite). b. If the ledger has OrderRejected or OrderCancelled for that id with no fill: Err (no read on a rejected order). c. insert.
+2. A plain market order without a stop still gets a read when the ticket asks for one (T14.7). The same store_read applies.
+
+COST
+- O(log n) map insert per order. Map size: one entry per order that had a read.
+
+DO NOT CHANGE
+- The fold, fills and risk logic. compute_paper_journal_checksum: unchanged code path (the companion JSON now includes reads only when present).
+- PaperCompanionState derives Eq: TradeRead must derive Eq (it does, T14.1).
+
+::end
+::node T14.5
+type: file_change
+path: data/src/journal.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- TradeEpisode (journal.rs:52) with open_ledger_index, net_pnl_cents, fill_count, setup.
+- build_episodes (journal.rs:453), stats (journal.rs:579), stats_by_setup (journal.rs:591), PerformanceStats (journal.rs:203).
+- export_episodes_csv (journal.rs:796).
+
+CHANGE
+- fn read_for_episode(ledger: &PaperLedger, reads: &BTreeMap<u64, TradeRead>, episode: &TradeEpisode) -> Option<&TradeRead> (new). Looks up the OrderFilled at episode.open_ledger_index and returns reads.get(order_id).
+- pub struct AnswerStats (new) { answer: Answer, trades: u64, wins: u64, net_pnl_cents: i64, average_r_milli: Option<i64> }. Derive Debug, Clone, PartialEq, Eq.
+- pub fn stats_by_answer(ledger, reads, plans: &BTreeMap<u64, PlannedRisk>, episodes: &[TradeEpisode]) -> Vec<(u8, [AnswerStats; 3])> (new). For each question 1..7, for answers Yes, No, Unknown: count closed episodes with a read. average_r_milli uses r_multiple_milli (risk.rs, T07.1) with the planned risk when one exists. A row with trades < 30 is shown as "not enough" by the caller.
+- export_episodes_csv: appends columns q1..q7 (answer text: yes, no, unknown, or empty when no read). Appended last, so older readers still see the first columns.
+
+ALGORITHM
+1. For each closed episode: read = read_for_episode. None -> skip.
+2. For each question i: answer = read.items[i].answer; add the episode to that answer's bucket: trades += 1; wins += 1 when net_pnl_cents > 0; net_pnl_cents += net; if a plan exists, add R to the sum and count.
+3. average_r_milli = sum_r / count_r (integer, half away from zero). None when count_r = 0.
+4. Open episodes are not counted.
+5. Cost: one pass over closed episodes x 7 questions.
+
+COST
+- O(episodes x 7). Called only when the journal view rebuilds (cached by ledger length in paper_desk.rs).
+
+DO NOT CHANGE
+- build_episodes, stats and their numbers, the existing CSV columns.
+
+::end
+::node T14.6
+type: file_change
+path: data/src/chart/kline/orderflow.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- OrderFlowSignal (orderflow.rs:232), favours_buyers (orderflow.rs:241), OrderFlowSignalConfig (orderflow.rs:47), order_flow_overlay (orderflow.rs:347), OrderFlowOverlay (orderflow.rs:334).
+- previous_value_area (data/src/chart/kline/orderflow/value_area.rs:31) is pub(super).
+- KlineSeries::value_areas (data/src/chart/kline/series.rs:642).
+
+CHANGE
+- pub fn previous_value_area_for(series: &KlineSeries, time: UnixMs) -> Option<(Price, Price)> (new, in orderflow.rs). Thin pub wrapper around previous_value_area (value_area.rs:31) for the bar at time. Returns None when not loaded (the existing rule: all bars of that session must be loaded).
+- pub fn signals_on_last_bars(series: &KlineSeries, closed_count: usize, config: &OrderFlowSignalConfig, bars: usize) -> Vec<(UnixMs, OrderFlowSignal)> (new). Computes signals for the last `bars` closed bars only, by the same per-bar rules that order_flow_overlay uses. Must not allocate per bar beyond the output vector.
+- No change to OrderFlowSignalKind, favours_buyers or the existing overlay.
+
+ALGORITHM
+1. signals_on_last_bars: start = closed_count - bars (saturating). Run the existing per-bar detection on [start, closed_count) and return (bar time, signal). If the chart has signals disabled for a kind (is_enabled, orderflow.rs:98), it is skipped.
+2. previous_value_area_for: direct call.
+3. A bar that is still forming is never included (closed_count).
+
+COST
+- signals_on_last_bars: O(bars x kinds), at most 6 bars.
+
+DO NOT CHANGE
+- The signal kinds, their thresholds, and the favours_buyers rule (Acceptance is the one exception already in code).
+
+::end
+::node T14.7
+type: file_change
+path: src/screen/dashboard/orders.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- submit_bracket_with_replay_position (orders.rs:1313) and submit_order_with_replay_position (orders.rs), both through record_submit.
+- PaperSession (orders.rs:457). Ticket inputs: qty_input, price_input, side, kind. desk.bracket_levels (paper_desk.rs:368) gives stop and target.
+- paper_action_time (orders.rs:2975), paper_ticket_instrument (orders.rs:3041), journal_path (orders.rs:1481).
+- record_submit: sets error from rejection reason.
+
+CHANGE
+- PaperSession += news_flag: NewsFlag (new; enum { Unset, NoNews, News }, default Unset), shadow: Option<ShadowLog> (new, runtime, opened with the journal), last_read_live: Option<(UnixMs, TradeRead)> (new, runtime, for the panel).
+- fn read_context(&self, instrument: InstrumentId, side: PaperOrderSide, entry: Price, as_of: UnixMs) -> ReadContext (new). Gathers the chart inputs (T14.9 accessors) for the pane showing this instrument (focused Kline pane first, then any Kline pane of the instrument). Each value is Timed with its own as_of. Missing pane: that input is Unknown with reason NoBars (or NoBook for walls).
+- fn read_now(&self, direction, entry, as_of) -> TradeRead (new). Pure view of read_context plus evaluate.
+- submit_bracket_with_replay_position and submit_order_with_replay_position: after the engine accepts the order (Ok(order_id)), compute read = evaluate(read_context(...), direction, as_of) and call engine store_read(order_id, read) (T14.4). If store_read fails, set error text "read not saved: <reason>"; the order stays placed.
+- After Ok: shadow.on_order_submitted(instrument, direction, now) when the shadow log is open.
+- Read press (TicketMessage::ReadNow, from ticket_panel.rs in T14.8): if entry, stop and target are typed: shadow.press_read(read_now(...), (entry, stop, target), now). No order.
+
+ALGORITHM
+1. Submit: a. the engine call as today. b. On Ok(id): read = evaluate(read_context(instrument, side, price, as_of), direction, as_of). c. store_read(id, read). d. record_submit as today.
+2. Entry price for the read: limit or stop price; market: the far-side mark (same as desk_size_from_risk).
+3. Direction: Long for buy, Short for sell.
+4. Live preview (panel): read_now at most once per second; stored in last_read_live only for display.
+5. The shadow log file is opened with the journal (T14.10). If open fails: shadow = None, error line "shadow log off: <reason>"; the paper session is unaffected.
+
+COST
+- read_context: O(panes) once per call, plus the bounded chart reads (T14.9).
+- evaluate: O(1) bounded work (T14.1).
+
+DO NOT CHANGE
+- The shown-instrument guard, stale_price for market orders, the bracket shape and the engine checks. The read never blocks an order: it is evidence, not a gate.
+
+::end
+::node T14.8
+type: file_change
+path: src/screen/dashboard/ticket_panel.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- New file from T06. View and summary. TicketMessage and TicketSummary (T06.1). The panel has no read in T06.
+
+CHANGE
+- TicketMessage += ReadNow (new), NewsFlag(NewsFlag) (new).
+- A "Read" section with seven lines, one per question: "Q1 against profile: yes, -12 bps", "Q7 no news: unknown (no news feed)". Each line: the answer word and the value, and the reason in short text. No total score, no buy or sell word.
+- Read press (ReadNow): calls shadow.press_read (T14.7). Shows the live read below the lines, refreshed at most once per second.
+- News buttons: "No news in window" and "News in window" set news_flag. Default Unset shows Unknown.
+- The read shown before Submit is the live one. The stored read is the one computed at Submit (T14.7).
+
+ALGORITHM
+1. Live read refresh: on each panel view, if now - last_read_live.0 >= 1000 ms, recompute with read_now. Cost bounded by T14.1.
+2. Reason text: a fixed short string per ReasonCode (new function in ticket_panel.rs, one arm per code).
+3. Shadow pending indicator: "reading kept as shadow if not taken in 5 min" when a pending read exists.
+
+COST
+- At most one evaluate per second per open panel.
+
+DO NOT CHANGE
+- The ticket's blocked and warning behaviour (T06.1).
+
+::end
+::node T14.9
+type: file_change
+path: src/screen/dashboard/pane/content/kline.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- Kline pane: chart data, studies, and the liquidity layer (LiquidityLayer, src/screen/dashboard/pane/content/kline/liquidity.rs:60, field liquidity in kline.rs:157).
+- The pane holds the chart series; series.value_areas() (series.rs:642) is the cache.
+- Big-trade study: BigTradesSetup (studies/big_trades.rs:151), BigTradeEntry (big_trades.rs:171).
+
+CHANGE
+- pub fn read_inputs(&self, now: UnixMs, side: PaperOrderSide, entry: Price) -> ReadInputs (new, returns the Timed values of T14.1). It reads:
+    value_area via previous_value_area_for (T14.6),
+    closed_bars (last 3 closed bars for Q2; last 6 for Q4 and Q5 times),
+    signals via signals_on_last_bars (T14.6, 6 bars),
+    walls: from the kline LiquidityLayer marks. WallView.ahead_ticks = nearest Active opposing wall within WALL_MAX_TICKS of entry. median_level_qty = median of visible levels (one pass, every 4th level when the book is large). None when the book is not known.
+    big_trades: the last 3 closed bars' big-trade entries on the trade side, when the study is on; None otherwise,
+    htf_bar: from the other Kline panes of the same instrument on the next timeframe up; None if not loaded.
+- No new stored state in the pane.
+
+ALGORITHM
+1. read_inputs: each part is wrapped as Timed with as_of = the time of the newest closed bar used, or the book time for walls.
+2. The median in walls is computed once per call; the call happens once per Submit or Read press, not per frame.
+3. Edge: no bars -> closed_bars empty -> Q2 unknown by fresh/len rule.
+
+COST
+- read_inputs: O(6 bars + signals + visible levels for the median). Once per Submit or Read press, plus the 1 s live refresh.
+
+DO NOT CHANGE
+
+::end
+::node T14.10
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- Live trade ingest: ingest_live_trades (src/screen/dashboard.rs:3061). Demo and replay feeds are separate.
+- Dashboard::tick (src/screen/dashboard.rs:3540) runs periodic work.
+
+CHANGE
+- When the paper session is initialized and the live feed is on (not replay, not demo), open ShadowLog at the path beside the journal: shadow_log::open_file(journal_dir / shadow_log::FILE_NAME, now). Open once; keep in PaperSession.shadow.
+- In ingest_live_trades, for the ticket instrument only, call shadow.feed_trade(instrument, &trade, now) and send any ShadowRecord to the file (append) by the same writer the journal uses.
+- On a live trade gap for the ticket instrument: shadow.on_gap(instrument, at). Append the records.
+- State.shadow_log_enabled (data/src/config/state.rs, added in T14.2) gates the open. Off: shadow is None and no file is created.
+
+ALGORITHM
+1. Open once per session start. A failed open is an error line; the session runs without the shadow log.
+2. Each live trade: one call to feed_trade for the ticket instrument. O(open shadows), at most one per instrument.
+3. Replay and demo ingest paths never call the shadow log.
+
+COST
+- One call per live trade for one instrument; no work when shadow is None.
+
+DO NOT CHANGE
+- Replay and demo paths.
+
+::end
+::node T14.11
+type: file_change
+path: src/screen/dashboard/paper_desk.rs
+action: change
+source: T14
+content:
+CODE TODAY
+- Journal view: paper_desk_journal_view (paper_desk.rs:1746), cached rows (DeskState.journal, paper_desk.rs:287 JournalCache; cached_rows paper_desk.rs:375).
+- stats_by_setup used by the desk (journal.rs:591).
+
+CHANGE
+- The journal view gets a section "Results by read" (new): a table with one row per question (Q1 to Q7) and three columns (yes, no, unknown): trades count, win rate, average R. Source: stats_by_answer (T14.5). Rows with fewer than 30 trades show "not enough" (starting value).
+- A line per closed trade in the journal list shows its seven answers as a short string, for example "1y 2n 3y 4- 5y 6n 7u" (y yes, n no, u unknown, - no read).
+- Desk shows "shadow log: <n> taken-away reads, <m> resolved, <k> open" from the shadow file counts (read on open, counts kept in memory).
+
+ALGORITHM
+1. Section built from the cached journal (cached_rows). The cache key includes the ledger length and the reads count, so a new read invalidates it.
+2. Shadow counts: read once when the desk opens; updated by ShadowLog records written in this session.
+
+COST
+- Table: 7 rows x 3 columns from cached stats. No ledger walk per frame.
+
+DO NOT CHANGE
+
+::end
+::node T14.tests
+type: tests
+source: T14
+content:
+T1. (data/src/trade_read.rs tests) Q1 long: va VAL 100.00, VAH 101.00 (fresh). Entry 99.90 -> Q1 yes, value -10 bps. Entry 100.20 -> Q1 no. No value area -> Q1 unknown, reason NoProfile.
+T2. (data/src/trade_read.rs tests) Q2: closed bars buy-minus-sell = +20, -20, +10 (sum +10). Long -> yes, value 10. Short -> no. Only two bars -> unknown, NoBars.
+T3. (data/src/trade_read.rs tests) Q3: walls ahead_ticks = Some(4), WALL_MAX_TICKS 20 -> long yes, value 4. ahead_ticks = Some(25) -> no. walls None (book unknown) -> unknown, NoBook.
+T4. (data/src/trade_read.rs tests) Q4: one Absorption signal on a low edge in the last 6 bars (favours_buyers true) -> long yes, value 1. Sweep only -> long no. No signal list (stale) -> unknown with reason Stale.
+T5. (data/src/trade_read.rs tests) Q5 and Q6: big trades buy side count 2 in the last 3 bars -> long yes value 2. HTF bar open 100.00 close 100.50 -> long yes, value 50 bps; short -> no. HTF bar None -> unknown, NoHigherBar.
+T6. (data/src/trade_read.rs tests) Q7: news None -> unknown, NoNewsFeed. Some(false) -> yes, ManualYes. Some(true) -> no, ManualNo.
+T7. (data/src/trade_read.rs tests) Mirror: the same inputs mirrored (prices reflected around the entry, buy and sell swapped, short) give the same yes and no answers. Checked for all seven questions.
+T8. (data/src/trade_read.rs tests) Future and stale: Timed with as_of = now + 1 ms -> unknown, FutureValue (release build). Timed 6 minutes old on bars (max 20 min is not exceeded) -> still fresh; 21 minutes old -> unknown, Stale.
+T9. (data/src/shadow_log.rs tests) Target hit: press_read at t0 with entry 100.00, stop 99.70, target 100.75, taker 5 bps, slippage 0. Trade 100.00 at t0 + 6 min -> Opened (entry filled); trade 100.75 at t0 + 7 min -> Closed TargetHit, net_r_milli 2165 (net 0.75 - fees 0.100375 = 0.649625; divided by R 0.30 = 2.165).
+T10. (data/src/shadow_log.rs tests) Stop hit: same levels; trade 99.60 after the fill -> Closed StopHit at 99.70. net_r_milli -1333 (net -0.30 - fees 0.09985 = -0.39985; over 0.30 = -1.333).
+T11. (data/src/shadow_log.rs tests) Taken read: press_read at t0 for long; on_order_submitted for the same instrument and long at t0 + 2 min -> no shadow opened after promotion time; the file has no Opened line for it.
+T12. (data/src/shadow_log.rs tests) Restart: file with Opened id 7 and no Closed -> open_file appends Closed { id 7, Unresolved, 0 }; the first bytes of the file are unchanged; next_id = 8.
+T13. (data/src/shadow_log.rs tests) Gap: an open shadow receives on_gap -> one Closed Unresolved with net 0; no second record on a later trade.
+T14. (data/src/paper.rs tests) Read frozen: submit a long with a read stored (store_read). Then call store_read again for the same id -> Err, the stored read is unchanged. A later bar does not change read_for_order.
+T15. (data/src/journal.rs tests) Results by answer: 4 closed episodes with Q1 yes (net +100, +100, -50, +100) and 2 with no (net -50, -50). stats_by_answer Q1 yes: trades 4, wins 3, net 250. Q1 no: trades 2, wins 0, net -100.
+
+::end
+::node T14.done
+type: acceptance
+source: T14
+content:
+DONE WHEN
+- Every order placed with a read stores seven answers (yes, no or unknown) with values. A later bar, Read press or price does not change them.
+- The journal's "Results by read" table counts trades by each answer and shows average R where a plan exists. Rows under 30 trades say "not enough".
+- A read pressed and not followed by an order within 5 minutes becomes a shadow trade. A read followed by an order is not logged as shadow. Shadow trades resolve on live trades only.
+- Shadow log off by default; on, it writes one JSON line per record, and an unfinished record is closed as Unresolved on restart.
+- The read never blocks an order.
+- All tests in T14.tests pass. Journals without reads keep their checksum.
+- cargo clippy with no warnings.
+
+ON SCREEN CHECK (demo market)
+Open the demo workspace (src/screen/dashboard/workspace_presets.rs), start a paper session, and open the ticket. Type entry, stop and target. Press Read: seven lines show, each with yes, no or unknown and a value. Q7 shows unknown until a news tick is pressed. Press "No news in window": Q7 turns yes. Press Submit: the order appears; the stored read is the one shown at Submit. Open the journal: "Results by read" shows the new trade under the answers that match it.
+
+LIVE CHECK (owner only)
+On a live feed with shadow log on: press Read on three real setups and do not submit. After 4 hours, open the shadow count in the desk and read the outcomes. The owner decides whether the numbers are useful. No real order is sent by this check.
+
+ROLLBACK
+- Turn off State.shadow_log_enabled; the shadow file stays on disk and is not read by the app.
+- Older builds that re-save a journal with reads drop the reads field (unknown fields are ignored on read). The checksum then differs from the one written. Test a journal copy before rollback; keep a copy of the journal file before any build change.
+- trade_read.rs and shadow_log.rs can be removed with their mod lines (T14.2) and the ticket read section (T14.8).
+
+SETTINGS AND SAVED FILES
+- State: shadow_log_enabled (bool, default false, serde default). Old saved-state.json loads with false.
+- Paper journal: new companion map reads (skipped when empty). Journals without a read keep their checksum.
+- New file: shadow-log.jsonl beside the paper journal, written only when the shadow log is on and a shadow trade exists. Append only.
+- CSV export: seven new columns at the end (q1 to q7).
+
+::end

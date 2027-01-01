@@ -1,0 +1,128 @@
+::meta
+format: objectgraph-local-v1
+title: FlowSurface compact native desktop
+scope: Design and execution gates for desktop phases D01-D09
+source: .hermes/plans/2027-01-01_150225-compact-desktop.md
+::end
+
+::index
+D01 | procedure | desktop | baseline,preservation | Reconcile the pin and preserve existing workflows
+D02 | procedure | desktop | packaging,upgrade | Stage and install a verified prebuilt archive
+D03 | procedure | desktop | launch,migration | Resolve one installed executable from the shell and application menu
+D04 | procedure | desktop | builds,storage | Measure development and test profiles
+D05 | procedure | desktop | dependencies,fixtures | Qualify individual dependency changes
+D06 | procedure | desktop | distribution,symbols | Measure staged stripping and linker settings
+D07 | procedure | desktop | runtime,modularity | Profile and qualify independent changes
+D08 | procedure | desktop | verification,parity | Verify baseline, milestone and frozen final tree
+D09 | procedure | desktop | performance,handoff | Measure performance and prepare reversible cutover
+::end
+
+::node D01
+type: procedure
+requires: none
+content:
+file | .hermes/plans/2027-01-01_150225-compact-desktop.md | check | Obtain owner go before execution. Reconcile plan pin d9214549a20b572ce5e55b8fae826c49f90f77cd with observed local 1853a74 and freshly verified origin/main before choosing a base. The newer commit changes all five exchange stream paths and golden fixtures. Freeze one agreed base in an isolated worktree. Inventory dirty d921454 candidates in flowsurface-compact-agy, flowsurface-compact-agy-helper, flowsurface-compact-codex-installer, flowsurface-compact-codex-packaging and flowsurface-compact-codex-tests. Treat their patches as evidence, preserve their worktrees and .swarm, and require scoped review and fresh verification before reuse. Codex executes each phase in the agreed isolated worktree with explicit file scope, invariants and focused checks. Codex reviews each frozen diff, runs supervisor checks, records path and binary hashes, and checkpoints one change at a time.
+file | projects/flowsurface-snapshot/rust-toolchain.toml | check | Record compiler, OS, renderer, resolution, power mode and free space. Use one run-local target, CARGO_BUILD_JOBS=2, at least 10 GiB free and sequential disposable clean targets. Archive evidence outside Git under the run/task/attempt path in the source plan.
+file | projects/flowsurface-snapshot/Cargo.toml | check | Build the agreed base with cargo build --locked --release -p flowsurface --bin flowsurface --timings. Record lock, executable and tree hashes, timing report and disk usage. Run D08 checks and D09 baseline measurements against this binary.
+file | projects/flowsurface-snapshot/README.md | check | Compare old preview source, manifests, assets, indicators and scripts by relative hash excluding generated files. Record unique features, installer collisions and data paths without reading credentials. Inspect ~/bin/trade and interactive type -a trade separately. Use disposable HOME, XDG and FLOWSURFACE_DATA_PATH.
+file | projects/flowsurface-snapshot/Cargo.lock | check | Accept only if provenance and feature gaps are explained and the baseline passes. On failure retain evidence and discard only disposable run artifacts. Preserve main, candidate worktrees, preview, shell files and user data.
+::end
+
+::node D02
+type: procedure
+requires: D01
+content:
+file | projects/flowsurface-snapshot/scripts/package-linux.sh | edit | Review work/compact-codex-packaging candidate. Add separate staging of pinned binary with commit, lock, SHA-256 and ELF architecture verification before output replacement. Preserve explicit packaging build, existing archive layout and atomic final archive replacement.
+file | projects/flowsurface-snapshot/LICENSE | check | Confirm extracted archive has licensing notices, icon, desktop metadata, installers, executable and actual runtime assets. Verify each asset resolves outside the checkout.
+file | projects/flowsurface-snapshot/src/screen/dashboard/research_export.rs | check | Inspect work/compact-agy-helper diff independently for runtime helper discovery. Record Python worker and indicator tooling requirements and verify optional access from outside the checkout. Any source migration needs its own scope and fresh tests.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/install.sh | edit | Review work/compact-codex-installer candidate. Preflight inputs and destinations and stage replacements before committing. Restore prior binary, icon and desktop entry on failed or interrupted upgrade and make interrupted state recoverable on retry. Escape Exec correctly for absolute paths with spaces and percent signs.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/uninstall.sh | edit | Remove only package-owned paths, handle missing optional cache utilities and preserve user data and existing unrelated files.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/com.flowsurface.flowsurface.desktop | check | Validate installed desktop entry and actual argv resolution using a temporary HOME and XDG_DATA_HOME with spaces and percent signs.
+file | projects/flowsurface-snapshot/scripts/tests/desktop_install.py | new | Review work/compact-codex-package-tests candidate. Cover good stage, missing input, wrong SHA and architecture, stale output, first install, upgrade, interrupted upgrade, retry, launch and uninstall from an unpacked archive. Assert prior release and layout/journal sentinel hashes survive forced failures. Accept once extracted package works and rollback restores prior package and desktop files.
+::end
+
+::node D03
+type: procedure
+requires: D02
+content:
+file | projects/flowsurface-snapshot/scripts/packaging/linux/trade | new | Resolve the same installed binary as the desktop entry, exec with exact arguments and status, and print install guidance on missing binary. Keep launcher independent of source, preview and compiler.
+file | projects/flowsurface-snapshot/scripts/package-linux.sh | edit | Stage the executable wrapper alongside the existing layout.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/install.sh | edit | Install wrapper through the same upgrade transaction and fail safely on destination collision.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/uninstall.sh | edit | Remove only the package-owned wrapper and preserve any unrelated launcher.
+file | projects/flowsurface-snapshot/scripts/packaging/linux/com.flowsurface.flowsurface.desktop | check | Launch via the desktop entry and record the same executable hash as the shell wrapper.
+file | projects/flowsurface-snapshot/scripts/tests/desktop_install.py | edit | Exercise empty argv, spaces and percent signs, nonzero exit, unavailable compiler, source newer, checkout absent and a Bash function shadowing trade. Trace process execution and assert zero Cargo/rustc calls.
+file | projects/flowsurface-snapshot/README.md | edit | Document explicit developer build, actionable installation and reversible migration of ~/bin/trade and the actual Bash startup file defining trade. Rollback restores exact backed-up launcher and function and reopens Bash. Require D08 and D09 before accepting this independent milestone.
+::end
+
+::node D04
+type: procedure
+requires: D03
+content:
+file | projects/flowsurface-snapshot/Cargo.toml | edit | Trial dev/test line-tables-only and no debug info with dev incremental on, then test incremental off. Keep a diagnostic profile. Preserve release math, assertions and panic behavior.
+file | projects/flowsurface-snapshot/src/main.rs | check | Measure clean, no-op and ten incremental builds of one reproducible edit and restore the input before testing paper.
+file | projects/flowsurface-snapshot/data/src/paper.rs | check | Run the same isolated cycle with a reproducible paper edit. Record target bytes after builds and tests, peak disk, peak RSS and elapsed time under fixed conditions.
+file | projects/flowsurface-snapshot/README.md | edit | Document the winning profile only if storage decreases and build time stays within baseline variation or improves. Include manual cache inspection and dry-run, with no cleanup on launch. Revert the profile and associated docs if rejected.
+::end
+
+::node D05
+type: procedure
+requires: D04
+content:
+file | projects/flowsurface-snapshot/Cargo.toml | edit | Regenerate cargo tree --locked --workspace -d and -e features. Compare the optional local dependency inventory, tracing inverse edges and build/test/target features. Record keep, narrow, consolidate or blocked with owners and costs. Preserve GPU, sound, TLS, keyring, assistant and X11/Wayland.
+file | projects/flowsurface-snapshot/data/Cargo.toml | edit | Compare anthropic reqwest 0.13 with workspace reqwest 0.12, keeping Arrow, research/backfill and assistant test behavior. Keep incompatible versions where callers require them.
+file | projects/flowsurface-snapshot/exchange/Cargo.toml | edit | Preserve proxy, TLS and venue transport behavior. Trial one dependency or feature candidate per patch.
+file | projects/flowsurface-snapshot/indicator-engine/Cargo.toml | edit | Qualify only evidenced dependency changes preserving loading of bundled and external indicators.
+file | projects/flowsurface-snapshot/Cargo.lock | edit | Resolve only the candidate graph. Accept if measurable size or build time improves beyond baseline variation with behavioral parity. Revert lockfile and changed manifests together on failure or noise.
+file | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt | check | Compare valid frames, malformed or incomplete frames, precision and missing fields, proxy and TLS failures, and all five native golden suites. Scope new fixtures separately if existing cases are insufficient.
+file | projects/flowsurface-snapshot/data/tests/bundled_indicators.rs | check | Run bundled indicator fixtures and D08, including assistant mock, Arrow export and dynamic indicator checks.
+::end
+
+::node D06
+type: procedure
+requires: D05
+content:
+file | projects/flowsurface-snapshot/scripts/package-linux.sh | edit | Trial strip-unneeded on a staged copy while retaining the matching symbols and untouched reference outside the package. Measure executable, compressed archive and installed bytes. Verify extraction and run outside source, including optional assets and diagnostics recovery.
+file | projects/flowsurface-snapshot/Cargo.toml | edit | Compare release profile, sequential thin LTO and existing packaging fat LTO where space permits. Record clean build time and peak linker RSS and run D09 against qualifying candidates.
+file | projects/flowsurface-snapshot/scripts/tests/desktop_install.py | check | Run extracted archive and rollback tests against untouched and staged candidates. Keep the smallest candidate that preserves assets, diagnostics and runtime performance. Restore prior package settings on failure.
+::end
+
+::node D07
+type: procedure
+requires: D06
+content:
+file | projects/flowsurface-snapshot/src/main.rs | edit | Profile IntelTick, startup and rendering. Defer only measured optional work. Preserve delivery of market events, replay steps and risk checks.
+file | projects/flowsurface-snapshot/src/audio.rs | edit | Qualify measured audio startup deferral with first-use, offline, reconnect, missing audio device and always-on alerts.
+file | projects/flowsurface-snapshot/src/widget/chart/heatmap.rs | edit | Coalesce only proven redundant paints and verify event counts, frame work and input-to-paint.
+file | projects/flowsurface-snapshot/src/screen/dashboard.rs | edit | Characterize one cohesive message family before moving it to the existing order or replay owner with no new public API.
+file | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs | edit | If selected, verify matching transitions with linked and unlinked panes and A-to-B-to-A stale messages.
+file | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs | edit | If selected, verify matching transitions across seek, restart and stale updates.
+file | projects/flowsurface-snapshot/data/src/paper.rs | edit | Inventory callers and qualify moving one deterministic calculation into a private child module while preserving serialization, checksum, money units and event order.
+file | projects/flowsurface-snapshot/data/src/paper/calculation.rs | new | Add only if a calculation and caller set qualify. Keep the module private and preserve exact per-event state and P&L.
+file | projects/flowsurface-snapshot/data/tests/paper_risk.rs | check | Verify duplicate event, fee rounding, stop and target in one interval, locking and exit under lock.
+file | projects/flowsurface-snapshot/data/tests/paper_funding_queue.rs | check | Verify partial fill and queue behavior with per-event state and P&L parity.
+file | projects/flowsurface-snapshot/data/tests/fixtures/paper-journal-v1.json | check | Reopen the historical journal read-only and compare load and replay results exactly.
+file | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs | check | Measure rebuild coupling relative to the agreed base, including shared venue stream changes if present. Document no change without measured justification.
+file | projects/flowsurface-snapshot/indicator-engine/src/lib.rs | check | Measure rebuild coupling. Review each candidate in order and revert failed patches independently or record no change.
+::end
+
+::node D08
+type: procedure
+requires: D03
+content:
+file | .github/workflows/checks.yml | check | Apply at D01 baseline, D03 standalone milestone and final checkout. Run git diff --check against the agreed base, inspect untracked paths, and verify repository conflict-marker and pinned-toolchain checks.
+file | projects/flowsurface-snapshot/Cargo.toml | check | Run cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, cargo test --workspace --locked and cargo build --workspace --release --locked. Freeze hashes and record exit codes, totals and skips.
+file | projects/flowsurface-snapshot/exchange/Cargo.toml | check | Run cargo check -p flowsurface-exchange --all-targets --features unbounded-channel --locked and verify gapped books leave healthy candles progressing.
+file | projects/flowsurface-snapshot/scripts/algotrading/tests | check | Run python3 -m pytest -rs scripts/algotrading/tests including worker and export. Record skips and compare against baseline.
+file | projects/flowsurface-snapshot/scripts/tests/desktop_install.py | check | Run the packaging suite at milestone and final. Record its absence on baseline if it predates D02.
+file | projects/flowsurface-snapshot/README.md | check | Capture interaction evidence and 1366x768 and 1920x1080 screens for OHLCV, footprint delta, profiles/VWAP, DOM, heatmap, tape, scanner, alerts, indicators, derivatives, assistant mock, research export, recording, replay and paper journal. Require no unexpected failures, missing tests, new ignores or regressions. Restore the last passing checkpoint when a change fails and rerun affected gates before proceeding.
+::end
+
+::node D09
+type: procedure
+requires: D07, D08
+content:
+file | projects/flowsurface-snapshot/scripts/soak.sh | check | Run the 30-minute demo soak with FLOWSURFACE_BIN and external evidence per run. Independently run replay and public Binance/Bybit data with 1, 4 and 8 panes, scanner off and on, for 30 minutes per qualification scenario with no real orders.
+file | projects/flowsurface-snapshot/src/main.rs | check | Collect the baseline at D01 and the first package milestone at D03. For candidate comparisons alternate five paired runs on the same laptop with fixed renderer, trace, layout and power setting. Measure first start separately, warm launch to responsive chart, 60-second idle CPU, RSS, event losses, p95 frame work and input-to-paint, and post-warmup memory slope. Record uninstrumented metrics as unverified.
+file | projects/flowsurface-snapshot/scripts/package-linux.sh | check | Produce before/after results, archive hash, retained and rejected candidates and missing evidence. Track executable under 60 MB, archive under 35 MB, dev target under 5 GB, median warm launch under 2 s, idle CPU under 5%, idle RSS under 500 MB, p95 frame work at most 16 ms, input-to-paint at most 50 ms and memory growth at most 5% per hour as targets.
+file | projects/flowsurface-snapshot/README.md | check | Final release requires frozen decisions D04-D07 and D08 pass. Block cutover for compilation on launch, unexplained event loss, changed trading results, user data damage, feature regression or repeatable slowdown beyond baseline variation. After separate owner approval, back up exact launcher and startup files, switch atomically and verify a fresh Bash and desktop launch use the same hash. Restore launcher files on failure and preserve journals.
+::end

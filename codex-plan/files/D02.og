@@ -1,0 +1,91 @@
+::meta
+format: objectgraph-local-v1
+title: D02 file assignments
+base: 1853a74
+::end
+::index
+D02-F01 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/package-linux.sh
+D02-F02 | procedure | codex | plan | projects/flowsurface-snapshot/LICENSE
+D02-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/research_export.rs
+D02-F04 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/packaging/linux/install.sh
+D02-F05 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/packaging/linux/uninstall.sh
+D02-F06 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/packaging/linux/com.flowsurface.flowsurface.desktop
+D02-F07 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+::end
+::node D02-F01
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/scripts/package-linux.sh
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Review work/compact-codex-packaging candidate. Add separate staging of pinned binary with commit, lock, SHA-256 and ELF architecture verification before output replacement. Preserve explicit packaging build, existing archive layout and atomic final archive replacement.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F02
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/LICENSE
+action | check
+worker | gpt-6-luna
+previous writer | none
+Confirm extracted archive has licensing notices, icon, desktop metadata, installers, executable and actual runtime assets. Verify each asset resolves outside the checkout.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F03
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/research_export.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Inspect work/compact-agy-helper diff independently for runtime helper discovery. Record Python worker and indicator tooling requirements and verify optional access from outside the checkout. Any source migration needs its own scope and fresh tests.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F04
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/scripts/packaging/linux/install.sh
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Review work/compact-codex-installer candidate. Preflight inputs and destinations and stage replacements before committing. Restore prior binary, icon and desktop entry on failed or interrupted upgrade and make interrupted state recoverable on retry. Escape Exec correctly for absolute paths with spaces and percent signs.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F05
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/scripts/packaging/linux/uninstall.sh
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Remove only package-owned paths, handle missing optional cache utilities and preserve user data and existing unrelated files.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F06
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/scripts/packaging/linux/com.flowsurface.flowsurface.desktop
+action | check
+worker | gpt-6-luna
+previous writer | none
+Validate installed desktop entry and actual argv resolution using a temporary HOME and XDG_DATA_HOME with spaces and percent signs.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D02-F07
+type: procedure
+requires: OPEN-D02
+content:
+path | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+action | new
+worker | gpt-6.2-sol
+previous writer | none
+Review work/compact-codex-package-tests candidate. Cover good stage, missing input, wrong SHA and architecture, stale output, first install, upgrade, interrupted upgrade, retry, launch and uninstall from an unpacked archive. Assert prior release and layout/journal sentinel hashes survive forced failures. Accept once extracted package works and rollback restores prior package and desktop files.
+Verify under D02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

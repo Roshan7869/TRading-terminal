@@ -1,0 +1,91 @@
+::meta
+format: objectgraph-local-v1
+title: T15 file assignments
+base: 1853a74
+::end
+::index
+T15-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline.rs
+T15-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/footprint.rs
+T15-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/settings.rs
+T15-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/study_configurator.rs
+T15-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/studies.rs
+T15-F06 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/layout/presets.rs
+T15-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/drawing/profiles.rs
+::end
+::node T15-F01
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T05-F09
+Use T15.1 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F02
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/footprint.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.2 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F03
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/settings.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.3 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F04
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/src/widget/study_configurator.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.4 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F05
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/studies.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.5 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F06
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/data/src/layout/presets.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.6 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T15-F07
+type: procedure
+requires: OPEN-T15
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/drawing/profiles.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T15.7 in parts/T15-chart-leftovers.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T15 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

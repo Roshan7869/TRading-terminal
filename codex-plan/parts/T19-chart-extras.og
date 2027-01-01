@@ -1,0 +1,382 @@
+::meta
+format: objectgraph-local-v1
+title: T19 chart extras: session VWAP, trade-size profile filter, big-trade bubbles beside the footprint, rings and saved history on the heatmap pane
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 3
+needs: T04, T05, T15, T16
+::end
+::node T19
+type: part
+title: Add four chart features on top of what main has: session-anchored VWAP, trade-size and trade-count filters for profiles, big-trade bubbles placed beside footprint cells, and added and pulled rings plus saved history on the standalone heatmap pane.
+size: L
+files: data/src/chart/kline/drawing.rs, data/src/chart/kline/studies/analysis.rs, src/widget/chart/kline/drawing.rs, data/src/chart/kline/studies/volume_profile.rs, data/src/chart/kline/studies.rs, data/src/chart/kline/series.rs, src/widget/study_configurator.rs, src/widget/chart/kline/studies/big_trades.rs, src/screen/dashboard/pane/content/heatmap.rs, data/src/chart/heatmap.rs, data/src/chart/heatmap_history.rs (new)
+content:
+WHAT THE TRADER GETS
+A VWAP that restarts at each session (New York, London, Asia), each UTC day or each week, with the same 1, 2 and 3 deviation bands. A profile built only from trades of a chosen size range, or one that counts trades instead of volume. Big-trade bubbles sit beside the footprint numbers, so the numbers stay readable. The standalone heatmap shows added and pulled rings, and its depth history is kept on disk, like the chart layer.
+
+ON MAIN TODAY (checked at 1b51340)
+- Anchored VWAP is a drawing: DrawingObject::AnchoredVwap { start, bands } (data/src/chart/kline/drawing.rs; draft shape at 731, clone at 1297). Bands: VwapBands = [bool; 3] (drawing.rs:50). Drawn at src/widget/chart/kline/drawing.rs:589-593 and src/widget/chart/kline/drawing/profiles.rs:311-370 (vwap_line, bands loop).
+- VWAP maths: AnchoredVwap::update (data/src/chart/kline/studies/analysis.rs:459-490), VwapPoint { vwap, deviation } (analysis.rs:424). Cache per drawing id: AnchorCache::anchored_vwap (analysis.rs:743-765).
+- Session start helpers exist: current_session_first_index(bars, kind) (analysis.rs:621) and first_index_at_or_after (analysis.rs:629, private). SessionKind::NewYorkCash and Week exist (data/src/session.rs:23-27). Asia and London come from T16.
+- Profile filters do not exist. VisibleTradeProfileCache (data/src/chart/kline/series.rs:330-345) and its insert_trades (series.rs:453) read raw trades, one trade at a time: the place where a per-trade size filter goes. ProfileBasis is Trades or CandleApproximation (analysis.rs:223-238). ProfileSourceKey (src/widget/chart/kline/studies/volume_profile.rs:162-175) keys the widget cache.
+- Big-trade bubbles: BigTrade study paint at src/widget/chart/kline/studies/big_trades.rs:224; bubbles() at 335 gives the bubble centres; fill() at 516; size_text_px(radius, chars) at 168 returns None when the bubble is too small for a label (SIZE_TEXT_MIN_RADIUS_PX). Bubbles sit on the bar, over the footprint numbers.
+- Standalone heatmap pane: src/screen/dashboard/pane/content/heatmap.rs. No rings. Its depth is HistoricalDepth (data/src/chart/heatmap.rs:163: price_levels: BTreeMap<Price, Vec<OrderRun>>, aggr_time, tick_size, min_order_qty, last_snapshot_time). It is in memory only.
+- Chart-layer depth history and the 200 MB cap are planned in T04 (liquidity_grid.rs, data/src/chart/kline/liquidity_grid.rs exists). Rings are planned in T05.
+
+GAP
+1. VWAP cannot restart at a session, a day or a week.
+2. Profiles cannot filter by trade size or count trades.
+3. Big-trade bubbles sit on the bar, over footprint numbers.
+4. Standalone heatmap has no rings and no saved history.
+
+DECISIONS
+- VWAP anchor: VwapAnchor { Drawn, Session(SessionKind), UtcDay, Week } (new) on AnchoredVwap. Default Drawn (old drawings load unchanged). Session anchor uses the current session window (current_session_first_index); UtcDay uses the first bar at or after 00:00 UTC of the latest bar's day; Week uses SessionKind::Week. Shows the current anchor period only. Bands 1, 2, 3 use the existing VwapBands.
+- UtcDay: add SessionKind::UtcDay (new) in data/src/session.rs (small change after T16).
+- Profile filter: ProfileFilter { min_qty: Option<Qty>, max_qty: Option<Qty>, count_mode: bool } (new), in the VolumeProfile study (persisted with serde default). Size applies to each trade qty in the study's size unit. Count mode counts trades (each trade adds 1 unit), not volume. Count mode needs trades: when the basis is CandleApproximation, count mode is greyed out with the note "needs trade data".
+- Filter is part of every cache key that holds trade-built profiles (ProfileSourceKey and the VisibleTradeProfileCache rebuild on change).
+- Bubbles: when the footprint is visible, bubble centres move to the right of the footprint column (x = bar right edge + gap), y unchanged. Amount label only when size_text_px returns Some for the bubble; otherwise no text (hover still shows the amount). The label never draws on footprint numbers.
+- Heatmap rings: the same ring rules as T05 (solid = added, dashed = pulled, size by quantity against the coin's own past hours), drawn over the heatmap pane. Built from the heatmap's own depth runs.
+- Heatmap history: its own file format (runs, not the T04 grid), per symbol and day, same 200 MB total cap and oldest-day removal as T04, one flush every 10 s, versioned header. Load only the filled time ranges on open.
+
+OUT OF SCOPE
+- Session VWAP drawn for more than the current period (history of anchors).
+- A filter on the candle-approximation profile.
+- Real-money orders: none.
+::end
+::node T19.1
+type: file_change
+path: data/src/chart/kline/drawing.rs
+action: change
+source: VWAP session anchor
+content:
+CODE TODAY
+- VwapBands = [bool; 3] at line 50.
+- DrawingObject::AnchoredVwap { start, bands } (draft shape at 731; clone at 1297; test at 1865).
+- DrawingTool enum at about line 98 (RangeProfile at 111).
+
+CHANGE
+- New enum VwapAnchor (new): Drawn (default), Session(SessionKind), UtcDay, Week. Derives Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize.
+- DrawingObject::AnchoredVwap gains anchor: VwapAnchor (new), #[serde(default)]. Old saved drawings: Drawn.
+- DrawingTool gains SessionVwap (new): creates AnchoredVwap with anchor Session(current chart session, default NewYorkCash) and the start point ignored.
+- Tool label: "Session VWAP".
+
+ALGORITHM
+1. Load: anchor missing -> Drawn. start still present (ignored for non-Drawn anchors).
+2. Create: Session tool needs one click (no drag). start = that click point, unused.
+
+COST
+- None.
+
+DO NOT CHANGE
+- VwapBands, the drawn VWAP's start rules, and the bands serialisation.
+::end
+::node T19.2
+type: file_change
+path: data/src/chart/kline/studies/analysis.rs
+action: change
+source: VWAP session anchor
+content:
+CODE TODAY
+- AnchoredVwap struct at 459; update(series, first, history) at 467-490 (sets run start from bars.bar(first)).
+- AnchorCache::anchored_vwap(id, series, first, history) at 743-765; entry reset at 761.
+- current_session_first_index(bars, kind) at 621; first_index_at_or_after(bars, start, latest) at 629 (private).
+
+CHANGE
+- first_index_at_or_after becomes pub(crate) (new visibility only).
+- New fn vwap_first_index(bars, anchor: VwapAnchor) -> Option<usize> (new): Drawn -> None (caller uses drawn start); Session(kind) -> current_session_first_index(bars, kind); UtcDay -> first_index_at_or_after(bars, day_start_of_latest_bar, latest); Week -> current_session_first_index(bars, SessionKind::Week).
+- anchored_vwap: takes the anchor's first index. When the first index changes, the entry resets (existing reset path at 761 is reused).
+
+ALGORITHM
+1. first = vwap_first_index(bars, anchor). None: return empty points.
+2. If first differs from the cached first: reset the entry and recompute from first.
+3. Edge: no bars: empty.
+4. Edge: latest bar before the session start (weekend): empty points; the drawing shows its last session only if the caller asks (not in this part).
+5. Edge: first bar of a session is the latest bar: one point, deviation 0.
+
+COST
+- Recompute from the session start only when a new bar arrives in that session. Bounded by bars in the session (O(bars in session)).
+
+DO NOT CHANGE
+- AnchoredVwap::update maths (volume-weighted mean and deviation), the Drawn path.
+::end
+::node T19.3
+type: file_change
+path: src/widget/chart/kline/drawing.rs
+action: change
+source: VWAP session anchor
+content:
+CODE TODAY
+- DrawingObject::AnchoredVwap branch in paint at about lines 589-593 (passes *bands to the VWAP painter).
+- Drawing tool dispatch and hit test (vwap_geometry, vwap_line in drawing/profiles.rs:311).
+
+CHANGE
+- The painter resolves the first point from the anchor: for non-Drawn anchors the first index comes from vwap_first_index (T19.2) and the x of that bar is the line start; for Drawn the drawn start is used as today.
+- Session VWAP tool: one click creates the drawing (no drag). Hit test on the line is unchanged.
+- Label on the line: "VWAP {session name}".
+
+ALGORITHM
+1. For each VWAP drawing: if anchor is Drawn: existing path.
+2. Else: first = vwap_first_index(...); x0 = x of bar first; draw the line from x0 to the latest bar with the three bands from VwapBands.
+3. Edge: no session bar: draw nothing and show "no session bars yet" in the tooltip.
+
+COST
+- Same as the drawn VWAP: one line per visible point.
+
+DO NOT CHANGE
+- Band colours and the drawn VWAP geometry.
+::end
+::node T19.4
+type: file_change
+path: data/src/chart/kline/studies/volume_profile.rs
+action: change
+source: profile filter (trade size and trade count)
+content:
+CODE TODAY
+- ProfileBasis is in analysis.rs (223-238); ProfileDistribution at about line 440. ProfileSourceKey enum at about 173 (Empty, External(revision), Chart { retained, revision }); key() at 162-170.
+- kline_session_volume_profile at 1327; kline_viewport_volume_profile at 1296 (candle-based).
+
+CHANGE
+- New struct ProfileFilter (new): min_qty: Option<Qty>, max_qty: Option<Qty>, count_mode: bool. Derives Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, all fields serde default. Default = no filter.
+- New fn ProfileFilter::accepts(&self, qty: Qty) -> bool (new): min <= qty <= max, when set.
+- New fn ProfileFilter::weight(&self, qty: Qty) -> Qty (new): count_mode ? one unit (Qty of 1 scaled to the unit) : qty.
+- ProfileFilter::is_active(&self) -> bool (new).
+- ProfileSourceKey gains Filtered(ProfileFilter) variant or the filter is folded into the key (new). Any change of the filter changes the key.
+
+ALGORITHM (weight and accept)
+1. If !is_active: accept every trade, weight = qty (today's behaviour).
+2. accept(qty): if min set and qty < min: false. If max set and qty > max: false. Else true.
+3. weight(qty): count_mode -> 1 unit; else qty.
+4. Edge: min > max: refuse in the UI; treat as no max.
+5. Edge: qty exactly at min or max: accepted (inclusive).
+
+COST
+- One comparison per trade. Adds one key field.
+
+DO NOT CHANGE
+- ProfileDistribution maths (value area, POC, delta profile).
+::end
+::node T19.5
+type: file_change
+path: data/src/chart/kline/studies.rs
+action: change
+source: profile filter (persisted study settings)
+content:
+CODE TODAY
+- KlineStudy::VolumeProfile (about line 125 in the persisted enum: source, schedule, colors, width_percent, opacity_percent, visible) and the runtime enum at about line 193.
+- PersistedKlineStudy::VolumeProfile conversion at about line 263.
+
+CHANGE
+- Both VolumeProfile variants gain filter: ProfileFilter (new), #[serde(default)].
+- Conversion at 263 copies filter.
+- Default for new studies: ProfileFilter::default().
+
+ALGORITHM
+1. Load old study (no filter key): default filter (no filter).
+2. Save: filter written only when active (skip_serializing_if = ProfileFilter::is_default, new fn).
+
+COST
+- None.
+
+DO NOT CHANGE
+- Other study fields and their serde names.
+::end
+::node T19.6
+type: file_change
+path: data/src/chart/kline/series.rs
+action: change
+source: profile filter (per-trade cache)
+content:
+CODE TODAY
+- VisibleTradeProfileCache at 330-345 (earliest, latest, price_step, rows, snapshot). Constructor new(earliest, latest, price_step) at about 344.
+- insert_trades(series, trades) at 453: per trade, price, side (buy/sell/unknown).
+- update_recurring_profile_caches(trades) at 1850; clear_profile_caches at about 1660.
+
+CHANGE
+- VisibleTradeProfileCache gains filter: ProfileFilter (new). new() takes it (argument count 4, under 16).
+- insert_trades: skip a trade when !filter.accepts(trade.qty); add filter.weight(trade.qty) in place of trade.qty to the buy, sell and unknown sums.
+- The visible cache is dropped when the filter changes (existing clear path).
+- update_recurring_profile_caches: same rule for its trade-built caches.
+
+ALGORITHM (insert_trades with filter)
+1. For each trade in the run: if !accepts(qty): continue.
+2. w = weight(qty). Add w to buy, sell or unknown by side (unchanged rule).
+3. Row creation rule (new_row) unchanged.
+4. Edge: count mode and an unknown-side trade: counted as unknown (1 unit).
+5. Edge: filter rejects all trades in a bar: the bar has no row; no profile row.
+
+COST
+- One comparison and one addition per trade. No new allocation.
+
+DO NOT CHANGE
+- The bar bucketing (chunk_by) and the time range check.
+::end
+::node T19.7
+type: file_change
+path: src/widget/study_configurator.rs
+action: change
+source: profile filter (controls)
+content:
+CODE TODAY
+- volume_profile_width_section at 229; volume_profile_opacity_section at 255; volume_profile_color_section at 81; kline_study_config_view at 536 (chooses sections per study).
+
+CHANGE
+- New section volume_profile_filter_section(filter, basis) (new): "Min trade size" and "Max trade size" text inputs (in the study size unit), "Count trades instead of volume" toggle. Count toggle disabled when basis is CandleApproximation, with the note "needs trade data".
+- Changes emit a VolumeProfile study with the new filter (no new message type; uses the existing study change path).
+- Invalid input (min greater than max): show red text and keep the old filter.
+
+ALGORITHM
+1. Parse min and max as Qty in the study unit. Empty = None.
+2. If min > max: show error, do not emit.
+3. Toggle count_mode: emit with count_mode flipped (only when trades are available).
+
+COST
+- Control build only when the tab is open.
+
+DO NOT CHANGE
+- Existing profile controls.
+::end
+::node T19.8
+type: file_change
+path: src/widget/chart/kline/studies/big_trades.rs
+action: change
+source: bubbles beside footprint cells, readable labels
+content:
+CODE TODAY
+- paint(phase, context, frame, palette, accents, pixels) at 224; fill(...) at 516; bubbles(context) at 335 (bubble centres, bar x); bubble_at (243) uses the plot origin for hit tests.
+- size_text_px(radius, label_chars) at 168: None when radius < SIZE_TEXT_MIN_RADIUS_PX or no chars; otherwise font size up to SIZE_TEXT_MAX_PX.
+- max_bubble_radius(cell_width_px, cell_height_px) at 177.
+
+CHANGE
+- bubbles(context): when context footprint is visible, x = right edge of the bar's footprint column + BUBBLE_FOOTPRINT_GAP_PX (new const, 4 px starting value). y unchanged (price).
+- fill(): draw the size label only when size_text_px is Some. When the footprint is visible, the label is drawn only if the bubble does not overlap any footprint cell text (test by bubble rect against the column rect); else no label.
+- Hover (fill_hover) still shows the full amount.
+
+ALGORITHM
+1. For each bubble: centre x = bar_x + footprint_half_width + gap (footprint on), else bar_x (as today).
+2. Radius from max_bubble_radius (unchanged).
+3. Label: font = size_text_px(radius, chars). None: no label. Some: check overlap with footprint numbers; if overlapping: no label.
+4. Edge: bubble leaves the plot on the right: clamp x to plot right minus radius.
+5. Edge: footprint off: bubbles stay on the bar (today's placement) and labels follow size_text_px only.
+
+COST
+- Same bubble count. One rect overlap test per labelled bubble per frame (bubbles are few).
+
+DO NOT CHANGE
+- Clustering (big_trades/clusterer.rs), threshold rules, hit test order.
+::end
+::node T19.9
+type: file_change
+path: src/screen/dashboard/pane/content/heatmap.rs
+action: change
+source: heatmap rings and saved history
+content:
+CODE TODAY
+- Standalone heatmap pane content in this file. Depth is HistoricalDepth (data/src/chart/heatmap.rs:163), in memory. No ring overlay. No save or load.
+
+CHANGE
+- New field rings: Vec<RingPaint> (new) built from the ring builder defined in T05 (flow_rings module as planned there; confirm the name when coding) and updated on each depth update throttled to 1 per second.
+- New method load_history(symbol, time range) (new) and save_tick (new) called on the T19.11 store.
+- The ring overlay toggle: off by default on the heatmap pane; on in the Liquidity workspace (as T05).
+
+ALGORITHM
+1. Each second: recompute rings for the visible price window from the heatmap's depth runs (T05 rule: within 40 rows of mid; no rings across a depth gap).
+2. Save tick: every 10 s, flush dirty day files (T19.11).
+3. Open: load only the filled ranges for the visible window.
+
+COST
+- Ring pass: O(visible runs) once per second. History load: one day file read per visible day.
+
+DO NOT CHANGE
+- The heatmap rendering and colour scale (T04).
+::end
+::node T19.10
+type: file_change
+path: data/src/chart/heatmap.rs
+action: change
+source: heatmap saved history
+content:
+CODE TODAY
+- HistoricalDepth at 163 (price_levels: BTreeMap<Price, Vec<OrderRun>>, aggr_time, tick_size, min_order_qty, last_snapshot_time). Runs are added on depth updates.
+- DepthSnapshotUpdate enum at about 170 (Stale, Continuous, Gap { start }).
+
+CHANGE
+- New fn runs_in_range(&self, from, to) -> Vec<(Price, OrderRun)> (new): read for the store.
+- New fn restore_runs(&mut self, runs: Vec<...>) (new): loads saved runs without marking a gap. The record type comes from T19.11.
+- Gap markers persist: a gap is stored as an empty record for its time range (T19.11), so a reload shows the gap.
+
+ALGORITHM (restore)
+1. Records sorted by start time. Insert each run into price_levels.
+2. A gap record sets last_snapshot_time = None and keeps the blank range.
+3. Edge: overlapping saved runs: keep the later one.
+
+COST
+- Restore is O(records).
+
+DO NOT CHANGE
+- The live depth update path and DepthSnapshotUpdate meaning.
+::end
+::node T19.11
+type: file_change
+path: data/src/chart/heatmap_history.rs
+action: new
+source: heatmap saved history (own file format)
+content:
+CODE TODAY
+- New file. T04 writes the chart-layer grid (data/src/chart/kline/liquidity_grid.rs). If T04 adds a shared day-file manager, reuse it and keep only the run record format here.
+
+CHANGE
+- Own file format (new): header { magic "FSHM", version: u16 = 1, symbol, day (UTC date), tick_size, record_count }. Records: { start_ms: u64, end_ms: u64, kind: u8 (0 run, 1 gap), price_units: i64, qty_units: u64, side: u8 }, little endian, fixed size.
+- Files per symbol and UTC day: <data dir>/heatmap-history/<symbol>/<yyyy-mm-dd>.fshm (new path).
+- Writer: append records to an open file per dirty day. Flush every 10 s (one sync per dirty file). Unknown version: file ignored and renamed .old (never loaded).
+- Cap: total size of the folder 200 MB. When over: remove the oldest day file (not the current day). Same cap and rule as T04.
+- Reader: read only the day files that overlap the requested range; decode records; skip unknown kinds.
+
+ALGORITHM (flush)
+1. Every 10 s: for each dirty day: write pending records, update record_count in the header (seek and write), sync.
+2. If total size > 200 MB: delete the oldest day file that is not today; repeat until under cap.
+3. Edge: disk full on write: stop writing, show a notice, keep the data in memory until the cap.
+4. Edge: day rolls over at 00:00 UTC: close the previous day file.
+
+COST
+- Writes: about one record per depth change, batched every 10 s. Memory: pending records only (cap 10 s of records).
+
+DO NOT CHANGE
+- The data dir for settings and the journal.
+- Anything outside heatmap-history/.
+::end
+::node T19.tests
+type: tests
+source: T19
+content:
+1. Session VWAP. Session 09:30 to 16:00 NY (winter). Bars at 09:31 (price 100, vol 10) and 09:32 (price 102, vol 30): VWAP at 09:32 = 101.5. A bar at 08:00 NY (before the session) is not included. Files: data/src/chart/kline/studies/analysis tests (analysis/tests.rs). Fails on main: yes.
+2. Session restart. Same bars plus the next session day (bar 09:31 next day price 110, vol 10): VWAP at the new session's bar is 110. Files: analysis/tests.rs. Fails on main: yes.
+3. Drawn anchor unchanged. A drawing with anchor Drawn gives the same points as on main for a fixed start. Files: analysis/tests.rs. Fails on main: no (guard).
+4. Old drawing loads. A saved AnchoredVwap JSON without anchor loads as Drawn. Files: data/src/chart/kline/drawing.rs tests. Fails on main: no (guard).
+5. Trade size filter. Min 5, max 20. Trades of 4, 5, 20 and 21 contribute 5 + 20 volume (4 and 21 refused). Files: data/src/chart/kline/series.rs tests (VisibleTradeProfileCache). Fails on main: yes.
+6. Count mode. Three trades of 2, 7 and 100 at one price: count mode gives 3 units; volume mode gives 109. Files: series.rs tests. Fails on main: yes.
+7. Filter in cache key. Same bar, filter changed from none to min 5: the visible cache is rebuilt, and the rows differ. Files: series.rs tests. Fails on main: yes (no filter).
+8. Bubble beside footprint. Footprint visible, bar at x 200 with column half width 12: bubble centre x = 200 + 12 + 4 = 216. Footprint off: centre 200. Files: src/widget/chart/kline/studies/big_trades.rs tests. Fails on main: yes.
+9. Label rule. Radius 6 (below the minimum) gives no label; radius 14 with a 6 char label gives a font size; a label that would overlap a footprint cell gives no label. Files: big_trades.rs tests. Fails on main: partly (size_text_px exists; the overlap rule is new).
+10. History round trip. Write 3 runs and 1 gap for BTC on 2026-06-01; reopen and read the range: same 3 runs and the gap (blank). Version 2 file is ignored and renamed. Cap test: 201 MB across two days removes the older day only. Files: data/src/chart/heatmap_history.rs tests (new). Fails on main: yes (new file).
+::end
+::node T19.done
+type: acceptance
+source: T19
+content:
+DONE WHEN
+- All 10 tests pass. cargo test (data and app crates), clippy with no warnings, fmt check.
+- On screen, demo market: a 5 minute chart with the Asia session VWAP tool: the line starts at the Asia open (00:00 UTC) and has three bands. Switch to New York session: the line restarts at 09:30 NY.
+- On screen: Study > Volume profile > Min trade size 5, Max 20: the profile shrinks. Count trades on: the profile bar lengths change; the note says "trades". On a candle-only basis the count toggle is greyed out.
+- On screen: big-trade study with footprint visible: bubbles sit to the right of each bar's footprint; numbers inside footprint cells are not covered. Hover a bubble: full amount shown.
+- On screen: standalone heatmap in the Liquidity workspace: rings appear (solid and dashed). Close the app, reopen: the heatmap shows the saved range, and a gap stays blank.
+- Live check (owner only): on a live Binance perpetual, compare the Session VWAP at the session close with the value a venue-independent calculation gives from the exchange's own 1 minute candles (typical price times volume, same session). Pass within 0.05 percent of price.
+ROLLBACK
+- Revert. New fields are serde defaults; an older build ignores them. Drawings with anchor Session saved by a new build open as drawn lines in an older build (the start point is kept).
+SETTINGS AND SAVED FILES
+- New keys: drawing anchor, profile filter (written only when active), heatmap ring toggle.
+- New folder: heatmap-history/ under the data dir (capped at 200 MB).
+- No change to the paper journal, ledger or checksums.
+- No new dependency.
+::end

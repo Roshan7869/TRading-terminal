@@ -1,0 +1,43 @@
+::meta
+format: objectgraph-local-v1
+title: T18 file assignments
+base: 1853a74
+::end
+::index
+T18-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/live_signals.rs
+T18-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/strategy_link.rs
+T18-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/research/signals_walk.rs
+::end
+::node T18-F01
+type: procedure
+requires: OPEN-T18
+content:
+path | projects/flowsurface-snapshot/data/src/live_signals.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T18.1 in parts/T18-strategy-bridge.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T18 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T18-F02
+type: procedure
+requires: OPEN-T18
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/strategy_link.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T18.2 in parts/T18-strategy-bridge.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T18 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T18-F03
+type: procedure
+requires: OPEN-T18
+content:
+path | projects/flowsurface-snapshot/data/src/research/signals_walk.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T18.3 in parts/T18-strategy-bridge.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T18 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

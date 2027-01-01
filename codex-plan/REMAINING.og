@@ -1,0 +1,58 @@
+::meta
+format: objectgraph-local-v1
+title: Compact desktop continuation
+base: 1853a74
+::end
+::index
+CLOSE36 | procedure | continuation | plan | Close the exchange review
+BASE36 | procedure | continuation | plan | D01 release baseline
+PACKAGE36 | procedure | continuation | plan | D02 package and helpers
+LAUNCH36 | procedure | continuation | plan | D03 desktop milestone
+OPT36 | procedure | continuation | plan | D04 through D09
+PRODUCT36 | procedure | continuation | plan | T17 and releases
+SHIP36 | procedure | continuation | plan | Final handoff
+::end
+::node CLOSE36
+type: procedure
+requires: none
+content:
+Run record 2027-01-01. Both worktrees at 1853a74f67a88fa224b03e4109e06b2fad450642. Evidence in ~/Documents/FlowSurface-runs/compact-36/STREAM/01. All six exits zero. For each tree fmt clean, default 169 passed, alternate 164 passed, zero ignored or failed, five golden tests per configuration. No active verification job. All six candidate files matched candidate.txt on inspection.
+Baseline ~/flowsurface-compact-36. Candidate ~/flowsurface-compact-36-candidate. Paths below relative to projects/flowsurface-snapshot. Preserve uncommitted and untracked work. Recheck hashes and base. Reuse matching logs for STREAM. Fresh review exchange/src/adapter/hub/binance/stream/golden.rs for Spot omission of pu and futures retention. Confirm expected transcripts unchanged. Record STREAM receipts before accepting. Goldens do not establish live reconnect, transport channel behavior or Hyperliquid REST bootstrap. Route those checks to T17. Keep fixture and desktop patches separate.
+::end
+::node BASE36
+type: procedure
+requires: CLOSE36
+content:
+Use files/D01.og. Check for older Cargo processes, disk and target identity. One heavy build, two jobs. In unchanged baseline run cargo build --locked --release -j 2 -p flowsurface --bin flowsurface --timings. Record compiler, Cargo.lock and binary SHA, size, elapsed time, peak RSS and timings. Never substitute the preview or earlier d921454 release. Compare preview-only changes and document preserved behavior. Run D08 baseline suite and D09 measurements before optimizing. Record existing failures separately. Use disposable profiles and keep originals read-only.
+::end
+::node PACKAGE36
+type: procedure
+requires: BASE36
+content:
+Run python3 scripts/tests/desktop_install.py in candidate. Prior pass used echo and false. Preserve this test and add wrong-architecture, missing helper, unowned target, process interruption and actual desktop-launch cases. Require recovery on retry and unchanged data hashes. Verify scripts/package-linux.sh stages exactly the pinned ELF, receipt, helpers and licenses. Independently review scripts/packaging/linux/install.sh and uninstall.sh after cleanup changes. Check modified managed files, unrelated notes, interrupted cleanup and repeat uninstall. Power-loss durability remains unproved.
+D02-F03 is a check first. Compare src/screen/dashboard/research_export.rs with ~/flowsurface-compact-agy-helper. Test all four scripts outside the checkout, explicit saved overrides and missing Python. If discovery fails, scope a separate edit and tests in that Rust file, review and rebuild before staging. Test external indicators too. Stage the real release in a temporary HOME with spaces and percent signs. Verify version A to B, rollback to A, successful retry and removal. Preserve old layouts, journal and recording sentinels.
+::end
+::node LAUNCH36
+type: procedure
+requires: PACKAGE36
+content:
+Run D03 and repeat D08 and VISUAL desktop checks. Inspect scripts/packaging/linux/trade and desktop Exec. Capture process trace, argument boundaries, exit status, missing executable and same binary SHA with source absent and compiler unavailable. Reproduce both ~/bin/trade and the shadowing ~/.bashrc function in a fixture. Write reversible migration instructions in README.md. Keep real launch files untouched until owner cutover. Require responsive chart and saved-profile reopen. If display unavailable record blocked GUI separately. Roll back to previous isolated release on failure.
+::end
+::node OPT36
+type: procedure
+requires: LAUNCH36
+content:
+Follow queue order. D04 measure ten edit cycles and dev/test profiles. D05 regenerate dependency graph and compare one feature change at a time. D06 compare stripped copies and LTO with matching diagnostic symbols. D07 profile before changing paint or module boundaries. Keep original when benefit falls within noise. Rerun D08 and D09 on frozen winner. Compare five paired trials and report every miss against desktop.og. Never drop a feature for size.
+::end
+::node PRODUCT36
+type: procedure
+requires: OPT36
+content:
+Resume queue.og at OPEN-T17. R1 live feed sheet and instrumentation then T03 T01 T02 T04. R2 T06 T07 T08 T05 T15 then deferred T17 backfill. R3 T09 T10 T16 T19. R4 T11 T12 T13 T14. Use files/T*.og and parts/ for each acceptance. R5 T18 waits for ELIGIBLE evidence of 200 replay trades and 28 days of paper for the same setup. No live orders. Hold dependent releases on missing evidence.
+::end
+::node SHIP36
+type: procedure
+requires: PRODUCT36
+content:
+Archive native packages, hashes, CI results, replay ledger comparisons, screenshots, performance and rollback evidence. Separate demo, replay and public feeds. Verify 1, 4 and 8 panes with scanner off and on and final eight-hour soak. Fresh independent review and supervisor verdict required. Keep failed candidates isolated. Follow START.og RECEIPT for every gate. Publication and switching the existing installation remain separate owner decisions.
+::end

@@ -1,0 +1,163 @@
+::meta
+format: objectgraph-local-v1
+title: D07 file assignments
+base: 1853a74
+::end
+::index
+D07-F01 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+D07-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/audio.rs
+D07-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/heatmap.rs
+D07-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+D07-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+D07-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs
+D07-F07 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper.rs
+D07-F08 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper/calculation.rs
+D07-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/paper_risk.rs
+D07-F10 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/paper_funding_queue.rs
+D07-F11 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/fixtures/paper-journal-v1.json
+D07-F12 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs
+D07-F13 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/lib.rs
+::end
+::node D07-F01
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Profile IntelTick, startup and rendering. Defer only measured optional work. Preserve delivery of market events, replay steps and risk checks.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F02
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/audio.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Qualify measured audio startup deferral with first-use, offline, reconnect, missing audio device and always-on alerts.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F03
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/heatmap.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Coalesce only proven redundant paints and verify event counts, frame work and input-to-paint.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F04
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Characterize one cohesive message family before moving it to the existing order or replay owner with no new public API.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F05
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+If selected, verify matching transitions with linked and unlinked panes and A-to-B-to-A stale messages.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F06
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/replay.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+If selected, verify matching transitions across seek, restart and stale updates.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F07
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/data/src/paper.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Inventory callers and qualify moving one deterministic calculation into a private child module while preserving serialization, checksum, money units and event order.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F08
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/data/src/paper/calculation.rs
+action | new
+worker | gpt-6.2-sol
+previous writer | none
+Add only if a calculation and caller set qualify. Keep the module private and preserve exact per-event state and P&L.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F09
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/data/tests/paper_risk.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Verify duplicate event, fee rounding, stop and target in one interval, locking and exit under lock.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F10
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/data/tests/paper_funding_queue.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Verify partial fill and queue behavior with per-event state and P&L parity.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F11
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/data/tests/fixtures/paper-journal-v1.json
+action | check
+worker | gpt-6-luna
+previous writer | none
+Reopen the historical journal read-only and compare load and replay results exactly.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F12
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Measure rebuild coupling relative to the agreed base, including shared venue stream changes if present. Document no change without measured justification.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D07-F13
+type: procedure
+requires: OPEN-D07
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/lib.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Measure rebuild coupling. Review each candidate in order and revert failed patches independently or record no change.
+Verify under D07 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: Trading terminal consolidated context and source index
+version: 1.0.0
+updated: 2027-01-01
+scope: local discovery and historical session references; not a complete filesystem or conversation census
+::end
+
+::schema
+node-types: [fact, decision, procedure, evidence, verification, unresolved]
+edge-types: [requires, precedes, supports, contradicts, supersedes, see-also]
+::end
+
+::index
+TT-ENTRY | procedure | all | navigation,priority | Start here and follow source links
+TT-ROOT | fact | repository | repository,revision | Main terminal workspace and observed local revision
+TT-VISION | decision | product | ambition,workflow,DeepDOM | Order-flow terminal vision and paper-only scope
+TT-PLAN | evidence | planning | 19 parts,blueprint,roadmap | Latest located plan and blueprint archives
+TT-WORKFLOW | evidence | product | usability,replay,risk | Historical workflow evaluation and changes since its baseline
+TT-HISTORY | evidence | execution | milestones,reviews | Original execution, evidence, and older design material
+TT-RESEARCH | evidence | research | references,papers,market-microstructure | Sources and literature caveats
+TT-PROJECTS | evidence | reference | open-source,competitors | Source studies and external reference projects
+TT-INTEGRATION | evidence | integration | freqtrade,signal,paper | Algotrading and signal bridge context
+TT-GATES | unresolved | qualification | live,performance,CI,approval | Qualification remains unverified in this curation
+TT-SESSIONS | evidence | conversations | history,user-intent | Relevant prior session links
+TT-VERIFY | verification | all | scope,verification | What was checked and what was not
+TT-ROLLBACK | procedure | all | preservation,rollback | This index is additive and removable
+::end
+
+::node TT-ENTRY
+type: procedure
+status: verified
+source: /home/roshan/TRading-terminal/TRADING-TERMINAL-CONTEXT.og
+requires: TT-ROOT, TT-VISION, TT-PLAN, TT-RESEARCH, TT-GATES
+content:
+This file is the single starting point for terminal context. It consolidates directions and source locations rather than copying large archives, code, market data, or session transcripts. Read the cited source before making decisions. Historical observations are not current acceptance evidence. The prior request to publish a repository was from an earlier session; this curation did not authorize a new push.
+::end
+
+::node TT-ROOT
+type: fact
+status: verified
+source: /home/roshan/TRading-terminal/.git; /home/roshan/TRading-terminal/README.md
+content:
+Local consolidated repository: /home/roshan/TRading-terminal; remote https://github.com/Roshan7869/TRading-terminal. Local HEAD observed 1b51340ab8ec88333edff1725151ac1d72296880, commit subject 'Add one-click chart templates and paper risk locks (#34)'. Rust app source is projects/flowsurface-snapshot/. Existing untracked .swarm/ preceded this index and was left untouched. The repository README and PROJECT-STATUS.md mention 09083fa and therefore are older than observed HEAD; do not use their revision or status as current without rechecking.
+::end
+
+::node TT-VISION
+type: decision
+status: reported
+source: /home/roshan/Downloads/terminal-plan.og nodes GOAL,RULES,GATES; /home/roshan/TRading-terminal/docs/terminal-workflows.md
+content:
+The intended product is a local Rust desktop workspace for crypto order flow inspired by DeepChart/DeepDOM, with linked charts, footprint, depth and liquidity, profiles/VWAP, tape, scanner, replay, paper orders, risk controls, journaling and evidence-led research. The December 31 plan specifies paper-only; it does not authorize real orders or key storage. Treat native, inferred, missing and simulated data distinctly; preserve old layouts and journals; never treat a demo as live-feed proof. These are objectives and plan requirements, not verified parity or claims of predictive edge.
+::end
+
+::node TT-PLAN
+type: evidence
+status: reported
+source: /home/roshan/Downloads/terminal-plan.og; /home/roshan/Downloads/terminal-plan.zip; /home/roshan/Downloads/TerminalBlueprint.zip; /home/roshan/Downloads/TerminalBlueprint_Illustrated.zip; /home/roshan/Downloads/TerminalBlueprint_Setups.zip
+requires: TT-ROOT
+content:
+December 31 plan-only master targets 1b51340 and lists 19 parts T01-T19, arranged in five releases. The master says it replaces older plans for open work; confirm with the owner and current source before execution. Parts are inside terminal-plan.zip: replay-from-date/results, layout/ladder, heatmap, added/pulled orders, ticket/chart orders, discipline, alerts, pattern simulation, replay fill proof, CVD by size, multi-venue, liquidations, trade evidence, chart refinements, sessions, live/performance qualification, strategy bridge, and further chart work. The master describes two unmerged patches and their conflicts; verify the patch paths and present applicability before use. Blueprint archives contain design .obj documents and code; illustrated/setup variants add visual references. ZIP integrity checks returned no corrupt entry for all four archives. The master plan's performance targets are proposed gates, not measurements.
+::end
+
+::node TT-WORKFLOW
+type: evidence
+status: reported
+source: /home/roshan/TRading-terminal/docs/terminal-workflows.md; /home/roshan/Downloads/terminal-plan.og node STATUS; /home/roshan/TRading-terminal git log
+content:
+The workflow audit was made against 09083fa on 2026-12-28. Its replay-speed, seek, ticket and sizing findings are historical, not automatically current. The later December 31 master reports deterministic replay results and additional features at 1b51340; this is a reported later state, not a live retest. The latest observed commit adds chart templates and paper risk locks. Reproduce each issue against the exact current tree before assigning it open or closed.
+::end
+
+::node TT-HISTORY
+type: evidence
+status: reported
+source: /home/roshan/deepcharts-research/terminal-study/egm-terminal/flowsurface.og; /home/roshan/deepcharts-research/terminal-study/egm-terminal/milestones.json; /home/roshan/TRading-terminal/projects/flowsurface-snapshot/execution/rounds-summary.json
+content:
+Historical controller and rounds: /home/roshan/deepcharts-research/terminal-study/egm-terminal/ (milestones.json, gate_cycle.py, rounds/, flowsurface.og, flowsurface-r74.og). Repository snapshot also contains execution/milestones.json and execution/rounds-summary.json. Earlier design, file cards, audits and review records: /home/roshan/deepcharts-research/execution-design/. Prior terminal/source study: /home/roshan/deepcharts-research/terminal-study/STUDY.md. Older optimization cards and recovery plans: /home/roshan/TRading-terminal/plann/; its own README identifies them as re-baselined historical material. Reconcile controller, per-story receipts, pending judgment and live worktree before asserting a pass.
+::end
+
+::node TT-RESEARCH
+type: evidence
+status: reported
+source: /home/roshan/TRading-terminal/research/REFERENCES.md; /home/roshan/TRading-terminal/research/LITERATURE-NOTES.md; /home/roshan/deepcharts-research/paper_index.json
+content:
+The repository catalogue collects papers, exchange documentation, platform descriptions and pinned code-study URLs. Literature notes explicitly warn that the original 48-entry index contains two excluded placeholders and is not 48 independently verified papers; it corrects earlier attribution of arXiv 0904.0900 and 2403.09267. Validate names, titles and original sources before use. Local broader research: /home/roshan/deepcharts-research/level1-egm/ (SCIENCE.md, FEED.md, PROFILE.md, DEPTH.md, REPLAY.md, SIM.md, literature/), /home/roshan/deepcharts-research/reports/, SYNTHESIS.md and corpus/. Catalogue includes primary documentation for Bybit, Bookmap, Sierra Chart and DeepCharts, and references on order-flow imbalance, order books and backtest overfitting. Nothing here establishes a trading edge.
+::end
+
+::node TT-PROJECTS
+type: evidence
+status: reported
+source: /home/roshan/TRading-terminal/research/REFERENCES.md; /home/roshan/deepcharts-research/terminal-study/refs/; @session:default/20261211_114125_b420b2
+content:
+Pinned source-study references include tradoor-terminal/tradoor, Niketion/flowdepth, Karlheinzniebuhr/LiquidityMapperFast, bonguynvan/tradecanvas, ianfigueroa/TapeFlow, ordercraft-hq/terminal and nkaz001/hftbacktest; see REFERENCES.md for exact pinned links. Local reference checkouts include tredye-noti and quant-backtest-framework under terminal-study/refs/. A historical NSE scanner discussion also named fkh786/BlockRadar, rohitprasad-code/tredye-noti and vedantkhursange/OrderUnlock; those session descriptions are leads rather than fresh verification. Commercial UX references include DeepChart/DeepDOM, Bookmap, Sierra Chart and Jigsaw. Inspect licences independently before copying code; the December 31 plan treats Tradoor as an ideas-only AGPL reference.
+::end
+
+::node TT-INTEGRATION
+type: evidence
+status: reported
+source: /home/roshan/TRading-terminal/projects/flowsurface-snapshot/scripts/algotrading/README.md; /home/roshan/Downloads/Algotrading/plans/flowsurface_integration_graphify.md; /home/roshan/Downloads/terminal-plan.og node GATES
+content:
+The snapshot includes a Python Freqtrade strategy signal exporter and paper-signal worker guide; integration planning is separately stored under Downloads/Algotrading/plans/. The December 31 plan places its strategy bridge in T18 after replay and paper evidence gates. Do not conflate a signal or a backtest with an authorized live order or verified edge. The Algotrading project is a separate source; no strategy or trading process was run during this curation.
+::end
+
+::node TT-GATES
+type: unresolved
+status: unresolved
+source: /home/roshan/TRading-terminal/PROJECT-STATUS.md; /home/roshan/Downloads/terminal-plan.og nodes GATES,DECIDE; /home/roshan/TRading-terminal/docs/terminal-workflows.md
+content:
+No current runtime, exchange connectivity, CI, screenshot, paper fill or performance acceptance test was executed while preparing this index. Historic status documents report laptop soak and evidence archiving outstanding; December 31 plan calls for Binance and Bybit live-data checks, release and performance qualification, and records a GitHub billing issue as an owner action. These are historical reports, not verified present blockers. Live routing is not authorized by this index. Inspect actual current source, controller receipts and remote CI before describing readiness.
+::end
+
+::node TT-SESSIONS
+type: evidence
+status: reported
+source: Hermes session search, 2027-01-01
+content:
+@session:default/20261224_125216_265d6e — prior request to consolidate research, references and code into the public terminal repo; historical readiness and later work.
+@session:default/20261218_202735_74352f — FlowSurface evaluation, dissatisfaction with DeepDOM comparison, and historical reading list; check paper corrections in TT-RESEARCH.
+@session:default/20261211_033431_ac24b8 — request for a usable Rust workspace and study of tredye-noti and quant backtest framework.
+@session:default/20261218_170049_a71a41 — launch alias discussion.
+@session:default/20261211_114125_b420b2 — historical NSE order-block scanner landscape.
+These links identify relevant conversation records; they are not a comprehensive history search.
+::end
+
+::node TT-VERIFY
+type: verification
+status: verified
+source: local git status and log; local file reads; Python zipfile.ZipFile.testzip; Hermes session search, 2027-01-01
+content:
+Confirmed repository root, local HEAD and remote; read the repository README, project status, plan master, workflow evaluation, references and literature caveats; enumerated principal research and controller locations; ZIP integrity checks passed for terminal-plan and the three blueprint variants. Research references, historical sessions, every plan card, live GitHub state and every execution receipt were not independently reviewed. This document indexes sources rather than claiming exhaustive collection or fresh validation.
+::end
+
+::node TT-ROLLBACK
+type: procedure
+status: proposed
+source: /home/roshan/TRading-terminal/TRADING-TERMINAL-CONTEXT.og
+content:
+This new context index is additive; remove or revert only this file to undo the curation. It does not change application source, existing plans, repositories, running processes or trading state.
+::end

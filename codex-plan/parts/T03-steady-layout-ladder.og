@@ -1,0 +1,391 @@
+::meta
+format: objectgraph-local-v1
+title: T03 steady layout, drawer height, ladder columns, panel delta colour
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 1
+needs: none
+::end
+::node T03
+type: part
+title: Steady layout: one drawer height the user can drag, a price chart that always keeps half the pane, a ladder with titled columns and a totals row, and panel readouts that colour a negative delta red.
+size: L
+files: src/screen/dashboard.rs, src/screen/dashboard/pane/content/ladder.rs, src/market_intel/view.rs, data/src/layout/dashboard.rs, src/layout.rs, src/window.rs, src/main.rs, src/widget/chart.rs, src/widget/chart/kline/chrome/legend.rs, data/src/chart/kline/indicators/scripting.rs, src/screen/dashboard/workspace_presets.rs
+content:
+WHAT THE TRADER GETS
+The bottom drawer has one height for every tab. The trader drags its top edge to set it, and the height is saved with the workspace. The price chart always keeps at least half of the pane, so lower panels fold before the candles get squeezed. The ladder shows titled columns (Volume, Bids, Sold, Price, Bought, Asks, Pull/Stack) and a totals row, with blanks for zero. A negative delta in a panel title is red. The DEMO Auction workspace shows one hour of footprint trades, as its 5-minute chart says.
+
+ON MAIN TODAY
+- Drawer: no drawer height exists. Each tab sets its own height. The market intelligence drawers use a fixed 260 px (src/market_intel/view.rs:24 DRAWER_HEIGHT, used at :45). The other tabs (Replay, Research, Orders, Assistant) have no height. The drawer is built in Dashboard::workspace_drawer (src/screen/dashboard.rs:2278-2325). The enum DrawerKind is at src/screen/dashboard.rs:175. toggle_drawer is at :901.
+- The window size is not stored. src/window.rs:119-124 maps Opened, Rescaled and CloseRequested only. No Resized event is mapped.
+- Layout save: data::Dashboard (data/src/layout/dashboard.rs:15, DASHBOARD_LAYOUT_VERSION = 2 at :8). Conversion from the runtime state: impl From<&Dashboard> for data::Dashboard (src/layout.rs:269).
+- Workspace menu: sidebar Menu::Layout is built in src/main.rs (about :1299-1420). The pick is Message::Layouts, handled at src/main.rs:634. The Select arm (:638) calls load_layout but never closes the sidebar menu. Sidebar::set_menu exists (src/screen/sidebar.rs:246).
+- Price chart height: panel_plot_heights (src/widget/chart.rs:43-83) splits the stack by normalized splits and has no minimum for the price panel. PANEL_SPLITTER_HEIGHT is 1.0 (:16). build_panel_stack (src/widget/chart/kline/layout.rs:281) places children from those heights. Default footprint splits are FOOTPRINT_SPLITS = [0.64, 0.76, 0.89] (src/screen/dashboard/workspace_presets.rs:623).
+- Demo seed: fixed in PR 33. step_demo (src/screen/dashboard.rs:3332) now takes the pane's own basis. Only a regression test is needed (test 7).
+- Ladder: draws five columns, not seven. Order today is bid order qty | sell trades | price | buy trades | ask order qty (ColumnRanges, src/screen/dashboard/pane/content/ladder.rs:1081; column_ranges :1125; NUMBER_OF_COLUMN_GAPS = 4.0 at :1096). Pull and stack labels and icebergs are drawn inside the bid and ask order cells (liquidity_labels :1255, pull_stack_labels :1273, draw_liquidity :1287, draw_book_change :1233). No header row, no totals row. Zero quantities print as numbers (draw_row :1323 formats them). Ladder view is at :207. Row height ROW_HEIGHT = 16.0 (:26).
+- Ladder volume: TradeStore keeps raw trades and a grouped map (data/src/panel/ladder.rs:412-430). trade_qty_at(price) returns (buy, sell) from grouped.trades (:465). Retention is by Config.trade_retention (data/src/panel/ladder.rs:24-60). There is no session notion in the ladder.
+- Panel readout colour: prepare_panel_readouts (src/widget/chart/kline/chrome/legend.rs:508) takes the colour from readout.color_slot (fixed per readout) through indicator_value_color (src/widget/chart/kline/presentation.rs:1653). The colour does not depend on the sign of readout.value. The readout spec is built in data/src/chart/kline/indicators/scripting.rs:876-881. volume-delta.ind (data/indicators/sources/volume-delta.ind) sets the readout slot to "positive" (line 10) and defines "negative" as danger (line 14). So a negative delta header value shows in green. Confirmed by reading; not run.
+
+GAP
+- No drawer height, no drag handle, no saved height.
+- Price panel can be squeezed to a few pixels when many panels are on.
+- Workspace menu stays open after a pick.
+- Ladder: no Volume column, no Pull/Stack column, no titles, no totals, zero values are printed.
+- Panel header readout ignores sign.
+
+DECISIONS
+- Drawer height: one value for all tabs, stored in the runtime dashboard and in the layout file. Min 160 px. Max 60% of the window height. Default 300 px. The drawer is 0 px when closed. Dragging changes the value on every move; the layout file is written on the normal layout save (drag release marks it dirty).
+- Price chart: the price panel gets at least 50% of the stack height. Lower panels fold from the bottom when the rest cannot hold MIN_LOWER_PANEL_PX (new, 40 px). A folded panel gets 0 px height and is not painted.
+- Workspace menu: close it on every Select (the same rule as Clone and Delete if they close today; check in code).
+- Ladder columns, left to right: Volume | Bids | Sold | Price | Bought | Asks | Pull/Stack. Titles in a header row. Totals row at the bottom: sum of the rows on screen. Zero shows as blank in every column. Pull/Stack holds the added and pulled labels and the ICE label. Those labels no longer sit in the Bids or Asks cells.
+- Volume column (DECIDED): buy plus sell from TradeStore.grouped, for the trades kept by trade_retention. The column title tooltip states the time span.
+- Demo seed regression test: test 7 in src/screen/dashboard/workspace_presets.rs.
+- Panel delta colour: a readout takes the negative colour when its value is below zero and the indicator defines a "negative" slot. Applies to volume-delta and any other delta readout that defines one (check delta-z-score.ind and delta-acceleration.ind in data/indicators/sources).
+
+OUT OF SCOPE
+- Session logic (T16). Footprint and legend changes (T15). Heatmap colours (T04). Order panel (T06). Indicator scripting language changes beyond one readout flag.
+
+DECIDED
+- Volume column: trades kept by trade_retention; title tooltip says the time span.
+- Panel delta colour: naming convention now (a readout takes the negative colour when its value is below zero and the indicator defines a "negative" style). An explicit script field is not in this plan.
+- Demo seed: already fixed in PR 33; one regression test only.
+::end
+::node T03.1
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- struct Dashboard at line 667. Field drawer_open: Option<DrawerKind> at :683. Constructor fills drawer_open: None at :1076.
+- drawer_open_kind at :897, toggle_drawer at :901-919.
+- workspace view (fn view, :2174) builds the stack and pushes self.workspace_drawer(...) at :2220.
+- workspace_top_row at :2108-2170.
+- workspace_drawer at :2278-2325: tabs row, then drawer column for the open kind, then container(drawer).style(style::pane_title_bar).
+- step_demo at :3332-3420.
+- Dashboard::from_config at :1089; from_config_raw at :1049.
+
+CHANGE
+- New field drawer_height: f32 (new) on Dashboard. Default DRAWER_DEFAULT_PX = 300.0 (new const). Set from the layout on load; written back on save.
+- New field window_height: f32 (new), set by Message::WindowResized (new) from src/window.rs.
+- New fn clamp_drawer_height(requested: f32, window_height: f32) -> f32 (new). Returns requested clamped to [160, max(160, 0.6 * window_height)].
+- New Message variants: DrawerResizeStart, DrawerResizeMove(f32), DrawerResizeEnd (all new). Start stores the pointer y and the start height. Move sets drawer_height = clamp(start_height + (start_y - y), window_height). End sets a dirty flag.
+- workspace_drawer: insert a handle row above the tabs, 6 px tall, a mouse_area (iced, already used in src/widget.rs:230) with on_press, on_move and on_release wired to the three messages. Wrap the drawer body in container with height(self.drawer_height) when a drawer is open. Remove the fixed height in market_intel::drawer (see file T03.2).
+- workspace_drawer keeps the tabs row even when closed. When closed, the height is the tabs row only.
+
+ALGORITHM
+1. On Message::WindowResized(h): window_height = h. drawer_height = clamp_drawer_height(drawer_height, h).
+2. On DrawerResizeStart(y): resize_origin = Some((y, drawer_height)).
+3. On DrawerResizeMove(y): if resize_origin is None, return. new = origin_height + (origin_y - y). drawer_height = clamp_drawer_height(new, window_height).
+   Edge: window_height 0 (before first resize): clamp gives 160; do not panic.
+4. On DrawerResizeEnd: resize_origin = None; mark layout dirty.
+5. Edge: drawer closed: drag handle is hidden, so no move messages.
+
+COST
+- One clamp per move (O(1)). No redraw cost beyond the normal frame. The layout write happens on save only.
+
+DO NOT CHANGE
+- drawer_open rules, toggle_drawer side effects (Replay exit, Research cancel).
+- Market intelligence tick logic in src/market_intel.rs.
+::end
+::node T03.2
+type: file_change
+path: src/market_intel/view.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- const DRAWER_HEIGHT: f32 = 260.0 at line 24.
+- pub fn drawer<'a>(intel: &'a MarketIntel, kind: DrawerKind, focused: Option<Ticker>) -> Element<'a, Message> at :34-47. Ends with container(body).height(DRAWER_HEIGHT).width(Length::Fill).
+
+CHANGE
+- drawer gets a new parameter height: f32 (new). Signature becomes drawer(intel, kind, focused, height). That is 4 arguments, within the clippy limit of 16.
+- Remove DRAWER_HEIGHT. Use height for container(...).height(height).
+- The body gets the same height as every other tab: the caller (workspace_drawer) sets the container height, so this file only passes it through.
+
+ALGORITHM
+1. Build body as today.
+2. container(body).height(Length::Fixed(height)).width(Length::Fill).
+3. Edge: height below 160 never reaches here (clamped by the caller).
+
+COST
+- None extra.
+
+DO NOT CHANGE
+- The body functions scan_view, options_view and alerts_view. Their text and rows.
+- DrawerKind mapping (MarketScan, Options, other).
+::end
+::node T03.3
+type: file_change
+path: data/src/layout/dashboard.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- DASHBOARD_LAYOUT_VERSION = 2 (line 6).
+- pub struct Dashboard at line 15: version (serde default legacy 1), pane (deserialize_pane), popout, chart_settings (serde default).
+- impl Default for Dashboard sets version to DASHBOARD_LAYOUT_VERSION.
+
+CHANGE
+- New field: #[serde(default, skip_serializing_if = "Option::is_none")] pub drawer_height: Option<f32> (new). None means the default 300 px.
+- Default impl: drawer_height: None.
+- Do not bump DASHBOARD_LAYOUT_VERSION: an optional field does not need it. Saved layouts from before load with None.
+
+ALGORITHM
+1. Load: None -> 300. Some(h) -> h as stored; the runtime clamps it on use (T03.1 clamp), so a saved 2000 px value does not break the view.
+2. Save: write Some(h) when the user has moved the drawer; None otherwise (skip_serializing_if keeps old files unchanged).
+3. Edge: NaN or infinite value in the file: treat as None (add a fallback in the caller).
+
+COST
+- One Option<f32> per layout. Negligible.
+
+DO NOT CHANGE
+- deserialize_pane and normalize_pane (they repair old pane trees).
+- chart_settings default.
+::end
+::node T03.4
+type: file_change
+path: src/layout.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- impl From<&Dashboard> for data::Dashboard at line 269. Builds data::Dashboard { ... } from dashboard.panes and dashboard.popout.
+- The load path that turns data::Dashboard into the runtime Dashboard is in src/layout.rs and src/screen/dashboard.rs (Dashboard::from_config at src/screen/dashboard.rs:1089). The exact call site is not yet mapped; the writer finds it with grep for from_config.
+
+CHANGE
+- In From<&Dashboard>: add drawer_height: Some(dashboard.drawer_height) when the user has moved the drawer, else None. Keep a flag drawer_height_set: bool (new) on the runtime Dashboard so a default height is not written.
+- In the load path: copy data's drawer_height into the runtime Dashboard (clamped later by the view). Missing value: 300.
+
+ALGORITHM
+1. Save: drawer_height = if drawer_height_set { Some(h) } else { None }.
+2. Load: drawer_height_set = data.drawer_height.is_some(); drawer_height = data.drawer_height.unwrap_or(300.0).
+3. Edge: a layout saved on another monitor with a bigger window: clamp on first view, not on load.
+
+COST
+- None.
+
+DO NOT CHANGE
+::end
+::node T03.5
+type: file_change
+path: src/window.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- Window event mapping: lines 119-124 map iced window events Opened, Rescaled and CloseRequested into the app's Event enum.
+
+CHANGE
+- Map iced::window::Event::Resized(size) to a new Event::Resized(Size) (new). Use the height only. Keep it in the same match.
+- Check whether iced sends Resized for every drag: it sends after the window changes, which is enough for the clamp.
+
+ALGORITHM
+1. On Resized(size): emit Event::Resized(size.height).
+2. In main.rs (handle_window_event at :1208): forward to dashboard as Message::WindowResized(h) (new message in src/screen/dashboard.rs).
+
+COST
+- One event per resize. Negligible.
+
+DO NOT CHANGE
+- Opened, Rescaled and CloseRequested behaviour.
+::end
+::node T03.6
+type: file_change
+path: src/main.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- Message::Layouts(message) handled at :634. The Select arm at :638-668 returns a task chain: popout close tasks, save old popout specs, then load_layout(layout, main_window).
+- handle_window_event at :1208.
+- The sidebar menu is closed by dashboard_modal's on-click (Message::Sidebar(screen::sidebar::Message::ToggleSidebarMenu(None))), and self.sidebar.set_menu(None) is used at :474.
+- The layout menu view is at :1299-1420.
+
+CHANGE
+- In the Select arm, before returning: self.sidebar.set_menu(None) (existing method, src/screen/sidebar.rs:246).
+- Forward window resize events to the dashboard as WindowResized (new message) from handle_window_event (:1208).
+
+ALGORITHM
+1. On Select(layout): set_menu(None) first, then return the same task chain as today.
+
+COST
+- None.
+
+DO NOT CHANGE
+- The popout close and save order in the Select arm. It must stay before load_layout.
+- layout_manager view and its Action enum.
+::end
+::node T03.7
+type: file_change
+path: src/widget/chart.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- const PANEL_SPLITTER_HEIGHT: f32 = 1.0 (line 16).
+- fn panel_plot_heights(panel_stack_height, panel_count, normalized_splits, splitter_height) -> Vec<f32> at :43-84. It sums non_plot = (panel_count - 1) * splitter, usable = stack - non_plot. For one panel: usable. For more: boundary = split * usable, rounded and clamped to the previous boundary. The last panel takes the rest.
+- Callers: build_panel_stack (src/widget/chart/kline/layout.rs:281).
+
+CHANGE
+- New const PRICE_MIN_SHARE: f32 = 0.5 (new). New const MIN_LOWER_PANEL_PX: f32 = 40.0 (new).
+- Keep the function signature. Add the rule inside it. 15 arguments is not reached; no clippy change.
+- Folded panels get 0 px. build_panel_stack must not paint a panel whose plot height is 0 (check the painting call; the writer adds a guard there if it paints anyway).
+
+ALGORITHM
+1. If panel_count == 0: return empty. If panel_count == 1: return [usable] (unchanged).
+2. usable = max(0, stack - non_plot).
+3. price = clamp(normalized_splits[0] * usable, PRICE_MIN_SHARE * usable, usable). Use the first split only for the price panel.
+4. rest = usable - price. Lower panels: count = panel_count - 1. Their weights come from the normalized splits after the first (the fallback rule in lines 67-70 applies).
+5. Fold loop: active = count. Share each lower panel rest * weight / sum(weights). While active > 0 and the smallest active share < MIN_LOWER_PANEL_PX: set the last active panel to 0 px, give its space to the price panel and the other active panels (price += its share), active -= 1, recompute shares. Panels fold from the bottom up.
+6. Round each height to whole pixels; keep the sum equal to usable (give the rounding remainder to the price panel).
+7. Edge: stack height 0 or negative: all zeros.
+8. Edge: usable smaller than price minimum alone: price = usable (price still gets all it can).
+9. Edge: splits missing: the fallback in lines 67-70 is used.
+
+COST
+- O(panel_count) per frame; panel_count is at most about 8. No allocation beyond the output Vec.
+
+DO NOT CHANGE
+- The output order and length (one height per panel, in order).
+- Splitter height handling and the axis height in build_panel_stack.
+- Stored normalized split values: a fold does not change the saved split.
+::end
+::node T03.8
+type: file_change
+path: src/widget/chart/kline/chrome/legend.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- prepare_panel_readouts at :508. For each readout in indicator_header_values_for_indicator it formats the value (self.format_panel_header_value, called about :571; its definition is not in legend.rs) and sets colour = indicator_value_color(Some(readout.value_id), readout.color_slot, readout.color_role, ...) (about :575-580).
+- The colour is fixed for the readout. readout.value is known at that point and is not used for the colour.
+
+CHANGE
+- Choose the slot per readout per frame: if readout.value < 0 and readout.negative_color_slot is Some(slot), use slot with the role from the negative style. Otherwise as today.
+- readout.negative_color_slot (new): Option<String> on the readout spec in data/src/chart/kline/indicators/scripting.rs (see file T03.9). Role for that slot: looked up the same way as color_role.
+
+ALGORITHM
+1. For a readout with a finite value:
+   slot = if value < 0 and negative slot exists then negative slot else readout.color_slot.
+   role = role of that slot.
+2. For a non-finite value: keep readout.color_slot (today's behaviour).
+3. Edge: value exactly 0: positive slot (not negative).
+4. Edge: readout without negative slot: unchanged.
+
+COST
+- One comparison per readout per frame.
+
+DO NOT CHANGE
+- Layout of the readout row, label text, and the hover readouts (readouts for the cursor bar).
+- The walls and icebergs colours in the same file.
+::end
+::node T03.9
+type: file_change
+path: data/src/chart/kline/indicators/scripting.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- Readout spec built at lines 876-881: IndicatorReadoutSpec { label, source, color_role: style_role_for_plot(style_slots, &readout.color_slot), color_slot: readout.color_slot.clone(), scope }.
+- style_role_for_plot is at :992 (returns ThemeColorRole, defaults to Neutral).
+- volume-delta.ind: plot(delta, ..., color_slot = "positive", style_by = "rising", true_color_slot = "positive", false_color_slot = "negative") (line 10). style("negative", role = "danger") (line 14).
+
+CHANGE
+- Add negative_color_slot: Option<String> to IndicatorReadoutSpec (new). Fill it when the plot's style slots contain a slot named "negative" and the plot's color_slot is "positive". Put the rule in one helper: fn negative_slot_for(readout, style_slots) -> Option<String> (new).
+- The rule is a naming convention (decided). An explicit script field would change indicator-engine and is not in this plan.
+- Also check the presentation.readouts source in indicator-engine (the type behind readout.color_slot) to confirm where a negative slot can come from.
+
+ALGORITHM
+1. For each readout: negative = if style_slots has "negative" and readout.color_slot == "positive" then Some("negative") else None.
+2. Store it in the spec. No other effect.
+3. Edge: plot with no style "negative": None.
+
+COST
+- Built once per indicator load. No runtime cost.
+
+DO NOT CHANGE
+- The .ind file format, the indicator engine, and the bundled indicator outputs (a script change would need its own review).
+- Other readout fields.
+::end
+::node T03.10
+type: file_change
+path: src/screen/dashboard/pane/content/ladder.rs
+action: change
+source: T03
+content:
+CODE TODAY
+- Constants: ROW_HEIGHT 16.0 (:26), ORDER_QTY_COLS_WIDTH 0.60 (:30), TRADE_QTY_COLS_WIDTH 0.20 (:32), COL_PADDING 4.0 (:34), PRICE_TEXT_SIDE_PAD_MIN 12.0 (:38).
+- ColumnRanges { bid_order, sell, price, buy, ask_order } (:1081).
+- impl Ladder: NUMBER_OF_COLUMN_GAPS = 4.0 (:1096). price_layout_for (:1108). column_ranges (:1125-1178).
+- liquidity_labels (:1255), pull_stack_labels (:1273), draw_liquidity (:1287-1321), draw_book_change (:1233), draw_row (:1323-1468; trade bars and text at about :1400-1465), fill_bar (:1470), draw_cell_text (:1501).
+- view (:207-306) builds the canvas and the delta row (delta_row) and the footer.
+- draw (:835) draws the canvas: uses cache.draw with column_ranges (:848-849) and visible_rows (:1608).
+- visible_rows returns (Vec<VisibleRow>, Maxima) (:1608-1702).
+- trade_qty_at at data/src/panel/ladder.rs:465 is used through Ladder::trade_qty_at (src/screen/dashboard/pane/content/ladder.rs:638).
+
+CHANGE
+- ColumnRanges gets seven fields in this order: volume, bids, sold, price, bought, asks, pull_stack (new names for the fields; old names removed).
+- New const HEADER_HEIGHT: f32 = 16.0 (new); TOTALS_HEIGHT: f32 = 16.0 (new). The price grid and visible rows use bounds minus header and totals.
+- New widths: VOLUME_COL_WIDTH 0.14, BIDS_COL_WIDTH 0.14, SOLD_COL_WIDTH 0.12, BOUGHT_COL_WIDTH 0.12, ASKS_COL_WIDTH 0.14, PULL_STACK_COL_WIDTH 0.14 (new, shares of the non-price width; sum 0.80, price takes its own px). NUMBER_OF_COLUMN_GAPS becomes 6.0.
+- New fn volume_at(price) -> Qty (new): buy + sell from trade_qty_at.
+- New struct ColumnTotals (new): one Qty or f32 per column, summed over the rows on screen.
+- New fn draw_header(frame, cols) (new): titles "Volume", "Bids", "Sold", "Price", "Bought", "Asks", "Pull/Stack" centred in their column.
+- New fn draw_totals(frame, cols, totals) (new) at the bottom.
+- draw_row: the bid order cell shows only the resting bid size. Ask cell shows only the resting ask size. The added and pulled text and ICE go to the pull_stack column via draw_liquidity, not to the bid or ask cell. Trade bars keep their colours.
+- No config field for the columns (always shown), so no saved-layout change. data/src/panel/ladder.rs is not changed.
+- Zero: a zero value is replaced by "" in every column, including resting sizes (today a known zero resting size prints a number, draw_row :1323-1340).
+
+ALGORITHM
+1. draw: compute price_px as today. cols = column_ranges(width, price_px) with 7 ranges.
+2. inner = bounds minus HEADER_HEIGHT at top and TOTALS_HEIGHT at bottom. visible_rows(inner, grid).
+3. For each visible row: volume = volume_at(price); add to totals.volume; bids/asks/sold/bought as today; totals added.
+4. Pull/stack cell: pull_stack_labels or ICE label of that row; fit rule as today (draw_liquidity fits check), within the pull_stack range.
+5. draw_header and draw_totals (totals row: sums of the rows on screen; zero shows blank).
+6. Edge: no rows on screen: totals are blank. Edge: grid empty: view shows the waiting text as today.
+7. Edge: width too small for seven columns: the price column stays as today; narrow columns hide their text (fit rule), but titles stay.
+
+COST
+- Per frame: one extra map lookup per visible row (volume_at) and a sum. O(visible rows). No new allocation in the hot path beyond the header and totals strings.
+- Cache: draw is cached by self.cache (existing). Totals and header are inside the cache; a trade update already invalidates the cache.
+
+DO NOT CHANGE
+- Order flow rules in data/src/panel/ladder.rs (LiquidityTracker, InferredBookTracker, ChaseTracker).
+- The large print filter and complete_delta logic (:578-690).
+- The chase tracker circle drawing.
+- Existing tests (for example the test names around :2101 and :2259) must keep passing, or be updated with the new column order and reason.
+::end
+::node T03.tests
+type: tests
+source: T03
+content:
+1. Drawer clamp, low. clamp_drawer_height(100, 900) = 160. Fails before: yes (no function).
+2. Drawer clamp, high. clamp_drawer_height(2000, 900) = 540 (60% of 900). Fails before: yes.
+3. Drawer default and round trip. Layout with no drawer_height loads as 300. Save with a moved drawer at 420 writes "drawer_height":420.0; save without a move writes no key. Old layout file (no key) loads and saves byte-equal. File: data/src/layout/dashboard.rs tests. Fails before: yes.
+4. Menu closes on pick. Dispatch Message::Layouts(Select(layout)); sidebar active_menu() is None afterwards. File: src/main.rs tests (or a new test in src/modal/layout_manager.rs). Fails before: yes.
+5. Price share. panel_plot_heights(900, 3, [0.3, 0.6], 1): usable 898; the price panel is lifted to at least 449 (today it gets 269). Fails before: yes.
+6. Fold. panel_plot_heights(300, 5, [0.5, 0.6, 0.7, 0.8], 1): usable 296; price >= 148; lower panels fold from the bottom until each active panel is at least 40 px; the last two heights are 0. Heights sum to 296. Fails before: yes.
+7. Demo seed regression. Auction workspace in demo mode, one step: earliest seeded trade is 60 min before the anchor (12 x 5 min). Passes on main after PR 33. It fails if the 12 min fault returns. File: src/screen/dashboard/workspace_presets.rs tests. Fails before: no (regression guard).
+8. Ladder columns. Build a ladder with bid 10 at 100.0, sell trade 3 at 100.0, buy trade 2 at 100.0, ask 7 at 101.0. Layout ranges: 7 columns, left to right in the order Volume, Bids, Sold, Price, Bought, Asks, Pull/Stack, and ranges do not overlap. Fails before: yes (5 columns).
+9. Ladder zero blank. A row with no trades shows an empty string in Volume, Sold and Bought. Fails before: yes.
+10. Totals. Two rows on screen: volume 5 and 7; the totals row shows 12 in Volume. Fails before: yes.
+11. Pull/stack not on the size. A row with bid 10 and added 4 (pulled 0): the bid cell text is "10"; the pull_stack label is "+4". Fails before: yes (label drawn in bid cell).
+12. Panel readout colour. Readout value -2.0 with negative slot "negative" (role danger): colour is danger. Value +2.0: colour is success. Value 0.0: success. Fails before: yes. File: src/widget/chart/kline/chrome/legend.rs tests.
+::end
+::node T03.done
+type: acceptance
+source: T03
+content:
+Done when:
+- Tests 1-6, 8-12 pass. Test 7 is run first on main: its result is written in the PR text (reproduced or not).
+- On screen, demo market, workspace Auction (DEMO): the ladder header shows the titles Volume, Bids, Sold, Price, Bought, Asks, Pull/Stack in that order; the totals row is at the bottom; zero cells are blank.
+- On screen, demo market, any workspace with the drawer: drag the top edge of the drawer up and down; it stops at 160 px and at 60% of the window; it stays the same height when switching tabs (Replay, Research, Orders, Journal, Market scan).
+- On screen, the workspace menu closes when a layout is picked.
+- On screen, price chart with 5 lower panels in a 700 px window: the candles keep at least half the pane; the last lower panels disappear.
+- On screen, a delta panel (volume-delta) with a negative value: the header value is red.
+- Live check (owner only): on a live Binance chart, the ladder totals row sum matches the visible rows; a drawer height set on one window is kept after restart.
+- Settings or saved files: drawer_height is a new optional key in the saved layout. Old layouts load. No new key is written unless the user moved the drawer.
+- Rollback: revert the commit. A layout saved with drawer_height still loads on the old build (unknown key ignored by serde default unless deny_unknown_fields is set; check Dashboard for that attribute first).
+- No data format change for paper journal (no journal field is added).
+::end

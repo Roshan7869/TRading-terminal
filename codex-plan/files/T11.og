@@ -1,0 +1,151 @@
+::meta
+format: objectgraph-local-v1
+title: T11 file assignments
+base: 1853a74
+::end
+::index
+T11-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/tier_delta.rs
+T11-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/studies/big_trades/auto_threshold.rs
+T11-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/series.rs
+T11-F04 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline.rs
+T11-F05 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/frame.rs
+T11-F06 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/expressions.rs
+T11-F07 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/metadata.rs
+T11-F08 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/indicators/core/input.rs
+T11-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/layout.rs
+T11-F10 | procedure | codex | plan | projects/flowsurface-snapshot/data/indicators/sources/cvd-by-size.ind
+T11-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+T11-F12 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/bundled_indicators.rs
+::end
+::node T11-F01
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/tier_delta.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.1 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F02
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/studies/big_trades/auto_threshold.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T05-F03
+Use T11.2 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F03
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/series.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T19-F06
+Use T11.3 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F04
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T16-F06
+Use T11.4 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F05
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/frame.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.5 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F06
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/expressions.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.6 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F07
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/indicator-engine/src/parser/compiler/metadata.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.7 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F08
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/indicators/core/input.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.8 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F09
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/layout.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.9 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F10
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/indicators/sources/cvd-by-size.ind
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T11.10 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F11
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T09-F08
+Use T11.11 in parts/T11-cvd-by-size.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T11-F12
+type: procedure
+requires: OPEN-T11
+content:
+path | projects/flowsurface-snapshot/data/tests/bundled_indicators.rs
+action | edit
+worker | gpt-6-sol
+previous writer | none
+Use T11.5 in parts/T11-cvd-by-size.og for the detailed algorithm. Trace the companion wiring in the referenced node and limit changes to this file.
+Verify under T11 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

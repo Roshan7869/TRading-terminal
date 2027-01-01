@@ -1,0 +1,91 @@
+::meta
+format: objectgraph-local-v1
+title: D05 file assignments
+base: 1853a74
+::end
+::index
+D05-F01 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.toml
+D05-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/Cargo.toml
+D05-F03 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/Cargo.toml
+D05-F04 | procedure | codex | plan | projects/flowsurface-snapshot/indicator-engine/Cargo.toml
+D05-F05 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.lock
+D05-F06 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt
+D05-F07 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/bundled_indicators.rs
+::end
+::node D05-F01
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | D04-F01
+Regenerate cargo tree --locked --workspace -d and -e features. Compare the optional local dependency inventory, tracing inverse edges and build/test/target features. Record keep, narrow, consolidate or blocked with owners and costs. Preserve GPU, sound, TLS, keyring, assistant and X11/Wayland.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F02
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/data/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Compare anthropic reqwest 0.13 with workspace reqwest 0.12, keeping Arrow, research/backfill and assistant test behavior. Keep incompatible versions where callers require them.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F03
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/exchange/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Preserve proxy, TLS and venue transport behavior. Trial one dependency or feature candidate per patch.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F04
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/indicator-engine/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Qualify only evidenced dependency changes preserving loading of bundled and external indicators.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F05
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/Cargo.lock
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Resolve only the candidate graph. Accept if measurable size or build time improves beyond baseline variation with behavioral parity. Revert lockfile and changed manifests together on failure or noise.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F06
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+Compare valid frames, malformed or incomplete frames, precision and missing fields, proxy and TLS failures, and all five native golden suites. Scope new fixtures separately if existing cases are insufficient.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D05-F07
+type: procedure
+requires: OPEN-D05
+content:
+path | projects/flowsurface-snapshot/data/tests/bundled_indicators.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Run bundled indicator fixtures and D08, including assistant mock, Arrow export and dynamic indicator checks.
+Verify under D05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

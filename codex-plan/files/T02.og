@@ -1,0 +1,115 @@
+::meta
+format: objectgraph-local-v1
+title: T02 file assignments
+base: 1853a74
+::end
+::index
+T02-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/performance_report.rs
+T02-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/config/state.rs
+T02-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/performance_view.rs
+T02-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T02-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+T02-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/preset.rs
+T02-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/assistant.rs
+T02-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/tape_links.rs
+T02-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/lib.rs
+::end
+::node T02-F01
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/data/src/performance_report.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T02.1 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F02
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/data/src/config/state.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T02.2 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F03
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/performance_view.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T02.3 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F04
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T01-F08
+Use T02.4 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F05
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T02.5 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F06
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/preset.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T02.6 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F07
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/assistant.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T02.7 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F08
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/tape_links.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T02.8 in parts/T02-results-window.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T02-F09
+type: procedure
+requires: OPEN-T02
+content:
+path | projects/flowsurface-snapshot/data/src/lib.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T01-F11
+Expose performance_report from the data crate.
+Verify under T02 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

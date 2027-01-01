@@ -1,0 +1,79 @@
+::meta
+format: objectgraph-local-v1
+title: D08 file assignments
+base: 1853a74
+::end
+::index
+D08-F01 | procedure | codex | plan | .github/workflows/checks.yml
+D08-F02 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.toml
+D08-F03 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/Cargo.toml
+D08-F04 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/algotrading/tests
+D08-F05 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+D08-F06 | procedure | codex | plan | projects/flowsurface-snapshot/README.md
+::end
+::node D08-F01
+type: procedure
+requires: OPEN-D08
+content:
+path | .github/workflows/checks.yml
+action | check
+worker | gpt-6-luna
+previous writer | none
+Apply at D01 baseline, D03 standalone milestone and final checkout. Run git diff --check against the agreed base, inspect untracked paths, and verify repository conflict-marker and pinned-toolchain checks.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D08-F02
+type: procedure
+requires: OPEN-D08
+content:
+path | projects/flowsurface-snapshot/Cargo.toml
+action | check
+worker | gpt-6-luna
+previous writer | D06-F02
+Run cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, cargo test --workspace --locked and cargo build --workspace --release --locked. Freeze hashes and record exit codes, totals and skips.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D08-F03
+type: procedure
+requires: OPEN-D08
+content:
+path | projects/flowsurface-snapshot/exchange/Cargo.toml
+action | check
+worker | gpt-6-luna
+previous writer | D05-F03
+Run cargo check -p flowsurface-exchange --all-targets --features unbounded-channel --locked and verify gapped books leave healthy candles progressing.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D08-F04
+type: procedure
+requires: OPEN-D08
+content:
+path | projects/flowsurface-snapshot/scripts/algotrading/tests
+action | check
+worker | gpt-6-luna
+previous writer | none
+Run python3 -m pytest -rs scripts/algotrading/tests including worker and export. Record skips and compare against baseline.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D08-F05
+type: procedure
+requires: OPEN-D08
+content:
+path | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+action | check
+worker | gpt-6-luna
+previous writer | D03-F06
+Run the packaging suite at milestone and final. Record its absence on baseline if it predates D02.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D08-F06
+type: procedure
+requires: OPEN-D08
+content:
+path | projects/flowsurface-snapshot/README.md
+action | check
+worker | gpt-6-luna
+previous writer | D04-F04
+Capture interaction evidence and 1366x768 and 1920x1080 screens for OHLCV, footprint delta, profiles/VWAP, DOM, heatmap, tape, scanner, alerts, indicators, derivatives, assistant mock, research export, recording, replay and paper journal. Require no unexpected failures, missing tests, new ignores or regressions. Restore the last passing checkpoint when a change fails and rerun affected gates before proceeding.
+Verify under D08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

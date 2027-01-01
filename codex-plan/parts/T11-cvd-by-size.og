@@ -1,0 +1,388 @@
+::meta
+format: objectgraph-local-v1
+title: T11 CVD by size: small, mid and whale delta lines per bar
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 4
+needs: none
+::end
+::node T11
+type: part
+title: CVD by size: three cumulative delta lines (small, mid, whale) for the chart, limits from the coin's own last 24 hours
+size: L
+files: data/src/chart/kline/tier_delta.rs (new), data/src/chart/kline/studies/big_trades/auto_threshold.rs, data/src/chart/kline/series.rs, data/src/chart/kline.rs, data/src/chart/kline/indicators/core/input.rs, indicator-engine/src/frame.rs, indicator-engine/src/parser/compiler/expressions.rs, indicator-engine/src/parser/compiler/metadata.rs, src/screen/dashboard/pane/content/kline/layout.rs, src/screen/dashboard/pane/content/kline.rs, data/indicators/sources/cvd-by-size.ind (new), data/tests/bundled_indicators.rs
+content:
+WHAT THE TRADER GETS
+A new indicator, CVD by size, with three cumulative delta lines: small, mid and whale trades. The trader sees whether big players are buying or selling while small trades go the other way. Size is judged against the coin's own trades over the last 24 hours, not a fixed dollar amount. Each hour's limits are frozen, so history on screen never redraws.
+
+ON MAIN TODAY
+- Bubbles cluster trades: data/src/chart/kline/studies/big_trades.rs :91-97 (cluster window 500 ms, 5 ticks, history slack 5 s), :171 BigTradeEntry, :342 fold_clusters, :374 cluster_trade (observe_time at :382, MarketCtx at :384), :424 reset_clusters.
+- Clusterer, data/src/chart/kline/studies/big_trades/clusterer.rs: :14 Limit {value, auto}, :20 MarketCtx {tick_units, market_type, size_in_quote}, :39 Push {entry, replaced, emitted}, :105 TradeClusterer (pub(crate)), :121 push(index, trade, market, limit_at) -> Push. Slot 0 buy, 1 sell, 2 unknown side.
+- 24 h limit: data/src/chart/kline/studies/big_trades/auto_threshold.rs. :7-9 constants (LOOKBACK_HOURS 24, MIN_COVERED_HOURS 2.0, MIN_SAMPLES 1000), :21 AutoLevel (bubble count per hour: 60, 20, 6; no percentile mode), :59 is_ready, :81 struct AutoThreshold, :98 new(floor_usd), :110 observe_time, :132 insert_sample, :159 limit_at, :176 hour_limit (frozen map per hour), :196 window_totals, :205 window, :211 limit_from (merged sketch, kth_largest), :233 prune.
+- data/src/util/quantile_sketch.rs: :9 QuantileSketch, :16 new(alpha), :25 insert, :35 merge, :46 count, :51 kth_largest(k), k in 1..=count. No quantile(q) method.
+- data/src/chart/kline/series.rs: :615 KlineSeries, :634 big_trades_cache, :997-999 history rebuild (reset and refold big trades), :1213 indicator_frame(index, time, open_interest, trade_data_enabled), :1550 insert_time_trades (fold at :1559), :1995 configure_big_trades, :2061 fold_big_trades_cache, :2075 reset_big_trades_cache.
+- data/src/chart/kline/chart_data.rs :40 KlineData; :424 indicator_frame wrapper.
+- Frame and script names: indicator-engine/src/frame.rs :168 enum FrameField, :308 struct IndicatorFrame, :358 and :376 match arms. Names in indicator-engine/src/parser/compiler/expressions.rs (:467 "chart.delta", :491 "open_interest", :518 and :540 requirement sets) and compiler/metadata.rs (:368 name table, :391 requirement).
+- Input sources: data/src/chart/kline/indicators/core/input.rs, enum IndicatorInputSource (about :52; id() about :66-72). layout.rs :332-355 (data_requirements) sets the fields of struct DataRequirements, which is private in src/screen/dashboard/pane/content/kline.rs :3573 (fields trades, open_interest).
+- Script cumulative delta: data/indicators/sources/cumulative-volume-delta.ind uses ta.cum. Bundled .ind files are found by data/build.rs:53, so a new file needs no registration. data/tests/bundled_indicators.rs may keep a fixed id list.
+- No size tier code and no cvd-by-size.ind on main.
+- Old PR 14 spec used the 80th and 99th percentiles; the owner confirmed them. Old line numbers (BigTradeEntry at 151) are stale; use the numbers in this file.
+
+GAP
+Nothing gives size tiers per bar, per-hour tier limits, or an indicator input for them.
+
+DECISIONS
+- Limits: p80 and p99 of closed cluster notional (USD) over the completed hours of the last 24 h. small below p80; mid from p80 below p99; whale p99 and above. (Owner decision; matches the researched old PR 14 spec.)
+- Frozen per hour: the first ask for an hour decides it, as AutoThreshold does for bubbles.
+- A cluster takes one tier from its total notional at close, using the limit frozen at the hour it opened.
+- Clusters use bubble defaults (500 ms, 5 ticks) in a separate clusterer, so bubbles can be off.
+- Daily reset: the three running totals restart at 00:00 UTC each day (owner decision).
+- Learning (under 2 covered hours or under 1000 clusters in 24 h): no value. No zero fill, no estimate.
+- A bar with no value breaks the lines. The running totals restart at the next bar with values. Earlier bars never change.
+- Unknown-side trades are in no tier. They go to a separate unknown total, shown in the legend only if enabled.
+- Notional uses MarketKind::qty_in_quote_value (exchange/src/adapter.rs:44), the same rule as big trades (big_trades.rs :384-388 builds MarketCtx).
+- No new dependency.
+
+OUT OF SCOPE
+Spot and perp venues (T12). Bubble thresholds and the big trades cache (unchanged). Alerts on tiers. Clusterer rule changes.
+
+::end
+::node T11.1
+type: file_change
+path: data/src/chart/kline/tier_delta.rs
+action: new
+source: T11
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub enum SizeTier { Small, Mid, Whale } (new).
+- pub struct BarTiers (new) { signed: [f64; 3] (USD, buy +, sell -), unknown: f64 (USD), learning: bool, running: Option<[f64; 3]> }.
+- pub struct SizeTierValues (new) { small, mid, whale, unknown: f64, running: [f64; 3] }.
+- pub struct TierDelta (new) { hours: AutoThreshold (floor 0.0), clusterer: TradeClusterer (clusterer.rs :105, built with ClusterSettings using DEFAULT_CLUSTER_WINDOW_MS and DEFAULT_CLUSTER_TICKS from big_trades.rs :91-92), parts: [Vec<(UnixMs, f64)>; 3], open: [Option<(UnixMs, f64)>; 3], bars: BTreeMap<UnixMs, BarTiers>, bar_ms: u64, newest: UnixMs }.
+- pub fn TierDelta::new(bar_ms: u64) (new). bar_ms = timeframe.to_milliseconds() (exchange/src/lib.rs:132) for the Basis::Time(timeframe) that KlineSeries::basis() (series.rs:783) returns.
+- pub fn fold(&mut self, trades: &[Trade], market: MarketCtx, consumed: usize) -> usize (new). Same contract as BigTradesCache::fold (big_trades.rs :267): returns trades.len(). MarketCtx is clusterer.rs :20.
+- pub fn values_at(&self, bar: UnixMs) -> Option<SizeTierValues> (new).
+- fn classify(notional: f64, limits: TierPct) -> SizeTier (new): notional < p80 -> Small; < p99 -> Mid; else Whale. TierPct is in T11.2.
+- fn bar_start(t, bar_ms) (new): floor to bar_ms.
+
+ALGORITHM
+add_trade(index, trade, market):
+ 1. hours.observe_time(trade.time).
+ 2. limits = hours.tier_limits_at(trade.time). Freezes the hour before the trade can close a cluster (I8).
+ 3. trade_usd = market.market_type.qty_in_quote_value(trade.qty, trade.price, market.size_in_quote) (adapter.rs:44).
+ 4. slot = 2 if trade.side is Unknown, else 1 if trade.is_sell (side.is_sell()), else 0.
+ 5. push = clusterer.push(index, trade, market, |_| Limit { value: f64::INFINITY, auto: false }) (clusterer.rs :121).
+    Push has entry, replaced, emitted (clusterer.rs :39). Push has no added amount: use trade_usd.
+ 6. If push.replaced = Some(old): hours.insert_sample(old.time, old.notional) (BigTradeEntry has time and notional, big_trades.rs :171); close_parts(slot_of(old.side), old.notional, old.time). slot_of uses the same rule as step 4 on old.side.
+ 7. Slot 0 or 1: add (bar_start(trade.time), sign * trade_usd) to parts[slot] (merge with the last part if the same bar). sign +1 buy, -1 sell. Slot 2: add (bar, trade_usd) to parts[2].
+ 8. open[slot] = Some((push.entry.time, push.entry.notional)).
+ 9. newest = max(newest, trade.time).
+ Edge: price 0 or qty 0 gives notional 0: a Small cluster with 0 USD. No error.
+
+close_parts(slot, notional, entry_time):
+ 1. limits = hours.tier_limit_peek(entry_time) (read only, T11.2).
+ 2. For each (bar, signed) in parts[slot]: b = bars[bar] (create). Slot 2: b.unknown += |signed|. Else limits None: b.learning = true. Else b.signed[classify(notional, limits)] += signed.
+ 3. open[slot] = None.
+ 4. Recompute running totals for closed bars (running rule below).
+
+Running rule (closed bars, in time order):
+ - running(bar) = None if the bar has learning or no values.
+ - Else base = running of the previous bar if that bar is the same UTC day and has running Some; otherwise [0;3].
+ - running = base + signed (per tier).
+
+values_at(bar):
+ 1. closed = bars[bar] (may be absent). has_any = closed exists.
+ 2. For each slot with open[slot] = Some((entry_time, notional)): limits = hours.tier_limit_peek(entry_time). For each part in parts[slot] with bar == this bar: has_any = true; slot 2 adds to unknown; limits None sets learning; else adds signed to tier classify(notional, limits).
+ 3. If !has_any: None (no trades).
+ 4. If learning (closed or open): None.
+ 5. base = closed.running (if closed is Some and its running is Some). If there is no closed running: base = [0;3] only when the previous bar is a day start or a gap; otherwise None.
+ 6. Return Some(SizeTierValues { small, mid, whale, unknown, running = base + open signed }).
+
+fold(trades, market, consumed):
+ 1. history = any trade in trades[consumed..] with time < newest - 5 s (HISTORY_SLACK_MS, big_trades.rs :97).
+ 2. If history: reset(); add_trade for all trades sorted by (time, index).
+    Else add_trade for trades[consumed..] in arrival order.
+ 3. return trades.len().
+
+reset(): hours = AutoThreshold::new(0.0); clusterer.reset() (clusterer.rs :222); parts, open, bars cleared; newest = 0.
+
+EDGE CASES
+- No trades: None on every bar.
+- First call: learning, None.
+- Gap (no trades in a bar): None for that bar, no zero fill.
+- Clock jump over 5 s: coverage grows at most 60 s per gap (COVERAGE_GAP_CAP_MS in auto_threshold.rs).
+- Restart or history rebuild: reset plus rebuild gives the same bars (I7).
+
+COST
+- Per trade: one clusterer push, O(1) amortised. Per closed cluster: one insert_sample and one classify.
+- First ask per hour: one merge of up to 24 sketches. Later asks: one map lookup.
+- Memory: one BarTiers per bar (about 80 bytes plus map overhead) while raw trades are kept; 25 hour stats; at most 3 open clusters.
+
+DO NOT CHANGE
+- clusterer.rs and its behaviour. BigTradesCache output. Bubble thresholds.
+
+::end
+::node T11.2
+type: file_change
+path: data/src/chart/kline/studies/big_trades/auto_threshold.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :81 struct AutoThreshold { floor_usd, hours, last_seen, frozen: BTreeMap<u64, Option<f64>>, estimates }. :98 new. :176 hour_limit (frozen read, then limit_from, prune, insert). :188 reset. :196 window_totals. :205 window (hours in [hour - 24 h, hour)). :233 prune(newest) splits hours, frozen, estimates.
+- Tests start after :245. Keep them passing.
+
+CHANGE
+- New struct TierPct (new) { pub p80: f64, pub p99: f64 }, derive Debug, Clone, Copy, PartialEq.
+- New field tier_frozen: BTreeMap<u64, Option<TierPct>> (new). Init in new(). Clear in reset(). prune() also splits it.
+- pub fn tier_limits_at(&mut self, time: UnixMs) -> Option<TierPct> (new): hour = hour_of(time). Return the frozen value if present. Else value = tier_limit_from(hour); prune(newest); insert; return value.
+- pub fn tier_limit_peek(&self, time) -> Option<TierPct> (new): frozen value if the hour is frozen, else None. Read only.
+- fn tier_limit_from(&self, hour) -> Option<TierPct> (new): window_totals(hour); if !is_ready: None. Merge window sketches. n = count. p80 = kth_largest(rank(n, 0.80)); p99 = kth_largest(rank(n, 0.99)). Both Some, else None.
+- fn rank(n: u64, q: f64) -> u64 (new): k = n - ceil(q * n) + 1, clamped to 1..=n. kth_largest counts from the top, so this gives the value at the ceil(q n)-th smallest position.
+
+ALGORITHM (example)
+- n = 1000: p80 uses k = 201 (the 800th smallest), p99 uses k = 11 (the 990th smallest).
+- p80 <= p99 always (sketch is monotone).
+
+EDGE CASES
+- All samples equal: p80 == p99. Mid is empty; every trade at or above that size is whale. Accept; say so in the legend.
+- No data in the window: not ready, None.
+- The learning estimate path (estimates) is not used by tiers.
+
+COST
+- First ask per hour: one merge of up to 24 sketches plus two kth_largest reads. Later asks: one map lookup. Memory: one Option<TierPct> per hour, pruned.
+
+DO NOT CHANGE
+- AutoLevel, limit_at, estimate_at, hour_limit and their frozen map. Bubble behaviour stays identical.
+- is_ready constants. QuantileSketch.
+
+::end
+::node T11.3
+type: file_change
+path: data/src/chart/kline/series.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :615 struct KlineSeries; :634 big_trades_cache: Option<BigTradesCache>; field init near :773.
+- :997-999 history rebuild: reset_big_trades_cache, then refold_big_trades_cache.
+- :1213 indicator_frame(index, time, open_interest, trade_data_enabled).
+- :1550 insert_time_trades; fold_big_trades_cache at :1559.
+
+CHANGE
+- New field tier_delta: Option<TierDelta> (new), init None.
+- pub fn configure_tier_delta(&mut self, enabled: bool) (new): enabled and None: create TierDelta::new(bar_ms of the base timeframe). Disabled: set None. Tick basis: no-op.
+- insert_time_trades: after fold_big_trades_cache, call tier_delta.fold(trades, market_ctx, consumed) when present.
+- History path (:997-999): tier_delta.reset(), then refold from raw trades.
+- pub fn size_tiers_at(&self, time) -> Option<SizeTierValues> (new): values_at(bar_start(time, bar_ms)).
+- indicator_frame: fills the new IndicatorFrame.size_tiers (T11.5) from size_tiers_at; None when tier_delta is None.
+
+ALGORITHM
+1. A pane asks for tiers (T11.9, T11.11). configure_tier_delta(true).
+2. TierDelta then gets every trade from insert_time_trades, even with bubbles off.
+3. Each frame: size_tiers_at(bar time).
+
+EDGE CASES
+- Timeframe change: configure again; TierDelta rebuilt from raw trades (history path).
+- Bubbles and tiers both on: two clusterers on the same trades. About double the clusterer work, still O(1) per trade.
+
+COST
+- One extra fold step per trade. Memory as in T11.1.
+
+DO NOT CHANGE
+- Big trades cache and its frame output. insert_tick_trades (tick basis not used).
+
+::end
+::node T11.4
+type: file_change
+path: data/src/chart/kline.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- Lines 1-14: pub mod list (bar, chart_data, composition, drawing, fetch_plan, footprint, indicators, liquidity_grid, liquidity_marks, orderflow, poc, series, studies, viewport).
+
+CHANGE
+- Add pub mod tier_delta; between studies and viewport. Do not reorder other lines.
+
+::end
+::node T11.5
+type: file_change
+path: indicator-engine/src/frame.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :168 enum FrameField. :308 struct IndicatorFrame { index, time, basis, instrument, chart, open_interest (:314), series_inputs (:315) }. :358 arm ChartDelta, :376 arm OpenInterest.
+
+CHANGE
+- New struct SizeTierFrame (new) { small, mid, whale, unknown: f64, running: [f64; 3] }, Copy.
+- IndicatorFrame gets size_tiers: Option<SizeTierFrame> (new). Set None at every constructor: data/src/chart/kline/indicators/core/runtime.rs:828, data/src/chart/kline/series.rs:1229, data/src/chart/kline/indicators/scripting.rs:1670, data/tests/bundled_indicators.rs:125 and :884.
+- FrameField new variants (new): SizeTierSmall, SizeTierMid, SizeTierWhale, SizeTierUnknown, SizeTierRunningSmall, SizeTierRunningMid, SizeTierRunningWhale.
+- Arms: optional_float of the matching field; None gives na.
+
+COST
+- About 56 bytes more per frame. No allocation.
+
+DO NOT CHANGE
+- Existing variants and fields.
+
+::end
+::node T11.6
+type: file_change
+path: indicator-engine/src/parser/compiler/expressions.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :467 "chart.delta" to FrameField::ChartDelta. :491 "open_interest" to FrameField::OpenInterest. :518 and :540 set requirements for these fields.
+
+CHANGE
+- Names (new), all Float: "size_tier.small", "size_tier.mid", "size_tier.whale", "size_tier.unknown", "size_tier.running_small", "size_tier.running_mid", "size_tier.running_whale". Map to the new FrameField variants.
+- :518 and :540: any SizeTier* variant sets requirements.size_tiers = true (new flag).
+
+EDGE CASES
+- A script using size_tier.* loads and sets the flag. Follow the error path used for open_interest.
+
+::end
+::node T11.7
+type: file_change
+path: indicator-engine/src/parser/compiler/metadata.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :368 name table ("open_interest" to FrameField::OpenInterest). :391 requirement match.
+
+CHANGE
+- Same names as T11.6 at :368.
+- :391: SizeTier* variants set requirements.size_tiers = true.
+- Requirements struct gets size_tiers: bool (new), default false.
+
+EDGE CASES
+- Scripts without size_tier.* leave the flag false: no TierDelta, no extra cost.
+
+::end
+::node T11.8
+type: file_change
+path: data/src/chart/kline/indicators/core/input.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- Enum IndicatorInputSource { Klines, DirectionalVolume, Trades, OpenInterest } (about :52). id() about :66-72.
+
+CHANGE
+- Add IndicatorInputSource::SizeTiers (new), id() "size_tiers". No series struct: values come from the frame.
+
+EDGE CASES
+- Unknown source ids in saved layouts must not break load (check the source parser in presentation.rs :594 when wiring).
+
+::end
+::node T11.9
+type: file_change
+path: src/screen/dashboard/pane/content/kline/layout.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- layout.rs :332 fn data_requirements builds a DataRequirements (local `requirements`, :337). :348 loops declared_input_requirements(&instance.kind). :350-355 match on the source: Trades sets requirements.trades; OpenInterest sets requirements.open_interest = true.
+- struct DataRequirements at src/screen/dashboard/pane/content/kline.rs :3573 { trades: bool, open_interest: bool }.
+
+CHANGE
+- kline.rs :3573 struct DataRequirements gets size_tiers: bool (new). The SizeTiers source (T11.8) or the script flag (T11.7) sets it in layout.rs data_requirements. It also sets trades = true, because TierDelta needs trades.
+
+EDGE CASES
+- Tiers on with no trades stream: the trades flag forces the stream on.
+
+::end
+::node T11.10
+type: file_change
+path: data/indicators/sources/cvd-by-size.ind
+action: new
+source: T11
+content:
+CODE TODAY
+new file. Model: data/indicators/sources/cumulative-volume-delta.ind (indicator(...), format(...), plot(...), style(...), mark(...)).
+
+CHANGE
+Exact form (copy the grammar of data/indicators/sources/open-interest.ind, which is on main):
+  language(1)
+  indicator("CVD by size", id = "core.cvd-by-size", sourceable = true, max_bars_back = 1)
+  format(precision = "base_ticker_min_qty", axis_labels = "abbreviated", header_labels = "commas")
+  plot(size_tier.running_small, id = "small", title = "Small", precision = "instrument", color_slot = "small", overlay = false)
+  plot(size_tier.running_mid, id = "mid", title = "Mid", precision = "instrument", color_slot = "mid", overlay = false)
+  plot(size_tier.running_whale, id = "whale", title = "Whale", precision = "instrument", color_slot = "whale", overlay = false)
+  style("small", title = "Line"); style("mid", title = "Line"); style("whale", title = "Line")
+  mark(title = "Small", source = "small", kind = "line", color_slot = "small"), and the same for mid and whale.
+- No input.bool is needed. The running totals come from Rust (T11.1); the script does no ta.cum.
+
+EDGE CASES
+- A bar with no values is na: the line has a gap there, not a zero.
+
+::end
+::node T11.11
+type: file_change
+path: src/screen/dashboard/pane/content/kline.rs
+action: change
+source: T11
+content:
+CODE TODAY
+- :117 struct KlineChart. :2513 reconcile_data_requirements(previous). :2587-2600 builds the requirement inputs.
+
+CHANGE
+- In reconcile_data_requirements: when data_requirements().size_tiers changes, call configure_tier_delta on each KlineSeries (through KlineData, chart_data.rs :40).
+- The caller of configure_big_trades (grep in src/ when building) is the model for where the call goes.
+
+ALGORITHM
+1. Requirement turns on: configure(true). The TierDelta is built from trades already in memory (history path).
+2. Turns off: configure(false) drops it.
+
+EDGE CASES
+- On and off within seconds: rebuild from raw trades gives the same result.
+
+COST
+- Rebuild is O(raw trades) and runs only on toggle.
+
+DO NOT CHANGE
+- Bubble path and stream order.
+
+::end
+::node T11.tests
+type: tests
+title: CVD by size tests
+content:
+T1. auto_threshold.rs. 10,000 samples with values 1 to 10,000, spread over 3 covered hours. tier_limits_at(hour 4): p80 within 1% of 8,000; p99 within 1% of 9,900.
+T2. auto_threshold.rs. One covered hour and 2,000 samples: None. Add one more covered hour: Some.
+T3. tier_delta.rs. Fewer than 1,000 clusters in 24 h: values_at is None on every bar.
+T4. tier_delta.rs. Three ready hours, random buys and sells. For every bar with Some: small + mid + whale == signed sum of known-side trades in that bar (1e-9 relative).
+T5. tier_delta.rs. Trades at 59.9 s and 60.1 s, bar 60 s, one cluster: bar 0 gets the first trade, bar 60 s the second, both in the same tier.
+T6. tier_delta.rs. Same trades in one batch, in 7 batches, and as an out-of-order history load: identical values per bar.
+T7. tier_delta.rs. Later trades appended: frozen limits and earlier closed bars unchanged (bitwise equal).
+T8. tier_delta.rs. Only unknown-side trades in a bar: small = mid = whale = 0, unknown > 0.
+T9. tier_delta.rs. Gap bar (no trades between two bars with trades): None on the gap; the next bar restarts running totals from [0;3].
+T10. tier_delta.rs. Bar 23:59 UTC running [5, 0, 0]; bar 00:00 UTC next day with +2 small: running [2, 0, 0].
+T11. series.rs or tier_delta.rs. Tiers on, bubbles off: values_at works with default window.
+T12. indicator-engine tests. A script using size_tier.running_small without the requirement fails to load with the same kind of message as open_interest.
+
+::end
+::node T11.done
+type: acceptance
+title: CVD by size done when
+content:
+DONE WHEN
+- cargo test passes for data, indicator-engine and the app crate. Clippy with no warnings. No function over 16 arguments.
+- Bubble tests (studies/big_trades, auto_threshold) pass unchanged.
+- A layout saved before this change loads, with no new indicator added.
+- ON SCREEN (demo market): open a Time chart on a liquid demo ticker at 1 m, add CVD by size from the indicator browser. After 2 covered hours of data, three lines appear: small, mid, whale in three colours. Scroll back: older points do not move.
+- LIVE CHECK (owner only): on a live BTC perp feed for 3 hours, the three lines match a trade export sum for the same hour within 1%. Limits for each hour are the same at hour start and hour end (screenshot both).
+ROLLBACK
+- Remove the indicator from the layout. TierDelta is dropped; no saved data changes. Revert the commit: the .ind file and frame fields go; a layout naming it shows it as missing (existing behaviour).
+SETTINGS AND SAVED FILES
+- No new saved setting. No serde field is added to saved data. If one is added later, use serde default and skip_serializing_if.
+- Paper journal checksum not affected.
+
+::end

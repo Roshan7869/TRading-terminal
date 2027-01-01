@@ -1,0 +1,43 @@
+::meta
+format: objectgraph-local-v1
+title: D06 file assignments
+base: 1853a74
+::end
+::index
+D06-F01 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/package-linux.sh
+D06-F02 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.toml
+D06-F03 | procedure | codex | plan | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+::end
+::node D06-F01
+type: procedure
+requires: OPEN-D06
+content:
+path | projects/flowsurface-snapshot/scripts/package-linux.sh
+action | edit
+worker | gpt-6.1-sol
+previous writer | D03-F02
+Trial strip-unneeded on a staged copy while retaining the matching symbols and untouched reference outside the package. Measure executable, compressed archive and installed bytes. Verify extraction and run outside source, including optional assets and diagnostics recovery.
+Verify under D06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D06-F02
+type: procedure
+requires: OPEN-D06
+content:
+path | projects/flowsurface-snapshot/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | D05-F01
+Compare release profile, sequential thin LTO and existing packaging fat LTO where space permits. Record clean build time and peak linker RSS and run D09 against qualifying candidates.
+Verify under D06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D06-F03
+type: procedure
+requires: OPEN-D06
+content:
+path | projects/flowsurface-snapshot/scripts/tests/desktop_install.py
+action | check
+worker | gpt-6-luna
+previous writer | D03-F06
+Run extracted archive and rollback tests against untouched and staged candidates. Keep the smallest candidate that preserves assets, diagnostics and runtime performance. Restore prior package settings on failure.
+Verify under D06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

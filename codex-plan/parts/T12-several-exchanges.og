@@ -1,0 +1,449 @@
+::meta
+format: objectgraph-local-v1
+title: T12 Several exchanges: up to 3 other linear perps for the same coin, delta and volume in USD
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 4
+needs: T11
+::end
+::node T12
+type: part
+title: Venue delta: compare buy and sell USD flow of the same coin on up to three other exchanges, per bar
+size: L
+files: data/src/chart/kline/venue_delta.rs (new), data/src/chart/kline.rs, data/src/chart/kline/chart_data.rs, data/src/chart/kline/studies.rs, data/src/chart/kline/indicators/core/input.rs, indicator-engine/src/frame.rs, indicator-engine/src/parser/compiler/expressions.rs, indicator-engine/src/parser/compiler/metadata.rs, src/screen/dashboard/pane/state.rs, src/screen/dashboard/pane/content.rs, src/screen/dashboard/pane/content/kline.rs, src/screen/dashboard/pane/content/kline/layout.rs, src/screen/dashboard.rs, data/indicators/sources/venue-delta.ind (new)
+content:
+WHAT THE TRADER GETS
+A chart of one coin on its main exchange can also show the buy and sell USD flow of the same coin on up to three other exchanges. For each bar the trader sees one line per venue and one total line. A venue that was not connected during the bar is shown as a partial mark, never as zero. The perp and spot numbers are never added together.
+
+ON MAIN TODAY
+- Trade ingest for a chart's own instrument: src/screen/dashboard/pane/state.rs:767 ingest_live_trades(stream, buffer, update_t, meta, min_active_generation). It runs validate_common, keeps a per-instrument sequence chain (last_trade_sequences), and can set a gap pause (unresolved_trades). A trade batch for another venue must not go through this sequence chain or pause the base chart.
+- src/screen/dashboard/pane/content.rs:353 ingest_live_trades(stream, trades, update_t). The Kline arm calls chart.apply_data(DataUpdate::LiveTrades { ticker_info: &stream.ticker_info(), trades }).
+- src/screen/dashboard.rs:3061 ingest_live_trades wrapper; :3075 ingest_live_trades_with_status.
+- Stream list for a kline pane: src/screen/dashboard/pane/content/kline.rs:3449 desired_streams. It pushes StreamKind::Trades for the base ticker first (when data_requirements().trades), then kline streams, then study streams, then the ladder depth stream.
+- StreamKind: exchange/src/adapter.rs:91 (has ticker_info()).
+- Market kinds: exchange/src/adapter.rs:31 MarketKind { Spot, LinearPerps, InversePerps }. :44 MarketKind::qty_in_quote_value(qty, price, size_in_quote_ccy) gives USD.
+- TickerInfo: exchange/src/lib.rs:521 (ticker, min_ticksize, min_qty, contract_size at :525), :565 market_type(), :574 exchange().
+- Trade: exchange/src/lib.rs:987 { time, is_sell, price, qty, side (AggressorSide) }. AggressorSide at :807 has is_sell / is_unknown.
+- Chart data object: data/src/chart/kline/chart_data.rs:40 KlineData { series: Vec<KlineSeries>, indicator_host, base_ticker }. indicator_frame wrapper at :424.
+- Indicator frame and names: indicator-engine/src/frame.rs (:168 FrameField, :308 IndicatorFrame). Names in compiler/expressions.rs (:467, :491) and compiler/metadata.rs (:368, :391). Input sources: data/src/chart/kline/indicators/core/input.rs (IndicatorInputSource, about :52).
+- No venue code exists on main. No extra-venue setting exists.
+- The old spec (PR 15) is the design base. Its line numbers for big_trades and pane code are stale; this plan uses the lines above.
+
+GAP
+- Nothing subscribes to a second venue's trades for a chart. Nothing stores per-venue bars. No indicator input exposes venue values. No chart setting saves the chosen venues.
+
+DECISIONS
+- Up to 3 extra venues per chart. Each one is one TickerInfo of the same base coin, LinearPerps only (brief). Spot extras are not allowed in this release. spot base charts show no venue lines until a spot rule is decided.
+- Matching is by name and rule; the user confirms each match. Only confirmed tickers are saved.
+- USD for every venue: qty_in_quote_value with that venue's own price (MarketKind::qty_in_quote_value, adapter.rs:44). Delta = buy USD - sell USD. Volume = buy USD + sell USD.
+- Partial mark: a venue with no data for a bar (not connected, silence, unknown side) is Unknown for that bar. Unknown is never 0. Total is the sum of the known venues only, and the frame says how many venues were known out of how many were configured.
+- Silence rule: 60 s with no message (SILENCE_LIMIT_MS) makes a bar Unknown when the bar is still open at that time. Decided: 60 s is the starting value; tune it from the live check, not by guess.
+- Totals split by market kind: Perp total is the sum of perp venues including the base if the base is perp. There is no spot total in this release.
+- No history is fetched for an extra venue. Before its first connection, bars are Unknown.
+- No agreement count or "same sign" count (old spec PR 15). Not in the brief. Dropped.
+- Saved setting: extra venues are saved as Ticker values (not TickerInfo, which carries metadata). On load they are resolved to TickerInfo. If a saved ticker no longer exists, it is dropped and the chart says so.
+OUT OF SCOPE
+- Spot venues. Decided for this release: a spot base chart shows no venue lines. The settings panel text for spot charts says: "Other-exchange lines are for perpetual charts only in this release." Spot extras need a later spot rule.
+- Inverse perps and cross-coin pairs (for example BTC against ETH).
+- Fetching history for an extra venue (bars are Unknown before connection). Orders on an extra venue (paper orders stay on the base). No new dependency.
+- Liquidation marks (T13) and per-venue tiers (T11).
+- Agreement counts ("same sign" counts) from the old PR 15 spec. Not in the brief.
+
+::end
+::node T12.1
+type: file_change
+path: data/src/chart/kline/venue_delta.rs
+action: new
+source: T12
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- consts (new): MAX_EXTRA_VENUES = 3; VENUE_SLOTS = 4 (slot 0 = base instrument, 1..3 = extras); SILENCE_LIMIT_MS = 60_000 (starting value); MAX_VENUE_BARS = 2_000.
+- Span { from: UnixMs, to: Option<UnixMs> } (new); None = connected now.
+- VenueBar { buy_usd, sell_usd: f64, complete: bool } (new). complete = false when an unknown-side trade fell in the bar.
+- VenueSeries (new) { instrument: TickerInfo, bars: BTreeMap<UnixMs, VenueBar>, live: Vec<Span>, quiet: Vec<Span>, last_seen: Option<UnixMs> }.
+- VenueDelta (new) { slots: [Option<VenueSeries>; 4], bar_ms: u64 }.
+- VenueValues (new) { delta: [Option<f64>; 4], volume: [Option<f64>; 4], total_delta: Option<f64>, known: u8, configured: u8 }.
+- match_candidates(base: &TickerInfo, candidates: &[TickerInfo]) -> Vec<TickerInfo> (new).
+
+ALGORITHM
+state(series, bar, now) -> Known | Unknown (private, new):
+ 1. bar_end = bar + bar_ms; an open bar ends at now.
+ 2. Unknown if the bar is not fully inside one live span, or starts before the first span.
+ 3. Unknown if any quiet span overlaps the bar.
+ 4. Unknown if now - last_seen > SILENCE_LIMIT_MS and the bar is still open at that moment.
+ 5. Unknown if bars[bar] exists with complete = false.
+ 6. Else Known.
+value_at(series, bar, now): Unknown -> None. Known -> Some(buy - sell), a Known bar with no trades is a real 0 (silence rule passed).
+on_trades(slot, trades, size_in_quote): slot 0 is never fed here (V1). For each trade: bar = floor(trade.time, bar_ms); unknown side -> complete = false; usd = instrument.market_type().qty_in_quote_value(qty, price, size_in_quote) (adapter.rs:44); sell -> sell_usd, else buy_usd. last_seen = max(last_seen, newest trade). Drop the oldest bars above MAX_VENUE_BARS; times before the oldest kept bar are Unknown.
+on_message(slot, now): if last_seen = Some(t) and now - t >= SILENCE_LIMIT_MS, push quiet Span(t, now). last_seen = now.
+on_connected(slot, since): push live Span { from: since, to: None }.
+on_disconnected(slot, at): close the last open live span at `at`. Nothing is fetched for earlier times.
+values(bar, now): per slot value_at and volume; total_delta = sum of Some deltas (None if none); known = count of Some deltas; configured = count of set slots.
+match_candidates: keep a candidate only if
+ - same base coin (text before the quote suffix equal),
+ - same market_type (LinearPerps only in this release),
+ - quote USDT or USDC on both,
+ - names equal after the quote is removed; "1000PEPE" never matches "PEPE",
+ - contract_size equal and both known (V7).
+
+- Base coin helper: NOT on main. Ticker has as_str (exchange/src/lib.rs:335), display_symbol (:359) and display_symbol_and_type (:371); none gives the base coin. Add fn base_coin(ticker: &Ticker) -> Option<&str> (new) in venue_delta.rs, with this rule table (check against the adapter code before coding):
+    Binance linear: "BTCUSDT" -> base "BTC" (strip the trailing USDT or USDC).
+    Bybit linear: "BTCUSDT" -> "BTC" (same rule).
+    OKX linear: the wire symbol is "BTC-USDT-SWAP" (exchange/src/adapter/hub/okex/trades.rs:376) but the stored Ticker is also used as "BTCUSDT" (okex/stream.rs:650). Rule: remove "-SWAP", remove "-", then strip USDT or USDC. Both forms must give "BTC".
+    Hyperliquid: no rule in this release; not offered as an extra.
+  A symbol that does not match gives None and is not offered. The user confirms each match.
+
+WIRING
+- KlineData (data/src/chart/kline/chart_data.rs :40) gets venues: Option<VenueDelta> (new). configure_venues(&[TickerInfo]) builds slots 1..3.
+- Saved as Ticker values (T12.3), resolved to TickerInfo at load.
+- Streams: one StreamKind::Trades per extra venue, pushed LAST in desired_streams (kline.rs :3449).
+- Ingest: pane/state.rs :767 routes a batch whose instrument is not the base to content.ingest_venue_trades (T12.9, T12.10). That path skips the base sequence chain and gap pause.
+- Frame: KlineData indicator_frame (chart_data.rs :424) fills VenueFrame (T12.5).
+- Requirement: IndicatorInputSource::Venues (T12.8).
+
+INVARIANTS
+- V1. Base trades never go to an extra slot, and extra trades never go to the base.
+- V2. A Known bar has every trade counted and complete = true.
+- V3. Unknown is never 0. Unknown bars give None.
+- V4. The total uses only Known venues. known <= configured.
+- V5. No look-ahead: state and value use data up to min(bar end, now). now comes from the caller (replay time in replay).
+- V6. Sizes are USD at each venue's own price.
+- V7. Different or unknown contract size: never matched.
+- V8. Perp and spot are never summed. This release allows LinearPerps extras only.
+
+FAILURE CASES
+- Venue not connected: Unknown. 60 s silence on the open bar: Unknown. Unknown-side trade: that bar Unknown.
+- Venue removed from settings: slot dropped with its bars. Base unchanged.
+- Out-of-order trades: bars keyed by time, so the result does not depend on order.
+- Saved ticker missing on load: dropped with a notice.
+- Replay: no live venue data. Values Unknown; the legend says so.
+
+COST
+- Per trade: one map update, O(log B), B <= 2,000 per venue (about 40 bytes each).
+- Per frame: four lookups and short span scans (one live span per connection).
+- Up to 3 extra websocket subscriptions per chart.
+
+DO NOT CHANGE
+- Base footprint, big trades, ladder, paper fills and orders use only the base instrument. market_scan.rs trade paths.
+
+::end
+::node T12.3
+type: file_change
+path: data/src/chart/kline/studies.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- Study settings live here (enum KlineStudy at :192, KlineStudyId at :342, KlineStudy::ALL at :352).
+
+CHANGE
+- New struct VenueSettings (new) { #[serde(default)] pub extra_venues: Vec<Ticker> } (derive Debug, Clone, Default, Serialize, Deserialize). Ticker from the exchange crate.
+- Helper: fn clamp_extra(list: Vec<Ticker>) -> Vec<Ticker> (new): removes duplicates and the base ticker, keeps the first 3.
+
+ALGORITHM
+1. On load: clamp_extra. Unknown tickers are resolved later against the live ticker list; unresolved ones are dropped with a notice.
+
+EDGE CASES
+- Old saved layouts have no extra_venues: serde default gives an empty list. Loads fine.
+- 4 or more saved entries: first 3 kept.
+
+
+DO NOT CHANGE
+- KlineStudy variants and their order. KlineStudy::ALL length.
+
+::end
+::node T12.4
+type: file_change
+path: data/src/chart/kline/chart_data.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :40 pub struct KlineData { series: Vec<KlineSeries>, indicator_host: IndicatorHost, base_ticker: TickerInfo, ... }.
+- :424 fn indicator_frame(&self, index, time, trade_data_enabled) -> IndicatorFrame: reads open interest as-of (latest_at_or_before) and calls base_series.indicator_frame(index, time, open_interest, trade_data_enabled) (series.rs:1213).
+
+CHANGE
+- New field venues: Option<VenueDelta> (new) on KlineData.
+- Initialise None where KlineData is built (its constructor).
+- pub fn configure_venues(&mut self, tickers: &[TickerInfo]) (new): builds VenueDelta with slots 1..3 from tickers (max 3). Connect state comes from the pane path (T12.11), not from here. Drops the old one when the list changes.
+- indicator_frame: after the frame is built, frame.venues = venues.map(|v| v.values(bar, now)) (new field on IndicatorFrame, see T12.5). Slot 0 (base) is not fed by venue trades; its delta comes from the base series bars, read in values().
+
+ALGORITHM
+1. configure_venues: for each ticker i in 1..: slots[i] = VenueSeries { instrument, empty bars, live: [], quiet: [], last_seen: None }.
+2. On each frame: values(bar, now). now is the caller's time (replay time in replay). No wall clock inside data/ (trap 3).
+
+EDGE CASES
+- No venues: venues None, values all None, configured = 1.
+
+
+DO NOT CHANGE
+- The base series and its open interest path.
+
+::end
+::node T12.5
+type: file_change
+path: indicator-engine/src/frame.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :168 enum FrameField.
+- :308 struct IndicatorFrame { index, time, basis, instrument, chart, open_interest (:314), series_inputs (:315) }.
+- :358 match arm ChartDelta; :376 arm OpenInterest.
+
+CHANGE
+- New struct VenueFrame (new) { pub delta: [Option<f64>; 4], pub volume: [Option<f64>; 4], pub total_delta: Option<f64>, pub known: i64, pub configured: i64 } (derive Debug, Clone, PartialEq).
+- IndicatorFrame gets venues: Option<VenueFrame> (new). Every constructor site must set it (same list as T11.5: runtime.rs:828, series.rs:1229, scripting.rs:1670, tests/bundled_indicators.rs:125 and :884). Set None.
+- FrameField gets new variants (new): VenueDelta1..VenueDelta4, VenueVolume1..VenueVolume4, VenueTotalDelta, VenueKnown, VenueConfigured.
+- Match arms: optional_float on the right field; known and configured as Int.
+
+ALGORITHM
+- Lookup O(1). VenueFrame is small and Copy-friendly; store it inline.
+
+EDGE CASES
+- venues None: all Option fields None. known = 0, configured = 0.
+
+
+DO NOT CHANGE
+- Existing fields and variants.
+
+::end
+::node T12.6
+type: file_change
+path: indicator-engine/src/parser/compiler/expressions.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :467 "chart.delta" => FrameField::ChartDelta (Float). :491 "open_interest" => FrameField::OpenInterest (Float). :518 and :540 requirement sets.
+
+CHANGE
+- Add names (new): "venue.delta_1" .. "venue.delta_4" (Float), "venue.volume_1" .. "venue.volume_4" (Float), "venue.total_delta" (Float), "venue.known" (Int), "venue.configured" (Int). Map to the new FrameField variants.
+- Requirement match (:518, :540): any Venue* variant sets requirements.venues = true (new flag).
+- Slot 1 is the base instrument. Slots 2 to 4 are extras 1 to 3.
+
+ALGORITHM
+- Exact-name lookup, same as open_interest.
+
+EDGE CASES
+- Script uses venue.* on a chart with no extras: all na values, script still loads.
+
+
+DO NOT CHANGE
+- Existing names.
+
+::end
+::node T12.7
+type: file_change
+path: indicator-engine/src/parser/compiler/metadata.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :368 name table ("open_interest" => FrameField::OpenInterest). :391 requirement match (OpenInterest sets requirements.open_interest).
+
+CHANGE
+- Same names as T12.6 at :368.
+- :391: Venue* variants set requirements.venues = true.
+- Requirements struct gets venues: bool (new), default false.
+
+ALGORITHM
+- Same as open_interest.
+
+EDGE CASES
+- Script without venue.* leaves the flag false. No VenueDelta is created and no extra stream opens. Bubbles and other charts are unchanged.
+
+
+DO NOT CHANGE
+- Other requirement flags.
+
+::end
+::node T12.8
+type: file_change
+path: data/src/chart/kline/indicators/core/input.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- Enum IndicatorInputSource { Klines, DirectionalVolume, Trades, OpenInterest } (about :52). id() about :66-72.
+
+CHANGE
+- Add IndicatorInputSource::Venues (new), id() "venues".
+
+ALGORITHM
+- none.
+
+EDGE CASES
+- Unknown ids in saved layouts must not break load (check presentation.rs:594 source parser).
+
+
+DO NOT CHANGE
+- The four existing variants.
+
+::end
+::node T12.9
+type: file_change
+path: src/screen/dashboard/pane/state.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :767 pub fn ingest_live_trades(&mut self, stream, buffer, update_t, meta, min_active_generation) -> bool. Calls validate_common (returns Err reject), then uses last_trade_sequences keyed by inst_id, and unresolved_trades for gap pauses. Snapshot coverage resets the chain.
+
+CHANGE
+- At the top of ingest_live_trades: if the stream's instrument_id is not the base instrument of this pane (self.stream_pair() / data base ticker), route to content.ingest_venue_trades(stream, buffer, update_t) and return true. Skip validate_common, the sequence chain and the pause (V1).
+- Keep the existing path unchanged for base trades.
+
+ALGORITHM
+1. base = self base TickerInfo (see :1300 stream_pair).
+2. if stream.ticker_info().instrument_id() != base.instrument_id(): content.ingest_venue_trades(...); return true.
+3. else: existing body.
+
+EDGE CASES
+- Extra stream for a ticker that is also the base (user picks the same coin): match_candidates rejects it. Also skip here.
+- Replay: extra streams are not in replay sources. Ignore.
+
+
+DO NOT CHANGE
+- The base path and its sequence rules.
+
+::end
+::node T12.10
+type: file_change
+path: src/screen/dashboard/pane/content.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :353 pub fn ingest_live_trades(&mut self, stream, trades, update_t). Kline arm: chart.apply_data(DataUpdate::LiveTrades { ticker_info, trades }).
+
+CHANGE
+- New fn ingest_venue_trades(&mut self, stream: &StreamKind, trades: &[Trade], update_t) (new). For Kline { chart: Some(chart) } call chart.ingest_venue_trades(stream.ticker_info(), trades) (new method on the kline chart, which forwards to KlineData.venues).
+- Other content kinds: no-op.
+
+ALGORITHM
+1. Find the slot index for stream.ticker_info().instrument_id() in venues.slots (1..3).
+2. on_trades(slot, trades, size_in_quote from the base's volume unit: volume_size_unit() == Quote).
+3. on_message(slot, update_t) for the silence rule.
+
+EDGE CASES
+- Slot not found (venue removed while a batch was in flight): drop the batch.
+
+
+DO NOT CHANGE
+- The base LiveTrades path.
+
+::end
+::node T12.11
+type: file_change
+path: src/screen/dashboard/pane/content/kline.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- :117 pub struct KlineChart. :2513 reconcile_data_requirements. :2587-2600 data requirement inputs. :3449 desired_streams: base Trades first, then kline streams, then study streams, then ladder depth.
+
+CHANGE
+- desired_streams: after the ladder block, push StreamKind::Trades for each extra venue ticker (resolved TickerInfo). This keeps the base's stream order unchanged.
+- reconcile_data_requirements: when extra_venues changes, call data.configure_venues(&tickers). Re-subscribe the streams (the pane already diffs desired_streams).
+- Connect is reported today on the first accepted batch: src/screen/dashboard/pane/state.rs:429 mark_live_connected_on_ingest(stream), called from the ingest paths (for example :649, :725, :763). For an extra stream, call on_connected(slot, batch time) there, once per connection (the first batch after a disconnect).
+- Disconnect is reported at src/screen/dashboard/pane/state.rs:414 mark_live_disconnected(stream: Option<&StreamKind>), and at the dashboard level src/screen/dashboard.rs:3214 mark_live_disconnected(main_window, scope, generation). For an extra stream, call on_disconnected(slot, now) in the pane function at :414.
+
+ALGORITHM
+1. On settings change: resolve Ticker -> TickerInfo; drop unresolved with a notice; configure_venues.
+2. desired_streams includes the extra trades streams.
+3. Stream status: first accepted batch -> on_connected(slot, batch time) via state.rs:429. Disconnect -> on_disconnected(slot, now) via state.rs:414.
+
+EDGE CASES
+- Base chart pauses (gap): extras keep running (they are independent).
+- Extra venue changes while replay is on: no subscription; values Unknown.
+
+
+DO NOT CHANGE
+- Base stream order and ladder subscription.
+
+::end
+::node T12.12
+type: file_change
+path: src/screen/dashboard/pane/content/kline/layout.rs
+action: change
+source: T12
+content:
+CODE TODAY
+- About :340-375: match on IndicatorInputSource that sets DataRequirements. :350-355 handles Trades and OpenInterest.
+
+CHANGE
+- DataRequirements gets venues: bool (new). IndicatorInputSource::Venues sets it. Also set it when the script flag requirements.venues (T12.7) is true.
+
+ALGORITHM
+- Same as open interest. Venues do not require the base trades stream (base trades are already on for bubbles or footprint).
+
+EDGE CASES
+
+
+
+::end
+::node T12.14
+type: file_change
+path: data/indicators/sources/venue-delta.ind
+action: new
+source: T12
+content:
+CODE TODAY
+new file. Model: data/indicators/sources/cumulative-volume-delta.ind (indicator(...), display(...), format(...), plot(...), style(...), mark(...)).
+
+CHANGE
+- Sketch: indicator("Venue delta", id = "core.venue-delta", sourceable = true, ...); plot(venue.delta_1 .. venue.delta_4) with titles Base, V2, V3, V4; plot(venue.total_delta) as Total; legend text from venue.known and venue.configured ("known 2 of 3"). Plot style dashed when known < configured, if the style grammar allows; else text only.
+- No ta.cum: values are per bar.
+
+ALGORITHM
+- Each plot is na for an Unknown venue. A gap is drawn, never a zero line.
+
+EDGE CASES
+- Zero delta: shown as 0 (Known). Different from Unknown (na).
+
+
+DO NOT CHANGE
+- format() and mark() conventions.
+
+::end
+::node T12.tests
+type: tests
+title: Venue delta tests
+content:
+T1. venue_delta.rs. Base connected for a full bar, buys 100 USD and sells 40 USD on slot 0: value_at gives +60 (by feeding base through the same helper in a test).
+T2. venue_delta.rs. Slot 1 connected at 10:00:30, bar 10:00 to 10:01 (1 min). That bar is Unknown; the next bar (10:01) is Known after its trades.
+T3. venue_delta.rs. Silence of 61 s in the middle of an open bar (last_seen 61 s before now): that bar is Unknown.
+T4. venue_delta.rs. One unknown-side trade in a bar: that bar is Unknown; the bar before is Known.
+T5. venue_delta.rs. Deltas +5, +3, -2 for three venues: total +6, known 3, configured 3. Deltas +5 and -5 with the base: total 0, known 2.
+T6. venue_delta.rs. One known venue only, and configured 3: total is the one delta, known 1, configured 3 (partial mark).
+T7. venue_delta.rs. match_candidates: "1000PEPE" and "PEPE" with the same quote are not matched. "BTCUSDT" with contract size 0.01 vs 1.0 is not matched. "BTCUSDT" and "BTCUSDC" with the same contract size: matched only if both quotes are USDT or USDC (both are, so matched).
+T8. venue_delta.rs. Trades for base and an extra fed in any order: identical bars.
+T9. pane/state.rs (test). An extra stream batch with a sequence number that would be a gap: the base chart is not paused and the base sequence chain is unchanged.
+T10. venue_delta.rs. Bar count cap: 2,001 bars fed: oldest dropped, the time of the dropped bar is Unknown.
+T11. kline.rs or studies.rs (test). Old saved settings with no extra_venues load with an empty list. Four saved entries load as the first three.
+
+::end
+::node T12.done
+type: acceptance
+title: Several exchanges done when
+content:
+DONE WHEN
+- cargo test passes for data, indicator-engine and the app crate. Clippy with no warnings. No function over 16 arguments.
+- Base chart with no extras: no change in behaviour, same streams in the same order (check the stream list in a test).
+- A layout saved before this change loads.
+- ON SCREEN (demo market): demo mode has no live venues. Show the state: open a chart, add Venue delta, the legend says "no other exchange set" and the plot is empty (no zero line).
+- ON SCREEN (live, owner): open a BTC chart on Binance linear, open venue settings, tick BTCUSDT on Bybit linear and OKX linear, save. Legend shows "known 3 of 3" after the first full bar. Disconnect the Bybit cable (or block the host for 2 minutes): Bybit line goes to gap, legend "known 2 of 3", total still shows.
+- LIVE CHECK (owner only): for 1 hour, Binance and Bybit delta per 1 min bar agree in sign on at least 70% of bars where both are Known (a rough sanity check, not a proof). Compare the volume of one bar with the exchange's own candle volume within 2%.
+ROLLBACK
+- Remove the venue settings (empty list): venues dropped, extra streams closed. No stored data changes beyond the empty list. Revert the commit to drop the new .ind and frame fields; a layout that named the venue indicator shows it as missing.
+SETTINGS AND SAVED FILES
+- New saved field: extra_venues (list of Ticker, max 3, serde default empty) in the chart's study/settings block (data/src/chart/kline/studies.rs). Old files load.
+- No change to paper journal fields or config checksum (no new field in config or companion state).
+- Orders: none on extra venues. Paper orders stay on the base instrument.
+
+::end

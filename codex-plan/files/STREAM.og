@@ -1,0 +1,247 @@
+::meta
+format: objectgraph-local-v1
+title: STREAM file assignments
+base: 1853a74
+::end
+::index
+STREAM-F01 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub.rs
+STREAM-F02 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/liquidations.rs
+STREAM-F03 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream.rs
+STREAM-F04 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream/golden.rs
+STREAM-F05 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream.rs
+STREAM-F06 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream/golden.rs
+STREAM-F07 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/golden.rs
+STREAM-F08 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream.rs
+STREAM-F09 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream/golden.rs
+STREAM-F10 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream.rs
+STREAM-F11 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream/golden.rs
+STREAM-F12 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream.rs
+STREAM-F13 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream/golden.rs
+STREAM-F14 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/hub/venue_stream.rs
+STREAM-F15 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs
+STREAM-F16 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/binance.txt
+STREAM-F17 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt
+STREAM-F18 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/hyperliquid.txt
+STREAM-F19 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/mexc.txt
+STREAM-F20 | procedure | codex | plan | projects/flowsurface-snapshot/exchange/tests/golden/okex.txt
+::end
+::node STREAM-F01
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+shared venue_stream module is exported and all venue modules resolve
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F02
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/liquidations.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+liquidation stream still compiles and its unit tests pass
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F03
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+run Binance unit/golden tests for subscribe, parse, snapshots, depth, trades and klines
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F04
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/binance/stream/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+generated deterministic transcript matches golden/binance.txt
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F05
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+run Bybit unit/golden tests for trade, depth, kline and missing-snapshot behavior
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F06
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/bybit/stream/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+generated deterministic transcript matches golden/bybit.txt
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F07
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+fixture recording/check helpers preserve subscriptions and normalized message output
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F08
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+run Hyperliquid unit/golden tests for supported channels and message parsing
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F09
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/hyperliquid/stream/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+generated deterministic transcript matches golden/hyperliquid.txt
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F10
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+run MEXC unit/golden tests covering trade, depth, kline, snapshot and parsing paths
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F11
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/mexc/stream/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+generated deterministic transcript matches golden/mexc.txt
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F12
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+run OKX unit/golden tests for trade, depth, kline and depth-hole behavior
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F13
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/okex/stream/golden.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+generated deterministic transcript matches golden/okex.txt
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F14
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/hub/venue_stream.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+cargo test --locked -p flowsurface-exchange validates shared connection, subscription, dispatch and channel behavior
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F15
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/src/adapter/ws.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+exchange crate test build confirms transport interface compatibility
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F16
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/binance.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+exact golden comparison passes
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F17
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/bybit.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+exact golden comparison passes
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F18
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/hyperliquid.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+exact golden comparison passes
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F19
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/mexc.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+exact golden comparison passes
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node STREAM-F20
+type: procedure
+requires: OPEN-STREAM
+content:
+path | projects/flowsurface-snapshot/exchange/tests/golden/okex.txt
+action | check
+worker | gpt-5.6-luna
+previous writer | none
+exact golden comparison passes
+Verify under STREAM acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

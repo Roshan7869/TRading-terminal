@@ -1,0 +1,115 @@
+::meta
+format: objectgraph-local-v1
+title: T06 file assignments
+base: 1853a74
+::end
+::index
+T06-F01 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/ticket_panel.rs
+T06-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+T06-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper.rs
+T06-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/order_lines.rs
+T06-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+T06-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T06-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+T06-F08 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/config/state.rs
+T06-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/tests/paper_risk.rs
+::end
+::node T06-F01
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/ticket_panel.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T06.1 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F02
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/orders.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T01-F04
+Use T06.2 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F03
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/data/src/paper.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T01-F03
+Use T06.3 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F04
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/order_lines.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T06.4 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F05
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T06.5 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F06
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T02-F04
+Use T06.6 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F07
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/paper_desk.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T02-F05
+Use T06.7 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F08
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/data/src/config/state.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T02-F02
+Use T06.8 in parts/T06-order-panel-chart-orders.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T06-F09
+type: procedure
+requires: OPEN-T06
+content:
+path | projects/flowsurface-snapshot/data/tests/paper_risk.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Exercise replace, cancel, stop-limit and stale instrument in paper risk tests.
+Verify under T06 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

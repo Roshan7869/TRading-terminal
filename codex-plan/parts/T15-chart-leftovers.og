@@ -1,0 +1,306 @@
+::meta
+format: objectgraph-local-v1
+title: T15 chart leftovers: footprint row hover, two imbalance colours, study preview and apply, preset history, range profile delta and totals
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 2
+needs: T03
+::end
+::node T15
+type: part
+title: Finish the footprint, study and drawing gaps left after PR 33 and PR 34 (terminal workflow review gaps 9, 14, and old PR 3 items).
+size: M
+files: data/src/chart/kline.rs, src/widget/chart/kline/footprint.rs, src/screen/dashboard/pane/content/kline/settings.rs, src/widget/study_configurator.rs, src/screen/dashboard/pane/content/kline/studies.rs, data/src/layout/presets.rs, src/widget/chart/kline/drawing/profiles.rs
+content:
+WHAT THE TRADER GETS
+Point at one price row of a footprint and see its bid, ask, delta, share of the bar and whether it is an imbalance. Tell the buy and sell imbalance colours apart. Change study settings, look at a preview, then Apply or Cancel. Keep the last five versions of a preset. Draw a range that shows volume and signed delta side by side with totals.
+
+ON MAIN TODAY (checked at 1b51340)
+- Bar-level hover only: FootprintHoverReadout (src/widget/chart/kline/footprint.rs:2716), from_summary at 2724: bar delta, high, low. No row readout.
+- One imbalance colour: FootprintImbalanceConfig.color (data/src/chart/kline.rs:216). Marker colour control in settings.rs footprint_imbalance_section (src/screen/dashboard/pane/content/kline/settings.rs:1372).
+- Per-bar volume, delta and delta % table already exists as a study: data/indicators/sources/bar-statistics.ind (table view, columns V, Delta V, Delta %) and bar-analysis.ind. The footprint preset adds it (src/screen/dashboard/preset.rs:218-238 uses core.bar-statistics); the coordinator reports PR 33 as the source. So no strip is planned here.
+- Last session POC and value area carried to the current bar already exist (PR 33): VolumeProfile painting in src/widget/chart/kline/studies/volume_profile.rs (period loop around lines 846-930: value area lines run to the right edge for the latest period; POC drawn per period in the same file, lines 594-660). Developing lines for the current period: src/widget/chart/kline/studies/developing.rs. Nothing to add.
+- Study legend collapsed form is already one line: a single "Studies" row with a count badge and expand, visibility and close controls (src/widget/chart/kline/chrome/legend.rs:224-270 build_study_legend_layout, fill_study_legend at 1198). Expanded form lists one row per study. No compact mode needed.
+- VWAP bands 1, 2 and 3 exist for a drawn anchored VWAP (data/src/chart/kline/drawing.rs:50 VwapBands; src/widget/chart/kline/drawing/profiles.rs:359-370). Session anchor is in T19.
+- Range profile exists: DrawingTool::RangeProfile (data/src/chart/kline/drawing.rs:111), volume bars with classified and unknown split (profiles.rs:195-230). No delta column and no totals row.
+- Study settings apply at once. No preview, no Apply, no Cancel (study_configurator.rs view at :28; studies.rs update_configurator at :646).
+- Presets: Command::Save overwrites settings (data/src/layout/presets.rs:93-94). No history.
+
+GAP
+1. No row hover: bid, ask, delta, share, imbalance flags.
+2. One imbalance colour.
+3. Study changes cannot be previewed or cancelled.
+4. Presets keep no earlier version.
+5. Range profile has no delta side or totals.
+
+DECISIONS
+- Row hover: a new readout for the row under the cursor. Row values come from the same group and rounding as the painted cell. Shown above the existing bar lines. No row, no row line (never zero).
+- Two colours: buy_color and sell_color are Option, default None (= the old single colour). New charts get Success and Danger colours where new charts are created (src/screen/dashboard/preset.rs and workspace_presets.rs). Saved charts keep their colour.
+- Study settings: a draft copy lives in the pane while the configurator is open. Preview draws the draft. Apply writes it as one ChartCommand. Cancel drops the draft. Closing without Apply counts as Cancel.
+- Presets: keep the last 5 earlier versions of each preset. A Save pushes the old settings first. Restore is a new Command.
+- Range profile: add a signed delta bar per level on the right, and a totals line under the box. Volume stays on the left.
+
+OUT OF SCOPE
+- Trade-size filter and trade-count mode for profiles: moved to T19.
+- Bubble amounts beside footprint cells: moved to T19.
+- VWAP session anchor: moved to T19.
+- Real-money orders: none.
+::end
+
+::node T15.1
+type: file_change
+path: data/src/chart/kline.rs
+action: change
+source: old PR 3 (data file), gap 14
+content:
+CODE TODAY
+- pub struct FootprintImbalanceConfig at line 207 (fields show, threshold_percent, ignore_zeros, min_volume_percent, min_stacked_levels, color at 216). Derives include serde with #[serde(default)] on the struct.
+- impl Default for FootprintImbalanceConfig at 219.
+- impl FootprintImbalanceConfig: with_show, with_threshold_percent, with_ignore_zeros, with_color, min_volume, stacked_imbalance_config.
+- pub struct FootprintConfig at 290 (visible, cluster_kind, cluster_scaling, imbalance, poc, signals). impl Default at 299.
+
+CHANGE
+- FootprintImbalanceConfig gains (new):
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buy_color: Option<ThemeColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sell_color: Option<ThemeColor>,
+- New methods: with_buy_color(self, Option<ThemeColor>) -> Self; with_sell_color(self, Option<ThemeColor>) -> Self.
+
+ALGORITHM
+1. Load a saved chart with no buy_color or sell_color key: both None, colour is the old one.
+2. Save a default chart: the new keys are not written (skip_serializing_if), so saved files do not change in size or content.
+3. with_buy_color(None): stores None, never a zero colour.
+
+DO NOT CHANGE
+- The meaning of color, threshold_percent, ignore_zeros, min_volume_percent, min_stacked_levels.
+::end
+
+::node T15.2
+type: file_change
+path: src/widget/chart/kline/footprint.rs
+action: change
+source: old PR 3 (row readout, two colours), gap 9 of the workflow review
+content:
+CODE TODAY
+- struct FootprintImbalance<'a> at 213: fields footprint, price, tick_size, threshold_percent, ignore_zeros, min_volume, color.
+- FootprintImbalance::new at 224 takes 7 arguments; sides(sell_qty, buy_qty) at 244.
+- fn draw_footprint_cluster_row at 1005; imbalance parameter at 1018; sides computed at 1021-1023; fills use imbalance.color at 1099 and 1108.
+- fill_footprint_overlay at 2011; imbalance built at 2062-2067 with imbalance.color at 2067; zone colour call at 2232-2239.
+- fill_hover_delta_tooltip at 2493; FootprintHoverReadout::from_summary at 2592; zone_at_cursor used at 2593.
+
+CHANGE
+- FootprintImbalance: color replaced by buy_color: iced::Color and sell_color: iced::Color.
+- FootprintImbalance::new takes 8 arguments (adds one colour). Clippy limit 16: fine.
+- draw_footprint_cluster_row: sell fill uses sell_color when sides.sell; buy fill uses buy_color when sides.buy.
+- fill_footprint_overlay: resolve both colours: buy = resolve(config.buy_color.unwrap_or(config.color)); sell = resolve(config.sell_color.unwrap_or(config.color)). The zone tuple at 2232-2239 carries both.
+- New struct FootprintRowReadout (new): price, bid (f64), ask (f64), delta (f64), total (f64), share: Option<f64>, buy_imbalance: bool, sell_imbalance: bool, poc: bool.
+- New fn row_under_cursor(scene: &Scene, point: &<the series point at the cursor bar, as used by fill_hover_delta_tooltip>, cursor_y_plot: f32, tick: PriceStep, imbalance_config: &FootprintImbalanceConfig) -> Option<FootprintRowReadout> (new). Argument count: 5.
+- fill_hover_delta_tooltip: when row_under_cursor is Some, draw two lines above the existing bar lines: "price | bid x ask | delta" and "Buy imbalance / Sell imbalance / nothing, then POC, then share of bar". Panel height grows by 2 lines plus gap.
+
+ALGORITHM (row_under_cursor)
+1. ratio = scene.primary_value_ratio_at_plot_y(cursor_y_plot).
+2. (lo, hi) = scene.primary_domain_display_values().
+3. display = lo + (hi - lo) * ratio.
+4. value = if the scene is in percent or log space, or a display override is set: scene.primary_display_to_value(display); else display.
+5. If value is not finite: return None.
+6. price = Price::from_f32(value).round_to_step(tick). Same rounding as painted rows.
+7. group = point.footprint.trades.get(&price). If None: return None.
+8. bid = group.sell_qty as f64; ask = group.buy_qty as f64.
+9. total = bid + ask; delta = ask - bid.
+10. bar_total = point.footprint.bar_delta_summary().total_qty as f64. share = Some(total / bar_total) if bar_total > 0, else None.
+11. min_vol = imbalance.min_volume(point.footprint.mean_row_volume(tick)).
+12. sides = FootprintImbalance::new(footprint, price, tick, threshold, ignore_zeros, min_vol, colour, colour).sides(bid, ask). Colours are not used here; pass the buy colour twice.
+13. poc = point.footprint.poc_price() == Some(price).
+14. Return Some(FootprintRowReadout {..}).
+15. Edge: event_count is 0 for the bar: show "-" in place of delta and share; no imbalance text.
+16. Edge: bar_total is 0: share None, not shown.
+
+DO NOT CHANGE
+- sides() logic (diagonal test, min_volume, ignore_zeros) and everything it calls.
+- The bar tooltip text, position logic and FootprintHoverReadout.
+- The stacked zone computation (footprint.rs:594-610).
+::end
+
+::node T15.3
+type: file_change
+path: src/screen/dashboard/pane/content/kline/settings.rs
+action: change
+source: old PR 3 (settings UI), gap 14
+content:
+CODE TODAY
+- enum Message at line 338.
+- fn footprint_section(config: FootprintConfig) at 1270.
+- fn footprint_imbalance_section(config, trade_data_enabled, theme_accents) at 1372: toggle "Imbalance", threshold, ignore zeros, min volume (1413), stacked rows, marker colour picker.
+- Handler for FootprintImbalanceConfigChanged near 2240 (it maps to ChartCommand::SetFootprintImbalanceConfig in kline.rs).
+
+CHANGE
+- Message gains: FootprintBuyColorChanged(Option<ThemeColor>), FootprintSellColorChanged(Option<ThemeColor>) (new).
+- footprint_imbalance_section: after the marker colour, two rows "Buy marker colour" and "Sell marker colour". Each uses the existing theme colour control. A "Same as marker" choice sends None.
+
+ALGORITHM
+1. Buy colour pick Some(c): with_buy_color(Some(c)). "Same as marker": with_buy_color(None).
+2. Disable the two colour rows when trade_data_enabled is false (as the other imbalance controls).
+
+DO NOT CHANGE
+- Existing imbalance controls and their messages.
+::end
+
+::node T15.4
+type: file_change
+path: src/widget/study_configurator.rs
+action: change
+source: gap 14 of the workflow review (preview, apply, cancel)
+content:
+CODE TODAY
+- pub fn view(study: KlineStudy, basis, theme_accents, tab, auto_status) -> Option<Element<'static, KlineStudy>> at line 28. It emits a full KlineStudy on each change.
+- Helpers: study_setting (57), study_setting_with_title (67), volume_profile_color_section (81), poc_line_controls (198), big_trades_color_settings (281).
+- No Preview, Apply or Cancel buttons in this file. The only "Apply" buttons on main are in other screens (strategy_link.rs:1682, network_editor.rs:866).
+
+CHANGE
+- view gains a draft-aware header: three buttons "Preview", "Apply", "Cancel" (new), shown only when the study has changed since it was opened (dirty flag from the caller).
+- New enum ConfiguratorAction { Preview, Apply, Cancel } (new).
+- Each control still emits a KlineStudy message; the caller stores it as the draft.
+- view signature gains draft_dirty: bool (new). Argument count: 6. Under the limit of 16.
+
+ALGORITHM
+1. Opened: draft = committed study. dirty = false.
+2. A control change: draft = new study; dirty = true. Chart does NOT change yet.
+3. Preview: the chart draws the draft (the caller passes it to the widget). Committed stays. dirty stays true.
+4. Apply: committed = draft; one ChartCommand is sent; dirty = false.
+5. Cancel: draft = committed; dirty = false; the chart draws committed again.
+6. Close without Apply: same as Cancel.
+7. Edge: the study is removed by another action while the panel is open: Cancel is the only action that works; show "This study was removed".
+
+DO NOT CHANGE
+- The controls and their messages, except that their results go to the draft.
+::end
+
+::node T15.5
+type: file_change
+path: src/screen/dashboard/pane/content/kline/studies.rs
+action: change
+source: gap 14 of the workflow review
+content:
+CODE TODAY
+- fn apply(...) at 584; fn update_configurator(study) at 646 (returns Option<StudyCommand>); fn apply_set(studies, basis) at 656; fn remember_configs at 712.
+- struct with legend_expanded: bool at line 56.
+
+CHANGE
+- New field draft: Option<KlineStudy> (new), set while a configurator is open. Serde: not saved (runtime only). Not part of StudySnapshot.
+- update_configurator stores into draft instead of committing.
+- New fn commit_draft(&mut self, basis) -> Option<StudyCommand> (new): calls apply_set with the draft.
+- New fn discard_draft(&mut self) (new).
+- fn active() and snapshot() read committed state only. Preview is shown through a separate read: fn preview_study(&self) -> Option<&KlineStudy> (new).
+
+ALGORITHM
+1. update_configurator(study): draft = Some(study). Return None (no command).
+2. commit_draft: take draft; if none, return None; apply_set(draft); draft = None; return the command.
+3. discard_draft: draft = None.
+4. Edge: basis changes while a draft is open: discard the draft.
+5. Edge: draft equals committed: no command on commit.
+
+COST
+- One Option<KlineStudy> per pane. No frame cost.
+
+DO NOT CHANGE
+- apply_set and remember_configs (remembered configs per study family).
+- StudySnapshot and saved layouts.
+::end
+
+::node T15.6
+type: file_change
+path: data/src/layout/presets.rs
+action: change
+source: gap 14 of the workflow review (presets overwritten on save)
+content:
+CODE TODAY
+- Command enum at line 11: Create, Save { id, settings }, Rename, Duplicate, Remove, Reorder.
+- Library struct at line 6; update(command) at 85; Save handled at 93-94: self.get_mut(id)?.settings = settings.normalized_preset().
+- The preset entry type (ChartPreset) holds name and settings.
+
+CHANGE
+- ChartPreset gains history: Vec<SettingsSnapshot> (new), #[serde(default, skip_serializing_if = "Vec::is_empty")]. Most recent last. Max PRESET_HISTORY = 5 (new const).
+- Save: before overwriting, push the old settings to history; drop the oldest when over 5.
+- New Command::Restore { id, index } (new) that sets settings from history[index] and pushes the current settings (so restore is undoable).
+
+ALGORITHM
+1. Save(id, new): old = entry.settings; entry.history.push(old); while history.len() > 5: remove(0); entry.settings = new normalized.
+2. Save with the same settings: no history push (equal check).
+3. Restore(id, index): if index >= len: Err("No such version"). Else push current, set settings = history[index].
+4. Remove(id): drops the history with the entry.
+5. Duplicate: copies settings; history is empty in the copy.
+6. Edge: a file saved before this change: history empty by serde default.
+
+COST
+- 5 snapshots per preset in memory and on disk. Snapshot size is one settings struct (small).
+
+DO NOT CHANGE
+- Name uniqueness rules (unique_name), Rename, Reorder.
+- normalized_preset.
+::end
+
+::node T15.7
+type: file_change
+path: src/widget/chart/kline/drawing/profiles.rs
+action: change
+source: gap 14 of the workflow review (composite range)
+content:
+CODE TODAY
+- Range profile drawing in this file: bars from distribution levels at lines 195-230, classified and unknown split (classified_px, unknown_px). Total volume per level: level.total_qty() (line 210).
+- ProfileLevel has delta_qty() and abs_delta_qty() (data/src/chart/kline/studies/volume_profile.rs:418-434). DeltaProfile exists (volume_profile.rs:575).
+- No delta side and no totals text.
+
+CHANGE
+- Right side of the range profile: one bar per level for signed delta (delta_qty), colour buy for positive, sell for negative, same scale across levels: max of abs_delta_qty.
+- Totals: under the range box, one line: "Vol {total} | Δ {signed delta} | Buy {buy} | Sell {sell}". Uses distribution.total_volume(), total_delta(), total_buy_qty(), total_sell_qty() (volume_profile.rs:457-484).
+
+ALGORITHM
+1. If the distribution is empty: draw nothing.
+2. delta_scale = max(abs_delta_qty) over levels, floor 1 unit (avoid divide by zero).
+3. Delta bar length = width_right * abs_delta_qty / delta_scale.
+4. Totals line: format with the same number format as the drawing labels.
+5. Edge: all deltas zero: draw no delta bars; the total line still shows Δ 0.
+
+COST
+- One extra pass over levels, already computed for the left side.
+
+DO NOT CHANGE
+- The volume bars on the left, their colours and the value area shading.
+::end
+
+::node T15.tests
+type: tests
+source: T15
+content:
+1. Row hover. Footprint with a bar whose row at 100 has sell 2 and buy 6. Hover the row at 100. Expect bid 2, ask 6, delta +4, total 8, share 8 / bar total. Files: src/widget/chart/kline/footprint.rs tests. Fails on main: yes.
+2. Empty row. Cursor on price 101 with no group. Expect None; only the bar lines show. Files: footprint.rs tests. Fails on main: yes.
+3. Zero bar. Bar with event_count 0. Expect "-" for delta and no share. Files: footprint.rs tests. Fails on main: yes.
+4. Two colours. Config with sell_color Some(red), buy_color None, colour blue. Sell marker uses red; buy marker uses blue. Files: data/src/chart/kline.rs tests. Fails on main: yes.
+5. Old chart loads. A JSON chart saved on main (no buy_color, no sell_color) loads with both None. Files: data/src/chart/kline.rs tests. Fails on main: no (guard).
+6. Default save unchanged. A default FootprintConfig serialised has no buy_color or sell_color keys. Files: data/src/chart/kline.rs tests. Fails on main: no.
+7. Study draft. Open configurator, change one value: chart unchanged. Cancel: draft cleared, no command. Apply: one command, committed = draft. Files: src/screen/dashboard/pane/content/kline/studies.rs tests. Fails on main: yes.
+8. Preset history. Save a preset 6 times with different settings: history length 5, oldest dropped. Restore index 0: settings equal the first saved version; history gains the current one. Files: data/src/layout/presets.rs tests. Fails on main: yes.
+9. Preset file from main. A preset JSON without history loads with an empty history. Files: data/src/layout/presets.rs tests. Fails on main: no (guard).
+10. Range delta. Levels with delta +4 and -2: the +4 bar is full scale, the -2 bar is half width; totals line reads "Δ +2". All deltas zero: no delta bars. Files: src/widget/chart/kline/drawing/profiles.rs tests. Fails on main: yes.
+::end
+
+::node T15.done
+type: acceptance
+source: T15
+content:
+DONE WHEN
+- All 10 tests in T15.tests pass. cargo test for the data and app crates, cargo clippy with no warnings, cargo fmt check.
+- On screen, demo market, Footprint workspace: hover a footprint row in the middle of a bar. The row line shows "price | bid x ask | delta" and the imbalance text appears when a side is marked. Move the cursor off the row: the line disappears.
+- On screen: change a study value, check the chart does not change. Press Preview: it changes. Press Cancel: it returns. Change again and Apply: it stays.
+- Live check (owner only): on a live Binance perpetual chart, pick a row in a 5 minute footprint and compare bid and ask with the exchange's own trade feed for that minute. Totals should match within the normal feed gaps. The owner decides if the match is acceptable.
+
+ROLLBACK
+- Revert the release. The new config fields are serde defaults; a rolled-back build ignores them (unknown keys are skipped by serde defaults). Presets keep their history field: an old build ignores it on load.
+
+SETTINGS AND SAVED FILES
+- New keys in the chart config: buy_color and sell_color (only written when set).
+- New key in each preset: history (only written when non-empty).
+- No change to the paper journal, the ledger, or any checksum. Confirm with a test that the paper checksum of an existing ledger is unchanged.
+::end

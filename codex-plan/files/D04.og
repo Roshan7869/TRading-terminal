@@ -1,0 +1,55 @@
+::meta
+format: objectgraph-local-v1
+title: D04 file assignments
+base: 1853a74
+::end
+::index
+D04-F01 | procedure | codex | plan | projects/flowsurface-snapshot/Cargo.toml
+D04-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+D04-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/paper.rs
+D04-F04 | procedure | codex | plan | projects/flowsurface-snapshot/README.md
+::end
+::node D04-F01
+type: procedure
+requires: OPEN-D04
+content:
+path | projects/flowsurface-snapshot/Cargo.toml
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Trial dev/test line-tables-only and no debug info with dev incremental on, then test incremental off. Keep a diagnostic profile. Preserve release math, assertions and panic behavior.
+Verify under D04 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D04-F02
+type: procedure
+requires: OPEN-D04
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Measure clean, no-op and ten incremental builds of one reproducible edit and restore the input before testing paper.
+Verify under D04 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D04-F03
+type: procedure
+requires: OPEN-D04
+content:
+path | projects/flowsurface-snapshot/data/src/paper.rs
+action | check
+worker | gpt-6-luna
+previous writer | none
+Run the same isolated cycle with a reproducible paper edit. Record target bytes after builds and tests, peak disk, peak RSS and elapsed time under fixed conditions.
+Verify under D04 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node D04-F04
+type: procedure
+requires: OPEN-D04
+content:
+path | projects/flowsurface-snapshot/README.md
+action | edit
+worker | gpt-6.1-sol
+previous writer | D03-F07
+Document the winning profile only if storage decreases and build time stays within baseline variation or improves. Include manual cache inspection and dry-run, with no cleanup on launch. Revert the profile and associated docs if rejected.
+Verify under D04 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

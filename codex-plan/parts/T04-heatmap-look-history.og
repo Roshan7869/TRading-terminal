@@ -1,0 +1,448 @@
+::meta
+format: objectgraph-local-v1
+title: T04 heatmap look (one warm size scale, thin rows, scale bar) and saved liquidity history
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 1
+needs: none
+::end
+::node T04
+type: part
+title: The liquidity heatmap uses one warm colour scale for size, so red and green mean buy and sell only, and the history of resting size is kept on disk so a reopened chart shows the past.
+size: L
+files: data/src/chart/kline/liquidity_grid.rs, data/src/chart/kline/liquidity_store.rs, data/src/chart/kline.rs, data/src/chart/heatmap.rs, src/screen/dashboard/pane/content/kline/liquidity.rs, src/widget/chart/kline/studies/liquidity.rs, src/widget/chart/heatmap/shaders/common.wgsl, src/widget/chart/heatmap/shaders/heatmap_tex.wgsl, src/widget/chart/heatmap/scene/uniform.rs, src/widget/chart/heatmap/scene/depth_grid.rs, src/widget/chart/heatmap/view.rs, src/widget/chart/heatmap/ui/overlay.rs, src/widget/chart/heatmap/ui/colour_scale.rs, src/screen/dashboard/pane/settings/heatmap.rs
+content:
+WHAT THE TRADER GETS
+Resting size in the heatmap is shown on one warm scale: dark blue at small size, through cyan, yellow and orange, to white-red at the largest. Green and red then mean buy and sell only, on the trades. A thin row style keeps many price rows readable when zoomed in. A small colour bar with three size labels sits by the chart, and the size of a cell shows on hover. Liquidity history is written to disk per symbol and per day, so when the trader opens a chart again the past resting size is there, with gaps left blank.
+
+ON MAIN TODAY
+- Book colours come from the theme: HeatmapPalette::from_theme (src/widget/chart/heatmap/scene/depth_grid.rs:1130-1165) sets bid_rgb to palette.success.strong and ask_rgb to palette.danger.strong. Buy and sell (trades) are palette.success.base and palette.danger.base (same function). The shader uses bid_rgb and ask_rgb for resting size (src/widget/chart/heatmap/shaders/heatmap_tex.wgsl, fs_main, bid_t and ask_t around lines 80-96, then c = ask_rgb * ask_a and blend with bid_rgb).
+- The shader already has a size curve: t = clamp(qty / denom, 0, 1) ^ curve, with curve in params.depth.w. Default 0.5 (src/widget/chart/heatmap/scene/uniform.rs:37 and test at :246). Denom is set by set_depth_denom (uniform.rs:116) from the DepthNormCache in src/widget/chart/heatmap/view.rs (QuantileSketch at :803; 97th percentile scale, O06 already on main).
+- Shared uniform: ParamsUniform (uniform.rs:13-27) and struct Params in src/widget/chart/heatmap/shaders/common.wgsl (lines 8-17). Other shaders read the same struct.
+- Chart layer (kline liquidity study): src/widget/chart/kline/studies/liquidity.rs paints each closed cell with base = palette.success.base (bid) or palette.danger.base (ask) and alpha = opacity * shade / SHADE_MAX (SHADE_MAX = 15 in data/src/chart/kline/liquidity_grid.rs:19). Shade is computed in LiquidityGrid::view (data/src/chart/kline/liquidity_grid.rs:299).
+- Row size: heatmap rows are DEFAULT_ROW_H_WORLD = 0.04 (src/widget/chart/heatmap/scene/cell.rs:13). Rows are merged (steps_per_y_bin) when they are smaller than MIN_ROW_PX = 1.0 (cell.rs:2; view.rs:720-727). Nothing caps the row height when zoomed in: rows grow with zoom.
+- Trade bubbles use palette.buy_rgb and sell_rgb (src/widget/chart/heatmap/instance.rs:302 and :313). These stay.
+- Liquidity history: LiquidityGrid is in memory only. Its header says it "is never written to disk" (data/src/chart/kline/liquidity_grid.rs:2). Structs: Cell { row: i64, bid: f32, ask: f32 } (:97); ClosedColumn { index: i64, seen_ms: u64, cells: Vec<Cell> } (:111); LiquidityGrid (:134) with closed: VecDeque<ClosedColumn>, open: Option<OpenColumn>, MAX_COLUMNS = 2_000 (:15). record (:229), view (:299). Grid has serde derives only on enum HeatContrast (:38) and nothing that is written.
+- Chart layer owner: LiquidityLayer (src/screen/dashboard/pane/content/kline/liquidity.rs:60; new at :78 with LiquidityGrid::new(column_ms_for_bar(bar_ms), ...)). ingest_live (:170), ingest_replay (:251).
+- Standalone heatmap pane: stores HistoricalDepth (data/src/chart/heatmap.rs:163) with price_levels: BTreeMap<Price, Vec<OrderRun>>. That is a run list, not the grid.
+- Persistence precedent: data/src/trade_snapshot.rs (SCHEMA_VERSION = 1 at :15; save at :152 writes to a temp file and renames; file_name at :146). Path helper: data_path(Some(name)) in data/src/lib.rs:201. Atomic write pattern: data/src/lib.rs:95-112.
+
+GAP
+- Mixed colours: red and green carry book side and trade side at once.
+- No row cap when zoomed in: a zoomed heatmap reads as a wall of colour.
+- No scale bar; no size readout on hover in the heatmap pane.
+- No saved history: every reopen starts blank.
+
+DECISIONS
+- Size scale: one warm scale by default, five stops in this order: dark blue, cyan, yellow, orange, white-red. Stops are set in one table (new) and interpolated in linear light (use srgb_to_linear from depth_grid.rs). The five stops are fixed in code (DECIDED). Hex values are set in the PR and checked for contrast on the dark and light themes.
+- Option "Bid / Ask colours" (today's look) stays in the heatmap settings. Default is the warm scale for every chart, including old saved layouts (the missing field loads as Warm). DECIDED: all charts get the warm scale; the old colours are one setting away.
+- Size in the warm scale: t = clamp(max(bid, ask) / denom, 0, 1) ^ curve. One colour per cell (the larger side). Bid and ask sides are not shown separately in warm mode; the Bid / Ask option shows them as today.
+- Thin rows: when a row slot is more than 7 px tall (zoomed in), draw the row as a 6 px band centred in its slot and leave the rest blank. When a slot is 7 px or less, draw full height. DECIDED (6 px band above 7 px).
+- Colour scale bar: a bar 8 px wide, drawn at the right edge of the heatmap plot, with three labels: 0, half of denom, and denom (the scale top, "≥"). Labels use the chart's size unit (volume_size_unit) formatting.
+- Size on hover: the hover readout adds one line "size <value> (<share of scale>%)" for the cell under the cursor.
+- History: one file per venue, symbol and UTC day, binary, append only, with a versioned header. Only Live feed writes. Demo and Replay never write. Flush every 10 s of wall time, total cap 200 MB (oldest day removed first). Only the day files that overlap the visible range are read on open. Gaps stay blank: a missing column is unknown, never zero.
+- Standalone heatmap pane: NOT in this part. It stores runs (HistoricalDepth), not the grid; saving it needs a second format. The chart layer alone gets history.
+
+OUT OF SCOPE
+- Added and pulled rings (T05). Liquidation marks (T13). Replay report and fill model (T10). Heatmap settings beyond the scale choice and the row cap.
+
+DECIDED
+- All charts get the warm size scale. The old bid and ask colours are one setting away ("Size colours": Bid / Ask).
+- Thin rows: 6 px band above a 7 px slot, full height otherwise.
+- Five colour stops are fixed in code for this part.
+::end
+::node T04.1
+type: file_change
+path: data/src/chart/kline/liquidity_grid.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- Header comment line 1-2: "The grid is held in memory only and is never written to disk."
+- Constants: MAX_COLUMNS 2_000 (:15), MAX_VIEW_CELLS 24_000 (:17), SHADE_MAX 15 (:19), MIN_COLUMN_MS 1_000 (:21), MAX_CLOSED_COLUMNS (:22), TARGET_ROWS 400 (:23).
+- struct Cell { row: i64, bid: f32, ask: f32 } (:97). struct ClosedColumn { index: i64, seen_ms: u64, cells: Vec<Cell> } (:111). struct OpenColumn { index, seen_ms, cells: BTreeMap<i64, Sums> } (:118). struct LiquidityGrid (:134) fields: column_ms, min_tick, range_bps, row_step, anchor_mid, closed, open, held, last_time, version.
+- pub fn new(column_ms, min_tick, range_bps) (:185). record(&mut self, depth, time, max_hold_ms) -> bool (:229). mark_break (:265). set_range_bps (:271). clear (:289). view (:299) plans columns and rows and builds a LiquidityView.
+- Public exports: data/src/chart/kline.rs:47-48 re-export LiquidityGrid and others.
+
+CHANGE
+- Add a public snapshot type ColumnRecord (new): index i64, seen_ms u64, cells: Vec<(i64, f32, f32)>. Used by the store only (T04.2).
+- Add pub fn closed_since(&self, index: i64) -> Vec<ColumnRecord> (new): closed columns with index greater than the given one, oldest first. Returns clones; bounded by MAX_CLOSED_COLUMNS.
+- Add pub fn restore(&mut self, records: &[ColumnRecord]) -> usize (new): inserts closed columns read from disk. Rules: skip a record whose index is already present; skip any record that falls outside the columns kept (keep at most MAX_COLUMNS in total, dropping the oldest); columns stay sorted by index. Returns the number inserted. Does not touch held, last_time, open or version (version += 1 only when at least one column is inserted).
+- Add pub fn last_closed_index(&self) -> Option<i64> (new).
+- Add pub fn column_ms_matches(&self, column_ms: u64, row_step: Option<PriceStep>) -> bool (new): used before restore to refuse a file made with another grid.
+- Update the header comment: the grid is in memory; the store (T04.2) may save closed columns to disk.
+- Keep the derive of Cell and ClosedColumn private. ColumnRecord derives Debug, Clone, PartialEq.
+
+ALGORITHM
+1. closed_since(i): iterate closed from the back while index > i, then reverse. Stop at MAX_CLOSED_COLUMNS items.
+2. restore(records):
+   a. For each record in ascending index: if index is already in closed, skip.
+   b. Insert at the position that keeps closed sorted by index (binary search on index).
+   c. After inserting, while closed.len() + (open is some) > MAX_COLUMNS: pop the front (oldest).
+   d. Count inserted. If zero: return 0 with no version change.
+   e. version += 1.
+3. Edge: empty record list: return 0.
+4. Edge: record with empty cells: insert (it means "known and empty"). Do not invent gaps.
+5. Edge: record with a row not on the current row_step: the caller checks column_ms_matches and row_step first (T04.2). restore itself does not check rows.
+6. Edge: a restored column with an index later than the open column: the open column is kept; order is by index, so the open one stays last. If index >= open.index, skip the record (the live column wins).
+
+COST
+- closed_since: O(k) for k returned columns.
+- restore: O(n log n) at most for n records; n is at most MAX_COLUMNS = 2000. Memory: as the current cap, about 2000 columns.
+
+DO NOT CHANGE
+- record, view, plan, bin_book, percentile, group_count, and the constants above.
+- The meaning of held and last_time.
+::end
+::node T04.2
+type: file_change
+path: data/src/chart/kline/liquidity_store.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- File does not exist. New file.
+- Precedent: data/src/trade_snapshot.rs: SCHEMA_VERSION (:15), save(&self, dir: &Path) -> Result<(), String> (:152, temp file then rename), load(dir, episode) (:175), validate (:193).
+- data_path(Some("name")) in data/src/lib.rs:201 returns the app data dir joined with the name (env override FLOWSURFACE_DATA_PATH).
+
+CHANGE
+- New module (new): data/src/chart/kline/liquidity_store.rs. Add pub mod liquidity_store; to data/src/chart/kline.rs (after line 8).
+- pub const STORE_VERSION: u32 = 1 (new). pub const STORE_CAP_BYTES: u64 = 200 * 1024 * 1024 (new). pub const FLUSH_EVERY_MS: u64 = 10_000 (new).
+- pub struct DayFile (new) { path: PathBuf, day: u32 (YYYYMMDD), bytes: u64 }.
+- pub struct LiquidityStore (new) { root: PathBuf, key: String, column_ms: u64, row_step: Option<PriceStep>, range_bps: u16, flushed_index: Option<i64>, pending: Vec<ColumnRecord>, last_flush_ms: Option<u64> }.
+  key: the ticker key used for file names (take it from TradeSnapshot::file_name style, src/... data/src/trade_snapshot.rs:146).
+- pub fn open(root: PathBuf, key: &str, column_ms, row_step, range_bps) -> LiquidityStore (new).
+- pub fn offer(&mut self, columns: Vec<ColumnRecord>, now_ms) (new): adds new closed columns to pending (only index > flushed_index).
+- pub fn flush_if_due(&mut self, now_ms) -> Result<(), String> (new): if now_ms - last_flush_ms >= FLUSH_EVERY_MS (or first call) and pending not empty: append pending to today's file, clear pending, flushed_index = last index, enforce cap.
+- pub fn load(root, key, column_ms, row_step, from_ms, to_ms) -> Vec<ColumnRecord> (new): read the day files that overlap [from_ms, to_ms], validate, return records sorted by index.
+- Binary format (little endian):
+  file header: magic b"FSLG" (4 bytes), version u32, column_ms u64, row_step_units i64 (0 when none), range_bps u16, reserved u16 (0). Total 28 bytes.
+  record: index i64, seen_ms u64, cell_count u32, then cell_count times (row i64, bid f32, ask f32). Each record is preceded by its byte length u32, so a torn last record is detected and skipped.
+- The file name: <root>/<key>-<column_ms>-<row_step_units>-<YYYYMMDD>.lqg where the day is the UTC day of seen_ms (decision: UTC). Column size and row step are in the name, so a changed setting on the same day opens another file and never appends to one with a different header.
+- Write path: open with append and create; if the file is new, write the header first. Write each record as length + body. sync_data() once per flush.
+- Cap: after a flush, sum the sizes of all .lqg files in root. While the total > STORE_CAP_BYTES: delete the oldest day file that is not today's file for this key. Never delete the file being written.
+
+ALGORITHM
+1. flush_if_due(now):
+   a. If pending is empty: return Ok.
+   b. If last_flush_ms is Some(t) and now - t < FLUSH_EVERY_MS: return Ok (nothing written).
+   c. Group pending by UTC day of seen_ms (in practice one day; handle a day change).
+   d. For each day group: open file, write header if new, write records, sync_data.
+   e. pending.clear(); flushed_index = max index written; last_flush_ms = now.
+   f. Enforce cap.
+   g. On IO error: keep pending (do not clear), return Err with the message. The caller logs it once and tries again at the next due time. Pending is capped at 2 x 2000 columns: drop the oldest beyond that.
+2. load(from_ms, to_ms):
+   a. Find files in root whose name starts with key and whose day is in [day(from), day(to)].
+   b. For each file: read header. Magic, version == STORE_VERSION, column_ms equal, row_step equal, range_bps equal. On any mismatch: skip the file (no error).
+   c. Read records while length bytes are complete. A record whose body is incomplete ends the file read; earlier records are kept.
+   d. Keep records with from_ms <= seen_ms <= to_ms.
+3. Edge: root missing: create it on first write; load returns empty.
+4. Edge: day file with a bad version: skipped; the file is kept (not deleted) so a newer build can read it.
+5. Edge: row_step changes during a session: the grid is cleared (existing set_range_bps path). The store opens a new file key-suffix or the caller calls open again with the new step; old file stays.
+6. Edge: clock skew: a record with seen_ms in the future of now: write it as is; do not reject.
+7. Edge: two app windows open on the same key: two writers. Use one writer per process: the first to open holds an advisory lock file (new, <key>.lock). The second window runs without history (no writes). Say so in the UI? Not in this part; log once.
+
+COST
+- Record size: about 16 + 12 x cells bytes. At 400 rows per column: about 4.8 KB per column. At one column per second (smallest column), that is about 17 MB per hour per symbol before the cap. The cap (200 MB across all files) keeps the disk bounded; expect a few hours of 1 s history or several days of 1 min history. The writer: about 10 writes per flush at most. The flush runs in a background task (Task::perform), because sync_data can block for many milliseconds. One flush at a time; the result message clears pending on Ok and keeps it on Err.
+- Load: reads only files in the visible range. Memory: at most MAX_COLUMNS records.
+
+DO NOT CHANGE
+- trade_snapshot.rs and recorder.rs.
+- The file names of other data (they use other prefixes).
+::end
+::node T04.3
+type: file_change
+path: src/screen/dashboard/pane/content/kline/liquidity.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- LiquidityLayer struct (:60): grid, marks, marks_seen, awaiting_snapshot, last_sequence, last_book_snapshot, last_redraw, shown_version, memo.
+- new(bar_ms, min_tick, range_bps) (:78): LiquidityGrid::new(column_ms_for_bar(bar_ms), min_tick, range_bps).
+- set_range_bps (:92). sync_marks (:100). clear (:136). ingest_trades (:163). ingest_live (:170) feeds the grid through feed_book (:323). ingest_replay (:251). view (:293) and the memo (:373). note_marks (:354).
+- The layer does not know the ticker or the exchange. The owner is KlineChart (src/screen/dashboard/pane/content/kline.rs:117). Field liquidity: Option<liquidity::LiquidityLayer> (:157). Its settings come through liquidity_settings (:528) and liquidity_paint (:536).
+
+CHANGE
+- Add field store: Option<LiquidityStore> (new). None for Demo and Replay. Set by a new fn attach_store(&mut self, store: LiquidityStore, from_ms, to_ms) (new): loads records (T04.2 load) and restores them into the grid (T04.1 restore). Returns the count.
+- Add fn save_due(&mut self, now_ms) (new): every call: collect closed columns newer than the store's flushed index (closed_since), offer them to the store, call flush_if_due. Log an error once per minute on failure.
+- Call save_due from the pane tick that already redraws the layer (the same place that calls view or refresh). Do not add a new timer.
+- In ingest_live: unchanged, only the grid is fed.
+- ingest_replay: must not call save_due (store is None in replay; the guard is the store field).
+
+ALGORITHM
+1. attach_store(store, from, to):
+   a. records = store.load(from, to).
+   b. If !grid.column_ms_matches(store.column_ms, store.row_step): return 0 (no restore).
+   c. n = grid.restore(&records). Return n.
+   d. Mark shown_version += 1 so the view is rebuilt.
+2. save_due(now):
+   a. If store is None: return.
+   b. new_cols = grid.closed_since(store.flushed_index or -1).
+   c. store.offer(new_cols, now).
+   d. store.flush_if_due(now): on Err: log.
+3. Edge: grid row_step None (no book yet): column_ms_matches fails; no restore; no save.
+4. Edge: grid cleared by set_range_bps with a new step: store row_step differs; the store is reopened by the caller with the new step (new file key).
+5. Edge: attach while the grid already has live columns: restore keeps the live columns (T04.1 rule: restored columns older than the open column only).
+
+COST
+- save_due: O(new closed columns) per call, plus a flush once per 10 s. Between flushes it is a comparison.
+- attach: one read of at most the visible day files. Done once when the chart opens or the basis changes.
+
+DO NOT CHANGE
+- feed_book, the sequence rules, the hold rules, and the unknown ranges.
+- The memo and redraw limit (redraw at most once a second).
+- Walls and icebergs (LiquidityMarks) in this file.
+::end
+::node T04.4
+type: file_change
+path: data/src/chart/heatmap.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- pub struct Config (:19-33): trade_size_filter, order_size_filter, trade_size_scale, coalescing, show_walls (serde default), show_icebergs (serde default), wall_multiple (serde default fn default_wall_multiple).
+- Default impl at about :40-48 (show_walls false).
+
+CHANGE
+- New enum SizeScale (new): Warm (default) and BidAsk. derive Debug, Clone, Copy, PartialEq, Eq, Default (Warm via #[default]), Serialize, Deserialize.
+- New field on Config: #[serde(default)] pub size_scale: SizeScale (new). Old saved configs without it load as Warm.
+- No row-cap field in this part: the thin-row rule (6 px band above 7 px) is fixed in the shader (T04.5, T04.7). No setting: the 6 px rule is decided.
+- Add SizeScale to the settings snapshot only if the settings UI needs it (src/screen/dashboard/pane/settings/heatmap.rs reads Config).
+
+ALGORITHM
+- Serde: enum as a string; unknown string falls back to Warm via #[serde(other)] on the BidAsk variant? No: use a custom deserialize as the other enums in this file do (ok_or_default pattern at data/src/panel/ladder.rs). Default on error: Warm.
+
+COST
+- None.
+
+DO NOT CHANGE
+- trade_size_filter, order_size_filter, coalescing, wall rules.
+- HistoricalDepth (:163), OrderRun, and the trade types.
+::end
+::node T04.5
+type: file_change
+path: src/widget/chart/heatmap/shaders/common.wgsl
+action: change
+source: T04
+content:
+CODE TODAY
+- struct Params (lines 8-17): depth, bid_rgb, ask_rgb, grid, origin, heatmap_map, heatmap_tex, fade (each vec4<f32>). Bound at @group(0) @binding(1) (line 18-19).
+- Camera struct and helpers (world_to_clip, screen_to_world, fade_factor) below.
+
+CHANGE
+- Add a field scale: array<vec4<f32>, 5> (new) at the end of Params. Each entry is (r, g, b, unused) in linear light. Use the same array in the Rust side (T04.6).
+- Add a field mode_row: vec4<f32> (new) at the end: x = 1.0 when the warm scale is on, 0.0 for Bid/Ask; y = row band cap in px (6.0); z = minimum slot to cap (7.0); w = unused.
+- Keep existing fields in place. Rect and circle shaders read Params too: adding at the end keeps their offsets.
+
+ALGORITHM
+- Helper fn warm_stop(t: f32) -> vec3<f32> (new): t clamped to [0, 1]; s = t * 4; i = min(u32(floor(s)), 3); f = s - floor(s); mix(scale[i].rgb, scale[i+1].rgb, f). Interpolation is in linear light because the table is linear.
+
+COST
+- Params grows by 96 bytes (5 x 16 plus 16). One uniform buffer. Negligible.
+
+DO NOT CHANGE
+- Existing fields and their order.
+- camera struct.
+::end
+::node T04.6
+type: file_change
+path: src/widget/chart/heatmap/scene/uniform.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- ParamsUniform (repr C, Pod, Zeroable) at :13-27: depth [f32;4] (max_depth_denom, alpha_min, alpha_max, colour_curve), bid_rgb, ask_rgb, grid, origin, heatmap_map, heatmap_tex, fade.
+- impl Default at :35-46. set_palette_rgb (:106), set_palette_rgba (:111), set_depth_denom (:116).
+- Test default_colour_curve_is_half at :246.
+- Constants VOLUME_X_SHIFT_BUCKET (:8), PROFILE_FADE_* (:11-13).
+
+CHANGE
+- Add scale: [[f32; 4]; 5] (new) and mode_row: [f32; 4] (new) at the end of ParamsUniform in the same order as the WGSL struct.
+- Default: scale = the five warm stops (new const WARM_STOPS: [[f32; 4]; 5] in linear light, values chosen in the PR); mode_row = [1.0, 6.0, 7.0, 0.0].
+- New fn set_size_scale(&mut self, scale: SizeScale) (new): Warm sets mode_row[0] = 1.0; BidAsk sets 0.0.
+- Keep set_palette_rgb: bid_rgb and ask_rgb stay (used by the Bid/Ask option and by depth profile).
+
+ALGORITHM
+- Size: 96 bytes more. Check the struct alignment in a test (size_of ParamsUniform is a multiple of 16).
+
+COST
+- One write per settings change.
+
+DO NOT CHANGE
+- depth, grid, origin, heatmap_map, heatmap_tex, fade meanings.
+- The colour_curve default 0.5 (O06 result).
+::end
+::node T04.7
+type: file_change
+path: src/widget/chart/heatmap/shaders/heatmap_tex.wgsl
+action: change
+source: T04
+content:
+CODE TODAY
+- fs_main (line 26 onward): world from screen; the early return for world.x > 0; row index yi from steps_at_y; column index xi from the ring buffer; v = textureLoad(heatmap_rg, ...) gives bid and ask quantities as u32 counts; bid_qty and ask_qty scaled by inv_qty_scale.
+- max_depth = params.depth.x; alpha_min/alpha_max from depth.y and depth.z; curve = depth.w.
+- bid_t and ask_t use pow(clamp(qty / max_depth), curve) (lines 80-82). bid_a and ask_a are the alphas (84-85). Colour: c = ask_rgb * ask_a, then c += (1 - a) * bid_rgb * bid_a; a = ask_a + (1 - ask_a) * bid_a (lines 87-90). fade applied at the end.
+
+CHANGE
+- Warm mode (mode_row.x == 1): size t = pow(clamp(max(bid_qty, ask_qty) / max_depth, 0, 1), curve). colour = warm_stop(t). alpha = select(0, alpha_min + t * (alpha_max - alpha_min), max(bid_qty, ask_qty) > 0). Output c = colour * alpha, a = alpha (premultiplied as the other branch does: check the existing output convention first and keep it).
+- Bid/Ask mode: unchanged code path.
+- Thin rows (both modes): compute slot_px = row_h_world * camera scale in y (camera.a.y, check the convention in common.wgsl). If slot_px > mode_row.z (7 px): band = mode_row.y (6 px). phase_px = fract(-world.y / row_h) * slot_px. If phase_px < (slot_px - band) / 2 or phase_px > (slot_px + band) / 2: return vec4(0). Otherwise full height as today.
+  Note: row_h here is in world units per row slot; use the same steps_at_y arithmetic so bands follow the bins.
+
+ALGORITHM (fragment, summary)
+1. Keep steps 1-8 of today's shader (world, ring, texture fetch) unchanged.
+2. q = max(bid_qty, ask_qty) (warm) or per side (bid/ask).
+3. Thin-row test (above). Return 0 outside the band.
+4. Colour and alpha as above.
+5. fade and output as today.
+6. Edge: q = 0: alpha 0 (as today). Edge: max_depth floor 1e-12 (as today). Edge: slot_px NaN or <= 0: no band test (full row).
+
+COST
+- One extra fract and a few compares per fragment. Warm stop is 4 mixes at most. Negligible next to the texture fetch.
+
+DO NOT CHANGE
+- Ring buffer indexing, the fade factor, the early return for world.x > 0, and texture format.
+- Trade bubble shaders (circle.wgsl) and volume strip (rect.wgsl).
+::end
+::node T04.8
+type: file_change
+path: src/widget/chart/heatmap/scene/depth_grid.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- pub struct HeatmapPalette (:1130-1136): bid_rgb, ask_rgb, buy_rgb, sell_rgb, secondary_rgb ([f32; 3] linear).
+- from_theme (:1139-1165): bid = success.strong, ask = danger.strong, buy = success.base, sell = danger.base, secondary = secondary.base. Uses Self::srgb_to_linear.
+- srgb_to_linear is an associated fn (used at :1141-1160).
+
+CHANGE
+- Add WARM_STOPS_SRGB: [[f32; 3]; 5] (new const) with the five stops in sRGB. Hex values chosen in the PR.
+- Add pub fn warm_stops_linear() -> [[f32; 4]; 5] (new) that converts the stops to linear and pads to 4.
+- Keep HeatmapPalette fields. Do not change from_theme's bid and ask.
+
+ALGORITHM
+1. warm_stops_linear: for each stop, srgb_to_linear on r, g, b; alpha 0.
+2. The caller (ParamsUniform default and scene sync) uses the result.
+
+COST
+- Once per theme change.
+
+DO NOT CHANGE
+- buy and sell colours (trade bubbles and volume strip).
+- secondary colour use.
+::end
+::node T04.9
+type: file_change
+path: src/widget/chart/kline/studies/liquidity.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- fill_liquidity (:42): paints fill_hatch for unknown ranges, then for each rect cell_bounds(...) (:134) and colour: base = palette.success.base (Bid) or palette.danger.base (Ask); alpha = opacity * shade / SHADE_MAX; fill_rectangle with snapped pixels (lines ~96-112).
+- cell_bounds (:134), span_x (:162), x_for_time (:168), fill_hatch (:178).
+- The legend and readouts for the layer are elsewhere (chrome legend).
+
+CHANGE
+- Colour by scale: when the chart's size scale is Warm: t = shade / SHADE_MAX; colour = warm colour at t (same five stops, in sRGB via the palette table from T04.8 converted to Color); alpha = opacity * max(t, 0.2) so the lowest shade still shows. When BidAsk: today's code.
+- Add a colour scale bar (new fn paint_scale_bar(frame, plot, palette, labels)) drawn at the right edge of the plot, 8 px wide, 3 labels: "0", "half", "max" using the scale denom from the layer (LiquidityView max). Labels use the chart's size formatter.
+- Hover: the readout of the cell under the cursor adds one line "size <value> (<t%>)". The hit test code is not in this file (walls use the marks layer); the writer adds a small hit test on rects (new fn cell_at(...)) that reuses cell_bounds.
+
+ALGORITHM
+1. For each rect: t = shade / SHADE_MAX. If t == 0: skip (shade 0 is not drawn, as today).
+2. Colour: warm_stop(t) in sRGB. Alpha: opacity * max(t, 0.2).
+3. Bid/Ask: today's branch.
+4. Scale bar: stack of 16 px segments from t = 0 at the bottom to 1 at the top (use the same stops). Labels: "0" at bottom, "half" in the middle, "max" at top. If there is no data: draw nothing.
+5. Hover: find the rect whose bounds contain the cursor. Value = the rect's size (from the view). Edge: no rect: no line.
+
+COST
+- Same loop as today; one colour lookup per rect. Scale bar: 16 draws per frame.
+
+DO NOT CHANGE
+- The unknown hatch, the snapping rules, and walls and icebergs (studies/liquidity_marks.rs).
+- The layer's data path.
+::end
+::node T04.10
+type: file_change
+path: src/widget/chart/heatmap/ui/colour_scale.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- File does not exist. New file (new). The heatmap UI module directory src/widget/chart/heatmap/ui/ holds overlay.rs (223 lines in ui.rs, overlay at ui/overlay.rs), indicator.rs, axisy.rs, axisx.rs.
+- Overlay hover code: src/widget/chart/heatmap/ui/overlay.rs (wall_info :779, iceberg_info :805, draw_markers :585).
+
+CHANGE
+- New module (new) with: pub fn draw_scale_bar(frame, bounds, stops, denom_label_fn) and pub fn scale_labels(denom, unit) -> [String; 3] (new).
+- Register the module in src/widget/chart/heatmap/ui.rs (add mod colour_scale;).
+- Draw the bar at the top-right of the plot, 8 px wide, 96 px tall, with a 1 px frame in the theme's text colour at 40 percent alpha.
+- Getter fn current_denom(&self) -> f32 (new) on DepthNormCache (src/widget/chart/heatmap/view.rs, next to QuantileSketch at :803). ViewWindow gets slot_px: f32 (new) = px_per_step (view.rs:720). steps_per_y_bin and the denom rule are not changed.
+- Hover line: in the heatmap pane overlay, show "size <value>" for the nearest cell when the cursor is in the plot. Value from the depth grid cell that the shader uses (max of bid and ask). Find the cell by the same row and column index as the shader. (The writer confirms the index math in view.rs.)
+
+ALGORITHM
+1. scale_labels(denom, unit): [format(0), format(denom / 2), format(denom)]; format uses data::util::abbr_large_numbers(f64) (data/src/util.rs:57), the formatter the ladder uses (src/screen/dashboard/pane/content/ladder.rs:802).
+2. draw_scale_bar: fill 96 px as 48 segments of 2 px; colour from the warm stops at t = seg / 48.
+3. Hover: if cursor is outside the plot: none. Else compute row and column from the camera, read the grid value, format as above.
+4. Edge: denom 0 or not finite: labels "-" and no bar.
+
+COST
+- 48 rect fills per frame for the bar. Cached on theme change.
+
+DO NOT CHANGE
+- Walls, icebergs, and crosshair drawing in overlay.rs.
+::end
+::node T04.11
+type: file_change
+path: src/screen/dashboard/pane/settings/heatmap.rs
+action: change
+source: T04
+content:
+CODE TODAY
+- Heatmap pane settings UI (file exists; 1 of the heatmap settings). It edits the heatmap Config (data/src/chart/heatmap.rs:19) through pane settings messages.
+- Walls and icebergs are toggles here (show_walls, show_icebergs).
+
+CHANGE
+- Add a pick list "Size colours": Warm (default) and Bid / Ask. Writes Config.size_scale. Same message path as the other toggles.
+- Chart-layer setting (the kline liquidity study) gets the same pick list in its settings file (kline_cfg_view, src/screen/dashboard/pane/settings/kline.rs:12). The struct is LiquidityConfig (data/src/chart/kline/studies.rs:84), which gets a new field size_scale: SizeScale (new), default Warm.
+
+ALGORITHM
+1. On change: update Config.size_scale; the pane's view is rebuilt (set_size_scale on the scene).
+2. Edge: old config: Warm.
+
+COST
+- None.
+
+DO NOT CHANGE
+- Other settings.
+::end
+::node T04.tests
+type: tests
+source: T04
+content:
+1. Warm stops order. warm_stop(0.0) equals the first stop, warm_stop(1.0) the last; warm_stop(0.5) equals the third stop (exact at the stops). Fails before: yes (no function). File: src/widget/chart/heatmap/shaders/ CPU mirror test in src/widget/chart/heatmap/scene/depth_grid.rs tests.
+2. Bid/Ask option unchanged. With SizeScale::BidAsk, a cell with bid 5 and ask 0 gives the bid colour (success) and the alpha today's formula gives. Fails before: no (guard).
+3. Thin rows. slot_px 12 with band 6: phase 0.5 of the slot is in the band; phase 0.05 is not. slot_px 7: no band test, all phases drawn. Fails before: yes. CPU mirror of the shader rule in heatmap_tex tests.
+4. Scale labels. scale_labels(1000 units, quote) gives ["0", "500", "1000"] in the chosen unit. Denom NaN gives ["-", "-", "-"]. Fails before: yes. File: src/widget/chart/heatmap/ui/colour_scale.rs tests.
+5. Store round trip. Write 3 columns (index 10, 11, 12; 2 cells each) with flush_if_due at now 0 and again at 10_000; load(from, to) returns the same 3 columns, same cells, same order. Fails before: yes. File: data/src/chart/kline/liquidity_store.rs tests (use a temp dir; see trade_snapshot.rs tests for the pattern).
+6. Torn last record. Truncate the file 5 bytes before its end; load returns the first 2 columns and no error. Fails before: yes.
+7. Header mismatch. Change column_ms in the file header; load returns no records for that file and the file is not deleted. Fails before: yes.
+8. Cap. Set STORE_CAP_BYTES to 3 days' worth in a test build (make it a parameter for the test). Write 5 day files; after flush the oldest 2 are deleted, today's file stays. Fails before: yes.
+9. Restore keeps order and cap. Grid with 2 closed columns (index 100, 101) and no open column. Restore columns 98, 99 and 102: the result is 98, 99, 100, 101, 102 in index order. With the cap set to 4 in the test, 98 is dropped and the result is 99 to 102. Restoring 100 again inserts nothing. Fails before: yes (no restore).
+10. Unknown is not zero. After restore of columns 98 and 102 only, the view for range 98..102 reports unknown ranges for 99..101 (not zero shade). Fails before: yes. File: data/src/chart/kline/liquidity_grid.rs tests.
+11. Demo and replay do not write. A layer with store None: save_due writes no file (count files in a temp root = 0). Fails before: yes (no store).
+12. Uniform size. size_of::<ParamsUniform>() % 16 == 0 and equals the WGSL Params size (computed in the test from the field list). Fails before: yes.
+::end
+::node T04.done
+type: acceptance
+source: T04
+content:
+Done when:
+- Tests 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 pass (failed before). Test 2 passes unchanged.
+- On screen, demo market, the heatmap pane and the candle chart with the Liquidity study on: resting size is in warm colours; buy and sell trade bubbles stay green and red; the scale bar shows 0, half and max; hovering a cell shows its size.
+- On screen, zoom in until rows are more than 7 px: rows show as 6 px bands with gaps; zoom out: rows are full height.
+- On screen, Settings: switch "Size colours" to Bid / Ask: the book is green and red again.
+- Live check (owner only): run a live Binance chart for 15 minutes, close the app, reopen: the chart shows the earlier 15 minutes with gaps where the feed was off, not blank bars.
+- Settings or saved files: new saved history under the app data folder: liquidity-grid directory with .lqg files, cap 200 MB total. New optional key size_scale in heatmap Config (default Warm).
+- Rollback: revert the commit. Old builds ignore the history files (they never read them). Delete the liquidity-grid folder to remove history.
+- Journal and paper: no change.
+::end

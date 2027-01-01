@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: T09 file assignments
+base: 1853a74
+::end
+::index
+T09-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/pattern.rs
+T09-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/pattern/expr.rs
+T09-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/pattern/eval.rs
+T09-F04 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/pattern/simulate.rs
+T09-F05 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/lib.rs
+T09-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/pattern_editor.rs
+T09-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies/pattern_marks.rs
+T09-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+T09-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/performance_report.rs
+T09-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+T09-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/performance_view.rs
+::end
+::node T09-F01
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/pattern.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.1 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F02
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/pattern/expr.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.2 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F03
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/pattern/eval.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.3 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F04
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/pattern/simulate.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.4 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F05
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/lib.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T08-F02
+Use T09.5 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F06
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/pattern_editor.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.6 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F07
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies/pattern_marks.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T09.7 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F08
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T06-F05
+Use T09.8 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F09
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/data/src/performance_report.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T02-F01
+Use T09.9 in parts/T09-pattern-builder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F10
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T05-F05
+Wire editor settings through liquidity controls and show simulation outcomes separately from paper results.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T09-F11
+type: procedure
+requires: OPEN-T09
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/performance_view.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T02-F03
+Use T09.9 in parts/T09-pattern-builder.og for the detailed algorithm. Wire editor settings through liquidity controls and show simulation outcomes separately from paper results.
+Verify under T09 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

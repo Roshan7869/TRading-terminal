@@ -1,0 +1,413 @@
+::meta
+format: objectgraph-local-v1
+title: T10 replay fills that walk the book, and a proof report per setup
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 3
+needs: T01, T07
+::end
+::node T10
+type: part
+title: Replay paper fills that use the recorded book, plus a report that says whether a setup has shown an edge in sample.
+size: L
+files: data/src/book_walk.rs, data/src/lib.rs, data/src/paper.rs, data/src/replay.rs, data/src/research.rs, data/src/research/stats.rs, data/src/research/replay_report.rs, data/src/journal.rs, src/screen/dashboard/orders.rs, src/screen/dashboard/replay.rs, src/screen/dashboard/paper_desk.rs
+content:
+WHAT THE TRADER GETS
+When a replay has the order book, a market order fills across the real levels it would cross, not at the best price. Limit orders wait behind the size shown at their price. When the replay has no book (trades only), the fill uses a stated slippage model. Each replay run records what it used: source, range, fees, latency, settings hash and app version. A report per setup gives the trade count, win rate with a Wilson interval, average R with a bootstrap interval, expectancy after costs, and a verdict. The verdict is "not proved" under 200 trades, and "edge seen in sample" only when the lower bound of average R is above 0.
+
+ON MAIN TODAY
+- Replay fills are at one price. data/src/paper.rs apply_quote at 4665 fills a market order on the quote. Price: evaluate_immediate_fill (7621) for Market uses quote_taker_base_price (7318: effective ask for buy, effective bid for sell, else last trade price, else mark), then apply_slippage (7330, fixed slippage_bps, integer math).
+- effective_quote_bid_ask (7300) widens the quote by spread_bps around the mid (spread_bps: PaperConfig field at 270; with_spread_bps 340).
+- Quantity: the whole order fills unless capped. Caps: displayed size when require_displayed_liquidity is on (paper.rs 4155-4182; the message "displayed liquidity is unknown" when no displayed size exists, which is always the case in a trades-only replay); max_fill_qty_per_quote; max_bar_participation_bps (bar_fill_cap 7385, uses the bar volume); quote side liquidity (available_l1_fill_cap 7368, consume_quote_side_liquidity 7403; both use the single top-of-book size, not a level walk).
+- Book source in replay: snapshot raw_bids and raw_asks (data/src/replay.rs ReplayPlayerSnapshot at 2950; ReplayDepthLevel { price, qty } at 240). Best bid and ask are read from the snapshot by snapshot_best_bid_ask (paper.rs 9036). Only the top of book is used.
+- Limit fills: evaluate_immediate_fill Limit arm (7634 on): a buy fills at the ask when ask <= limit, at once. No queue position. A limit at the touch fills the moment the touch is there.
+- Latency: PaperConfig.order_latency_ms (272), with_latency_ms (346). Fees: maker_fee_bps and taker_fee_bps (266-267).
+- No book walk exists on main: no file book_walk.rs, no function named walk. (grep: nothing.)
+- Replay depth status: data/src/replay.rs DepthReconstructionStatus (101) and HistoryKind (34: FullDepthAndTrades, TradesAndBars, BarOnly). supports_depth() is true only for FullDepthAndTrades.
+- Statistics: data/src/research/stats.rs: moments (70), sharpe_ratio (96), normal_inv_cdf (152), default_mean_block (220), bootstrap_mean_ci (268; returns ConfidenceInterval { mean, lower, upper, level, resamples }; takes BootstrapKind Iid or Stationary { mean_block }; takes should_cancel), max_drawdown (343, returns a non-negative worst depth), StatsError (19, with Cancelled at 29). There is no Wilson interval on main (grep: nothing).
+- Run identity: research.rs CodeRevision (99: revision, crate_version, dirty) with CodeRevision::current(). CostModel (144). ResearchReport and CandidateReport (1005, 987). No settings hash on the replay or paper side. data/Cargo.toml:29 has sha2 (already a dependency; use it, no new dependency).
+- Journal: data/src/journal.rs TradeEpisode (52: open_ledger_index, open_time, close_time, entry_qty, avg_entry_price, avg_exit_price, gross_pnl_cents, fees_cents, net_pnl_cents, fill_count); build_episodes(ledger) (453); EpisodeExcursion (182). There is no planned risk and no R on main. T07 adds planned risk per order and r_milli. T10 cannot be built before T07.
+- Replay engine entry points: finish_replay_tick (paper.rs 5709) and sync_from_replay_snapshot_with (5762). T01.3 adds finish_replay_view (view input). This part changes the fill step, not the view.
+- Old spec (/tmp/plan/old-specs/data/src/book_walk.rs.obj, /tmp/plan/old-specs/data/src/research/replay_report.rs.obj) is the design base. Its line numbers are out of date. Its verdict has extra steps (luck check, "failed" state) that the brief does not ask for; see DECISIONS.
+
+GAP
+- No walk. No fill model switch. No queue for limits. No impact model. No run record. No Wilson interval. No report. No R (needs T07).
+- Without a book (trades-only replay) the fill is still at the last trade price plus spread_bps and slippage_bps. The brief wants a documented slippage model there. Main has the knobs but no impact term.
+
+DECISIONS
+- Fill model is a choice per replay run: Level1 (today, default for existing runs) or Walk (book walk, only when the replay has a book). Saved in PaperConfig as a new field with #[serde(default, skip_serializing_if = "FillModel::is_default")] so existing paper journal checksums do not change (trap 1).
+- Walk: a market order walks the recorded book level by level, best price first, up to the order size. The fill price is the average over the levels used (integer, round half away from zero). The level walk replaces the top-of-book price, not the L1 cap. slippage_bps is still applied after the walk when set; the default for Walk is 0.
+- Limit orders in Walk mode: queue ahead = displayed size at the limit price when the order is placed (from the replay book). Trades printing at that price reduce queue ahead first, then fill the order. A trade through the price fills at once. Book size drops are NOT counted as queue progress (we cannot tell cancels from fills), so the order waits longer. Conservative.
+- Limit orders in no-book mode: fill only on a trade strictly through the limit price. Never on touch. Documented.
+- No-book market model (slippage model): fill price = effective touch (half spread on each side, from spread_bps, as today) moved against the trader by impact_bps, where impact_bps = IMPACT_BPS_PER_PERCENT * share_pct, share_pct = 100 * order_qty / bar_volume, capped at IMPACT_CAP_BPS. Proposed constants: IMPACT_BPS_PER_PERCENT = 2 (bps per 1 percent of bar volume), IMPACT_CAP_BPS = 200. Owner confirms. bar_volume: the completed bar volume for the bar the fill happens in; before the bar closes, the volume so far in that bar. Zero bar volume: share is 100 percent (cap applies).
+- Replay run record is written at run end and on pause (not during play).
+- Verdict rule (from the brief, fixed):
+  n < 200 closed trades: "not proved".
+  n >= 200 and lower bound of average R (95 percent bootstrap) > 0: "edge seen in sample".
+  Otherwise: "not proved".
+  The old spec's extra "failed" state and the deflated-Sharpe luck check are NOT in this part. They can be added later as a separate decision.
+- In-sample and out-of-sample split is done by T09 (last 30 percent). T10 reports the replay as in sample only.
+- Excluded trades: closed trades without planned risk (T07), or whose opening fill came from a no-book market fill in Walk mode, or whose window crossed a replay gap, are listed with a reason and counted. They are not in N.
+- Real-money sending: none. Paper only.
+
+WORKED EXAMPLE (numbers, one case each)
+- Book walk. Asks: 101.00 x 5, 101.50 x 10, 102.00 x 20 (units). Market buy of 12. Walk takes 5 at 101.00 and 7 at 101.50. Cost = 5 x 101.00 + 7 x 101.50 = 1215.50. Average = 1215.50 / 12 = 101.29 (rounded). Filled 12, left 0, worst 101.50. slippage_bps 0, so the fill is 101.29.
+- Queue rule. Buy limit 100.00 for 2 units, placed when the bid at 100.00 shows 10 units: queue_ahead = 10. Trades at 100.00 of 6 units: queue_ahead 4, no fill. Trades at 100.00 of 8 units: 4 consume the queue, 4 remain, the order fills 2 units and is done. A trade at 99.90 of 1 unit instead fills the order at once at 100.00 (through the price).
+- No-book impact. No book, bar volume 1000 units, spread_bps 0, impact_bps_per_percent 2, cap 200. Market buy of 10 units: share = 100 x 10 / 1000 = 1 percent, impact = 2 x 1 = 2 bps. Touch 100.00 gives fill 100.00 x 1.0002 = 100.02. Bar volume 0: share 100 percent, impact at cap 200 bps, fill 102.00.
+
+OUT OF SCOPE
+- Queue modelling beyond the rule above. Book cancels as progress.
+- Multi-level limit walk for limits (only market walks).
+- Live paper fills (the walk is for replay only; live keeps the existing path).
+- Old spec luck check (deflated Sharpe), PBO, and multiple-testing correction.
+- Report sharing or export format (use the existing CSV export as a later part).
+
+::end
+::node T10.1
+type: file_change
+path: data/src/book_walk.rs
+action: new
+source: T10 (old spec /tmp/plan/old-specs/data/src/book_walk.rs.obj, updated to main)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main.
+Inputs on main: ReplayDepthLevel { price: Price, qty: Qty } (data/src/replay.rs:240). exchange::Depth { bids: BTreeMap<Price, Qty>, asks: BTreeMap<Price, Qty> } (exchange/src/depth.rs:57). Price and Qty are exchange::unit types with .units i64.
+
+CHANGE
+- pub struct Walk (new) { filled_units: i64, left_units: i64, average_price: Option<Price>, worst_price: Option<Price> }.
+- pub fn walk(levels: impl Iterator<Item = (Price, Qty)>, qty_units: i64) -> Walk (new). Levels come best first (caller order).
+- pub fn ask_levels(snapshot_asks: &[ReplayDepthLevel]) -> impl Iterator<Item=(Price,Qty)> (new): ascending price.
+- pub fn bid_levels(snapshot_bids: &[ReplayDepthLevel]) -> impl Iterator (new): descending price (reverse order of the stored vector, check the vector is ascending first).
+- pub fn near_shown_units(levels, best: Price, qty_units: i64) -> bool (new): true when qty_units * 10 > sum of shown sizes within best * 0.001 (the old shown-size warning).
+- pub fn sqrt_impact_bps(...) is NOT added. The impact model here is the linear one in T10.3.
+
+ALGORITHM (walk)
+1. filled = 0; cost: i128 = 0; worst = None.
+2. For (price, shown) in levels:
+   a. If price.units <= 0 or shown.units <= 0: skip.
+   b. take = min(shown.units, qty_units - filled).
+   c. filled += take; cost += take * price.units; worst = Some(price).
+   d. If filled == qty_units: stop.
+3. If filled == 0: Walk { filled 0, left qty_units, average None, worst None }.
+4. average_units = round_half_away(cost / filled) (integer). Use the existing rounding helper round_div_half_away in data/src/paper.rs (name seen at paper.rs 7396); if it is private, copy the 3-line rule into this file and cite the source.
+5. Return Walk { filled, left = qty_units - filled, average = Some(Price::from_units(average_units)), worst }.
+6. Edge: empty book: filled 0, average None; the caller leaves the order working (no fill).
+7. Edge: qty_units <= 0: filled 0, left 0; the caller rejects the order before this.
+8. Edge: a single level covers the order: average equals that price.
+
+COST
+- O(levels touched), at most the stored depth (about 1000 per side). No allocation. One walk per market order per replay tick.
+
+DO NOT CHANGE
+- Price and Qty types. ReplayDepthLevel. exchange::Depth.
+
+::end
+::node T10.2
+type: file_change
+path: data/src/paper.rs
+action: change
+source: T10 (fill model, limit queue, no-book impact)
+content:
+CODE TODAY
+- PaperConfig at line 259 (fields: account_id, paper_label, transport, initial_cash_cents, maker_fee_bps, taker_fee_bps, slippage_bps, spread_bps (270), order_latency_ms (272), max_bar_participation_bps, max_fill_qty_per_quote, max_order_notional_cents, max_position_abs_qty, enforce_cash_balance, allow_short, ambiguous_bar_tie_break, risk). Serialized: yes (serde). Checksum: compute_paper_journal_checksum (9000) hashes the JSON of config and companion state (trap 1).
+- PaperMarketQuote at 687 (derive Copy). Fields include bid, ask, last, mark, bar_high, bar_low, price_step, available_bid_qty, available_ask_qty, bar_volume.
+- apply_quote at 4665: rem_bid_qty and rem_ask_qty from the quote (4924-4925).
+- evaluate_immediate_fill at 7621 (market and limit arms).
+- quote_taker_base_price 7318; effective_quote_bid_ask 7300; apply_slippage 7330; available_l1_fill_cap 7368; bar_fill_cap 7385; consume_quote_side_liquidity 7403.
+- PaperCompanionState at 2523 (pub excursions at 2526).
+- finish_replay_tick at 5709; sync_from_replay_snapshot_with at 5762; on_replay_tick at 5596.
+
+CHANGE
+- New enum FillModel (new) { Level1 (default), Walk } in PaperConfig as field fill_model: FillModel with #[serde(default, skip_serializing_if = "FillModel::is_default")]. Method is_default(&self) -> bool (new).
+- New fields on PaperConfig (new, same serde rule): impact_bps_per_percent: u32 = 0 (default 0, meaning no impact), impact_cap_bps: u32 = 0. Only read in the no-book path. Default values keep the old behaviour.
+- Runtime only (not serialized, skip): PaperEngine gets book_view: Option<ReplayBookView> (new), set by finish_replay_view (T01.3) from the replay view on each tick. ReplayBookView (new) { bids: Vec<(Price,Qty)>, asks: Vec<(Price,Qty)>, has_book: bool }. Top 50 levels per side (cap keeps the copy small). Not in the checksum. Not in journal.
+- Queue for limits (runtime only): replay_queue: BTreeMap<u64 order_id, i64 queue_ahead_units> (new). Set when a replay limit order is placed in Walk mode: queue_ahead = displayed size at the limit price from book_view (0 when absent). Removed on fill or cancel.
+- New arm in the fill step for Walk mode (apply_quote market path): when fill_model == Walk and book_view.has_book: call book_walk::walk(levels for the side, order qty). Fill price = walk average, slippage applied if slippage_bps > 0. Quantity = walked filled qty; the remaining qty stays working as a rejected-by-liquidity order (not partially filled at a made-up price).
+- Market order with Walk and no book: fall back to the no-book model below and record fill_model_used = "no-book" on the fill (runtime note).
+- New arm for limits in Walk mode: a trade event at price p with qty q: if the limit is through p (buy limit >= p, sell limit <= p): fill at once at the limit (or better). If p equals the limit: consume queue_ahead by q first; the remainder (if any) fills the order. Book size changes do not change queue_ahead.
+- No-book limit rule: fill only when a trade price is strictly through the limit. Never on touch.
+- No-book market rule (impact model): fill price = effective touch (quote_taker_base_price with spread_bps, as today) moved against the trader by impact_bps, then apply_slippage (existing), then rounded to tick. impact_bps = min(impact_cap_bps, impact_bps_per_percent * share_pct), share_pct = 100 * order_qty / bar_volume (bar_volume from the quote; zero means share 100 percent).
+- Quantity caps stay as today: displayed-liquidity check, max_fill_qty_per_quote, max_bar_participation_bps.
+
+ALGORITHM (fill step, market order, replay)
+1. If the order is not a market order: go to the limit algorithm.
+2. If fill_model == Level1: existing code path, unchanged.
+3. If fill_model == Walk and book_view.has_book:
+   a. levels = asks (buy) or bids (sell), best first.
+   b. w = walk(levels, qty).
+   c. If w.filled == 0: no fill; order stays working. Log reason "book empty at the touch".
+   d. price = w.average; slipped = apply_slippage(price, side, slippage_bps, tick).
+   e. fill qty = w.filled. If w.left > 0: fill the walked part, and leave a remainder working with reason "book thinner than order".
+4. Else (no book): impact model above.
+5. Edge: first call after a gap: no fill until the book is back (existing gap pause rule).
+6. Edge: zero quantity: reject (existing).
+7. Edge: bar volume not loaded: share 100 percent, impact at cap.
+
+LIMIT ALGORITHM (replay)
+1. Place: if Walk and book: queue_ahead = displayed size at limit price (0 if no level). If no-book: no queue (the strict rule applies).
+2. On a trade event at p with q (from on_replay_tick, tick.payload Trade):
+   a. buy limit L: if p < L: fill qty of the order at min(p, L) — strict through. If p == L and Walk: queue_ahead -= q; if queue_ahead < 0: fill the excess up to the order qty.
+   b. sell limit L: symmetric.
+3. Edge: a trade at p = L with Walk and queue_ahead > 0 for many trades: the order waits; no fill.
+4. Edge: order cancelled: queue removed; no fill later.
+
+COST
+- Walk: O(levels touched). Limit check: O(1) per trade event. The queue map: O(open limit orders).
+- book_view copy: 100 level copies per tick at most (cheap). Done only in finish_replay_view (T01.3), not per event.
+
+DO NOT CHANGE
+- Level1 path, fee math (fee_e8_from_notional), funding, risk exits, OCO and bracket logic, the ledger entry format.
+- Serde of PaperConfig for existing values: a JSON with no fill_model must still give Level1, and the checksum of an existing journal must not change (test 9).
+
+::end
+::node T10.3
+type: file_change
+path: data/src/replay.rs
+action: change
+source: T10 (book view input)
+content:
+CODE TODAY
+- ReplayPlayerSnapshot at 2950 (raw_bids and raw_asks at 2961-2962: Vec<ReplayDepthLevel>; trades at 2970; depth_reconstruction; history_kind; completeness; gap_markers).
+- HistoryKind at 34. DepthReconstructionStatus at 101 (Available { snapshot_sequence, last_update_sequence, ... }).
+- ReplayPlayer::snapshot at 4471.
+
+CHANGE
+- New method ReplayPlayer::book_view(&self, depth: usize) -> ReplayBookView (new): returns the top `depth` levels per side from the reducer's raw book, in best-first order, and has_book = depth_reconstruction is Available and history kind supports depth. Empty and has_book false for TradesAndBars and BarOnly (T01 history).
+- Do not change snapshot() or the reducer.
+
+ALGORITHM
+1. If history kind does not support depth: return { has_book: false, bids: [], asks: [] }.
+2. If depth reconstruction not Available: has_book false.
+3. Else copy the first `depth` levels per side, best first.
+4. Edge: one side empty: has_book true only if both sides have levels (a one-sided book is treated as no book).
+5. Edge: crossed book (bid >= ask): has_book false for this tick and a note.
+
+COST
+- O(depth). Called once per paper sync (T01.3), not per event.
+
+DO NOT CHANGE
+- The reducer's book reconstruction and gap rules.
+
+::end
+::node T10.4
+type: file_change
+path: data/src/research/stats.rs
+action: change
+source: T10 (Wilson interval is new)
+content:
+CODE TODAY
+- normal_inv_cdf at 152 (Option<f64>). bootstrap_mean_ci at 268. default_mean_block at 220. max_drawdown at 343. StatsError at 19 (variants include TooFewSamples, ZeroVariance, NonFinite, Cancelled at 29).
+- No Wilson interval on main.
+
+CHANGE
+- New pub struct WilsonInterval (new) { p_hat: f64, lower: f64, upper: f64, level: f64 }.
+- New pub fn wilson_interval(successes: u64, n: u64, level: f64) -> Result<WilsonInterval, StatsError> (new). Uses z = normal_inv_cdf(1 - (1 - level)/2). Errors: n == 0 -> TooFewSamples; successes > n -> NonFinite-free error InvalidCount (new variant of StatsError, or reuse TooFewSamples with a clear message: choose one and say so); level outside (0,1) -> error.
+
+ALGORITHM (Wilson score)
+1. p = successes / n. z2 = z * z.
+2. denom = 1 + z2 / n.
+3. centre = (p + z2 / (2n)) / denom.
+4. half = z * sqrt(p (1 - p) / n + z2 / (4 n^2)) / denom.
+5. lower = max(0, centre - half); upper = min(1, centre + half).
+6. Edge: successes = 0 or = n: the bound stays inside [0, 1] (lower is 0 or upper is 1).
+7. Edge: n = 1: a valid interval (wide).
+
+TESTS (the value check is in T10 tests)
+- 80 successes in 200 at 95 percent: lower 0.3346, upper 0.4692 (within 0.0005).
+
+COST
+- O(1).
+
+DO NOT CHANGE
+- bootstrap_mean_ci, default_mean_block, and every existing stats function.
+
+::end
+::node T10.5
+type: file_change
+path: data/src/research/replay_report.rs
+action: new
+source: T10 (old spec /tmp/plan/old-specs/data/src/research/replay_report.rs.obj, changed to the brief's verdict rule)
+content:
+CODE TODAY
+New file in ROOT. Does not exist on main.
+Used on main: stats::bootstrap_mean_ci (268), stats::default_mean_block (220), stats::max_drawdown (343), stats::wilson_interval (new, T10.4). journal::TradeEpisode (52), journal::build_episodes (453). research.rs has the module list at lines 8-19 (add pub mod replay_report; after pub mod manual; at 13).
+
+CHANGE
+- pub struct RunRecord (new) {
+    pub app_version: String,            // CodeRevision::current().crate_version (research.rs:99)
+    pub code_revision: String,          // CodeRevision::current().revision
+    pub source: String,                 // e.g. "Binance BTCUSDT 1m, past trades"
+    pub range_from: UnixMs, pub range_to: UnixMs,
+    pub loaded_until: UnixMs,           // from HistoryBuildInfo (T01)
+    pub trade_count: u64,
+    pub trades_sha256: String,          // sha256 of the trade list in time order (sha2, data/Cargo.toml:29)
+    pub maker_fee_bps: u32, pub taker_fee_bps: u32,
+    pub order_latency_ms: u64,
+    pub spread_bps: u32, pub slippage_bps: u32,
+    pub fill_model: FillModel,          // T10.2
+    pub impact_bps_per_percent: u32, pub impact_cap_bps: u32,
+    pub settings_hash: String,          // sha256 over canonical JSON of PaperConfig + the fields above
+    pub gaps_seen: u64,
+  }
+  pub fn settings_hash(record_without_hash) -> String (new).
+- pub struct SetupRow (new) { name: String, n: u64, wins: u64, win_rate: Option<WilsonInterval>, avg_r: Option<f64>, avg_r_lower: Option<f64>, avg_r_upper: Option<f64>, expectancy_after_costs_r: Option<f64>, excluded: Vec<Excluded>, verdict: Verdict }
+- pub enum ExcludeReason { NoPlannedRisk, NoBookFill, GapInWindow } (new). pub struct Excluded { open_ledger_index: u64, reason: ExcludeReason }.
+- pub enum Verdict { NotProved, EdgeSeenInSample } (new). Plain text in the UI: "not proved" and "edge seen in sample".
+- pub fn report(episodes: &[TradeEpisode], planned_r: &BTreeMap<u64, i64>, setup: &str, record: &RunRecord, cancel: &mut impl FnMut() -> bool) -> Result<SetupRow, StatsError>. planned_r: open_ledger_index to planned risk in cents, from T07 (planned risk saved with each order). The R of a trade = net_pnl_cents / planned_risk_cents (exact division in f64 for the statistics only; money stays in cents).
+
+ALGORITHM
+1. Filter episodes: closed, and setup name matches (T07 stores the setup grade and name on the order; the caller filters).
+2. Sort by (open_time, open_ledger_index).
+3. For each episode e:
+   a. planned = planned_r.get(e.open_ledger_index). None -> Excluded NoPlannedRisk. Continue.
+   b. If the opening fill was a no-book market fill in Walk mode (flag from T10.2 runtime note, stored in the run record's fill notes): Excluded NoBookFill. Continue.
+   c. If the trade's open..close window contains a replay gap (replay.active_gaps at fill time, T10.2): Excluded GapInWindow. Continue.
+   d. r = net_pnl_cents as f64 / planned as f64 (planned > 0). Add to R list.
+4. n = len(R). wins = count(r > 0).
+5. avg_r = mean(R) when n >= 1. expectancy_after_costs_r = avg_r (R is already net of fees, because net_pnl includes fees). Show as "expectancy after costs". Keep the field name for clarity.
+6. win_rate = wilson_interval(wins, n, 0.95) when n >= 1, else None.
+7. Bounds: bootstrap_mean_ci(R, Stationary { mean_block: default_mean_block(n) }, 10_000 resamples, 0.95, seed, cancel). seed = u64 from the first 8 bytes of record.settings_hash (fixed for the same record). Ok -> lower, upper. Err -> None.
+8. Verdict (brief rule, first match):
+   a. n < 200 -> NotProved.
+   b. avg_r_lower is Some and > 0 -> EdgeSeenInSample.
+   c. otherwise -> NotProved.
+9. Return the row. Excluded trades are listed in scan order with the reason; counts by reason are shown in the UI.
+
+COST
+- Sort O(E log E). Bootstrap: 10,000 resamples times n (n up to the trade count of the setup; in replay, at most a few thousand). About 1 to 3 ms per 1,000 trades in release. Runs off the UI thread (Task::perform), with the cancel callback.
+- Memory: O(E).
+
+DO NOT CHANGE
+- The 200 trade rule and 0.95 level. Change only with a written decision.
+- The stats functions.
+
+::end
+::node T10.6
+type: file_change
+path: data/src/research.rs
+action: change
+source: T10
+content:
+CODE TODAY
+- Module list lines 8-19: pub mod dataset_io; export_runner; flow; grid; lab; manual (13); signals; signals_walk; similar; stats; trade_marks; workbench.
+- CodeRevision (99), CostModel (144), ResearchReport (1005).
+
+CHANGE
+- Add pub mod replay_report; after pub mod manual; (line 13), keeping order.
+- No change to CodeRevision or CostModel. The run record reads them (CodeRevision::current()).
+
+COST
+- none.
+
+DO NOT CHANGE
+- Research report formats and the ledger.
+
+::end
+::node T10.7
+type: file_change
+path: src/screen/dashboard/replay.rs
+action: change
+source: T10 (run record write and report view call)
+content:
+CODE TODAY
+- replay_tick_wall at 1038 (calls the paper finish after each tick, pauses on error).
+- Replay drawer at 1564 (replay_drawer_content).
+- After T01: history loads set the replay window; replay_manager window fields (T01.7).
+
+CHANGE
+- Keep a RunRecord in the replay session (new field run_record: Option<RunRecord>), set at load (T01) with source, range, loaded_until, trades hash computed off the UI thread at load time, and the paper settings at load.
+- On pause and at exit: write the record and the settings hash. If the paper settings changed mid-run, mark the record "settings changed" and the report row says so (not proved).
+- A "Replay report" button in the Results drawer (T02) or the replay drawer (choose one at implementation; the plan puts it in the Results drawer). The button runs replay_report::report for each setup name present in the journal, as a Task (off the UI thread).
+
+ALGORITHM (run record life)
+1. At load: record = new RunRecord with source, range, loaded_until, fill settings. trades_sha256 computed by a Task (not on the UI thread).
+2. During play: no writes.
+3. On pause, exit, or the end of the range: write the record (one file per run in the app data folder, name run-<settings_hash first 12>-<ms>.json). Edge: a run with 0 trades writes a record with trade_count 0.
+4. On settings change mid-run: set record.settings_changed = true and do not change the paper state.
+5. Edge: exit before the trades hash is ready: write the record with trades_sha256 = "pending" and a note; the report says "hash pending" and stays not proved.
+
+COST
+- Hash: O(trades). Once per load, off-thread. About 20 to 40 ms per 100k trades in release (estimate; measure).
+- Record write: one small JSON file on pause or exit.
+
+DO NOT CHANGE
+- Replay controls and the tick path.
+
+::end
+::node T10.8
+type: file_change
+path: src/screen/dashboard/paper_desk.rs
+action: change
+source: T10 (settings and fill model on the desk)
+content:
+CODE TODAY
+- Order checks section (paper_desk.rs about line 1655-1670): "Require displayed liquidity" checkbox (RequireLiquidityToggled).
+- desk_export_trades at 1545.
+
+CHANGE
+- Show the fill model in the paper settings: "Replay fills: book walk (book replays) / impact model (trades-only replays)". A select: Level1 or Walk. Default Level1. Changing it writes PaperConfig.fill_model (new field, T10.2).
+- Show the impact constants when Walk or impact is used. Read-only in this part.
+- Note under the replay status: "Trades-only replay: fills use the impact model; limits fill only through the price."
+
+ALGORITHM
+- UI only. Changing the model while a replay is running pauses the replay and writes the record (T10.7 step 4).
+
+COST
+- none.
+
+DO NOT CHANGE
+- Existing checkboxes and the risk limits.
+
+::end
+::node T10.tests
+type: tests
+source: T10
+content:
+1. Walk matches hand numbers. Levels (100,10), (101,5), (102,20). qty 12: filled 12, cost 1202, average 100 (1202/12 = 100.17, rounds to 100), left 0. qty 25: filled 25, average 101, left 0. qty 50: filled 35, cost 3545, average 101 (101.29), left 15, worst 102. File: data/src/book_walk.rs tests (old spec W1-W3, must fail before: yes, no walk on main).
+2. Empty book. No levels: filled 0, average None, left = qty. File: book_walk.rs tests (W4).
+3. Zero-size level skipped. (100, 0), (101, 5): qty 3: filled 3, average 101. File: book_walk.rs tests (W5).
+4. Wilson. 80 successes in 200 at 95 percent: lower 0.3346, upper 0.4692 (tolerance 0.0005). File: data/src/research/stats.rs tests (new). Must fail before: yes.
+5. Wilson edges. 0 successes in 50: lower 0, upper above 0. 50 in 50: upper 1. n = 0: error. File: stats.rs tests (new).
+6. Limit waits behind size. Replay Walk. Book at 100 shows 10 units. Buy limit 100 for 2 units placed. Trades at price 100: 6 units. Result: queue_ahead 10 - 6 = 4; order not filled. Then 8 more units at 100: queue 0 and 4 remain, the order fills 2 units. Must fail before: yes. File: data/src/paper.rs tests (new).
+7. Trade through fills at once. Same order; a trade at 99 for 1 unit. Result: order fills 2 units at 100 (limit, not 99). Must fail before: no (existing limit rule). File: paper.rs tests (new).
+8. No-book limit never fills on touch. No book. Buy limit 100. Trades at 100 for 50 units. Result: not filled. Trade at 99.5: filled. File: paper.rs tests (new).
+9. Old journal checksum unchanged. A PaperConfig JSON without fill_model and without impact fields: checksum of the journal equals the value computed on main (fixed value from a main run). File: paper.rs tests (new). Must fail before: n/a (guard).
+10. Impact model. Bar volume 1,000 units, order 10 units, impact_bps_per_percent 2, cap 200. share 1 percent: impact 2 bps. Buy at touch 100.00: fill 100.02. Bar volume 0: share 100 percent: impact = cap 200 bps, fill 102.00. File: paper.rs tests (new).
+11. Verdict under 200. 199 closed trades with avg R 0.5 and tight bounds: NotProved. 200 trades with lower bound > 0: EdgeSeenInSample. 200 trades with lower bound -0.01: NotProved. File: replay_report.rs tests (new). Must fail before: yes.
+12. Excluded are listed. Three episodes: one with no planned risk, one no-book fill, one gap window. Result: three Excluded entries with the right reasons; n counts only the rest. File: replay_report.rs tests (new).
+13. Same run, same report. Same record and episodes twice: identical SetupRow (bounds equal, seed fixed). File: replay_report.rs tests (new).
+
+::end
+::node T10.done
+type: acceptance
+source: T10
+content:
+Done when:
+- Tests 1-13 pass (1, 4, 6, 10, 11, 12 fail before).
+- Test 9 passes: existing paper journal checksums unchanged (run the journal test set on main before and after).
+- cargo test, cargo clippy with no warnings. No function over 16 arguments (report takes 5).
+- Walk fill timing: a replay tick with a 20-level book and a 5-unit market order: under 0.2 ms in release.
+- Report computation: 1,000 closed trades in under 50 ms plus bootstrap under 250 ms in release (cancel works mid-run).
+
+On screen check (demo market, Walk mode needs a book replay: use a fixture with a depth stream, or the recording with a book, not the trades-only history):
+- Load a recording with depth (Replay drawer, recorded file). Set Replay fills to Walk on the paper desk.
+- Place a market buy for a quantity above the top-level size. The ledger fill shows an average price above the best ask and the fill count shows one fill, price between the best ask and the worst level touched.
+- Place a buy limit at the best bid level. Watch the chart: the order stays working while trades print at its price, then fills after the queue ahead is consumed. The order line on the chart stays until then.
+- Load a trades-only history (T01). Place a market buy. Fill price is above the touch by the impact model; the ledger note says "impact model". A limit at the touch stays working until a trade prints through it.
+- Results drawer (T02): the "Replay report" button shows a row per setup: N, win rate with its range, average R with its range, expectancy after costs, and a verdict. With under 200 trades the verdict reads "not proved" and N is shown.
+
+Live check (owner only):
+- Owner compares one book-walk fill against the exchange's own book at that second (level sizes from the exchange's depth feed). The fill average matches the walk by hand within one tick.
+- Owner reads one run record file and checks source, range, fees, latency, settings hash and app version, against the settings on screen.
+
+Rollback:
+- Revert the commit set. Paper returns to Level1. Existing journals still load. Records written by T10 stay in the app data folder; older builds ignore them.
+
+Settings or saved-file effects:
+- PaperConfig gains fill_model, impact_bps_per_percent, impact_cap_bps. Each has a serde default and is skipped when default. Existing paper journals keep their checksums (test 9).
+- New run record files in the app data folder (one per run). Not read by the paper journal.
+- Replay report uses the planned risk from T07 (saved with each order). If T07 is not released, the report shows "no planned risk" for every trade and never says "edge seen in sample".
+- No real-money path is touched.
+
+::end

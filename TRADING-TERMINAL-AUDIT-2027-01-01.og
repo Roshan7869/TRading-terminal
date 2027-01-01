@@ -1,0 +1,71 @@
+::meta
+format: objectgraph-local-v1
+title: Trading terminal execution audit snapshot
+version: 1.0.0
+updated: 2027-01-01
+scope: repo, local launcher, historical compact run, active execution discovery
+::end
+
+::schema
+node-types: [fact, evidence, verification, unresolved]
+edge-types: [supports, contradicts, see-also]
+::end
+
+::index
+AUDIT-ROOT | fact | repo | main,HEAD | Canonical repo state at audit time
+AUDIT-LAUNCH | evidence | local | launcher,preview | User launcher targets separate stale preview
+AUDIT-COMPACT | evidence | historical-run | package,tests,helper | Prior compact run candidates and verdicts
+AUDIT-CURRENT | evidence | active-processes | baseline,other-run | Active parallel runs discovered outside compact run
+AUDIT-STATUS | evidence | gates | project-status | Repo milestone status and qualification
+AUDIT-OPEN | unresolved | operations | hashes,receipts | Candidate changes not integrated; no acceptance proof yet
+::end
+
+::node AUDIT-ROOT
+type: fact
+status: verified
+source: /home/roshan/TRading-terminal/.git; git status/log/worktree list, 2027-01-01
+content:
+Canonical checkout /home/roshan/TRading-terminal is on main, HEAD 1853a74f67a88fa224b03e4109e06b2fad450642, subject “Share one stream layer between the five exchanges (#36)”, tracking origin/main. No tracked changes; untracked .hermes/, .swarm/, TRADING-TERMINAL-CONTEXT.og, codex-plan/, codex-plan.zip and codex-plan-36.zip are present and preserved. There are multiple audit/recovery/compact worktrees. No candidate branch in the currently listed worktrees is integrated into main.
+::end
+
+::node AUDIT-LAUNCH
+type: evidence
+status: verified
+source: /home/roshan/bin/trade; /home/roshan/deepcharts-research/flowsurface-preview; /home/roshan/TRading-terminal
+content:
+/home/roshan/bin/trade (SHA-256 147c7f5ace7c10ba7be0bcb834667258bad1efbef62fba06529421cedc72b7dc) points FLOWSURFACE_DIR by default to ~/deepcharts-research/flowsurface-preview, launches target/debug/flowsurface and may run cargo build when missing or stale. Thus normal local launch is tied to a separate preview checkout, not canonical repo main. Historical comparison said 149 shared files differed; this audit did not remeasure that count or run either application. Launcher was not changed.
+::end
+
+::node AUDIT-COMPACT
+type: evidence
+status: verified
+source: /home/roshan/Documents/FlowSurface-runs/20270101-compact/; worktrees /home/roshan/flowsurface-compact-*
+content:
+Historical d921454 compact run: release build log P01/build.log reports Finished optimized target in 177m52s, but the tracked process proc_e42d39acb438 still runs another cargo build in /home/roshan/flowsurface-compact-agy; the historical log and current process are separate executions. Codex installer-test candidate is untracked in flowsurface-compact-codex-tests. Direct test rerun verified bash syntax, default 108 PASS / 6 XFAIL / exit 0, strict 108 PASS / 6 XFAIL / exit 1. Fresh review9 found two remaining test weaknesses: missing-asset checks require diagnostic text (overly coupled to implementation, though current script does emit it); late injected failure requires exit 42 and records that hook saw staged artifacts, reviewer still says it proves hook ran but does not prove failure causality beyond exact code. Verdict FIX. Test candidate is not integrated.
+Packager candidate changes only scripts/package-linux.sh in flowsurface-compact-codex-packaging. Prior static review verdict CLEAN; staged archive fixture was exercised with /usr/bin/true and contained receipt, checksum manifest and all four helpers; normal archive remained unchanged. No actual FlowSurface package build.
+Helper discovery candidate changes research_export.rs in flowsurface-compact-agy-helper; prior independent review2 verdict FIX and it remains unbuilt/unverified. Installer candidate changes install.sh only in flowsurface-compact-codex-installer; worker ran isolated fake-tree install, collision, checksum and cleanup checks. Parent has not rerun or independently reviewed this candidate. It explicitly does not implement upgrade, crash recovery, or uninstaller removal of release trees. The tests worktree and installer worktree disagree in install model; no combined-candidate test was run. Do not describe as completed transaction.
+::end
+
+::node AUDIT-CURRENT
+type: evidence
+status: verified
+source: /home/roshan/Documents/FlowSurface-runs/compact-36/BASE36/01/build.log; process table; /home/roshan/TRading-terminal/codex-plan/START.og and REMAINING.og
+content:
+An independent newer compact-36 run targets main #36 SHA 1853a74 in /home/roshan/flowsurface-compact-36; release build PID 337920 and orchestrator PID 337841 are active. Build log mtime is Jan 1 20:15 IST and ends while compiling dependencies; no BASE36 result.json exists. Candidate orchestrator PID 349690 waits for baseline and later package evidence; PID 376758 waits for package archive. A separate pilot01 result exists with exit 124 (timeout), so do not call that launch verified. codex-plan/START.og sets hash/receipt/reviewer acceptance gates; queue.og gates D01 before D02, D03 and later work. REMAINING.og and CLOSE36 notes are historical and not current acceptance evidence.
+::end
+
+::node AUDIT-STATUS
+type: evidence
+status: verified
+source: /home/roshan/TRading-terminal/PROJECT-STATUS.md; current git status
+content:
+PROJECT-STATUS.md says M1-M5 recorded complete but final qualification depends on M6.4 evidence archiving; M6.3 target-laptop soak is pending; M6.4 evidence archive and rollback rehearsal are required. M7 live routing is planning-only, double locked on qualification and explicit owner approval; no broker module, live credential path, or real-money order submission exists. This source does not provide fresh runtime evidence for the current 1853a74 tree.
+::end
+
+::node AUDIT-OPEN
+type: unresolved
+status: unresolved
+source: current candidate worktrees, run evidence folders and process table on 2027-01-01
+content:
+Before further execution, distinguish active PIDs and run directories (d921454 compact vs compact-36 at 1853a74); gather each current receipt/result.json and exact source/diff hashes. Review the latest installer-test repair9 claim and installer increment2 diff with fresh independent reviewers, then independently rerun focused fixture tests. Recheck helper review and package candidate against current shared layout. Do not merge/publish/install or switch /home/roshan/bin/trade until separate user authorization and full feature parity/runtime evidence. No user trading data or credentials were read or modified in this audit.
+::end

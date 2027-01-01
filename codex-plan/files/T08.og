@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: T08 file assignments
+base: 1853a74
+::end
+::index
+T08-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/event_alerts.rs
+T08-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/lib.rs
+T08-F03 | procedure | codex | plan | projects/flowsurface-snapshot/src/market_intel.rs
+T08-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/market_intel/store.rs
+T08-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/market_intel/event_feed.rs
+T08-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/feed_status.rs
+T08-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/levels.rs
+T08-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+T08-F09 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline.rs
+T08-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+T08-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+::end
+::node T08-F01
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/data/src/event_alerts.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.1 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F02
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/data/src/lib.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T02-F09
+Use T08.2 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F03
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/market_intel.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.3 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F04
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/market_intel/store.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.4 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F05
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/market_intel/event_feed.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.5 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F06
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/feed_status.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.6 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F07
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/levels.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.7 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F08
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T04-F03
+Use T08.8 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F09
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T08.9 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F10
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T03-F06
+Use T08.10 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T08-F11
+type: procedure
+requires: OPEN-T08
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | T06-F06
+Use T08.11 in parts/T08-alerts-feed-status.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T08 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

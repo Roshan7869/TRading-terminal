@@ -1,0 +1,184 @@
+::meta
+format: objectgraph-local-v1
+title: T18 Python strategy bridge: what exists, what is missing, restart rules, and a start gate
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 5
+needs: T09, T10, T14
+::end
+::node T18
+type: part
+title: Python strategy bridge: what exists, what is missing, restart rules, and a start gate
+size: S
+files: data/src/live_signals.rs, src/screen/dashboard/strategy_link.rs, data/src/research/signals_walk.rs
+content:
+WHAT THE TRADER GETS
+A Python strategy from Freqtrade can already send its signals to paper orders. This part adds three things before a strategy may trade on paper: a walk-forward check on the strategy's own signal file, an optional confirmation from the order-flow evidence (T09 pattern signals, T14 trade evidence), and a start gate. The gate blocks paper approval until the replay record has at least 200 trades and the paper account has run for 4 weeks. Nothing here sends real-money orders. The owner asked that algotrading stays as it is for now, so this part is a short plan and changes no script.
+
+ON MAIN TODAY
+- The bridge exists. src/screen/dashboard/strategy_link.rs: StrategyLink (250), StrategyLink::open(path) (289), strategy_link_tick(now) (900) reads signal files, decides, and sends paper orders through PaperEngine. The file is 3,244 lines.
+- Signal files: data/src/live_signals.rs LIVE_SCHEMA "flowsurface-live-v1" (23), LiveSession (46), LiveSignal (100), LiveCandleEvent (120), LiveSignalFile (155), LiveSignalInbox (561).
+- Decisions: decide(...) (983), signal_key (951: one key per strategy, pair, timeframe, candle, side and kind), entry_max_age_ms (1019: timeframe / 4, capped by MAX_ENTRY_AGE_MS), worker_is_late (1168), exit_rule_hit (1190), episodes_with_strategy (1296).
+- Refusal reasons (live_signals.rs 839 to 908): AlreadySent, NotApproved, CandleBeforeApproval, VersionChanged, LookaheadBiased, LookaheadUnchecked, MissingData, UnmodelledExitRules, TooOld, InFuture, ExitSameCandle, ShortNotAllowed, MissingLimits, OpenPosition, WaitingForClose, WorkingOrder, PriceUnknown, PriceAway, MixedPosition, NotOwnPosition, NotLiveSource, NothingToClose. LookaheadUnchecked already refuses a file that was not checked.
+- Approvals: ApprovalMode (708) has ShowOnly and Paper only. There is no real-money variant. StrategyApproval (715) has approved_at (unix seconds), notional_cents and version.
+- Restart state: LiveLinkSettings (760, serde default, JSON): folder, approvals, decided (bounded by DECIDED_KEEP, kept at 772 onward), stuck (StuckExitRecord 748). has_decided and remember_decided (776, 780) prevent a second decision on restart. The decided list is bounded, so an old key can drop out. TooOld covers that case.
+- Look-ahead: scripts/algotrading/export_signals.py runs a look-ahead check at export (README). Not changed here.
+- Walk-forward: data/src/research/signals_walk.rs walk_forward_signals (37) and walk_forward_signals_with_embargo (65). It chooses among signal files of one family per window (best train PnL, traded on the next test window), with deflated Sharpe and PBO. It does not check one strategy's own stability over time.
+- Holdout: data/src/research/signals.rs evaluate_signals_holdout (923) and SignalHoldoutReport (894, trusted flag, beats_random 913).
+- Order-flow evidence: T09 pattern signals (Signal events, T08) and T14 trade evidence are later parts.
+- Real-money sending: not in main, not in any plan.
+
+GAP
+- No gate on paper approval (no replay trade count, no paper age check).
+- No walk-forward for a single strategy's signal file with the same out-of-sample split as T09.
+- No optional order-flow confirmation on a Python signal.
+- Restart rule is partly there (decided list and TooOld). Not written down as one rule set, and the decided list has no test for the drop-out case.
+- Open positions are not reconciled on start as an explicit step (the ledger is read when needed).
+- The gate does not exist, so a strategy can be approved for Paper today with no record behind it.
+
+DECISIONS
+- Gate (both must hold to approve Paper mode): at least 200 trades in the replay record (T10 run records with fill mode and the trust flag) and paper age of at least 28 days counted from StrategyApproval.approved_at. Below the gate the approval is refused with a reason and the countdown is shown.
+- Gate applies per strategy, pair and timeframe approval. A new version (VersionChanged) starts the gate again.
+- Walk-forward for one file: same split as T09 (in-sample first 70 percent of bars, out-of-sample last 30 percent). Reuses walk_forward_signals_with_embargo windows with one settings choice. Result is shown next to the approval. Failure does not block the file; it shows a warning. Trusted only when the file is trusted (SignalSet::is_trusted).
+- Replay trades count = number of T10 run records with trusted true and fill mode recorded (a run with no trust flag does not count toward the gate).
+- Confirmation (optional, off by default): an approval can list confirmation rules (a T09 pattern id, or a T14 yes/no answer). A signal without the confirmation refuses with ConfirmationMissing (new). Confirmation is read at decision time from closed bars only.
+- Restart rules: (1) decided keys survive restart (existing); (2) a signal older than entry_max_age_ms is refused TooOld, never re-sent after restart; (3) an open position from before the restart is reconciled from the paper ledger (episodes_with_strategy) before any new decision; (4) a stuck exit (StuckExitRecord) is shown on start and must be closed or cleared by the user; (5) an approval whose version changed is not used until re-approved (VersionChanged).
+- No change to scripts/algotrading and no change to the exporter.
+- No real-money mode. ApprovalMode stays ShowOnly and Paper.
+
+CHECK BEFORE BUILD
+- Confirm the gate numbers with the owner (200 trades, 28 days).
+- Confirm T10 run records carry the trust flag and fill mode; the gate counts only those.
+- Confirm that the approval file (LiveLinkSettings JSON) is read through load_or_default in every start path.
+- Confirm where the drawer gets its replay count (T10 storage) before the gate row is drawn.
+
+OUT OF SCOPE
+- Real-money orders, exchange API keys, changes to scripts/algotrading, new Python strategies, live trading decisions.
+
+::end
+::node T18.1
+type: file_change
+path: data/src/live_signals.rs
+action: change
+source: T18
+content:
+CODE TODAY
+- StrategyApproval (715): strategy, pair, timeframe, version, mode, notional_cents, approved_at. RefusalReason (839). decide (983). entry_max_age_ms (1019). LiveLinkSettings (760, serde default), decided (766), DECIDED_KEEP (772), remember_decided (780).
+
+CHANGE
+- StrategyApproval gains start_gate: GateStatus (new, #[serde(default)]) { replay_trades: u64, paper_days: u32, confirmations: Vec<Confirmation> } and Confirmation (new) enum { PatternSignal { pattern_id: u64 }, TradeEvidence { question: String, required_answer: bool } }.
+- RefusalReason gains GateNotMet { missing_trades: u64, days_left: u32 } and ConfirmationMissing { confirmation: String } (new variants).
+- Gate constants (new): GATE_MIN_REPLAY_TRADES = 200, GATE_MIN_PAPER_DAYS = 28.
+
+ALGORITHM
+1. approve_paper(approval, replay_trades, now): if replay_trades < 200 -> GateNotMet with missing count. If now - approved_at < 28 days -> GateNotMet with days left. Else the approval is stored.
+2. Gate is checked when the approval is saved, and again at each decision when mode is Paper (a value can fall when a record is cleared).
+3. Version changed: the approval does not match the session; the existing VersionChanged refusal applies, and the gate restarts for the new version.
+4. decide: after the existing checks, each confirmation is evaluated on closed bars only. Missing -> ConfirmationMissing.
+5. Restart (5 rules, see the part): (1) decided keys: unchanged. (2) entry_max_age_ms: unchanged. (3) open position reconciled from episodes_with_strategy before decide runs (new call at start). (4) stuck exits remain in LiveLinkSettings.stuck and are shown at start. (5) VersionChanged as today.
+6. Reconcile at start (new function reconcile_on_start(engine, settings) -> Vec<Note>):
+   a. Read the paper ledger's open episodes. For each open episode, find the approval with the same strategy, pair and timeframe (StrategyApproval.matches).
+   b. Episode with an approval: keep it; no new entry for that approval until it closes (OpenPosition refusal).
+   c. Episode without an approval (for example the approval was removed): not owned. Shown as a note; the exit path refuses NotOwnPosition, so nothing is closed by the bridge.
+   d. Approval with no open episode: nothing to do.
+   e. Working orders from before the restart: shown with WorkingOrder; no new order on the same candle (signal_key already in decided).
+   f. Notes are shown in the drawer. Nothing is sent during reconcile.
+7. Failure cases (apply to 1 to 6):
+   a. Settings file unreadable: LiveLinkSettings::load_or_default returns the error (801). The bridge runs with no approvals and shows the error. It never writes over an unreadable file.
+   b. Replay record file missing: replay_trades = 0 and GateNotMet is shown.
+   c. Clock moved back: days_left is max(0, ...); entry age uses now as given.
+   d. Signal file newer than the settings: decided keys still apply (keys are per candle).
+   e. A confirmation pattern removed from the chart: ConfirmationMissing, not a crash.
+8. Edge: no replay record at all (replay_trades = 0): GateNotMet, 200 missing.
+9. Edge: clock moved back: days_left uses max(0, ...), never negative.
+
+COST
+- Gate check: O(1) per decision. Confirmations: O(confirmations) per decision.
+
+DO NOT CHANGE
+- The signal key, decided list size, look-ahead refusals, paper order path, and the approval file format for existing fields.
+
+::end
+::node T18.2
+type: file_change
+path: src/screen/dashboard/strategy_link.rs
+action: change
+source: T18
+content:
+CODE TODAY
+- strategy_link.rs (3,244 lines): Message (57), row_id (67), approval_row (79), blocked_reason (101), status_row (83), refusal_text (843), strategy_link_tick (900), applied_text (1859), not_applied_text (1872).
+
+CHANGE
+- Approval row shows the gate: "Replay trades 84 of 200, paper days 9 of 28" and the walk-forward result (from T18.3) with its warning.
+- Paper approval button disabled while the gate is not met; the reason text comes from RefusalReason::GateNotMet.
+- Confirmation picker: lists T09 patterns on the same ticker and the T14 questions (when T14 is built). Off by default.
+- Message variant: ConfirmationChanged { approval key, Confirmation, on: bool } (new).
+
+ALGORITHM
+1. Build the gate text from GateStatus each time the drawer refreshes (no timer).
+2. Edge: no replay record: "No replay trades yet" with the 200 count.
+3. Edge: confirmation references a deleted pattern: the confirmation shows "missing" and the decision refuses with ConfirmationMissing.
+
+COST
+- UI only, per frame it is redrawn: O(approvals).
+
+DO NOT CHANGE
+- Order sending, the paper engine path, decision code (T18.1 owns the checks).
+
+::end
+::node T18.3
+type: file_change
+path: data/src/research/signals_walk.rs
+action: change
+source: T18
+content:
+CODE TODAY
+- walk_forward_signals (37), walk_forward_signals_with_embargo (65). SignalWalkForward (24: family, settings, embargo_bars, deflated_sharpe, pbo, report). Windows from lab.rs (walk_forward_windows).
+
+CHANGE
+- pub fn walk_forward_single(file: &SignalSet, dataset: &ResearchDataset, costs: CostModel, split: f64 (0.7), embargo_bars: usize) -> Result<SignalWalkForward, ResearchError> (new). A one-settings wrapper: settings has one label. The result carries the out-of-sample numbers (last 30 percent), not only the windows.
+
+ALGORITHM
+1. Split the bars at 70 percent by time. In-sample: first 70 percent. Out-of-sample: last 30 percent, with embargo_bars bars dropped at the boundary.
+2. Run the same simulation as evaluate_signals (research/signals.rs 863) on each part, with the file's own flags.
+3. Report: in-sample and out-of-sample net PnL, trade count, and a warning under 100 trades.
+4. Edge: one of the parts has no trades: that part shows "no trades", the result is not trusted.
+5. Edge: the file is not trusted (SignalSet::is_trusted false): refuse, same as today.
+
+COST
+- Two simulations over the file's bars. Linear in bars.
+
+DO NOT CHANGE
+- walk_forward_signals and its selection rules, deflated Sharpe, PBO code.
+
+::end
+::node T18.tests
+type: tests
+source: T18
+content:
+1. Gate on trades. approved_at now, replay_trades 199. Expected: GateNotMet { missing_trades: 1 }. File: data/src/live_signals.rs test module.
+2. Gate on days. replay_trades 200, approved 27 days ago. Expected: GateNotMet { days_left: 1 }. Approved 28 days ago: approval stored. File: data/src/live_signals.rs.
+3. Gate restart on version change. Approved, version "v2" now differs from "v1" in the session. Expected: VersionChanged refusal, gate counts from the new approval. File: data/src/live_signals.rs.
+4. Confirmation missing. Approval with PatternSignal id 7; no closed-bar signal for 7 on this bar. Expected: ConfirmationMissing. With the signal: decision passes. File: data/src/live_signals.rs.
+5. Restart, same signal. A decided key saved to LiveLinkSettings, the file saved and reloaded. Expected: has_decided true; no second decision. File: data/src/live_signals.rs.
+6. Restart, decided list drop-out. DECIDED_KEEP + 1 keys remembered; the first key is gone. Its signal is 2 days old. Expected: TooOld refusal, no order. File: data/src/live_signals.rs.
+7. Single walk-forward split. 100 bars with a signal set that trades only in bars 80 to 90 (out-of-sample). Expected: in-sample has no trades, out-of-sample has trades, the warning "under 100 trades" appears. File: data/src/research/signals_walk.rs test module.
+8. Edge: replay_trades 0 on a new install. Expected: GateNotMet with 200 missing, no panic. File: data/src/live_signals.rs.
+::end
+::node T18.done
+type: acceptance
+source: T18
+content:
+Done when:
+- Tests 1 to 8 pass. Tests 1 to 7 fail before the change; test 5 passes before (guard, existing behaviour).
+- On screen, demo market: the strategy drawer shows the gate row "Replay trades 0 of 200, paper days 0 of 28" and the paper approval button is disabled.
+- Live check (owner only, after T10 and 4 weeks of paper on one strategy): the gate row turns to "ready", the approval is accepted, and one signal sends one paper order. Restart the app mid-position: the position is shown and no duplicate order is sent.
+- Rollback: revert the commit. Approvals saved with the new gate fields load in an older build because the new fields are serde defaults and LiveLinkSettings is serde default; check on a copy of the settings file.
+settings or saved-file effects:
+- Approvals gain start_gate and confirmations (serde default). Old approval entries load with an empty gate: the gate applies on the next approval change. Owner decides whether to re-apply existing approvals.
+- No change to the signal file format, the exporter, scripts/algotrading, or the paper journal.
+open_points:
+- Gate numbers (200 trades, 28 days) are the owner's. Confirm before build.
+- Whether existing approvals get the gate immediately or only on change.
+::end

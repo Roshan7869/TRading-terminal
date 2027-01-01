@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: T05 file assignments
+base: 1853a74
+::end
+::index
+T05-F01 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/panel/liquidity.rs
+T05-F02 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/flow_bubbles.rs
+T05-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/studies/big_trades/auto_threshold.rs
+T05-F04 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/liquidity_marks.rs
+T05-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+T05-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies/flow_rings.rs
+T05-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies/liquidity.rs
+T05-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/settings/kline.rs
+T05-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline.rs
+T05-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/studies.rs
+T05-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/workspace_presets.rs
+::end
+::node T05-F01
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/data/src/panel/liquidity.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.1 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F02
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/flow_bubbles.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.2 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F03
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/studies/big_trades/auto_threshold.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.3 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F04
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/liquidity_marks.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.4 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F05
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/kline/liquidity.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T08-F08
+Use T05.5 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F06
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies/flow_rings.rs
+action | new
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.6 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F07
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies/liquidity.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T04-F09
+Use T05.7 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F08
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/settings/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.8 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F09
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T04-F12
+Use T05.9 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F10
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/studies.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T05.6 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Trace the companion wiring in the referenced node and limit changes to this file.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T05-F11
+type: procedure
+requires: OPEN-T05
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/workspace_presets.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T03-F11
+Use T05.8 in parts/T05-added-pulled-bubbles.og for the detailed algorithm. Trace the companion wiring in the referenced node and limit changes to this file.
+Verify under T05 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end

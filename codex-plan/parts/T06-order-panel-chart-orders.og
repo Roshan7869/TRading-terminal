@@ -1,0 +1,450 @@
+::meta
+format: objectgraph-local-v1
+title: T06 order panel and chart orders (paper only)
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 2
+needs: T03
+::end
+::node T06
+type: part
+title: Right-hand paper order panel with chart orders, stop-limit, breakeven and drag to amend
+size: L
+files: src/screen/dashboard/ticket_panel.rs (new), src/screen/dashboard/orders.rs, data/src/paper.rs, src/widget/chart/kline/order_lines.rs (new), src/screen/dashboard/pane/content/kline.rs, src/screen/dashboard.rs, src/screen/dashboard/paper_desk.rs, data/src/config/state.rs, data/tests/paper_risk.rs
+content:
+WHAT THE TRADER GETS
+A paper-only order panel on the right side of the window, marked PAPER, that can be folded away. It holds the quantity with +/- and five presets, buy and sell at market, at the bid or the ask, and limit or stop entries picked by a click on the chart. Stop-limit entries are added. A stop loss and a take profit go in as one linked pair, in ticks, percent or R. Working orders, stops, targets and the entry show as lines on the chart, with the P&L on each. The trader drags a line to amend it or presses X to cancel it. Breakeven, Cancel and Cancel and Flat sit in the panel. One-click trading is off by default. Every order still goes through the same submit path and risk checks as today, and in replay it uses replay time.
+
+ON MAIN TODAY
+- The ticket is a row in the bottom drawer, not a column: orders_drawer_body (src/screen/dashboard/orders.rs:3916) calls paper_ticket_row (orders.rs:3975) and paper_desk_ticket_inputs (src/screen/dashboard/paper_desk.rs:1705, Stop, Target, Setup, Risk % and Size inputs).
+- dashboard.rs view() (src/screen/dashboard.rs:2174) builds only the pane grid. There is no right-hand column today.
+- TicketOrderKind (orders.rs:50) has Market, Limit and StopMarket. There is no stop-limit. PaperOrderType (data/src/paper.rs:496) has Market, Limit and StopMarket. No post-only flag on the ticket.
+- The ticket already follows focus. paper_ticket_instrument (orders.rs:3041) uses the pin (TicketTarget, orders.rs:612, default Follow), then focused_ticker, then last_focused_ticker. The old spec said it ignored focus. That was wrong for main 1b51340, so T06 does not change the rule.
+- Submit path: submit_ticket_with_replay_position (orders.rs:1238), then submit_bracket_with_replay_position (orders.rs:1313) when a stop or target is set, then engine submit_bracket (data/src/paper.rs:3437), then record_submit. Market orders are refused on an old price by stale_price (orders.rs:1450).
+- Engine: submit_order_internal (paper.rs:3671) takes the cancel_before_replace branch at paper.rs:3974. replace_order (paper.rs:3584) cancels the old order and submits a new one in one commit. The new order gets a new id and the old ticket records replaced_by_order_id. PaperOrderReplace (paper.rs:621) changes one price: new_price is the limit for a limit order and the stop for a stop order.
+- Bracket children: BracketLot (paper.rs:6264), is_bracket_child (paper.rs:6670) and bracket_parent_order_id (paper.rs:6309). A child is reduce-only with an oco_group "bracket-<parent>-<fill>". replace_order keeps oco_group (paper.rs:3641).
+- Cancel: cancel_order (orders.rs:1712) for one order; cancel_all_orders (paper.rs:3167) for all working orders; desk_cancel_all (paper_desk.rs:1377) calls it. Cancel and Flat: flatten_all (paper.rs:3197) cancels everything and sends reduce-only market closes; it works while locked. desk_flatten_all is at paper_desk.rs:1385.
+- Risk sizing: desk_size_from_risk (paper_desk.rs:1290), size_costs (paper_desk.rs:519), risk_based_qty (data/src/risk.rs:587), loss_at_stop_cents (data/src/risk.rs:518).
+- Open P&L per position: PaperPosition.unrealized_pnl_cents (paper.rs:1199). Account totals: PaperAccountSummary (paper.rs:1512) has gross and net realised for the whole ledger, not for today.
+- Chart markers: Kline pane field paper_markers (src/screen/dashboard/pane/content/kline.rs:144), set_paper_chart_markers (kline.rs:848), accepts_paper_marker (kline.rs:834). Markers are painted as overlay canvases: PaperMarkerLine (kline.rs:298) placed by paper_marker_band (kline.rs:976). MAX_DISPLAYED_PAPER_MARKERS is 128 (kline.rs:255).
+- Chart clicks: KlineWidgetEvent (src/widget/chart/kline.rs:218) has no event that gives a price for order entry. Drawings have their own events (KlineWidgetDrawingEvent).
+- Time: paper_action_time (orders.rs:2975) returns the replay clock while replay runs. The data side never reads the wall clock.
+- Paper label: PaperLabel is set on every engine object. The ticket text says PAPER today.
+
+GAP
+1. No right-hand panel, no fold, no PAPER badge on the ticket.
+2. No stop-limit order type in the ticket or the engine.
+3. No chart entry by click. No order lines on the chart. No drag or cancel on the chart.
+4. No breakeven action. No OCO edit from the ticket in ticks, percent or R.
+5. No one-click mode.
+6. Today's realised figure is for the whole ledger. The panel needs realised for the UTC day.
+
+DECISIONS (from the brief, plus the choices this plan makes)
+- Paper only. The panel never sends to a broker. Real-money sending is not part of this plan.
+- Panel: right side, width 260 px (starting value), foldable. Folded state is saved in State (data/src/config/state.rs:44) with a serde default of open.
+- PAPER label always visible on the panel header.
+- Quantity presets: five starting values, 0.25x, 0.5x, 1x, 1.5x and 2x of the size from Size (the risk size). Disabled when no risk size is set. The +/- buttons step by the instrument's min quantity.
+- BUY BID is a limit at the best bid. SELL ASK is a limit at the best ask. Both are resting orders. Their cost in the size and loss figures uses size_costs (paper_desk.rs:519) with its existing crosses flag; no new cost rule is added here.
+- LMT and STP entry: press the mode button, then click the chart. The click only fills the price input. It never submits.
+- Stop-limit: stop trigger and limit price. The new order type is StopLimit (data/src/paper.rs, see file change T06.3).
+- Stop and target units: ticks (instrument tick), percent (bps) or R (multiple of the distance from entry to stop). R needs a stop first.
+- OCO: the stop and target are one bracket. Each fill of the entry gets its own pair (existing submit_bracket behaviour).
+- Breakeven moves the stop child to average entry plus round-trip fees (taker on both legs, starting value). Long: ceiling to tick. Short: floor to tick. It never moves a stop away from the trade.
+- Cancel: cancels all working orders. Cancel and Flat: flatten_all.
+- One-click: off by default. When on, a click on the chart with LMT or STP places the order at once. Confirm switch: default on, which means a second press is needed even in one-click mode.
+- Realised today: sum of net realised P&L of fills whose time is at or after the UTC day start (00:00 UTC, the same day rule as the risk lock). Shown in the panel.
+- Replay: every order and every amend uses paper_action_time (orders.rs:2975). Nothing reads the wall clock in data/.
+- Drag amends are one action per release. The engine writes a cancel entry and a submit entry in one commit (paper.rs:3974 to 3990). The new order id is shown as the amended line.
+
+OUT OF SCOPE
+- Real-money sending, broker connections and API keys.
+- Trailing stops and automatic breakeven on a trigger (the engine has no exit plan today; a later part may add it).
+- Post-only and iceberg orders.
+- Multiple positions per instrument in one panel (the ledger nets positions per instrument).
+- Setup grade and planned risk on the panel (T07). Trade read on the panel (T14).
+
+::end
+::node T06.1
+type: file_change
+path: src/screen/dashboard/ticket_panel.rs
+action: new
+source: T06
+content:
+CODE TODAY
+New file. The ticket inputs it replaces are in paper_desk.rs:1705 (paper_desk_ticket_inputs) and orders.rs:3975 (paper_ticket_row). Their Message variants are in paper_desk.rs:40 (Message) and orders.rs (PaperSideChanged, PaperKindChanged, PaperQtyChanged, PaperPriceChanged, all in the dashboard Message enum).
+
+CHANGE
+- pub enum TicketMessage (new) {
+    Side(PaperOrderSide), Kind(TicketOrderKind), Qty(String), QtyStep(i8), QtyPreset(u8),
+    Entry(String), Limit(String), Stop(String), Target(String), StopUnit(TickUnit), TargetUnit(TickUnit),
+    Pick(PickMode), Submit(InstrumentId), Breakeven, CancelAll, CancelAndFlat,
+    Fold(bool), OneClick(bool), Confirm(bool), SizeFromRisk, Pin(bool) }
+- pub enum TickUnit (new) { Ticks, Percent, R }   default Ticks.
+- pub enum PickMode (new) { Off, Limit, Stop }   default Off.
+- pub struct TicketSummary (new, runtime only) {
+    instrument: Option<TickerInfo>, loss_cents: Option<i64>, fee_part_cents: Option<i64>,
+    reward_to_risk_milli: Option<i64>, stop_distance_bps: Option<u32>,
+    blocked: Option<String>, warnings: Vec<String>,
+    open_pnl_cents: Option<i64>, realised_today_cents: i64 }
+- pub fn summary(session: &PaperSession, now: UnixMs) -> TicketSummary (new).
+- pub fn view(session: &PaperSession, now: UnixMs) -> Element<'_, Message> (new). Called once per dashboard view from dashboard.rs (T06.6).
+- Starting values: width 260 px; warn when the stop is under 30 bps; warn when reward to risk is under 2.5 (milli 2500).
+
+ALGORITHM
+1. summary(): instrument = paper_ticket_instrument(). None -> blocked "no instrument selected".
+2. Parse qty, entry (or the picked price), stop and target with parse_positive_price and the existing parse helpers in paper_desk.rs (parse_price, parse_qty). A bad field is blocked with its name.
+3. Stop and target units: ticks = count x min_ticksize (TickerInfo.min_ticksize, exchange/src/lib.rs:523); percent = bps; R = count x |entry - stop|. Round the result to the tick with Price::round_to_min_tick (exchange/src/unit/price.rs:185). The result must be on the losing side of entry for the stop and the winning side for the target.
+4. loss_cents = loss_at_stop_cents(side, entry, stop, qty, contract_size, costs) when stop and qty are set (costs from size_costs, paper_desk.rs:519). reward_cents uses the same costs at the target. reward_to_risk_milli = reward_cents x 1000 / loss_cents (integer, half up).
+5. open_pnl_cents = the signed sum of unrealized_pnl_cents of the positions of this instrument (PaperPosition, paper.rs:1199). None when there is no position.
+6. realised_today_cents = sum of net realised P&L of ledger fills with time >= UTC day start (now / 86_400_000 x 86_400_000). Computed from the ledger on each summary, cached by ledger length.
+7. blocked, first match wins: no instrument; no qty; stale price for market orders when the quote is older than STALE_PRICE_MS (orders.rs:558, checked by stale_price at orders.rs:1450); engine risk reason from precheck (new, data/src/paper.rs, see T06.3); lock reason from risk.active_lock (T07 adds the next allowed time).
+8. view(): one column, top to bottom: PAPER label and fold button; instrument with Pin; feed chip (existing feed status, if present, else "no feed"); mode buttons Market, Limit, Stop, Stop limit; BUY MKT, SELL MKT, BUY BID, SELL ASK; quantity row with -, field, +, five presets; Pick LMT and Pick STP; entry, stop limit (stop-limit only), stop, target inputs each with its unit; Size button with Risk %; loss at stop, fee part, reward to risk; warnings; Breakeven; Cancel; Cancel and Flat; open P&L and realised today; one-click and confirm switches; Submit line with the blocked reason above the button.
+9. Submit is disabled when blocked. The button label says "Submit". Submit sends Submit(shown instrument) so orders.rs refuses a changed instrument.
+10. Folded: the column shows only the PAPER label, the fold button and the open P&L.
+
+COST
+- summary: O(1) arithmetic plus the cached realised figure. Realised is recomputed only when the ledger length changes.
+- view: rebuilt per frame; strings only for shown fields. No ledger walk per frame.
+
+DO NOT CHANGE
+- The ticket never submits by itself. Only Submit does.
+- Warnings never block. Only blocked blocks.
+- The loss figure is the same number the Size button uses (loss_at_stop_cents).
+- Coin-margined refusal text (orders.rs submit path) stays.
+
+::end
+::node T06.2
+type: file_change
+path: src/screen/dashboard/orders.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- TicketOrderKind (orders.rs:50): Market, Limit, StopMarket; label() at orders.rs:57.
+- TicketTarget (orders.rs:612): Follow, Pinned(TickerInfo). pin_ticket, follow_focused_chart, toggle_ticket_pin, set_ticket_ticker (test helper, orders.rs:794).
+- PaperSession (orders.rs:457): engine, ticket_target, ticket_shown, qty_input, price_input, side, kind, error, live (LiveFeed, orders.rs:475), desk: DeskState (orders.rs:478).
+- submit_ticket_with_replay_position (orders.rs:1238), submit_order_with_replay_position, submit_bracket_with_replay_position (orders.rs:1313), record_submit.
+- submit_paper_ticket (orders.rs:3531, test-only wrapper) and submit_paper_ticket_shown (orders.rs:3537).
+- cancel_order (orders.rs:1712), cancel_paper_order (orders.rs:3628), push_paper_markers_to_charts (orders.rs:3491), sync_ticket_symbol (orders.rs, after paper_ticket_instrument), paper_action_time (orders.rs:2975), stale_price (orders.rs:1450).
+- paper_ticket_row (orders.rs:3975) and orders_drawer_body (orders.rs:3916) build the drawer ticket.
+
+CHANGE
+- TicketOrderKind += StopLimit (new). label "Stop limit". Every match on TicketOrderKind must handle it (grep the file; the match in submit_ticket_with_replay_position at orders.rs:1245 is the first).
+- PaperSession += limit_input: String (new; the stop-limit limit price), pick: PickMode (new, default Off), one_click: bool and confirm: bool (new, copied from State at boot, see T06.8), breakeven_pending: Option<u64> (new, runtime only).
+- fn submit_ticket_with_replay_position(...): add the StopLimit arm: PaperOrderRequest::stop_limit(instrument, side, qty, stop, limit) (new, data side). The BUY BID and SELL ASK buttons send a limit at the best bid or ask read from market_marks (paper.rs quote); they call the existing limit submit.
+- fn fill_price_from_chart(&mut self, price: Price) -> Result<(), String> (new): writes price_input (LMT or STP) or limit_input (stop-limit limit). Never submits. Clears pick mode.
+- fn one_click_place(&mut self, price: Price, as_of: UnixMs) (new): only when one_click is true. If confirm is true, it returns Err("press Submit to confirm") and keeps the price in the input. Otherwise it submits the ticket as set.
+- fn move_paper_order(&mut self, order_id: u64, price: Price, as_of: UnixMs) -> Result<u64, String> (new): calls engine replace_order with PaperOrderReplace::price (data/src/paper.rs:631). For a stop-limit it sets both prices. Returns the new order id. Then push_paper_markers_to_charts.
+- fn breakeven_paper_position(&mut self, instrument, as_of) -> Result<u64, String> (new): see ALGORITHM.
+- fn cancel_and_flat_paper(&mut self, as_of) -> Result<usize, String> (new): engine flatten_all (paper.rs:3197).
+- fn order_lines(&self) -> Vec<OrderLine> (new): one line per live working order and child (live_working_orders, paper.rs:3408). Role from the bracket link: Entry (no bracket link, not reduce-only), Stop or Target (reduce-only child; a stop when its order type is StopMarket or the stop side of StopLimit). result_cents from loss_at_stop_cents or the reward at target, same costs as the panel.
+- Remove the ticket row from the drawer: orders_drawer_body (orders.rs:3916) no longer pushes paper_ticket_row (orders.rs:3975) and paper_desk_ticket_inputs. Working orders, positions and journal stay in the drawer. The Stop and Target fields move to ticket_panel.rs.
+
+ALGORITHM
+1. breakeven_paper_position(instrument, as_of):
+   a. position = the open position of instrument (PaperPosition). None -> Err("no open position").
+   b. stop child = the working reduce-only order of the instrument whose order type is StopMarket or StopLimit, with the side opposite the position. None -> Err("no stop to move").
+   c. fee_bps = config.taker_fee_bps x 2 (both legs taker, starting value). slip is ignored (brief: fees only).
+   d. raw = avg_entry_price x (1 + fee_bps / 10000) for long, x (1 - fee_bps / 10000) for short. Integer maths in Price units (i128), then ceiling (long) or floor (short) to the instrument tick.
+   e. Refuse when the new stop is not tighter than the current stop: long needs new > current; short needs new < current. Err("stop is already at or above breakeven").
+   f. Otherwise move_paper_order(stop child id, new price, as_of). For a StopLimit child the limit moves by the same distance: new limit = new stop + (old limit - old stop). Return the new order id.
+2. move_paper_order: a. engine replace_order (paper.rs:3584). b. On Err, self.error is set and the line returns to the engine price on the next order_lines call. c. The bracket link stays: oco_group is copied (paper.rs:3641).
+3. order_lines: a. only the instrument of the focused chart's ticket (accepts_paper_marker rule, kline.rs:834). b. role and result as in CODE TODAY.
+4. one_click_place: a. one_click false -> Err. b. confirm true -> Err("press Submit to confirm"). c. otherwise submit with the current qty, side and kind.
+5. Price pick: LMT pick sets price_input; STP pick sets price_input for StopMarket and StopLimit trigger. Stop-limit limit is set by a second pick on the limit line (or typed).
+6. Errors: all new functions return Err(String) with the engine text, never a panic.
+
+COST
+- order_lines: O(working orders), usually under 10. Called on each push_paper_markers_to_charts, which already runs on each ledger change.
+- breakeven_paper_position: O(positions + working orders).
+
+DO NOT CHANGE
+- Market orders still refuse an old price (stale_price). BUY BID and SELL ASK use the same freshness check.
+- The coin-margined refusal stays in submit_paper_ticket_shown.
+- sync_ticket_symbol clears the typed stop, target and price when the shown instrument changes. Stop and target never carry to another coin.
+- cancel_paper_order and submit_paper_ticket_shown keep their shown-instrument guard.
+
+::end
+::node T06.3
+type: file_change
+path: data/src/paper.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- PaperOrderType (paper.rs:496): Market, Limit { limit_price }, StopMarket { stop_price }. Serde derive.
+- PaperOrderRequest (paper.rs:526): fields instrument, side, order_type, qty, time_in_force, reduce_only, client_tag, post_only, oco_group (serde default). Constructors market (paper.rs:549), limit (paper.rs:569), stop_market (paper.rs:588).
+- PaperOrderReplace (paper.rs:621) with new_qty, new_price, new_time_in_force, new_post_only, new_client_tag, reason.
+- replace_order (paper.rs:3584). Its match on the current order type is at paper.rs:3620 to 3626 (Market, Limit, StopMarket arms).
+- submit_order_internal (paper.rs:3671). Its order type match is at paper.rs:3721 (stop price must be positive; limit price positive).
+- Fill rules: evaluate_immediate_fill (paper.rs:7621), evaluate_resting_fill (paper.rs:7665), evaluate_stop_fill (paper.rs:7714). StopMarket is handled at paper.rs:7659, 7708.
+- Other StopMarket sites (all need a StopLimit arm): paper.rs:4826, 6504, 7774 (any stop order check), 7821 (rank of order types), 8003 (stop price in fold).
+- PaperLedgerEventKind (paper.rs:794). PaperLedger (paper.rs:918). PaperCompanionState (paper.rs:2523) with risk, excursions, annotations, funding_from.
+- compute_paper_journal_checksum (paper.rs:9000) hashes config JSON and companion JSON when the companion is not default.
+- submit_bracket (paper.rs:3437), cancel_all_orders (paper.rs:3167), flatten_all (paper.rs:3197), live_working_orders (paper.rs:3408).
+
+CHANGE
+- PaperOrderType += StopLimit { stop_price: Price, limit_price: Price } (new).
+- PaperLedgerEventKind += OrderTriggered { order_id: u64, instrument: InstrumentId, trigger_time: UnixMs } (new). Written only when a stop-limit order triggers. Old builds cannot read a journal that has this event (see rollback in T06.done).
+- PaperOrderRequest::stop_limit(instrument, side, qty, stop, limit) -> Self (new).
+- replace_order (paper.rs:3584): add the StopLimit arm. new_price changes the stop price. PaperOrderReplace (paper.rs:621) gains new_limit_price: Option<Price> (new, serde default None, skip when None). Both prices must be positive and keep the limit-versus-stop rule below.
+- pub fn precheck(&self, request: &PaperOrderRequest, as_of: UnixMs) -> Option<String> (new, on PaperEngine). Runs the same validation and LimitCheck rules as submit_order_internal (paper.rs:3671) without writing to the ledger. Used by the panel to show the blocked reason before Submit.
+- submit_order_internal: StopLimit requires stop > 0, limit > 0, and limit on the same side of stop as the order's direction (buy: limit >= stop; sell: limit <= stop). Else InvalidOrder("stop-limit limit must be ...").
+- breakeven_price(side, avg_entry, fee_bps_total, tick) -> Price (new, pure, integer). Used by T06.2 breakeven.
+- The new PaperOrderType arms in fold, fill and rank code use the stop-limit rule below.
+
+ALGORITHM (stop-limit fill rule)
+1. Before trigger: the order is a stop. It triggers on a quote when the stop test in evaluate_stop_fill would fire (buy: ask, bar high or last at or above stop; sell: bid, bar low or last at or below stop). Do not fill on the same event.
+2. On trigger: append OrderTriggered { order_id }. The fold changes the order type to Limit { limit_price } for the same order id.
+3. A limit fills only on a later event (the next apply_quote), by the existing limit rules (evaluate_resting_fill, Limit arm). A buy fills when ask <= limit (at the ask, with slippage capped by limit). A sell fills when bid >= limit.
+4. A gap through the stop: the trigger event sets Limit. If the next quote is already beyond the limit (buy: ask > limit), the order stays working, unfilled.
+5. Edge: stop and limit equal. Allowed. It behaves like a stop that becomes a limit at the same price.
+6. Edge: restart. The fold replays OrderTriggered, so the triggered state comes back from the ledger, never from memory.
+
+COST
+- One enum arm per match. No new per-event loop. OrderTriggered adds one ledger entry per trigger.
+
+DO NOT CHANGE
+- Existing Market, Limit and StopMarket rules and tests.
+- Bracket children (oco_group prefix "bracket-"). A stop-limit child is allowed only as a stop child moved by replace_order, not as a new child type.
+- compute_paper_journal_checksum: the companion is untouched by this file. Only new ledger events change, and only in journals that use stop-limit.
+- Replay time: the engine takes as_of from the caller.
+
+::end
+::node T06.4
+type: file_change
+path: src/widget/chart/kline/order_lines.rs
+action: new
+source: T06
+content:
+CODE TODAY
+New file. The paint pattern to copy is PaperMarkerLine (src/screen/dashboard/pane/content/kline.rs:298), an overlay canvas with a ScannerZoneBand (paper_marker_band, kline.rs:976). Hit testing for a drawing is in src/widget/chart/kline/interaction.rs (DragAction, cancel_pointer). Drawing drags are unchanged.
+
+CHANGE
+- pub struct OrderLine (new, Clone, Eq) { order_id: u64, role: OrderRole, side: PaperOrderSide, price: Price, qty: Qty, result_cents: i64, label: String }.
+- pub enum OrderRole (new) { Entry, Stop, Target }.
+- pub struct DragState (new) { order_id: u64, role: OrderRole, from: Price, current: Price, side: PaperOrderSide }.
+- pub enum OrderLineMessage (new) { Move { order_id: u64, price: Price }, Cancel(u64) }.
+- pub fn hit_line(lines: &[OrderLine], y_px: &[f32], pointer_y: f32, max_px: f32) -> Option<usize> (new, pure). Returns the nearest line within max_px (starting value 5 px). Ties: the stop wins over the target, the target over the entry.
+- pub fn x_button_hit(line_right_px: f32, pointer_x: f32, pointer_y: f32, line_y: f32) -> bool (new). Square of 12 px at the right end of the line.
+- pub fn snap_to_tick(price: Price, tick: MinTicksize) -> Price (new), using Price::round_to_min_tick (exchange/src/unit/price.rs:185).
+- pub fn r_multiple_milli(reward_cents: i64, risk_cents: i64) -> Option<i64> (new). Integer, half up. None when risk is 0.
+- Label text: "Stop -<loss> (R -1.00)", "Target +<reward> (R 2.00)", "Entry <side> <qty> <P&L>". Money from integer cents with the existing format_dollars (paper_desk.rs:681).
+
+ALGORITHM
+1. set_order_lines(lines) on the Kline pane (called from push_paper_markers_to_charts, orders.rs:3491): keep the lines whose instrument matches the chart (accepts_paper_marker rule). Equal to the stored set: no repaint.
+2. Press: a. a press within 5 px of a line's y, inside the price area: start DragState. b. a press on the X button: emit Cancel(order_id). c. otherwise the press goes to the chart as today.
+3. Move with a drag: current = snap_to_tick(pointer price). Ghost line at current; ghost label shows the new loss or reward and the R multiple.
+4. Release: a. the order changed or filled during the drag (the next set_order_lines shows a different id or no id): drop the drag, emit nothing. b. current == from: drop, emit nothing. c. otherwise emit Move { order_id, price: current }.
+5. Esc during a drag: drop, emit nothing. Esc outside a drag keeps its meaning (KlineWidgetEvent::EscapePressed, kline.rs:218).
+6. Replace id: after a Move, the amended order has a new id (replaced_by_order_id). The next set_order_lines carries the new id. The drag ends when Move is sent.
+7. Entry line: drag is allowed only while the entry is working (not filled). A filled entry shows as a marker, not a line.
+8. Tick unknown: no Move. Label "no tick size".
+9. Price outside the visible range: the line is not drawn; its order stays in the drawer list.
+
+COST
+- set_order_lines: O(lines), at most about 10 per instrument.
+- Paint: O(lines) per frame, no allocation after storing.
+- hit_line: O(lines).
+
+DO NOT CHANGE
+- Drawing tools (drawing.rs, interaction.rs drag rules).
+- Esc meaning outside a drag.
+- Trade fill markers (PaperMarkerLine) keep their drawing.
+
+::end
+::node T06.5
+type: file_change
+path: src/screen/dashboard/pane/content/kline.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- Kline pane field paper_markers: Vec<PaperChartMarker> (kline.rs:144). set_paper_chart_markers (kline.rs:848), accepts_paper_marker (kline.rs:834), paper_chart_markers (kline.rs:909).
+- Marker overlay: MAX_DISPLAYED_PAPER_MARKERS = 128 (kline.rs:255). The overlay stack is built at about kline.rs:1787 to 1800: Canvas::new(PaperMarkerLine { band, selected }) pushed on the chart stack. paper_fill_highlight (kline.rs:147) marks the selected journal fill.
+- paper_marker_band (kline.rs:976) maps a price to a band with the chart's own scale.
+
+CHANGE
+- Kline pane field order_lines: Vec<OrderLine> (new, default empty) and drag: Option<DragState> (new).
+- fn set_order_lines(&mut self, lines: &[OrderLine]) -> bool (new). Same rule as set_paper_chart_markers: filter by accepts_paper_marker (the instrument), set only on change, invalidate the render.
+- fn order_line_bands(&self) -> Vec<(OrderLine, ScannerZoneBand)> (new), using paper_marker_band for each line price.
+- Overlay: one Canvas (new) per visible line, modelled on PaperMarkerLine (kline.rs:298). It draws the line, the label, and the X button. It takes the pointer only while a drag is active.
+- Pointer routing: press, move and release call the hit functions in order_lines.rs (T06.4). On release with a Move, the pane returns a pane effect OrderLine(OrderLineMessage::Move { order_id, price }) to the dashboard (dashboard.rs, T06.6). Cancel returns OrderLine(OrderLineMessage::Cancel(order_id)).
+- Pane effect enum (the enum that already carries pane effects to the dashboard): add OrderLine(OrderLineMessage) (new) and SendToTicket(PickedPrice) (new) for a chart click in pick mode.
+- Chart click in pick mode: the pane needs the price under the pointer. Reuse the same pointer-to-price mapping that drawing.rs and interaction.rs already use for drawings. The function name is not traced in this plan; the coder reads it from drawing.rs and must not add a second mapping.
+
+ALGORITHM
+1. Pick mode on: a single left click on the price area returns SendToTicket(price) and pick mode turns off in the dashboard. A click on a line while pick mode is on does nothing extra (drag rules apply).
+2. Drag: while drag is Some, the pane holds the pointer. Move updates DragState.current. Release sends one message (or none) and clears drag.
+3. set_order_lines while a drag is active: if the dragged order id is gone or filled, drop the drag and send nothing.
+4. Lines are drawn after the trade markers and below the crosshair (ordering in the overlay stack).
+
+COST
+- set_order_lines: O(lines). Overlay: one canvas per line, at most about 10.
+- No ledger reads in the pane. All data is passed in.
+
+DO NOT CHANGE
+- The paper marker overlay and its selected-fill highlight.
+- Research trade marks (set_research_trade_marks) and their paint.
+- Chart drawing tools and their menus. The "Send to ticket" action is an extra item in the drawing menu only if the menu code already has a place for it; otherwise pick mode is the only entry.
+
+::end
+::node T06.6
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- Dashboard::view (src/screen/dashboard.rs:2174) builds the pane grid and the drawer. No right column. apply_update (dashboard.rs:1254) routes messages. set_focus (dashboard.rs:1839). dispatch_pane_effect (dashboard.rs:4080).
+- push_paper_markers_to_charts (orders.rs:3491) sends markers to each Kline pane (panes and popouts).
+- Focus changes: set_focus and the focused pane logic (focused_ticker, last_focused_ticker, in orders.rs).
+- The dashboard Message enum carries the paper messages (PaperSideChanged, PaperKindChanged, ...).
+- Replay tick and live tick paths call push_paper_markers_to_charts through replay.rs (lines 927, 933, 1101).
+
+CHANGE
+- view(): when the paper session is initialized and the panel is open, place the pane grid and the ticket panel in a row. Panel width 260 px. Folded: 40 px strip. Use ticket_panel::view(&self.paper, now) once per view.
+- Message += Ticket(TicketMessage) (new). apply_update routes Ticket(m) to a new handler dashboard_ticket_update(m) (new) in orders.rs or ticket_panel.rs.
+- Submit(shown): calls submit_paper_ticket_shown(shown) then push_paper_markers_to_charts. Errors go to paper.set_error.
+- Pick(mode): sets the pick mode in PaperSession.pick.
+- SendToTicket(price) from a pane: calls fill_price_from_chart(price).
+- OrderLine(Move{order_id, price}): calls move_paper_order. Cancel(order_id): calls cancel_paper_order (orders.rs:3628).
+- push_paper_markers_to_charts also calls set_order_lines(paper.order_lines()) on every Kline pane (T06.2 order_lines).
+- set_focus: after focus changes, call sync_ticket_symbol (orders.rs).
+
+ALGORITHM
+1. view(): panel_open = State.paper_panel_open (T06.8). Width 260 or 40.
+2. A Move that is sent: the dashboard calls move_paper_order once. A fill during the drag: no call (the pane sent nothing).
+3. An error from move_paper_order: paper.set_error(text); the next push_paper_markers_to_charts resets the line to the engine price.
+4. Popouts: the same push covers popout windows (orders.rs:3491 already iterates popouts).
+
+COST
+- view: one ticket_panel::view per view call. No extra pass over panes.
+- push_paper_markers_to_charts: one order_lines call per push (O(working orders)).
+
+DO NOT CHANGE
+- Scanner linking and highlight code (apply_scanner_zone_highlight).
+- Demo feed (step_demo) and drain_demo_queues.
+- Replay drawer close and the research drawer.
+- The bottom drawer keeps working orders, positions and the journal.
+
+::end
+::node T06.7
+type: file_change
+path: src/screen/dashboard/paper_desk.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- Message (paper_desk.rs:40) has StopChanged, TargetChanged, SetupChanged, RiskPctChanged, SizeFromRisk, ClosePosition, CancelAll, FlattenAll, KillSwitch and more.
+- DeskState (paper_desk.rs:312): stop_input, target_input, setup_input, risk_pct_input, status, and others.
+- paper_desk_ticket_inputs (paper_desk.rs:1705): the Stop, Target, Setup, Risk % inputs and the Size button.
+- bracket_levels (paper_desk.rs:368) returns the typed stop and target.
+- desk_size_from_risk (paper_desk.rs:1290): entry from the mark (market) or the typed price; uses size_costs (paper_desk.rs:519).
+- desk_cancel_all (paper_desk.rs:1377) and desk_flatten_all (paper_desk.rs:1385).
+
+CHANGE
+- paper_desk_ticket_inputs is no longer called from the drawer (orders.rs:3959). Its widgets move into ticket_panel.rs (T06.1). The functions stay, so the Setup and Risk % fields keep working until T07 moves them.
+- DeskState: stop_input and target_input stay. Add unit_stop: TickUnit and unit_target: TickUnit (new, default Ticks), read by bracket_levels to convert units to prices (ticks x min_ticksize, percent of entry, R of entry to stop).
+- bracket_levels: accepts units. A missing entry for R or percent is an Err that names the field.
+- desk_size_from_risk: a stop-limit ticket uses the stop trigger price as entry for sizing. The limit is ignored for sizing (documented, starting rule).
+- Message: no new variants. The panel sends TicketMessage (T06.1) and the dashboard calls the desk functions.
+
+ALGORITHM
+1. bracket_levels(): the stop accepts Price, Ticks or Percent. Ticks: entry - ticks x tick (long) or entry + ticks x tick (short). Percent: entry x (1 - bps/10000) (long), mirrored for short. R is not allowed for the stop, because R is defined by the stop. The target accepts Price, Ticks, Percent or R. Target R = entry + R x |entry - stop| on the winning side.
+2. Reject a unit that needs an entry the ticket does not have (market with no mark): Err("no entry price for <unit>").
+3. Rounding: the final stop and target are snapped with snap_to_tick (T06.4) before submit.
+
+COST
+- O(1).
+
+DO NOT CHANGE
+- Size arithmetic (loss_at_stop_cents, risk_based_qty) and the size button text.
+- Cancel and Flatten buttons and their engine calls.
+- The journal, limits form and kill switch (T07 changes the limits form).
+
+::end
+::node T06.8
+type: file_change
+path: data/src/config/state.rs
+action: change
+source: T06
+content:
+CODE TODAY
+- State (data/src/config/state.rs:44) is the saved-state.json struct. Fields include layout_manager, selected_theme, timezone, network, size_in_quote_ccy, recording (line 59) and the #[serde(flatten)] block at line 60. The struct is #[serde(default)] at line 43.
+- The app copies settings from State at boot. The SavedState struct in src/layout.rs:219 is the in-app copy. The exact copy path is not traced in this plan (not traced in this plan; the coder confirms it before wiring).
+
+CHANGE
+- State += paper_panel_open: bool (new, #[serde(default = "default_true")]) default true.
+- State += paper_one_click: bool (new, serde default false).
+- State += paper_confirm_orders: bool (new, serde default true).
+- The three fields are UI settings. They never enter the paper journal, the ledger or the checksum (compute_paper_journal_checksum, paper.rs:9000, hashes only the journal).
+- PaperSession copies them at boot and when the user changes them. Changes are written with the rest of the saved state.
+
+ALGORITHM
+1. Missing field in an old saved-state.json: the serde default applies (open panel, one-click off, confirm on).
+2. Toggle one-click: set PaperSession.one_click; write State on the next save.
+3. Turning one-click on shows a line "One-click is on: a click places the order" in the panel.
+
+COST
+- Three booleans. No runtime cost.
+
+DO NOT CHANGE
+- Other State fields and their order. The flatten block at line 60 stays.
+- The journal file format.
+
+::end
+::node T06.tests
+type: tests
+source: T06
+content:
+T1. (data/tests/paper_risk.rs) Stop-limit buy: stop 100.00, limit 100.20. Quote last 100.00 at t0 -> OrderTriggered at t0, order still working, no fill. Quote ask 100.10 at t1 -> one fill at 100.10 (qty 1). Expect fill price 100.10, ledger has OrderTriggered before the fill.
+T2. (data/tests/paper_risk.rs) Stop-limit gap: stop 100.00, limit 100.20. Quote last 101.00 at t0 (trigger), next quote ask 101.00 at t1. Expect trigger at t0, no fill at t1, order working, limit 100.20 unchanged.
+T3. (data/tests/paper_risk.rs) Stop-limit validation: buy stop 100.00, limit 99.90. Expect InvalidOrder; ledger length unchanged.
+T4. (src/screen/dashboard/orders.rs tests) Breakeven long: entry 100.00 qty 1; taker fee 5 bps; stop child at 99.50. breakeven_paper_position -> stop child moves to 100.10 (100.00 x 1.0010, ceiling to tick 0.10). The stop child id changes; the target child keeps its price.
+T5. (src/screen/dashboard/orders.rs tests) Breakeven short: entry 100.00 short qty 1; taker fee 5 bps; stop child at 100.50. Result: stop moves to 99.90 (floor, tick 0.10).
+T6. (src/screen/dashboard/orders.rs tests) Breakeven never loosens: long entry 100.00, stop child at 100.20 (already above 100.10). Expect Err("stop is already at or above breakeven"), no ledger entry added.
+T7. (src/widget/chart/kline/order_lines.rs tests) Drag round: long stop at 99.50, drag pointer to 99.83 and release. snap_to_tick -> 99.80. Emits one Move { price: 99.80 }.
+T8. (src/widget/chart/kline/order_lines.rs tests) Drag back to start: stop at 99.50, drag to 99.52 and release (snaps to 99.50). Emits nothing.
+T9. (src/widget/chart/kline/order_lines.rs tests) Fill during drag: entry filled while dragging its stop line (the next set_order_lines lacks the order id). Emits nothing; drag cleared.
+T10. (data/tests/paper_risk.rs) Amend refused: long stop child at 99.50; move_paper_order to 100.40 (above entry 100.00 on the wrong side). Expect Err, the line returns to 99.50 on the next order_lines, ledger length unchanged.
+T11. (src/screen/dashboard/orders.rs tests) Cancel and Flat: long 2 units at 100.00, working target at 101.00 and stop at 99.00. flatten_all returns 1 closing order; after the close, no working orders and no position; realised figure matches the close.
+T12. (src/screen/dashboard/orders.rs tests) Replay time: a replay position at 2026-12-31 13:30:00 UTC, wall clock 2030-01-01. The stop-limit order's submitted_at equals the replay time, not the wall clock.
+T13. (src/screen/dashboard/ticket_panel.rs tests) One-click with confirm on: one_click true, confirm true, pick LMT at 100.00 and a click at 100.00 -> no order; Err("press Submit to confirm"); after Submit, one working limit order at 100.00.
+T14. (src/screen/dashboard/ticket_panel.rs tests) Blocked text: stop 0.20% from entry -> warning only, Submit enabled. Stop on the wrong side -> blocked "stop must be below entry for a long".
+
+::end
+::node T06.done
+type: acceptance
+source: T06
+content:
+DONE WHEN
+- The right-hand panel shows with PAPER on it, folds to a 40 px strip, and reopens. Its open state survives a restart.
+- All of these work on paper in live data and in replay: BUY MKT, SELL MKT, BUY BID, SELL ASK, LMT and STP entry by chart click, stop-limit entry, stop and target as one OCO pair in ticks, percent and R.
+- A stop-limit order that triggers through a gap stays working with no fill on the trigger event (T1, T2 pass).
+- Drag a stop, target or entry line: one amend per release, snapped to tick, refused amends snap back, fill during a drag sends nothing.
+- X on a line cancels that order. Cancel cancels all working orders. Cancel and Flat closes the position and cancels the rest.
+- Breakeven moves only a tighter stop, to fee-adjusted entry, and refuses otherwise.
+- One-click off by default. With confirm on, one click does not place an order.
+- Realised today shows the UTC day's net realised P&L, and open P&L matches the position.
+- Every order goes through the same submit path and engine risk checks as before. Replay orders use replay time.
+- cargo clippy with no warnings; all tests in T06.tests pass; existing paper tests pass unchanged.
+
+ON SCREEN CHECK (demo market)
+Open the demo workspace (list it in src/screen/dashboard/workspace_presets.rs; use the workspace with a Kline chart on the demo ticker). Start a paper session. Confirm: the panel is on the right with PAPER on it. Press LMT, click the chart 0.5% below the last price, press BUY LMT (the Submit line). The order line appears on the chart with its label. Drag its line 0.2% lower and release: the line moves once, the drawer order list shows one new order id. Press X on the line: the line goes, and the order is cancelled in the drawer. Confirm the status text names no broker.
+
+LIVE CHECK (owner only)
+On a live exchange feed with a small paper size: place a stop-limit with a stop 0.3% away and a target at 1R. Drag the stop once to breakeven and read the new price against the fee table. Check that the line label and the journal R agree. This check is run by the owner; the plan does not send any real order.
+
+ROLLBACK
+- Hide the panel: State.paper_panel_open false, or a build without ticket_panel. The bottom drawer ticket row returns only if T06.2 is reverted.
+- A journal that holds OrderTriggered events cannot be read by a build without T06.3. Before rollback, do not use stop-limit, or export the journal and cancel stop-limit orders first. Normal market, limit and stop journals stay readable.
+- Revert T06.7 and T06.2 together with the panel, or the drawer loses its ticket.
+
+SETTINGS AND SAVED FILES
+- State: paper_panel_open (default true), paper_one_click (default false), paper_confirm_orders (default true). Old saved-state.json files load with the defaults.
+- Paper journal: new ledger event OrderTriggered only when a stop-limit triggers. Checksum of journals without stop-limit is unchanged, because companion fields are not added here.
+- No new file on disk. No change to the research or assistant exports.
+
+::end

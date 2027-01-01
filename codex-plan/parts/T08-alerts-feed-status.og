@@ -1,0 +1,446 @@
+::meta
+format: objectgraph-local-v1
+title: T08 chart and order-flow alerts, and a permanent feed status line
+source: main 1b51340
+updated: 2026-12-31
+status: plan, not built
+release: 2
+needs: none
+::end
+::node T08
+type: part
+title: Chart and order-flow alerts, and a permanent feed status line
+size: L
+files: data/src/event_alerts.rs (new), data/src/lib.rs, src/market_intel.rs, src/market_intel/store.rs, src/market_intel/event_feed.rs (new), src/screen/dashboard/feed_status.rs (new), src/screen/dashboard.rs, src/screen/dashboard/pane/content/kline/levels.rs (new), src/screen/dashboard/pane/content/kline/liquidity.rs, src/widget/chart/kline.rs, src/main.rs
+content:
+WHAT THE TRADER GETS
+Right-click a price on a chart and set an alert there: price touches it, a bar closes beyond it, or price comes within N ticks. The same engine watches order flow: a wall appears or is pulled, a big trade passes the auto limit, a stacked imbalance or absorption forms on a closed bar, or running delta passes a set amount. Each alert has a cooldown, a sound and an in-app note, and it is saved across restarts. A thin status line at the bottom of the window always shows the mode (LIVE DATA, REPLAY or DEMO, with PAPER), the paper account, the symbol, exchange time, feed age in green, amber or red, and the book state.
+
+ON MAIN TODAY
+- Metric alerts exist. data/src/alerts.rs: MetricAlertEngine (329), MetricAlertStore (256, version field), METRIC_ALERT_STORE_VERSION (28), MAX_METRIC_ALERT_COOLDOWN_MS (36), evaluate(now) (530), cooldown doc (lines 1 to 19), DataState (299), is_fresh (838), next_latch (860). AlertMetric (52) already has BuyAbsorption and SellAbsorption. Reused as they are.
+- Storage: src/market_intel/store.rs. ALERTS_FILE = "metric_alerts.json" (8). Store::load (60) moves a bad file aside. The file is the MetricAlertStore JSON only.
+- Intel tick: src/market_intel.rs tick(now, ctx) (494) returns TickOutput { requests, fired } (207). Context (213): drawer, demo, ticker_info. Message (140), Action (192, only OpenTicker).
+- Sound and toast: src/main.rs tick_intel (864). If output.fired is not empty it plays audio::SoundType::HardBuy once (881) and pushes Toast::info("Alert: ...") per entry. src/notify.rs Notifications (22) holds in-app toasts only.
+- Feed: src/market_intel/feed.rs FeedState (34), feed_alerts (122), on_closed_bar (303). Absorption reaches metric alerts at feed.rs 323 and 330.
+- Feed health: no feed_status module exists. FeedSource (src/screen/dashboard/demo.rs 38: None, Demo, Replay, Paper, Live { connected }). UpdateMeta (exchange/src/lib.rs 923) has exchange_time, arrival_time, prev_source_sequence. DepthSyncStatus (data/src/snapshot.rs 47: Uninit, Synced, ResyncingFromSnapshot).
+- Walls: data/src/chart/kline/liquidity_marks.rs LiquidityMarks (69), LiquidityMark (51: is_bid, price, first_seen, last_seen, fate, kind), MarkKind::Wall (35: average, peak, traded, pulled_bps), MarkFate (26: Standing, Ended(WallState), Unknown), MAX_MARKS (20), version() (144). WallState (data/src/panel/liquidity.rs 115) includes Withdrawn. Pane marks: src/screen/dashboard/pane/content/kline/liquidity.rs marks() (131).
+- Big trades: data/src/chart/kline/studies/big_trades/auto_threshold.rs AutoThreshold (81), limit_at(time, level) (159), AutoLevel (21), AutoStatus (54: Learning, Ready), ThresholdMode (47: Fixed, Auto(AutoLevel)).
+- Stacked imbalance: data/src/chart/kline/footprint.rs StackedImbalanceZone (790: side, low_price, high_price, levels). series.stacked_imbalance_zones (data/src/chart/kline/series.rs 553).
+- Absorption: data/src/chart/kline/orderflow.rs OrderFlowSignalKind::Absorption (142), OrderFlowSignal (232: index, kind, edge), favours_buyers (241).
+- POC: footprint.rs poc_price (638). Value area: orderflow.rs mod value_area (9), ValueAreaCache (12).
+- Drawings: data/src/chart/kline/drawing.rs DrawingId (95), DrawingTool::HorizontalLine (102). Pane DrawingState (src/screen/dashboard/pane/content/kline.rs 125).
+- Right click on a chart: src/widget/chart/kline.rs 2085 to 2095 only cancels a drawing draft. Prior-day levels, OS notifications and a status line: none on main (view() 970 has no footer). Crate rule: data/ cannot import from src/.
+
+GAP
+- No event alerts (levels, walls, big trades, stacked, absorption, delta).
+- No way to create one from a chart price.
+- No feed health per stream and no status line.
+
+DECISIONS
+- Reuse the metric engine's rules: cooldown counted and dropped (state still updates), edge-triggered firing, first sample only sets a baseline, stale data never fires. Event rules are a separate engine (data/src/event_alerts.rs), not added to MetricAlertEngine.
+- Storage: still metric_alerts.json. The JSON becomes the MetricAlertStore fields flattened, plus event_rules (EventRuleSet, serde default). An old file opens with zero event rules. METRIC_ALERT_STORE_VERSION stays 1 (additive field).
+- The engine takes a generic Signal event (source id, bar time, side, price). T09 pattern markers use it; the engine does not change for T09.
+- Side: new EventSide { Buy, Sell } (new), not PaperOrderSide. Limits: 50 rules, cooldown default 60 s, history 200. Repeat: Once (off after the first fire) or Repeating.
+- One sound per tick batch for metric and event alerts together. In-app toasts only (OS notifications need a crate and owner approval).
+- Feed colours: green up to 3 s since the last update, amber up to 15 s, red after. Event rules fire only on green or amber. Never on red, Resyncing, Replay or Demo.
+- Prior-day high and low, and POC and value area of the previous UTC day, come from the chart's own bars. They need 1h bars or finer. On a coarser chart the level shows "needs 1h or finer bars" (no fire, rule not off).
+- Rules persist; memory (last price, armed state, last seen event) does not, so after a restart the first sample only primes. Replay and Demo never feed event rules.
+
+OUT OF SCOPE
+- OS notifications, email, phone push, bulk editing of rules, Pattern Builder alerts (T09 uses the Signal event).
+
+::end
+::node T08.1
+type: file_change
+path: data/src/event_alerts.rs
+action: new
+source: T08
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub const MAX_EVENT_RULES: usize = 50 (new). EVENT_LOG_CAP: usize = 512 (new). EVENT_HISTORY_CAP: usize = 200 (new). DEFAULT_EVENT_COOLDOWN_MS: u64 = 60_000 (new). FEED_SLOW_MS: u64 = 3_000 (new).
+- pub enum FeedHealth (new, Copy, Eq) { Live, Slow, Stale, Resyncing, Replay, Demo, Unknown }. Here, because data/ cannot import from src/.
+- pub enum EventSide (new, Copy, Eq, serde lowercase) { Buy, Sell }.
+- pub enum ChartLevel (new, Copy) { PriorDayHigh, PriorDayLow, Poc, ValueAreaHigh, ValueAreaLow }.
+- pub enum LevelSource (new) { Fixed(Price), Drawing(DrawingId), Chart(ChartLevel) }.
+- pub enum LevelTest (new, Copy) { Touch, CloseAbove, CloseBelow, Near { ticks: u32 } }. Near ticks is 1 to 20.
+- pub enum BigTradeMode (new, Copy) { Fixed { min_usd_cents: i64 }, Auto(AutoLevel) }. AutoLevel is data/src/chart/kline/studies/big_trades/auto_threshold.rs:21.
+- pub enum FlowTest (new) {
+    WallAppears { min_quote_cents: i64, near_ticks: u32 },
+    WallPulled { min_quote_cents: i64, near_ticks: u32 },
+    BigTrade { side: EventSide, mode: BigTradeMode },
+    StackedImbalance { side: EventSide, min_rows: u32 },     // rows 2 to 10
+    Absorption { side: EventSide },
+    DeltaOver { side: EventSide, min_usd_cents: i64 },
+  }
+- pub enum EventRule (new) { Level { source: LevelSource, test: LevelTest }, Flow(FlowTest), Signal { source_id: u64, side: Option<EventSide> } }.
+- pub enum Repeat (new, Copy, serde) { Once, Repeating }.
+- pub struct EventRuleEntry (new, Serialize, Deserialize) {
+    id: u64, ticker: Ticker, rule: EventRule, enabled: bool, repeat: Repeat,
+    cooldown_ms: u64, last_fired: Option<UnixMs>, off_reason: Option<String>,
+    #[serde(skip)] memory: RuleMemory,
+  }
+- pub struct RuleMemory (new, Default) { primed: bool, armed: bool, prev_price: Option<Price>, last_bar: Option<UnixMs>, last_seq: u64, bar_key: Option<UnixMs> }.
+- pub struct EventRuleSet (new, Default, Serialize, Deserialize) { rules: Vec<EventRuleEntry>, next_id: u64, #[serde(default)] history: Vec<EventAlert> }.
+- pub struct EventAlert (new, Clone, Serialize, Deserialize) { rule_id: u64, at: UnixMs, text: String }.
+- pub struct ClosedBarInput (new, Copy) { time: UnixMs, close: Price }.
+- pub struct LevelValues (new, Copy, Default) { prior_high, prior_low, poc, vah, val: Option<Price> }.
+- pub enum SourceEvent (new, Copy) {
+    Wall { is_bid: bool, price: Price, quote_cents: i64, appeared: bool, pulled: bool },
+    Big { side: EventSide, price: Price, usd_cents: i64, auto_limit_cents: Option<i64>, bar_time: UnixMs },
+    Stacked { side: EventSide, rows: u32, bar_time: UnixMs, price: Price },
+    Absorption { side: EventSide, price: Price, bar_time: UnixMs },
+    Delta { side: EventSide, usd_cents: i64, bar_time: UnixMs },
+    Signal { source_id: u64, side: Option<EventSide>, price: Price, bar_time: UnixMs },
+  }
+- pub struct EventInput (new) {
+    ticker: Ticker, health: FeedHealth, last_price: Option<Price>, tick_units: i64,
+    closed_bar: Option<ClosedBarInput>, levels: LevelValues,
+    drawing_levels: Vec<(DrawingId, Price)>,   // a rule's drawing missing here = deleted
+    events: Vec<(u64, SourceEvent)>, missed_before: u64,
+  }
+- pub fn evaluate(set: &mut EventRuleSet, inputs: &[EventInput], now: UnixMs) -> Vec<EventAlert> (new).
+- impl EventRuleSet (new): add(ticker, rule, repeat, cooldown_ms) -> Result<u64, String>; remove(id) -> bool; set_enabled(id, bool) -> bool; push_history(&[EventAlert]).
+- Validation in add: count < MAX_EVENT_RULES; cooldown 1..=MAX_METRIC_ALERT_COOLDOWN_MS; the ranges above. Errors are strings.
+
+ALGORITHM (evaluate, rules in order)
+1. Skip disabled rules. Find the input for entry.ticker. None: no change, next rule.
+2. Gate: health Resyncing, Replay, Demo, Stale or Unknown: set memory.prev_price from last_price, return nothing for this rule.
+3. tick_units <= 0: rule_off "no tick size".
+4. Level rules:
+   a. Resolve the level. Fixed: its price. Drawing(id): if id not in drawing_levels, rule_off "drawing deleted", next. Chart(l): the LevelValues field; None -> no fire (UI reason "needs 1h or finer bars" or "no data yet"). Next.
+   b. First call (primed false): primed = true. Touch: armed = true. Near: armed = distance > N ticks. Set prev_price, last_bar = closed_bar.time, bar_key = closed_bar.time. No alert.
+   c. Touch: fire when last_price equals the level, or prev_price and last_price lie on opposite sides of it (or one equals it). Armed only. Fire sets armed = false.
+   d. Near N: dist = |last - level| / tick_units (integer, rounded down). Armed and dist <= N: fire, armed = false. Not armed and dist >= 2N: armed = true.
+   e. CloseAbove / CloseBelow: only when closed_bar.time differs from bar_key. Fire if close > level (above) or close < level (below). Set bar_key to closed_bar.time either way.
+   f. Cooldown: a would-be fire with now - last_fired < cooldown_ms is dropped, and armed or bar_key still updates. Clock moved back (now < last_fired): elapsed is 0.
+   g. Fire: last_fired = now; text "<ticker> <level name> <test words> at <price>". Once: enabled = false, off_reason "fired once".
+5. Flow and signal rules:
+   a. missed_before > memory.last_seq: last_seq = missed_before, primed = false. Nothing fires from this batch.
+   b. Not primed: last_seq = newest seq in events (or unchanged if none), primed = true. No alert.
+   c. For each event in seq order, test against the table below. A match goes through 4f and 4g. Then last_seq = the event's seq.
+   Table:
+   - WallAppears: Wall with appeared, quote_cents >= min, and |price - last_price| <= near_ticks * tick_units.
+   - WallPulled: Wall with pulled, same quote and distance tests.
+   - BigTrade Fixed: Big with side and usd_cents >= min.
+   - BigTrade Auto(level): Big with side, auto_limit_cents Some(l) and usd_cents >= l. None (still learning) never fires.
+   - StackedImbalance: Stacked with side and rows >= min_rows.
+   - Absorption: Absorption with side.
+   - DeltaOver: Delta with side and usd_cents >= min. Once per bar: skip when bar_time equals bar_key, else set bar_key.
+   - Signal: source_id equal, and side None or equal.
+6. Return the alerts in rule order. set.push_history(alerts) (cap 200, oldest dropped).
+
+COST
+- Per tick: O(rules) plus O(new events). Each event is read once (seq).
+- Memory: at most 50 rules and 200 history entries. No allocation when no event is new and no level changes, apart from the empty returned Vec.
+
+DO NOT CHANGE
+- data/src/alerts.rs metric behaviour and fields. data/src/scanner.rs AlertEngine.
+- All USD values stay i64 cents. Prices stay Price. No floats in the engine.
+
+::end
+::node T08.2
+type: file_change
+path: data/src/lib.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- pub mod alerts; (line 2). pub mod chart; (5). pub mod panel; (14). pub mod session; (23).
+
+CHANGE
+- Add pub mod event_alerts; next to pub mod alerts; (line 2). No pub use line.
+
+ALGORITHM AND COST: none. DO NOT CHANGE: every other module line and public name.
+
+::end
+::node T08.3
+type: file_change
+path: src/market_intel.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- enum Message (140). Liquidation(Venue, LiquidationEvent) (165). AlertFromRow(Ticker) (171).
+- enum Action (192): OpenTicker(Ticker).
+- TickOutput { requests, fired: Vec<MetricAlertEntry> } (207). Context<'a> { drawer, demo, ticker_info } (213).
+- MarketIntel (299): alerts (301), store (302 area), feed, next_tick, demo, drawer.
+- tick (494): early return unless drawer, demo or time changed. mark_dirty when fired is not empty (539).
+- update (896). Metric rule messages: set_muted (1064), set_enabled (1069), remove_rule (1074).
+
+CHANGE
+- mod event_feed; (new mod line).
+- TickOutput gains event_fired: Vec<EventAlert> (new).
+- Context<'a> gains events: &'a [EventInput] (new). Built in main.rs tick_intel through event_feed::inputs_for. Empty in demo.
+- MarketIntel gains events: EventRuleSet (new, Default), and pub fn event_rules(&self) -> &EventRuleSet (new accessor).
+- Message gains EventRuleAdded { ticker: Ticker, rule: EventRule, repeat: Repeat, cooldown_ms: u64 }, EventRuleRemoved(u64), EventRuleToggled { id: u64, enabled: bool } (all new).
+
+ALGORITHM
+1. tick: after the metric evaluate, if !demo: event_fired = event_alerts::evaluate(&mut self.events, ctx.events, now). If event_fired is not empty, store.mark_dirty(now_ms).
+2. Event rules run on every tick the metric rules run on (the 1 s clock). They do not change next_tick.
+3. update(EventRuleAdded): events.add. Err (limit, bad value, unknown ticker in ticker_info) returns a notice and adds nothing.
+4. update(EventRuleRemoved / EventRuleToggled): remove / set_enabled, mark the store dirty. Unknown id: no change.
+
+COST: O(rules) plus O(new events). DO NOT CHANGE: metric alert messages and sound, tick's early return and TICK_MS, Liquidation handling, Action::OpenTicker.
+
+::end
+::node T08.4
+type: file_change
+path: src/market_intel/store.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- ALERTS_FILE (8). DEBOUNCE_MS 2000, RETRY_MS 30000.
+- Store::load(file, now) -> (Store, MetricAlertEngine) (60). Parses MetricAlertStore (72). Bad file moved aside by backup(path, now, false). Dropped rules copied by backup(path, now, true).
+- serialize(&self, engine) -> Option<String>: serde_json::to_string(&engine.to_store()).
+- due_save(&mut self, engine, now) and flush(&mut self, engine) take only the engine.
+
+CHANGE
+- struct AlertsFileOut<'a> (new, Serialize) { #[serde(flatten)] metric: MetricAlertStore, event_rules: &'a EventRuleSet }.
+- struct AlertsFileIn (new, Deserialize) { #[serde(flatten)] metric: MetricAlertStore, #[serde(default)] event_rules: EventRuleSet }.
+- Store::load returns (Store, MetricAlertEngine, EventRuleSet). Its callers in market_intel.rs (new) take the third item.
+- serialize, due_save and flush take (engine, events: &EventRuleSet).
+- Writer, debounce, seq, in_flight and blocked logic are unchanged.
+
+ALGORITHM
+1. load: parse AlertsFileIn. Success: from_store(metric) as today, events = event_rules.
+2. Parse error: the same move-aside path. Events are empty. The whole file is the only copy, so a bad event rule makes the whole file unreadable, not a partial load.
+3. Old file with no event_rules: default, zero event rules, metric rules unchanged.
+4. More than MAX_EVENT_RULES at load: keep the first 50, load_error "N event rules dropped; original copied to ...", same backup path as dropped metric rules.
+5. Save: AlertsFileOut { metric: engine.to_store(), event_rules: events }.
+
+COST
+- One JSON write, as today. Event part is at most 50 rules and 200 history entries.
+
+DO NOT CHANGE
+- MetricAlertStore fields and version (alerts.rs 254 to 262). Debounce and backup naming.
+
+::end
+::node T08.5
+type: file_change
+path: src/market_intel/event_feed.rs
+action: new
+source: T08
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub struct EventLog (new) { cap: usize (EVENT_LOG_CAP), buf: VecDeque<(u64, SourceEvent)>, next_seq: u64 }.
+- EventLog::push(&mut self, event: SourceEvent) (new): seq = next_seq; next_seq += 1; drop the oldest when over cap.
+- EventLog::since(&self, last_seq: u64) -> (Vec<(u64, SourceEvent)>, u64) (new): returns events with seq > last_seq and missed_before (see ALGORITHM).
+- pub trait EventSource (new) { fn snapshot(&self, ticker: &Ticker, since: u64) -> Option<PaneSnapshot>; }
+- pub struct PaneSnapshot (new) { health: FeedHealth, last_price: Option<Price>, tick_units: i64, closed_bar: Option<ClosedBarInput>, levels: LevelValues, drawing_levels: Vec<(DrawingId, Price)>, events: Vec<(u64, SourceEvent)>, missed_before: u64 }.
+- pub fn inputs_for(rules: &EventRuleSet, source: &dyn EventSource) -> Vec<EventInput> (new).
+- The dashboard implements EventSource (T08.11).
+
+ALGORITHM
+1. inputs_for: for each distinct ticker of an enabled rule:
+   a. since = min(last_seq) over that ticker's enabled rules (RuleMemory.last_seq).
+   b. snap = source.snapshot(ticker, since). None (no pane shows the ticker): EventInput with health Unknown and no events. The UI says "open a chart for this market".
+   c. Copy snap fields into EventInput.
+2. EventLog::since(last_seq): oldest = oldest held seq, or next_seq if empty. If last_seq + 1 < oldest: missed_before = oldest - 1. Else missed_before = 0. Events = held events with seq > last_seq.
+3. Edge: empty log: no events, missed 0.
+4. Edge: a log that holds nothing new: returns an empty Vec (no allocation).
+
+COST
+- inputs_for: O(rules) plus O(new events copied). Each event is about 64 bytes.
+- push: O(1). Log per ticker: 512 entries, about 32 KB.
+
+DO NOT CHANGE
+- Pane drawing, footprint and liquidity code. The log only records what the pane computes.
+
+::end
+::node T08.6
+type: file_change
+path: src/screen/dashboard/feed_status.rs
+action: new
+source: T08
+content:
+CODE TODAY
+new file.
+
+CHANGE
+- pub const FEED_STALE_MS: u64 = 15_000 (new). FEED_SLOW_MS is in data/src/event_alerts.rs.
+- pub enum StreamKind (new) { Trades, Depth, Kline }. pub type StreamKey = (Ticker, StreamKind) (new).
+- pub struct FeedClock (new, Default) { last_arrival: HashMap<StreamKey, UnixMs>, last_exchange: HashMap<StreamKey, UnixMs>, last_depth_seq: HashMap<Ticker, (u64, u64)> }.
+- FeedClock::record(&mut self, key, meta: &UpdateMeta) (new): sets last_arrival = meta.arrival_time, last_exchange = meta.exchange_time, and for depth the gap check on prev_source_sequence.
+- FeedClock::health(&self, key, now, source: FeedSource, depth: DepthSyncStatus) -> FeedHealth (new).
+- FeedClock::age_ms(&self, key, now) -> Option<u64> (new).
+- pub enum BookState (new) { NoBook, Synced, Resyncing, Gap } with label(): "No book", "Book synced", "Resyncing", "Book gap".
+- pub struct StatusText (new) { mode: &'static str, account: Option<String>, symbol: String, exchange_time: Option<UnixMs>, age_ms: Option<u64>, health: FeedHealth, book: BookState }.
+- pub fn status_text(...) (new) builds StatusText from the focused pane's values (T08.11).
+
+ALGORITHM
+1. health: source Replay -> Replay; Demo -> Demo; None -> Unknown.
+2. depth == ResyncingFromSnapshot -> Resyncing.
+3. No arrival recorded -> Unknown.
+4. age = now - last_arrival (0 if the clock moved back). age <= 3,000 -> Live. age <= 15,000 -> Slow. Else Stale.
+5. FeedSource::Live { connected: false } -> Stale, whatever the age.
+6. Colours: Live green, Slow amber, Resyncing amber, Stale and Unknown red, Replay and Demo grey (mode, not a feed state).
+7. BookState: no depth stream -> NoBook. Synced -> Synced. Resyncing -> Resyncing. A prev_source_sequence not equal to the last source_sequence -> Gap until the next snapshot.
+8. Edge: no update yet: Unknown, text "Waiting for feed".
+
+COST: record O(1), once per update when arrival_time changed; health and status_text O(1). DO NOT CHANGE: DepthSyncStatus, FeedSource, UpdateMeta (read only).
+
+::end
+::node T08.7
+type: file_change
+path: src/screen/dashboard/pane/content/kline/levels.rs
+action: new
+source: T08
+content:
+CODE TODAY
+new file. Pane state: src/screen/dashboard/pane/content/kline.rs (DrawingState at 125). Footprint POC: data/src/chart/kline/footprint.rs poc_price (638). Value area: data/src/chart/kline/orderflow.rs (mod value_area 9, ValueAreaCache 12). Closed-bar series: data/src/chart/kline/series.rs KlineSeries (imported in feed.rs).
+
+CHANGE
+- pub fn chart_levels(series: &KlineSeries, tick_units: i64, now_ms: u64) -> LevelValues (new). Reads the closed bars and their footprint through KlineSeries accessors (name them before build).
+- pub fn drawing_levels(state: &DrawingState) -> Vec<(DrawingId, Price)> (new). Horizontal lines only (DrawingTool::HorizontalLine).
+
+ALGORITHM (chart_levels)
+1. yesterday = UTC day of now_ms minus one day (day = ms / 86_400_000).
+2. Chart timeframe coarser than 1h: return all None.
+3. prior_high = max high, prior_low = min low of closed bars that open on yesterday. None when no bar is on yesterday (unknown, never zero).
+4. poc = the price with the most volume across yesterday's footprint (ties: lower price). Value area = the price band holding 70 percent of that volume, grown from the POC by the larger neighbour, one row at a time (the same rule as ValueAreaCache). vah and val are its top and bottom.
+5. No footprint (candles only) or zero volume: poc, vah and val None.
+6. Cache the result. Recompute when the UTC day changes or a bar closes.
+
+COST: O(bars of yesterday) plus O(price rows), at most once per closed bar. DO NOT CHANGE: footprint and value-area drawing (read only here).
+
+::end
+::node T08.8
+type: file_change
+path: src/screen/dashboard/pane/content/kline/liquidity.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- marks() (131) returns Option<&LiquidityMarks>. sync_marks (100). mark_disconnected (147). ingest_live (170). ingest_replay (251).
+- LiquidityMarks::marks() (data/src/chart/kline/liquidity_marks.rs 148). version() (144). MAX_MARKS (20).
+
+CHANGE
+- pub(crate) fn wall_events(&mut self) -> Vec<SourceEvent> (new). Keeps two sets: seen (MarkKey: is_bid, price, first_seen; the key type is private in liquidity_marks.rs line 75, so use the same fields) and pulled_seen.
+
+ALGORITHM (wall_events)
+1. Only when LiquidityMarks::version() changed since the last call.
+2. For each mark: not in seen -> emit Wall { appeared: true, pulled: false }. Add to seen.
+3. fate == Ended(WallState::Withdrawn) and not in pulled_seen -> emit Wall { appeared: false, pulled: true }. Add to pulled_seen.
+4. Other ended fates and Unknown: no event.
+5. Marks cleared (sync_marks None, reconnect): clear both sets. No events for the cleared set, so a reconnect never fires.
+6. Cap both sets at 2 x MAX_MARKS (4,000). Above the cap, drop the oldest key. A dropped key can re-emit: accepted.
+7. quote_cents = price units times peak Qty, in integer arithmetic, converted to cents by the existing Price and Qty helpers (name them from exchange/src/unit before build).
+
+COST: O(marks) per version change; sets of up to 4,000 keys. DO NOT CHANGE: LiquidityMarks tracker, mark kinds, chart marks.
+
+::end
+::node T08.9
+type: file_change
+path: src/widget/chart/kline.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- Right button: lines 2085 to 2095. ButtonPressed(Right) is handled only when drawing_draft is Some (publishes KlineWidgetDrawingEvent::DraftCanceled, returns). Without a draft the right button falls to `_ => return`.
+
+CHANGE
+- New event KlineWidgetAlertRequest { price: Price } (new), published on a right click with no draft, when the cursor is over the price or main panel.
+- The pane opens the alert menu (menu choices: Touch, Close above, Close below, Near N ticks with N 2 by default, and a repeat choice).
+
+ALGORITHM
+1. Right click, no draft: compute the price under the cursor with the existing hit test the drawing tool uses. Publish KlineWidgetAlertRequest { price }. shell.capture_event().
+2. Cursor on the volume strip, footprint strip or legend: no publish.
+3. No price under the cursor: no publish.
+4. Draft active: DraftCanceled, as today.
+
+COST: one hit test per right click. DO NOT CHANGE: left click, wheel, drag, draft cancel.
+
+::end
+::node T08.10
+type: file_change
+path: src/main.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- tick_intel (864): builds market_intel::Context. self.intel.tick (line ~870). If output.fired is not empty: audio_stream.play(SoundType::HardBuy) (881). Then Toast::info("Alert: {summary}") per entry.
+- view() (970): base = column![header_title], optional recovery text, dashboard_row (1038 to 1048), stack! with the modal layer.
+
+CHANGE
+- tick_intel: events = event_feed::inputs_for(self.intel.event_rules(), dashboard) (dashboard is the EventSource). Context gets events.
+- After tick: if output.fired or output.event_fired is not empty, play HardBuy once. Toasts for fired (as today) and for event_fired ("Alert: " + text).
+- view(): base gets a footer row, feed_status view (new), 22 px high, below dashboard_row. Text from dashboard.status_text(now) (new, T08.11). Hidden when the status line setting is off.
+- Setting: show_status_line: bool (new, serde default true) in saved settings, not in layouts.
+
+ALGORITHM
+1. One sound per tick, whether one or several alerts fired (metric or event).
+2. Event toast body: the text from data/src/event_alerts.rs.
+3. Setting off: no footer row. Layouts are unchanged.
+
+COST: one row in the view, a few string formats per frame. DO NOT CHANGE: metric alert handling, Intel action arms, layout save, window handling.
+
+::end
+::node T08.11
+type: file_change
+path: src/screen/dashboard.rs
+action: change
+source: T08
+content:
+CODE TODAY
+- drawer_open_kind (897), is_demo_active (3140), view (2174). Panes carry source_badge_label (pane/state.rs 258). No event or status code exists.
+
+CHANGE
+- mod feed_status; (new mod line).
+- impl EventSource for Dashboard (new). snapshot(ticker, since) finds the first pane with that ticker and fills PaneSnapshot. Events: the ticker's EventLog.since(since).
+- Dashboard gains event_logs: HashMap<Ticker, EventLog> (new) and feed_clock: FeedClock (new).
+- pub fn push_event(&mut self, ticker: Ticker, event: SourceEvent) (new): event_logs entry, push.
+- pub fn status_text(&self, now: UnixMs) -> StatusText (new): focused pane, else the first chart pane.
+- Feed clock: record(key, meta) where a pane ingests a trade, depth or kline update (the existing ingest points).
+
+ALGORITHM
+1. snapshot: health from feed_clock.health(...). last_price from the pane's last trade. closed_bar from the pane's last closed bar. levels from chart_levels (levels.rs). drawing_levels from drawing_levels. tick_units from TickerInfo.min_ticksize and the ticker's tick multiple. Events from event_logs.
+2. Several panes on one ticker: one log, freshest arrival for health.
+3. status_text: mode from FeedSource: Live -> "LIVE DATA", Replay -> "REPLAY", Demo -> "DEMO". Add "PAPER" when the paper desk is open. Account: PaperLabel (data/src/paper.rs 110). Symbol: pane ticker display. Exchange time: last exchange_time of the focused stream, shown in the user's timezone setting.
+4. No pane with a ticker: mode and account only, symbol "none", age "no feed".
+
+COST: snapshot O(panes) per tick; push_event O(1); status_text O(panes) per frame. DO NOT CHANGE: pane layout, dashboard view, workspace presets, layout save format.
+
+::end
+::node T08.tests
+type: tests
+source: T08
+content:
+1. Touch, first sample does not fire. Level 100.00, tick 0.01 (tick_units 1). Prime at 99.00, then 100.00. Expected: prime sets memory only; the second sample fires once. File: data/src/event_alerts.rs test module.
+2. Near 2 ticks, cooldown. Level 100.00, N 2, cooldown 60 s. Samples at t = 1 s, 2 s, 3 s, 4 s, 5 s, 62 s: 101.00 (prime, armed), 100.02 (dist 2, fires at t = 2 s), 100.01 (dist 1, no), 101.00 (dist 100, re-arms at t = 4 s), 100.02 (dist 2, inside cooldown, dropped), 100.02 at t = 62 s (armed is off, no fire). Expected: exactly one alert, at t = 2 s. File: data/src/event_alerts.rs.
+3. Close beyond on a new bar. CloseAbove at 100.00. Closed bar time 1,000 close 99.50 primes. Bar time 2,000 close 100.10 fires. Bar time 2,000 again does not fire. Expected: one alert, on bar 2,000. File: data/src/event_alerts.rs.
+4. Drawing deleted. Rule Drawing(7). drawing_levels empty on the second call. Expected: no alert, enabled false, off_reason "drawing deleted". File: data/src/event_alerts.rs.
+5. Stale feed. Health Stale, price crosses the level. Expected: no alert; prev_price becomes the new price, so the next sample compares from there. File: data/src/event_alerts.rs.
+6. Overflow re-prime. WallPulled, min 1,000,000 cents, near 2 ticks. Call 1: since 9, the log returns seq 13 (pulled, quote 2,500,000, 1 tick from last) and missed_before 12. Expected: last_seq becomes 12, primed false; no alert. Call 2: seq 14 (same wall). Expected: one alert. File: data/src/event_alerts.rs.
+7. Big trade, auto limit. BigTrade Auto(Medium). Events: usd 49,999 cents with limit 50,000 (no fire); usd 50,000 cents with limit 50,000 (fires). Same rule with limit None and usd 1,000,000 cents: no fire. File: data/src/event_alerts.rs.
+8. Once rule. Touch rule with repeat Once. Cross the level: one alert, enabled false, off_reason "fired once". Cross again: nothing. File: data/src/event_alerts.rs.
+9. Old file loads. A metric_alerts.json fixture without event_rules (the same shape the store tests use). Expected: zero event rules, all metric rules present. File: src/market_intel/tests.rs (store test, new case).
+10. Rule limit. Add 51 rules. The 51st returns Err and the set holds 50. File: data/src/event_alerts.rs.
+11. Log overflow. Push seq 0 to 513 (514 events) into a log with cap 512, so seq 0 and 1 are dropped and 2 to 513 are held. since(0) (last seen 0): returns 512 events and missed_before 1. since(5): returns seq 6 to 513 and missed_before 0. File: src/market_intel/event_feed.rs test module (new).
+12. Feed colour. Last arrival 0, Live source. now 3,000 -> Live; now 3,001 -> Slow; now 15,000 -> Slow; now 15,001 -> Stale. Live { connected: false } at now 1,000 -> Stale. File: src/screen/dashboard/feed_status.rs tests (new).
+::end
+::node T08.done
+type: acceptance
+source: T08
+content:
+Done when:
+- Tests 1 to 12 pass. Tests 1 to 8, 10, 11 and 12 fail before the change (no code). Test 9 passes before and after (guard).
+- On screen, demo market: open a chart of the demo ticker in the Liquidity workspace. Right click a price near the last trade. A menu shows Touch, Close above, Close below, Near 2 ticks. Pick Touch. The rule appears in the alerts list with its price and the state "demo: no alerts". Demo never fires.
+- On screen, status line: the bottom row shows the mode (DEMO in grey on the demo chart), the paper label, the symbol, exchange time, a coloured dot and the book state text. Switch to a replay pane: REPLAY shows, dot grey.
+- Live check (owner only): on one live market (for example Binance BTC perpetual), set a Near rule 2 ticks from the last price. It fires once, with one sound, one toast and one history entry. Pull the network for 30 s: the dot turns red and no toast appears during the gap. Restart the app: rules and history are back, and nothing fires on the first sample.
+- Rollback: revert the commit. Check that an older build still loads metric_alerts.json with the metric rules intact (owner test on a copy of the file).
+settings or saved-file effects:
+- metric_alerts.json gains event_rules and event_history, both optional. Old files load unchanged.
+- New setting show_status_line (bool, default on) in saved settings. Layouts unchanged.
+- Journal: no change, so no checksum impact.
+open_points:
+- OS desktop notifications need a crate. Owner approval needed; not in this plan.
+- Feed colour limits (3 s, 15 s) and the Near default (2 ticks) to be tuned in the live check.
+- Prior-day levels need 1h or finer bars. On a 4h-only chart the level alert says so and does not fire.
+::end

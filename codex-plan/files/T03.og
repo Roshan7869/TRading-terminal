@@ -1,0 +1,139 @@
+::meta
+format: objectgraph-local-v1
+title: T03 file assignments
+base: 1853a74
+::end
+::index
+T03-F01 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard.rs
+T03-F02 | procedure | codex | plan | projects/flowsurface-snapshot/src/market_intel/view.rs
+T03-F03 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/layout/dashboard.rs
+T03-F04 | procedure | codex | plan | projects/flowsurface-snapshot/src/layout.rs
+T03-F05 | procedure | codex | plan | projects/flowsurface-snapshot/src/window.rs
+T03-F06 | procedure | codex | plan | projects/flowsurface-snapshot/src/main.rs
+T03-F07 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart.rs
+T03-F08 | procedure | codex | plan | projects/flowsurface-snapshot/src/widget/chart/kline/chrome/legend.rs
+T03-F09 | procedure | codex | plan | projects/flowsurface-snapshot/data/src/chart/kline/indicators/scripting.rs
+T03-F10 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/ladder.rs
+T03-F11 | procedure | codex | plan | projects/flowsurface-snapshot/src/screen/dashboard/workspace_presets.rs
+::end
+::node T03-F01
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | D07-F04
+Use T03.1 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F02
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/market_intel/view.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.2 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F03
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/data/src/layout/dashboard.rs
+action | edit
+worker | gpt-6.2-sol
+previous writer | none
+Use T03.3 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F04
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/layout.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.4 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F05
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/window.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.5 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F06
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/main.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | T17-F13
+Use T03.6 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F07
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/widget/chart.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.7 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F08
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/widget/chart/kline/chrome/legend.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.8 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F09
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/data/src/chart/kline/indicators/scripting.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.9 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F10
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/pane/content/ladder.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Use T03.10 in parts/T03-steady-layout-ladder.og for the detailed algorithm. Read the full CHANGE, algorithm and test sections before editing. Historical anchors require confirmation.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
+::node T03-F11
+type: procedure
+requires: OPEN-T03
+content:
+path | projects/flowsurface-snapshot/src/screen/dashboard/workspace_presets.rs
+action | edit
+worker | gpt-6.1-sol
+previous writer | none
+Apply shared drawer defaults to presets and reopen old layouts.
+Verify under T03 acceptance and LOOP. Recheck the previous writer diff before touching this path.
+::end
