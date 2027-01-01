@@ -5,6 +5,7 @@
 //! `costs`, `calendar`, `dataset_hash`, `seed`, `code_revision`) and enforces
 //! strict chronological holdout isolation and multiple-test significance rules.
 
+pub mod chart_signals;
 pub mod dataset_io;
 pub mod export_runner;
 pub mod flow;

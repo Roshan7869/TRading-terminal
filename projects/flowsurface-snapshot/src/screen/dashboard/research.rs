@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use data::research::CostModel;
+use data::research::chart_signals::{SignalStudy, SignalVerdict};
 use data::research::dataset_io::{self, CandleFile, DataMarket, DatasetIoError};
 use data::research::flow::FlowReport;
 use data::research::grid::{self, Field, GridSpec};
@@ -316,6 +317,7 @@ pub struct ResultsView {
     pub stability_lines: Vec<String>,
     /// Walk-forward results, built-in first.
     pub walk_lines: Vec<String>,
+    pub chart_signals: SignalStudy,
     pub flow_note: String,
     /// Only splits with trades on both sides.
     pub flow_lines: Vec<String>,
@@ -389,6 +391,7 @@ impl ResultsView {
                 .map(|w| walk_line("Built-in settings", w))
                 .chain(run.python_walk_forward.iter().map(python_walk_line))
                 .collect(),
+            chart_signals: run.chart_signals.clone(),
             flow_note: run.flow_note.clone(),
             flow_lines: run.flow.as_ref().map_or_else(Vec::new, flow_lines),
             settings_lines: std::iter::once(format!(
@@ -805,6 +808,18 @@ const COLUMNS: [(&str, u16); 10] = [
     ("Chance p", 2),
     ("Corrected p", 3),
     ("Verdict", 4),
+];
+
+const SIGNAL_COLUMNS: [(&str, u16); 9] = [
+    ("Signal", 5),
+    ("Signals", 2),
+    ("Trades", 2),
+    ("Win rate", 2),
+    ("Random win rate", 2),
+    ("Net bps/trade", 2),
+    ("Random bps/trade", 2),
+    ("Corrected p", 2),
+    ("Result", 5),
 ];
 
 fn cell<'a>(
@@ -1407,7 +1422,7 @@ impl ResearchLab {
 
         let mut body = column![
             small(
-                "Choose the folder that holds your candle files, for example the user_data folder of your algotrading checkout. Results use the holdout period only, after costs.",
+                "Choose the folder that holds your candle files, for example the user_data folder of your algotrading checkout. Strategy results use the holdout period only, chart signals use every candle. Both are after costs.",
             ),
             label("Data folder"),
             folder_input,
@@ -1696,6 +1711,64 @@ impl ResearchLab {
     }
 }
 
+fn signals_table<'a>(study: &SignalStudy) -> Element<'a, Message> {
+    let percent = |value: Option<f64>| match value {
+        Some(value) => format!("{}%", fmt_num(Some(value * 100.0), 1)),
+        None => "n/a".to_owned(),
+    };
+    let header = table_row(
+        SIGNAL_COLUMNS
+            .iter()
+            .map(|(name, portion)| {
+                cell(
+                    (*name).to_owned(),
+                    *portion,
+                    crate::style::text_color::muted,
+                    Wrapping::Word,
+                )
+            })
+            .collect(),
+    );
+    let mut body = column![header].spacing(4);
+    for signal in &study.rows {
+        let measured = !matches!(
+            signal.verdict,
+            SignalVerdict::NeedsTrades | SignalVerdict::NeedsFlow
+        );
+        let count = |value: usize| {
+            if measured {
+                value.to_string()
+            } else {
+                "n/a".to_owned()
+            }
+        };
+        let style: fn(&Theme) -> text::Style = match signal.verdict {
+            SignalVerdict::BeatsRandom => success_text,
+            SignalVerdict::NoEdge => plain,
+            _ => crate::style::text_color::muted,
+        };
+        let values = [
+            signal.label.clone(),
+            count(signal.signals),
+            count(signal.trades),
+            percent(signal.win_rate),
+            percent(signal.random_win_rate),
+            fmt_num(signal.net_bps, 1),
+            fmt_num(signal.random_net_bps, 1),
+            fmt_num(signal.corrected_p, 3),
+            signal.verdict.label().to_owned(),
+        ];
+        body = body.push(table_row(
+            values
+                .into_iter()
+                .zip(SIGNAL_COLUMNS)
+                .map(|(value, (_, portion))| cell(value, portion, style, Wrapping::None))
+                .collect(),
+        ));
+    }
+    body.into()
+}
+
 fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Element<'a, Message> {
     let gaps = format!(
         "{} gaps ({} missing bars)",
@@ -1711,6 +1784,10 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
             gaps,
             source_name(&results.source),
         )),
+        label("Chart signals (all candles)"),
+        small(results.chart_signals.summary()),
+        signals_table(&results.chart_signals),
+        label("Strategies (holdout)"),
         results_table(results),
         marks,
     ]
@@ -1800,7 +1877,7 @@ fn finished_view<'a>(results: &ResultsView, marks: Element<'a, Message>) -> Elem
 
     section
         .push(small(
-            "Holdout results after costs. Past results do not predict future ones.",
+            "Results are after costs. Past results do not predict future ones.",
         ))
         .into()
 }
@@ -1931,6 +2008,12 @@ mod tests {
         FinishedRun {
             results: ResultsView {
                 walk_lines: Vec::new(),
+                chart_signals: SignalStudy {
+                    hold_bars: 10,
+                    bars: 17_520,
+                    flow_bars: 0,
+                    rows: Vec::new(),
+                },
                 flow_note: String::new(),
                 flow_lines: Vec::new(),
                 pair: "BTCUSDT perp".to_owned(),

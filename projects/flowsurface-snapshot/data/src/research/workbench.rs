@@ -2,11 +2,12 @@
 //! built-in candidates and any exported Python strategies on the same untouched
 //! holdout, and collect the evidence in one report.
 
+use super::chart_signals::{SignalStudy, measure_chart_signals};
 use super::dataset_io::{
     CandleFile, DataMarket, DataQuality, DatasetIoError, FundingPoint, default_run_config,
     expectancy_bps, load_candles, load_funding, scanner_price_step, strategy_label,
 };
-use super::flow::{FlowReport, find_flow, flow_report, load_flow};
+use super::flow::{FlowReport, FlowSeries, find_flow, flow_report, load_flow};
 use super::grid::{GridError, GridSpec};
 use super::lab::{
     Combination, CombinationCandidate, FactorAnalysis, FamilyStability, LabConfig, LabInput,
@@ -148,6 +149,8 @@ pub struct LabRun {
     pub flow: Option<FlowReport>,
     /// The flow result in one sentence, or why there is none.
     pub flow_note: String,
+    /// The chart's order-flow signals traded over every loaded candle.
+    pub chart_signals: SignalStudy,
     /// Equal-weight combination of up to eight strategies picked in sample.
     pub combination: Option<Combination>,
     /// Why there is no combination, or how the one above was made.
@@ -185,6 +188,8 @@ impl LabRun {
 /// Most rows shown per family in the in-sample ranking.
 const RANKING_ROWS: usize = 10;
 
+/// Random comparisons per chart signal.
+const CHART_SIGNAL_TRIALS: usize = 1_000;
 /// Significance level for the corrected p-value.
 const ALPHA: f64 = 0.05;
 /// Random baselines per tested strategy. The smallest reachable p-value is
@@ -659,13 +664,26 @@ pub fn run_lab(
 
     checkpoint(&mut should_cancel)?;
     progress("Checking order flow");
+    let flow_series = flow_for(job, dataset);
     let (flow, flow_note) = judge_flow(
-        job,
-        dataset,
+        flow_series.as_ref().map_err(Clone::clone),
+        job.seed,
         &rows,
         report.candidates.len(),
         &pool,
         notional,
+        &mut should_cancel,
+    )?;
+
+    checkpoint(&mut should_cancel)?;
+    progress("Measuring the chart signals");
+    let chart_signals = measure_chart_signals(
+        dataset,
+        flow_series.as_ref().ok(),
+        job.costs,
+        min_trades,
+        CHART_SIGNAL_TRIALS,
+        job.seed,
         &mut should_cancel,
     )?;
 
@@ -687,6 +705,7 @@ pub fn run_lab(
         python_walk_forward,
         flow,
         flow_note,
+        chart_signals,
         combination,
         combination_note,
         picked_factors,
@@ -885,32 +904,35 @@ fn rank_python(family: &str, members: &[&CleanSet]) -> Option<FamilyRanking> {
     })
 }
 
+/// Order flow for the candles, or a sentence that says why there is none.
+/// Binance kline CSVs carry their own taker volume, so they need no second file.
+fn flow_for(job: &LabJob, dataset: &ResearchDataset) -> Result<FlowSeries, String> {
+    let load = |path: &Path| load_flow(path, &job.candles.symbol, dataset.timeframe);
+    match job.flow.clone().or_else(|| find_flow(&job.candles)) {
+        Some(path) => {
+            load(&path).map_err(|error| format!("The order-flow data could not be used: {error}"))
+        }
+        None => load(&job.candles.path).map_err(|_| {
+            "No order-flow file was given or found, so entries were not checked against it."
+                .to_owned()
+        }),
+    }
+}
+
 /// Splits each row's holdout trades by order flow. Rows that use future data or
 /// were not checked are left out.
 fn judge_flow(
-    job: &LabJob,
-    dataset: &ResearchDataset,
+    series: Result<&FlowSeries, String>,
+    seed: u64,
     rows: &[ResultRow],
     built_in: usize,
     pool: &[CombinationCandidate],
     notional: f64,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<(Option<FlowReport>, String), WorkbenchError> {
-    let Some(path) = job.flow.clone().or_else(|| find_flow(&job.candles)) else {
-        return Ok((
-            None,
-            "No order-flow file was given or found, so entries were not checked against it."
-                .to_owned(),
-        ));
-    };
-    let series = match load_flow(&path, &job.candles.symbol, dataset.timeframe) {
+    let series = match series {
         Ok(series) => series,
-        Err(error) => {
-            return Ok((
-                None,
-                format!("The order-flow data could not be used: {error}"),
-            ));
-        }
+        Err(reason) => return Ok((None, reason)),
     };
     let strategies: Vec<(String, &[SimulatedTrade])> = rows
         .iter()
@@ -932,7 +954,7 @@ fn judge_flow(
             entry.map(|entry| (row.label.clone(), entry.holdout.as_slice()))
         })
         .collect();
-    let report = flow_report(&series, &strategies, notional, job.seed, should_cancel)?;
+    let report = flow_report(series, &strategies, notional, seed, should_cancel)?;
     let note = report.summary();
     Ok((Some(report), note))
 }
@@ -1640,6 +1662,31 @@ pub fn render_markdown(run: &LabRun) -> String {
     }
     line!();
 
+    line!("## Chart signals (all candles)");
+    line!("{}", cell(&run.chart_signals.summary()));
+    line!();
+    line!(
+        "| Signal | Signals | Trades | Win rate | Random win rate | Net bps | Random net bps | 95% low | Chance p | Corrected p | Result |"
+    );
+    line!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    for row in &run.chart_signals.rows {
+        line!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            row.label,
+            row.signals,
+            row.trades,
+            pct_opt(row.win_rate),
+            pct_opt(row.random_win_rate),
+            num(row.net_bps, 2),
+            num(row.random_net_bps, 2),
+            num(row.ci_lower_bps, 2),
+            num(row.random_p, 4),
+            num(row.corrected_p, 4),
+            row.verdict.label()
+        );
+    }
+    line!();
+
     line!("## Order-flow confirmation (holdout)");
     line!("{}", cell(&run.flow_note));
     line!();
@@ -2178,6 +2225,9 @@ pub(crate) mod tests {
         let markdown = render_markdown(&run);
         assert!(markdown.contains("## Walk-forward of the Python strategies"));
         assert!(markdown.contains("No order-flow file was given or found"));
+        assert!(markdown.contains("## Chart signals (all candles)"));
+        assert!(markdown.contains("the signals that need it were not measured"));
+        assert!(markdown.contains("| Liquidity sweep |"));
     }
 
     #[test]
