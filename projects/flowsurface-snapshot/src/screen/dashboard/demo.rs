@@ -85,10 +85,6 @@ impl FeedSource {
         matches!(self, Self::Live { .. })
     }
 
-    pub const fn is_live_connected(self) -> bool {
-        matches!(self, Self::Live { connected: true })
-    }
-
     pub const fn uses_live_transport(self) -> bool {
         matches!(self, Self::Live { .. })
     }

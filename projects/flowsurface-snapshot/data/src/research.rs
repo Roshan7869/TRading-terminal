@@ -22,7 +22,7 @@ use crate::replay::CanonicalHasher;
 use crate::scanner::{OrderBlockConfig, OrderBlockDirection, OrderBlockScanner, ScannerBar};
 use chrono::{Datelike, Timelike};
 use exchange::{
-    InstrumentId, Kline, SessionTag, Timeframe, UnixMs, Volume,
+    InstrumentId, Kline, Timeframe, UnixMs, Volume,
     unit::{Price, PriceStep, Qty},
 };
 use serde::{Deserialize, Serialize};
@@ -67,13 +67,6 @@ pub enum ResearchError {
 pub struct DatasetHash(pub String);
 
 impl DatasetHash {
-    pub fn from_hex(hex: impl Into<String>) -> Result<Self, ResearchError> {
-        let value = hex.into();
-        let hash = Self(value);
-        hash.validate()?;
-        Ok(hash)
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -309,10 +302,6 @@ impl TradingCalendar {
             }
         }
     }
-
-    pub fn session_tag(&self, time: UnixMs) -> SessionTag {
-        SessionTag::from_exchange_time(time)
-    }
 }
 
 /// Chronological train/holdout split configuration.
@@ -537,17 +526,6 @@ impl ResearchBar {
             low: Price::from_f64(low),
             close: Price::from_f64(close),
             volume: Qty::from_f64(volume),
-        }
-    }
-
-    pub fn from_kline(kline: Kline) -> Self {
-        Self {
-            time: kline.time,
-            open: kline.open,
-            high: kline.high,
-            low: kline.low,
-            close: kline.close,
-            volume: kline.volume.total(),
         }
     }
 

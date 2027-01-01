@@ -66,12 +66,9 @@ pub use studies::tpo_merge::{
     normalized_merge_sessions,
 };
 pub use studies::volume_profile::{
-    AnchoredProfileDistribution, DeltaProfile, DeltaProfileLevel, ProfileCoverage,
-    ProfileDistribution, ProfileGap, ProfileLevel, ProfilePeriod, ProfileValueArea,
-    RecurringKlineProfileIndex, ScopedVolumeProfile, VolumeProfileAnchor, VolumeProfileScope,
-    VolumeProfileStatus, kline_profile_coverage, kline_session_volume_profile,
-    kline_session_volume_profiles, kline_viewport_volume_profile, kline_volume_profile,
-    recurring_kline_volume_profiles,
+    AnchoredProfileDistribution, DeltaProfile, DeltaProfileLevel, ProfileDistribution,
+    ProfileLevel, ProfilePeriod, ProfileValueArea, RecurringKlineProfileIndex, VolumeProfileAnchor,
+    kline_volume_profile, recurring_kline_volume_profiles,
 };
 pub use studies::{
     AutoLevel, AutoStatus, BigTradesConfig, BigTradesSetup, ClusterSettings,

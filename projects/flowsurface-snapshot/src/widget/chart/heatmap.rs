@@ -110,11 +110,6 @@ impl<'a> HeatmapShaderWidget<'a> {
         self.y_axis_gutter = width.into();
         self
     }
-
-    pub fn with_x_axis_height(mut self, height: impl Into<Length>) -> Self {
-        self.x_axis_height = height.into();
-        self
-    }
 }
 
 #[derive(Default)]

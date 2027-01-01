@@ -38,7 +38,6 @@ impl fmt::Display for UnixMsRangeError {
 impl std::error::Error for UnixMsRangeError {}
 
 impl UnixMs {
-    pub const MILLIS_PER_SECOND: u64 = 1_000;
     pub const ZERO: Self = Self(0);
 
     #[inline]
@@ -88,51 +87,6 @@ impl UnixMs {
     pub fn offset_by_timeframe(self, timeframe: Timeframe, intervals: i64) -> Self {
         let interval_ms = i64::try_from(timeframe.to_milliseconds()).unwrap_or(i64::MAX);
         self.saturating_add_signed(intervals.saturating_mul(interval_ms))
-    }
-
-    #[inline]
-    pub const fn try_from_seconds(seconds: u64) -> Option<Self> {
-        match seconds.checked_mul(Self::MILLIS_PER_SECOND) {
-            Some(ms) => Some(Self(ms)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn from_seconds_saturating(seconds: u64) -> Self {
-        Self(seconds.saturating_mul(Self::MILLIS_PER_SECOND))
-    }
-
-    #[inline]
-    pub const fn as_seconds_floor(self) -> u64 {
-        self.0 / Self::MILLIS_PER_SECOND
-    }
-
-    #[inline]
-    pub const fn is_within(self, min: Self, max: Self) -> bool {
-        if min.0 > max.0 {
-            return false;
-        }
-        self.0 >= min.0 && self.0 <= max.0
-    }
-
-    #[inline]
-    pub fn ensure_within(self, min: Self, max: Self) -> Result<Self, UnixMsRangeError> {
-        if min.0 > max.0 {
-            return Err(UnixMsRangeError::InvalidBounds { min, max });
-        }
-        if self.0 < min.0 {
-            return Err(UnixMsRangeError::BelowMinimum { value: self, min });
-        }
-        if self.0 > max.0 {
-            return Err(UnixMsRangeError::AboveMaximum { value: self, max });
-        }
-        Ok(self)
-    }
-
-    #[inline]
-    pub fn try_new_with_bounds(ms: u64, min: Self, max: Self) -> Result<Self, UnixMsRangeError> {
-        Self(ms).ensure_within(min, max)
     }
 
     #[inline]

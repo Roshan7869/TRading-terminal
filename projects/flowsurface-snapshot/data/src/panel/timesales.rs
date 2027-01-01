@@ -1,9 +1,6 @@
 use std::{collections::VecDeque, time::Duration};
 
-use exchange::{
-    AggressorSide, SizeUnit, TickerInfo, Trade, UnixMs,
-    unit::{Qty, qty::volume_size_unit},
-};
+use exchange::{AggressorSide, SizeUnit, TickerInfo, Trade, UnixMs, unit::Qty};
 use serde::{Deserialize, Serialize};
 
 use super::tape_flow::GroupWindow;
@@ -175,14 +172,6 @@ impl TapeTrade {
 
     pub fn set_source_id(&mut self, source_id: u16) {
         self.source_id = source_id;
-    }
-
-    pub fn quantity_text(&self, ticker_info: TickerInfo, multiple_tickers: bool) -> String {
-        format!(
-            "{}{}",
-            quantity_prefix(ticker_info, multiple_tickers, volume_size_unit()),
-            crate::util::abbr_large_numbers(self.quantity(multiple_tickers).to_f64())
-        )
     }
 
     pub fn quantity(&self, multiple_tickers: bool) -> Qty {

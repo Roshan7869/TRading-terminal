@@ -65,13 +65,6 @@ impl Cell {
         self.clamp_world_only();
     }
 
-    pub fn set_height_world(&mut self, height_world: f32) {
-        if height_world.is_finite() {
-            self.height_world = height_world;
-        }
-        self.clamp_world_only();
-    }
-
     /// Axis-zoom helper: apply factor, then clamp so resulting pixel size stays within
     /// [MIN_COL_PX, MAX_COL_PX] at the given camera scale, and also within world bounds.
     pub fn zoom_width_world_clamped(&mut self, factor: f32, cam_scale: f32) {

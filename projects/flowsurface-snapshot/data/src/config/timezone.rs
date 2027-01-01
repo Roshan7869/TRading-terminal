@@ -29,13 +29,6 @@ pub enum TimeLabelKind<'a> {
 }
 
 impl UserTimezone {
-    pub fn to_user_datetime(
-        &self,
-        datetime: DateTime<chrono::Utc>,
-    ) -> DateTime<chrono::FixedOffset> {
-        self.with_user_timezone(datetime, |time_with_zone| time_with_zone)
-    }
-
     /// Formats a Unix timestamp (milliseconds) according to the kind.
     pub fn format_with_kind(&self, timestamp_ms: i64, kind: TimeLabelKind<'_>) -> Option<String> {
         DateTime::from_timestamp_millis(timestamp_ms).map(|datetime| {

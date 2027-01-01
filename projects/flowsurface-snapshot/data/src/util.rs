@@ -1,5 +1,4 @@
 pub mod quantile_sketch;
-use chrono::{DateTime, Datelike, Timelike};
 use serde::{Deserialize, Deserializer};
 
 pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
@@ -170,14 +169,6 @@ pub fn format_with_commas(num: f64) -> String {
     result
 }
 
-pub fn round_to_next_tick(value: f32, tick_size: f32, down: bool) -> f32 {
-    if down {
-        (value / tick_size).floor() * tick_size
-    } else {
-        (value / tick_size).ceil() * tick_size
-    }
-}
-
 pub fn currency_abbr(price: f32) -> String {
     match price {
         p if p > 1_000_000_000.0 => format!("${:.2}b", p / 1_000_000_000.0),
@@ -249,25 +240,6 @@ pub fn round_125(v: f64) -> f64 {
         10.0
     };
     mult * base
-}
-
-pub fn reset_to_start_of_day_utc(dt: DateTime<chrono::Utc>) -> DateTime<chrono::Utc> {
-    dt.with_hour(0)
-        .unwrap_or(dt)
-        .with_minute(0)
-        .unwrap_or(dt)
-        .with_second(0)
-        .unwrap_or(dt)
-        .with_nanosecond(0)
-        .unwrap_or(dt)
-}
-
-pub fn reset_to_start_of_month_utc(dt: DateTime<chrono::Utc>) -> DateTime<chrono::Utc> {
-    reset_to_start_of_day_utc(dt.with_day(1).unwrap_or(dt))
-}
-
-pub fn reset_to_start_of_year_utc(dt: DateTime<chrono::Utc>) -> DateTime<chrono::Utc> {
-    reset_to_start_of_month_utc(dt.with_month(1).unwrap_or(dt))
 }
 
 /// Compact relative timestamp for the metadata freshness label.

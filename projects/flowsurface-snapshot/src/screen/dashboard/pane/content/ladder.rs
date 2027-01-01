@@ -715,10 +715,6 @@ impl Ladder {
         self.orderbook[side.idx()].best_price(side)
     }
 
-    pub fn min_tick_size(&self) -> f32 {
-        self.ticker_info.tick_step().to_f32_lossy()
-    }
-
     pub fn tick_size(&self) -> PriceStep {
         self.pending_tick_size.unwrap_or(self.step)
     }
@@ -764,18 +760,6 @@ impl Ladder {
             self.chase_tracker_mut(Side::Ask).reset();
         }
         self.invalidate(Some(Instant::now()));
-    }
-
-    pub fn set_show_chase_tracker(&mut self, enabled: bool) {
-        if self.config.show_chase_tracker != enabled {
-            self.config.show_chase_tracker = enabled;
-            if !enabled {
-                self.chase_tracker_mut(Side::Bid).reset();
-                self.chase_tracker_mut(Side::Ask).reset();
-            }
-
-            self.invalidate(Some(Instant::now()));
-        }
     }
 
     fn regroup_from_depth(&mut self, depth: &Depth) {

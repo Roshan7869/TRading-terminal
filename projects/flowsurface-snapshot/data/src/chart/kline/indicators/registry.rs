@@ -230,16 +230,6 @@ impl IndicatorId {
             .map(|registration| registration.definition.fill_specs.as_slice())
             .unwrap_or(&[])
     }
-
-    pub fn mark_uses_style_slot(&self, mark: super::MarkKind, slot: &str) -> bool {
-        self.mark_specs().iter().any(|spec| {
-            spec.mark == mark
-                && (spec.color_slot == slot
-                    || spec.true_color_slot.as_deref() == Some(slot)
-                    || spec.false_color_slot.as_deref() == Some(slot)
-                    || spec.highlight_color_slot.as_deref() == Some(slot))
-        })
-    }
 }
 
 impl Display for IndicatorId {
@@ -305,12 +295,6 @@ impl IndicatorConfig {
         indicator.default_config()
     }
 
-    pub fn from_typed<T: Serialize>(config: &T) -> Result<Self, IndicatorConfigError> {
-        serde_json::to_value(config)
-            .map(Self)
-            .map_err(|error| IndicatorConfigError::Serialize(error.to_string()))
-    }
-
     pub fn from_value(value: serde_json::Value) -> Self {
         Self(value)
     }
@@ -356,15 +340,6 @@ impl IndicatorConfig {
         value: IndicatorSettingValue,
     ) -> Option<Self> {
         indicator.with_setting(self, id, value)
-    }
-
-    pub fn history_requirement_for(
-        self,
-        indicator: &IndicatorId,
-        basis: Basis,
-        reference_time: UnixMs,
-    ) -> IndicatorHistoryRequirement {
-        indicator.history_requirement(self, basis, reference_time)
     }
 }
 

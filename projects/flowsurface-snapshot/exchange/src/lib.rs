@@ -610,10 +610,6 @@ impl InstrumentId {
             None => sym,
         }
     }
-
-    pub fn matches_ticker_info(&self, info: &TickerInfo) -> bool {
-        *self == Self::from_ticker_info(*info)
-    }
 }
 
 impl fmt::Display for InstrumentId {
@@ -966,21 +962,6 @@ impl UpdateMeta {
         self.arrival_time = arrival_time;
         self
     }
-
-    pub fn with_coverage(mut self, coverage: UpdateCoverage) -> Self {
-        self.coverage = coverage;
-        self
-    }
-
-    pub fn with_sequence(
-        mut self,
-        source_sequence: Option<u64>,
-        prev_source_sequence: Option<u64>,
-    ) -> Self {
-        self.source_sequence = source_sequence;
-        self.prev_source_sequence = prev_source_sequence;
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1177,20 +1158,8 @@ impl Volume {
         }
     }
 
-    pub fn buy_qty_or_zero(&self) -> Qty {
-        self.buy_qty().unwrap_or(Qty::ZERO)
-    }
-
-    pub fn sell_qty_or_zero(&self) -> Qty {
-        self.sell_qty().unwrap_or(Qty::ZERO)
-    }
-
     pub const fn empty_total() -> Self {
         Volume::TotalOnly(Qty::ZERO)
-    }
-
-    pub const fn empty_buy_sell() -> Self {
-        Volume::BuySell(Qty::ZERO, Qty::ZERO)
     }
 
     pub const fn empty_classified() -> Self {
@@ -1201,10 +1170,6 @@ impl Volume {
             inferred_sell: Qty::ZERO,
             unknown: Qty::ZERO,
         }
-    }
-
-    pub fn add_trade_qty(self, is_sell: bool, qty: Qty) -> Self {
-        self.add_classified_trade(AggressorSide::native(is_sell), qty)
     }
 
     pub fn add_classified_trade(self, side: AggressorSide, qty: Qty) -> Self {

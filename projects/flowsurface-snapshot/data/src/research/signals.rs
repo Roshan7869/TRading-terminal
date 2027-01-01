@@ -24,7 +24,7 @@ use super::{
     TradeDirection, TradingCalendar, execute_trade, mean, median, split_dataset_chronological,
     std_dev, summarize_trades,
 };
-use exchange::{Timeframe, UnixMs};
+use exchange::Timeframe;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -35,7 +35,6 @@ pub const SIGNAL_SCHEMA: &str = "flowsurface-signals-v1";
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_SIGNALS: usize = 1_000_000;
-const MAX_BACKTEST_BYTES: u64 = 256 * 1024 * 1024;
 const MS_PER_MINUTE: u64 = 60_000;
 
 /// Header, its timeframe and its ROI table sorted by minute.
@@ -1096,146 +1095,10 @@ fn matched_baseline<F: FnMut() -> bool>(
     })
 }
 
-/// One trade as Freqtrade reported it. `profit_ratio` is relative to the stake
-/// and includes leverage and fees; it is not comparable with our figures.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct FreqtradeTrade {
-    pub pair: String,
-    pub open_timestamp: u64,
-    pub close_timestamp: u64,
-    pub open_rate: f64,
-    pub close_rate: f64,
-    pub is_short: bool,
-    pub profit_ratio: f64,
-    pub profit_abs: f64,
-    #[serde(default)]
-    pub leverage: Option<f64>,
-    #[serde(default)]
-    pub stake_amount: f64,
-    #[serde(default)]
-    pub fee_open: f64,
-    #[serde(default)]
-    pub fee_close: f64,
-    #[serde(default)]
-    pub funding_fees: Option<f64>,
-    #[serde(default)]
-    pub exit_reason: String,
-    #[serde(default)]
-    pub enter_tag: Option<String>,
-}
-
-impl FreqtradeTrade {
-    /// The same fills costed by this engine at a fixed unleveraged notional.
-    pub fn to_simulated(
-        &self,
-        timeframe: Timeframe,
-        costs: CostModel,
-        notional: f64,
-    ) -> SimulatedTrade {
-        let direction = if self.is_short {
-            TradeDirection::Short
-        } else {
-            TradeDirection::Long
-        };
-        let held = self.close_timestamp.saturating_sub(self.open_timestamp);
-        let candles = (held / timeframe.to_milliseconds().max(1)) as usize;
-        // Signal exits fill at the close candle's open, so that candle was not
-        // held; stop, ROI and other exits happen inside it.
-        let at_open = matches!(self.exit_reason.as_str(), "exit_signal");
-        let hold_bars = if at_open { candles } else { candles + 1 }.max(1);
-        let sign = if self.is_short { -1.0 } else { 1.0 };
-        let units = notional / self.open_rate;
-        let gross_pnl = sign * (self.close_rate - self.open_rate) * units;
-        let cost = costs.round_trip_cost(notional, self.close_rate * units, held);
-        SimulatedTrade {
-            entry_time: UnixMs::from_millis(self.open_timestamp),
-            exit_time: UnixMs::from_millis(self.close_timestamp),
-            direction,
-            entry_price: self.open_rate,
-            exit_price: self.close_rate,
-            gross_pnl,
-            cost,
-            net_pnl: gross_pnl - cost,
-            hold_bars,
-        }
-    }
-}
-
-/// One strategy's result from a Freqtrade backtest file, with its own totals.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct FreqtradeBacktest {
-    #[serde(default)]
-    pub strategy_name: String,
-    pub timeframe: String,
-    #[serde(default)]
-    pub trading_mode: String,
-    #[serde(default)]
-    pub stoploss: f64,
-    #[serde(default)]
-    pub starting_balance: f64,
-    #[serde(default)]
-    pub profit_total: f64,
-    #[serde(default)]
-    pub profit_total_abs: f64,
-    pub trades: Vec<FreqtradeTrade>,
-}
-
-impl FreqtradeBacktest {
-    pub fn timeframe(&self) -> Option<Timeframe> {
-        parse_timeframe(&self.timeframe)
-    }
-}
-
-#[derive(Deserialize)]
-struct FreqtradeFile {
-    strategy: BTreeMap<String, FreqtradeBacktest>,
-}
-
-/// Load a Freqtrade `backtest-result-*.json`, one entry per strategy in it.
-///
-/// Zipped results are not read; unzip them first (no zip dependency here).
-pub fn load_freqtrade_backtest(path: &Path) -> Result<Vec<FreqtradeBacktest>, SignalError> {
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-    {
-        return Err(SignalError::Backtest(
-            "zip archives are not read; extract the .json result first".to_owned(),
-        ));
-    }
-    let file = open_bounded(path, MAX_BACKTEST_BYTES)?;
-    parse_freqtrade_backtest(BufReader::new(file))
-}
-
-fn parse_freqtrade_backtest(reader: impl Read) -> Result<Vec<FreqtradeBacktest>, SignalError> {
-    let parsed: FreqtradeFile =
-        serde_json::from_reader(reader).map_err(|e| SignalError::Backtest(e.to_string()))?;
-    let mut results = Vec::with_capacity(parsed.strategy.len());
-    for (name, mut result) in parsed.strategy {
-        result.strategy_name = name;
-        let valid = result.trades.iter().all(|t| {
-            t.open_rate.is_finite()
-                && t.open_rate > 0.0
-                && t.close_rate.is_finite()
-                && t.close_rate > 0.0
-                && t.close_timestamp >= t.open_timestamp
-                && t.profit_abs.is_finite()
-        });
-        if !valid {
-            return Err(SignalError::Backtest(format!(
-                "{}: a trade has invalid prices or times",
-                result.strategy_name
-            )));
-        }
-        results.push(result);
-    }
-    Ok(results)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exchange::{InstrumentId, Ticker, TickerInfo, adapter::Exchange};
+    use exchange::{InstrumentId, Ticker, TickerInfo, UnixMs, adapter::Exchange};
 
     const HOUR: u64 = 3_600_000;
     const T0: u64 = 1_704_067_200_000;
@@ -1662,24 +1525,6 @@ mod tests {
             let report = evaluate(status);
             assert!(!report.trusted && !report.beats_random(1.0));
         }
-    }
-
-    #[test]
-    fn freqtrade_results_keep_their_own_profit() {
-        let text = r#"{"strategy":{"Toy":{"timeframe":"1h","trading_mode":"futures","trades":[
-            {"pair":"BTC/USDT:USDT","open_timestamp":0,"close_timestamp":7200000,"open_rate":100.0,
-             "close_rate":110.0,"is_short":false,"profit_ratio":0.19,"profit_abs":19.0,
-             "leverage":2.0,"exit_reason":"roi","orders":[]}]}},"strategy_comparison":[]}"#;
-        let results = parse_freqtrade_backtest(text.as_bytes()).expect("parses");
-        let trade = &results[0].trades[0];
-        assert_eq!(
-            (results[0].strategy_name.as_str(), trade.profit_abs),
-            ("Toy", 19.0)
-        );
-        let ours = trade.to_simulated(Timeframe::H1, free(), 1_000.0);
-        assert_eq!((ours.hold_bars, ours.net_pnl), (3, 100.0));
-        assert!(parse_freqtrade_backtest(&br#"{"strategy":{"Toy":{}}}"#[..]).is_err());
-        assert!(load_freqtrade_backtest(Path::new("result.zip")).is_err());
     }
 }
 

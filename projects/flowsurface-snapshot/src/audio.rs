@@ -37,16 +37,7 @@ pub enum AudioError {
     },
 }
 
-impl AudioError {
-    /// True when the audio output device is missing/unavailable/lost
-    pub fn is_no_device(&self) -> bool {
-        match self {
-            AudioError::OpenOutput(rodio::DeviceSinkError::NoDevice) => true,
-            AudioError::LoadDefaultSound { source, .. } => source.is_no_device(),
-            _ => false,
-        }
-    }
-}
+impl AudioError {}
 
 impl std::fmt::Display for SoundType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

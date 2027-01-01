@@ -79,15 +79,6 @@ impl Basis {
         matches!(self, Basis::Time(_))
     }
 
-    /// The closing rule of a trade-built basis; `None` for time.
-    pub fn bar_rule(&self) -> Option<aggr::bars::BarRule> {
-        match *self {
-            Basis::Time(_) => None,
-            Basis::Tick(count) => Some(count.into()),
-            Basis::Bar(size) => Some(size.into()),
-        }
-    }
-
     /// Drawing anchor units per trade-built bar. Tick bars anchor by trade
     /// position; the other bars hold varying trade counts and anchor by bar.
     pub fn drawing_units_per_bar(&self) -> Option<u64> {

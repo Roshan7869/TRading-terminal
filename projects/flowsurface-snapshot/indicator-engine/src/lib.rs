@@ -133,10 +133,6 @@ impl DataRequirements {
     pub const fn needs_directional_volume(self) -> bool {
         self.directional_volume
     }
-
-    pub const fn needs_open_interest(self) -> bool {
-        self.open_interest
-    }
 }
 
 use std::path::Path;

@@ -312,29 +312,6 @@ impl TickAggr {
         }
         insert
     }
-
-    pub fn max_qty_idx_range(
-        &self,
-        cluster_kind: ClusterKind,
-        earliest: usize,
-        latest: usize,
-        highest: Price,
-        lowest: Price,
-    ) -> Qty {
-        let mut max_cluster_qty: Qty = Qty::default();
-
-        self.datapoints
-            .iter()
-            .rev()
-            .enumerate()
-            .filter(|(index, _)| *index <= latest && *index >= earliest)
-            .for_each(|(_, dp)| {
-                max_cluster_qty =
-                    max_cluster_qty.max(dp.max_cluster_qty(cluster_kind, highest, lowest));
-            });
-
-        max_cluster_qty
-    }
 }
 
 #[cfg(test)]

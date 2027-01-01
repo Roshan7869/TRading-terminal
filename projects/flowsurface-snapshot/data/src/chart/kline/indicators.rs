@@ -1025,15 +1025,6 @@ impl IndicatorSettingValue {
             }
         }
     }
-
-    pub fn into_text(self) -> Option<String> {
-        match self {
-            Self::Choice(value) | Self::Text(value) => Some(value),
-            Self::I64(_) | Self::F64(_) | Self::Bool(_) | Self::Color(_) | Self::TextList(_) => {
-                None
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

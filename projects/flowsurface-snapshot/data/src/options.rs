@@ -63,13 +63,6 @@ pub struct GammaReport {
     pub oi_excluded: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct IvPoint {
-    pub strike: f64,
-    pub iv: f64,
-    pub is_call: bool,
-}
-
 /// Standard normal density.
 fn norm_pdf(x: f64) -> f64 {
     (-0.5 * x * x).exp() / SQRT_2PI
@@ -467,42 +460,6 @@ pub fn gamma_report(
         oi_excluded: set.oi_excluded,
         strikes,
     })
-}
-
-/// Out-of-the-money IV per strike for one expiry: puts below spot, calls at or
-/// above spot. Ascending by strike. Empty when spot is not usable.
-pub fn iv_smile(quotes: &[OptionQuote], expiry: UnixMs, spot: f64) -> Vec<IvPoint> {
-    if !valid_spot(spot) {
-        return Vec::new();
-    }
-    let pts: Vec<(f64, f64)> = views_for(quotes, expiry, spot)
-        .into_iter()
-        .filter(|v| v.is_call == (v.strike >= spot))
-        .filter_map(|v| v.iv.map(|iv| (v.strike, iv)))
-        .collect();
-    mean_by_strike(pts)
-        .into_iter()
-        .map(|(strike, iv)| IvPoint {
-            strike,
-            iv,
-            is_call: strike >= spot,
-        })
-        .collect()
-}
-
-/// ATM IV per live expiry, ascending. Expiries without a computable ATM IV are
-/// omitted. Empty when spot is not usable.
-pub fn iv_term_structure(quotes: &[OptionQuote], spot: f64, as_of: UnixMs) -> Vec<(UnixMs, f64)> {
-    if !valid_spot(spot) {
-        return Vec::new();
-    }
-    expiries(quotes, as_of)
-        .into_iter()
-        .filter_map(|expiry| {
-            let views = views_for(quotes, expiry, spot);
-            atm_iv_of(&views).map(|iv| (expiry, iv))
-        })
-        .collect()
 }
 
 /// Strike / forward grid of the surface.
@@ -949,8 +906,6 @@ mod tests {
         let zero_oi = [q(Y1, 100.0, true, 0.0, Some(0.2), Some(100.0))];
         assert!(gamma_report(&zero_oi, None, 100.0, AS_OF).is_none());
         assert!(expiry_summaries(&quotes, 0.0, AS_OF).is_empty());
-        assert!(iv_smile(&quotes, Y1, f64::NAN).is_empty());
-        assert!(iv_term_structure(&quotes, -5.0, AS_OF).is_empty());
     }
 
     #[test]
@@ -973,31 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn iv_smile_uses_out_of_the_money_side() {
-        let quotes = [
-            q(Y1, 90.0, false, 1.0, Some(0.60), Some(100.0)),
-            q(Y1, 90.0, true, 1.0, Some(0.50), Some(100.0)),
-            q(Y1, 95.0, false, 1.0, Some(0.55), Some(100.0)),
-            q(Y1, 100.0, false, 1.0, Some(0.45), Some(100.0)),
-            q(Y1, 100.0, true, 1.0, Some(0.44), Some(100.0)),
-            q(Y1, 110.0, true, 1.0, Some(0.40), Some(100.0)),
-        ];
-        let smile = iv_smile(&quotes, Y1, 100.0);
-        let got: Vec<(f64, f64, bool)> =
-            smile.iter().map(|p| (p.strike, p.iv, p.is_call)).collect();
-        assert_eq!(
-            got,
-            vec![
-                (90.0, 0.60, false),
-                (95.0, 0.55, false),
-                (100.0, 0.44, true),
-                (110.0, 0.40, true),
-            ]
-        );
-    }
-
-    #[test]
-    fn atm_iv_and_term_structure_interpolate() {
+    fn atm_iv_interpolates() {
         // Y1: strike 90 mean IV = (0.4 + 0.6) / 2 = 0.5; strike 110 IV = 0.7.
         // Forward 100 sits halfway, so ATM = 0.6.
         // Y2: strike 100 IV = 0.8.
@@ -1007,13 +938,6 @@ mod tests {
             q(Y1, 110.0, true, 1.0, Some(0.7), Some(100.0)),
             q(Y2, 100.0, true, 1.0, Some(0.8), Some(100.0)),
         ];
-        let ts = iv_term_structure(&quotes, 100.0, AS_OF);
-        assert_eq!(ts.len(), 2);
-        assert_eq!(ts[0].0, Y1);
-        assert_close(ts[0].1, 0.6, 1e-12);
-        assert_eq!(ts[1].0, Y2);
-        assert_close(ts[1].1, 0.8, 1e-12);
-
         let s = expiry_summaries(&quotes, 100.0, AS_OF);
         assert_close(s[0].atm_iv.unwrap(), 0.6, 1e-12);
         assert_close(s[1].atm_iv.unwrap(), 0.8, 1e-12);

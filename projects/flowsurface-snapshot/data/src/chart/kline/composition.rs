@@ -466,20 +466,6 @@ pub struct PanelSpec {
 }
 
 impl PanelSpec {
-    pub fn effective_data_kind(&self) -> LayerDataKind {
-        let fallback = if self.id.is_main() {
-            LayerDataKind::Ohlc
-        } else {
-            LayerDataKind::Scalar
-        };
-
-        self.base_layer
-            .and_then(|base| self.layers.iter().find(|layer| layer.id == base))
-            .or_else(|| self.layers.first())
-            .map(|layer| layer.data_kind)
-            .unwrap_or(fallback)
-    }
-
     pub fn effective_mark(&self) -> MarkKind {
         let fallback = if self.id.is_main() {
             default_mark_for_data_kind(LayerDataKind::Ohlc)
