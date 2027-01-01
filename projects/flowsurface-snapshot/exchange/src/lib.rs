@@ -972,9 +972,25 @@ pub struct Trade {
     pub qty: Qty,
     #[serde(default)]
     pub side: AggressorSide,
+    /// Part of `qty` that filled orders the published book leaves out, such as
+    /// Binance's Retail Price Improvement orders. Zero where not reported.
+    #[serde(default, skip_serializing_if = "Qty::is_zero_ref")]
+    pub off_book: Qty,
 }
 
 impl Trade {
+    /// The part of the trade that can have taken size from the published book.
+    pub fn book_qty(&self) -> Qty {
+        Qty::from_units(self.qty.units.saturating_sub(self.off_book.units).max(0))
+    }
+
+    /// Records how much of the trade filled orders shown in the book.
+    pub fn with_book_qty(mut self, book_qty: Qty) -> Self {
+        let hidden = self.qty.units.saturating_sub(book_qty.units);
+        self.off_book = Qty::from_units(hidden.clamp(0, self.qty.units.max(0)));
+        self
+    }
+
     pub const fn native(time: UnixMs, is_sell: bool, price: Price, qty: Qty) -> Self {
         Self {
             time,
@@ -982,6 +998,7 @@ impl Trade {
             price,
             qty,
             side: AggressorSide::native(is_sell),
+            off_book: Qty::ZERO,
         }
     }
 
@@ -992,6 +1009,7 @@ impl Trade {
             price,
             qty,
             side: AggressorSide::inferred(is_sell),
+            off_book: Qty::ZERO,
         }
     }
 
@@ -1002,6 +1020,7 @@ impl Trade {
             price,
             qty,
             side: AggressorSide::Unknown,
+            off_book: Qty::ZERO,
         }
     }
 

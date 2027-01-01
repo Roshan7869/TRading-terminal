@@ -1,11 +1,13 @@
 //! Value area of the previous completed UTC session, cached per series.
 
+use super::has_full_trades;
 use crate::chart::Basis;
-use crate::chart::kline::series::KlineSeries;
+use crate::chart::kline::series::{KlineSeries, KlineSeriesPoint};
 use crate::chart::kline::studies::volume_profile::{
-    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT, VolumeProfileAnchor, kline_volume_profile,
+    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT, ProfileAccumulator, VolumeProfileAnchor,
+    kline_volume_profile,
 };
-use exchange::unit::Price;
+use exchange::unit::{Price, Qty};
 use exchange::{Kline, Timeframe, UnixMs};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -18,8 +20,9 @@ const MAX_INTERVAL: Timeframe = Timeframe::H1;
 /// High and low of a value area.
 pub(super) type ValueArea = (Price, Price);
 
-/// Bar count, volume and price step a cached area was built from.
-type Fingerprint = (usize, i64, i64);
+/// Bar count, volume, price step and, when built from trades, traded volume of
+/// a cached area.
+type Fingerprint = (usize, i64, i64, Option<i64>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValueAreaCache(RefCell<BTreeMap<UnixMs, (Fingerprint, Option<ValueArea>)>>);
@@ -58,7 +61,15 @@ pub(super) fn previous_value_area(series: &KlineSeries, time: UnixMs) -> Option<
     let volume = klines().fold(0i64, |sum, kline| {
         sum.saturating_add(kline.volume.total().units)
     });
-    let fingerprint = (indices.len(), volume, step.units);
+    // Candles spread their volume evenly over their range, so trades are used
+    // where every bar of the session has all of its own.
+    let traded = indices
+        .clone()
+        .map(|index| fully_traded_units(&series.point_at(index)?))
+        .try_fold(0i64, |sum, units| {
+            units.map(|units| sum.saturating_add(units))
+        });
+    let fingerprint = (indices.len(), volume, step.units, traded);
 
     let cache = &series.value_areas().0;
     if let Some((cached, area)) = cache.borrow().get(&start)
@@ -67,8 +78,24 @@ pub(super) fn previous_value_area(series: &KlineSeries, time: UnixMs) -> Option<
         return *area;
     }
 
-    let bars: Vec<Kline> = klines().collect();
-    let area = kline_volume_profile(&bars, start, current, step)
+    let profile = if traded.is_some() {
+        let mut profile = ProfileAccumulator::new(step);
+        for point in indices.clone().filter_map(|index| series.point_at(index)) {
+            for (price, group) in &point.footprint.trades {
+                profile.add_volume_with_unknown(
+                    *price,
+                    group.buy_qty,
+                    group.sell_qty,
+                    group.unknown_qty,
+                );
+            }
+        }
+        profile.finish()
+    } else {
+        let bars: Vec<Kline> = klines().collect();
+        kline_volume_profile(&bars, start, current, step)
+    };
+    let area = profile
         .and_then(|profile| profile.value_area(DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT))
         .map(|area| (area.vah, area.val));
     let mut cache = cache.borrow_mut();
@@ -77,4 +104,13 @@ pub(super) fn previous_value_area(series: &KlineSeries, time: UnixMs) -> Option<
         cache.pop_first();
     }
     area
+}
+
+/// Volume of a bar's own trades, or `None` if some of them are missing.
+fn fully_traded_units(point: &KlineSeriesPoint<'_>) -> Option<i64> {
+    let volume = point.kline.volume.total();
+    if volume == Qty::ZERO {
+        return Some(0);
+    }
+    has_full_trades(point).then(|| point.bar_delta_summary().total_qty.units)
 }

@@ -272,14 +272,21 @@ struct BarFlow {
     value_area: Option<(Price, Price)>,
 }
 
+/// Whether the received trades make up the bar's volume.
+fn has_full_trades(point: &KlineSeriesPoint<'_>) -> bool {
+    let summary = point.bar_delta_summary();
+    let volume = point.kline.volume.total().to_f64();
+    summary.event_count > 0
+        && !summary.incomplete
+        && (summary.total_qty.to_f64() - volume).abs() <= volume * TRADE_COVERAGE_TOLERANCE
+}
+
 impl BarFlow {
     fn from_point(series: &KlineSeries, point: KlineSeriesPoint<'_>) -> Self {
         let summary = point.bar_delta_summary();
         let volume = point.kline.volume.total().to_f64();
         let traded = summary.total_qty.to_f64();
-        let covered = summary.event_count > 0
-            && !summary.incomplete
-            && (traded - volume).abs() <= volume * TRADE_COVERAGE_TOLERANCE;
+        let covered = has_full_trades(&point);
 
         let kline_delta = point
             .kline
@@ -1207,6 +1214,36 @@ mod tests {
         series.insert_klines(&klines, basis);
         let last = klines.len() - 1;
         (series, last)
+    }
+
+    #[test]
+    fn value_area_uses_trades_when_every_bar_has_them() {
+        let (mut series, last) = two_days(None);
+        let time = |series: &KlineSeries, index| series.point_at(index).unwrap().kline.time;
+        // Everything traded at 109, while candles spread it over 100 to 110.
+        let trades: Vec<_> = (0..192)
+            .flat_map(|index| {
+                let at = time(&series, index);
+                let trade = |sell| {
+                    exchange::Trade::native(at, sell, Price::from_f64(109.0), Qty::from_f64(50.0))
+                };
+                [trade(false), trade(true)]
+            })
+            .collect();
+        let candles = value_area::previous_value_area(&series, time(&series, last)).unwrap();
+        assert!(candles.1 < Price::from_f64(105.0));
+
+        let (all_but_last, last_trade) = trades.split_at(trades.len() - 1);
+        series.insert_time_trades(all_but_last);
+        let partial = value_area::previous_value_area(&series, time(&series, last)).unwrap();
+        assert_eq!(partial, candles);
+
+        series.insert_time_trades(last_trade);
+        let price = Price::from_f64(109.0);
+        assert_eq!(
+            value_area::previous_value_area(&series, time(&series, last)),
+            Some((price, price))
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     },
     depth::{DeOrder, DepthPayload},
     proxy::Proxy,
-    serde_util::de_string_to_number,
+    serde_util::{de_opt_string_to_number, de_string_to_number},
 };
 
 use super::{BinanceHandle, raw_qty_unit_from_market_type};
@@ -108,6 +108,10 @@ struct BinanceTrade {
     price: f64,
     #[serde(rename = "q", deserialize_with = "de_string_to_number")]
     qty: f64,
+    /// `qty` without trades against Retail Price Improvement orders, which the
+    /// depth stream leaves out. Futures only.
+    #[serde(rename = "nq", default, deserialize_with = "de_opt_string_to_number")]
+    book_qty: Option<f64>,
     #[serde(rename = "m")]
     is_sell: bool,
 }
@@ -204,6 +208,7 @@ impl Venue for Binance {
                     time: trade.time,
                     price: trade.price,
                     qty: trade.qty,
+                    book_qty: trade.book_qty,
                     side: if trade.is_sell {
                         AggressorSide::NativeSell
                     } else {
@@ -365,6 +370,23 @@ mod depth_sync_tests {
             bids: Vec::new(),
             asks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_trade_keeps_the_part_that_filled_orders_shown_in_the_book() {
+        let trade = |fields: &str| {
+            let text = format!(
+                r#"{{"stream":"btcusdt@aggTrade","data":{{"a":1,"T":1,"p":"100","q":"5"{fields},"m":true}}}}"#
+            );
+            let mut seen = None;
+            Binance(MarketKind::LinearPerps).trades(text.as_bytes(), &mut |_, trade| {
+                seen = Some((trade.qty, trade.book_qty));
+            });
+            seen.expect("trade")
+        };
+        assert_eq!(trade(r#","nq":"2""#), (5.0, Some(2.0)));
+        assert_eq!(trade(r#","nq":"0""#), (5.0, Some(0.0)));
+        assert_eq!(trade(""), (5.0, None));
     }
 
     #[test]

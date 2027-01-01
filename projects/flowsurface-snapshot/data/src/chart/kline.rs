@@ -105,6 +105,8 @@ pub const MIN_LINE_WIDTH: u8 = 1;
 pub const MAX_LINE_WIDTH: u8 = 4;
 
 const DEFAULT_FOOTPRINT_IMBALANCE_THRESHOLD_PERCENT: usize = 200;
+/// Without a minimum, rows of a few tiny trades light up as imbalances.
+const DEFAULT_FOOTPRINT_IMBALANCE_MIN_VOLUME_PERCENT: u16 = 50;
 const DEFAULT_FOOTPRINT_IMBALANCE_IGNORE_ZEROS: bool = true;
 const DEFAULT_FOOTPRINT_IMBALANCE_COLOR: ThemeColor =
     ThemeColor::new(ThemeColorRole::Warning, ThemeColorShade::Strong);
@@ -219,7 +221,7 @@ impl Default for FootprintImbalanceConfig {
             show: false,
             threshold_percent: DEFAULT_FOOTPRINT_IMBALANCE_THRESHOLD_PERCENT,
             ignore_zeros: DEFAULT_FOOTPRINT_IMBALANCE_IGNORE_ZEROS,
-            min_volume_percent: 0,
+            min_volume_percent: DEFAULT_FOOTPRINT_IMBALANCE_MIN_VOLUME_PERCENT,
             min_stacked_levels: 3,
             color: DEFAULT_FOOTPRINT_IMBALANCE_COLOR,
         }

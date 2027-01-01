@@ -6051,7 +6051,11 @@ mod tests {
         // through its normal ingest, and its rendered view must show a
         // ranked row whose distance/freshness/flow contributions are
         // visible numbers summing to the total.
-        let dash = Dashboard::demo();
+        // A fixed time: demo prices follow the clock, and not every time
+        // of day has an order block.
+        const ANCHOR_MS: u64 = 1_767_225_600_000 + 12 * 3_600_000;
+        let mut dash = Dashboard::demo_with_anchor(ANCHOR_MS);
+        dash.step_demo(window::Id::unique(), Instant::now());
         let (_, state) = dash
             .panes
             .iter()

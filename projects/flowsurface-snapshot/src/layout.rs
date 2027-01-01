@@ -1116,9 +1116,14 @@ mod tests {
                                 let pane::Content::Scanner(Some(panel)) = &state.content else {
                                     panic!("restored demo scanner pane must be initialized");
                                 };
+                                // Restoring anchors the demo at the current time, and
+                                // not every time of day has an order block.
                                 assert!(
-                                    !panel.zones().is_empty(),
-                                    "restored demo scanner must seed >=1 zone"
+                                    panel.is_seeded(
+                                        crate::screen::dashboard::demo::demo_ticker(),
+                                        exchange::Timeframe::M5,
+                                    ),
+                                    "restored demo scanner must be seeded with klines"
                                 );
                                 saw_scanner = true;
                             }

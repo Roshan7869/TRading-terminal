@@ -38,6 +38,27 @@ pub enum PocFillAt {
 
 const NAKED_POC_LINE_END: UnixMs = UnixMs::new(u64::MAX);
 
+/// Row with the most volume. Among equal rows the one nearest the middle of the
+/// price range wins, and of two equally near rows the higher one. Empty rows never win.
+pub(crate) fn busiest_row<V: Copy + Ord + Default>(
+    rows: impl Iterator<Item = (Price, V)> + Clone,
+) -> Option<(Price, V)> {
+    let (low, high) = rows.clone().fold(None, |range, (price, _)| {
+        let (low, high) = range.unwrap_or((price, price));
+        Some((price.min(low), price.max(high)))
+    })?;
+    let twice_middle = i128::from(low.units) + i128::from(high.units);
+    let distance = |price: Price| (i128::from(price.units) * 2 - twice_middle).abs();
+    rows.filter(|(_, volume)| *volume > V::default()).max_by(
+        |(left, left_volume), (right, right_volume)| {
+            left_volume
+                .cmp(right_volume)
+                .then_with(|| distance(*right).cmp(&distance(*left)))
+                .then_with(|| left.cmp(right))
+        },
+    )
+}
+
 pub(crate) trait PocProfile {
     fn price_range(&self) -> Option<(Price, Price)>;
     fn poc(&self) -> Option<PointOfControl>;
@@ -268,6 +289,24 @@ mod tests {
         }
 
         fn set_poc_status(&mut self, _status: NPoc) {}
+    }
+
+    #[test]
+    fn equal_rows_are_settled_by_the_middle_of_the_range() {
+        let busiest = |volumes: &[u32]| {
+            busiest_row(
+                volumes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, volume)| (Price::from_f64(index as f64), *volume)),
+            )
+            .map(|(price, _)| price.to_f64())
+        };
+        assert_eq!(busiest(&[1, 5, 1, 1, 5]), Some(1.0));
+        assert_eq!(busiest(&[5, 1, 5]), Some(2.0));
+        assert_eq!(busiest(&[3, 3, 3]), Some(1.0));
+        assert_eq!(busiest(&[0, 0]), None);
+        assert_eq!(busiest(&[]), None);
     }
 
     #[test]

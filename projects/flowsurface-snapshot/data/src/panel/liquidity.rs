@@ -200,7 +200,6 @@ impl Wall {
 #[derive(Clone, Copy)]
 struct Reduction {
     time: UnixMs,
-    removed: i64,
     after: i64,
     traded: bool,
     restored: bool,
@@ -211,6 +210,13 @@ struct Reduction {
 struct Episode {
     traded: i64,
     max_displayed: i64,
+    /// Displayed size the current drain started from.
+    shown: i64,
+    /// Traded since the last refill and not made up for by smaller additions.
+    open_traded: i64,
+    /// Traded in the drains that were refilled. Other traders topping up an
+    /// ordinary level never empty it, so their volume does not count here.
+    refilled: i64,
     refills: u32,
     last_trade: UnixMs,
     gone_since: Option<UnixMs>,
@@ -225,6 +231,8 @@ impl Episode {
             && !reduction.counted
         {
             reduction.counted = true;
+            self.refilled = self.refilled.saturating_add(self.open_traded);
+            self.open_traded = 0;
             self.refills = self.refills.saturating_add(1);
         }
     }
@@ -232,11 +240,12 @@ impl Episode {
     fn is_candidate(&self) -> bool {
         self.refills >= ICEBERG_MIN_REFILLS
             && self.max_displayed > 0
-            && self.traded >= self.max_displayed.saturating_mul(ICEBERG_MIN_RATIO)
+            && self.refilled >= self.max_displayed.saturating_mul(ICEBERG_MIN_RATIO)
     }
 }
 
-/// A level that traded more than it ever displayed and kept coming back.
+/// A level that was mostly traded away and restored again and again, for more
+/// than it ever displayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IcebergCandidate {
     pub price: Price,
@@ -503,9 +512,14 @@ impl LiquidityTracker {
         }
         if let Some(episode) = self.episodes[side.idx()].get_mut(&price) {
             episode.max_displayed = episode.max_displayed.max(old);
+            // A level left alone for longer than a refill takes has settled at
+            // its new size.
+            let settled = episode
+                .reduction
+                .is_none_or(|last| time.saturating_diff(last.time) > ICEBERG_REFILL_MS);
+            episode.shown = if settled { old } else { episode.shown.max(old) };
             episode.reduction = Some(Reduction {
                 time,
-                removed,
                 after: new,
                 traded: matched > 0,
                 restored: false,
@@ -532,24 +546,30 @@ impl LiquidityTracker {
             episode.max_displayed = episode.max_displayed.max(new);
             if let Some(reduction) = &mut episode.reduction
                 && time.saturating_diff(reduction.time) <= ICEBERG_REFILL_MS
-                && new.saturating_sub(reduction.after) >= reduction.removed / 2
+                && reduction.after <= episode.shown / 2
+                && new.saturating_sub(reduction.after) >= (episode.shown - reduction.after) / 2
             {
                 reduction.restored = true;
+                episode.shown = new;
                 episode.count_refill();
+            } else {
+                episode.shown = episode.shown.max(new);
+                episode.open_traded = episode.open_traded.saturating_sub(new - old).max(0);
             }
         }
     }
 
     pub fn on_trades(&mut self, trades: &[Trade], step: PriceStep) {
         for trade in trades {
-            if !self.synced || trade.qty.units <= 0 {
+            let qty = trade.book_qty().units;
+            if !self.synced || qty <= 0 {
                 continue;
             }
             // A resting bid is hit by a seller, a resting ask by a buyer.
             match trade.side {
                 AggressorSide::Unknown => {
                     let bid = trade.price.round_to_side_step(true, step);
-                    let mut left = self.match_trade(Side::Bid, bid, trade.qty.units, trade.time);
+                    let mut left = self.match_trade(Side::Bid, bid, qty, trade.time);
                     let ask = trade.price.round_to_side_step(false, step);
                     if left > 0 {
                         left = self.match_trade(Side::Ask, ask, left, trade.time);
@@ -577,8 +597,8 @@ impl LiquidityTracker {
                     };
                     let price = trade.price.round_to_side_step(side.is_bid(), step);
                     self.trade_through(side, price);
-                    self.extend_episode(side, price, trade.qty.units, trade.time);
-                    let left = self.match_trade(side, price, trade.qty.units, trade.time);
+                    self.extend_episode(side, price, qty, trade.time);
+                    let left = self.match_trade(side, price, qty, trade.time);
                     if left > 0 {
                         self.pending
                             .entry((side.idx(), price))
@@ -678,12 +698,14 @@ impl LiquidityTracker {
         let episode = episodes.entry(price).or_insert(Episode {
             traded: 0,
             max_displayed: 0,
+            shown: displayed.max(seen.map_or(0, |(_, before, _)| before)),
+            open_traded: 0,
+            refilled: 0,
             refills: 0,
             last_trade: time,
             gone_since: None,
-            reduction: seen.map(|(time, before, after)| Reduction {
+            reduction: seen.map(|(time, _, after)| Reduction {
                 time,
-                removed: before - after,
                 after,
                 traded: false,
                 restored: false,
@@ -691,6 +713,7 @@ impl LiquidityTracker {
             }),
         });
         episode.traded = episode.traded.saturating_add(qty);
+        episode.open_traded = episode.open_traded.saturating_add(qty);
         episode.last_trade = time;
         episode.max_displayed = episode
             .max_displayed
@@ -1291,6 +1314,45 @@ mod tests {
         assert_eq!(candidate.max_displayed, qty(5.0));
         assert_eq!(candidate.score, 36);
         assert_eq!(feed.tracker.icebergs().count(), 1);
+    }
+
+    /// A busy level where others replace each small trade hides nothing.
+    #[test]
+    fn a_level_others_keep_topping_up_is_not_an_iceberg() {
+        let mut feed = Feed::new();
+        feed.push(0, &[(100.0, 10.0)]);
+        for round in 1..=300 {
+            let time = round * 1_000;
+            feed.trade(sell(time, 100.0, 1.0));
+            feed.push(time + 100, &[(100.0, 9.0)]);
+            feed.push(time + 600, &[(100.0, 10.0)]);
+        }
+        assert_eq!(feed.tracker.icebergs().count(), 0);
+
+        // The same level, now emptied in steps and restored each time.
+        for round in 0..3 {
+            let time = 400_000 + round * 2_000;
+            feed.push(time, &[(100.0, 10.0)]);
+            for (step, left) in [(1, 7.0), (2, 4.0), (3, 1.0)] {
+                feed.trade(sell(time + step * 100, 100.0, 3.0));
+                feed.push(time + step * 100, &[(100.0, left)]);
+            }
+            feed.push(time + 400, &[(100.0, 10.0)]);
+        }
+        let candidate = feed.tracker.icebergs().next().expect("candidate");
+        assert_eq!(candidate.refills, 3);
+        assert_eq!(candidate.traded, qty(27.0));
+    }
+
+    #[test]
+    fn fills_of_orders_the_book_leaves_out_do_not_explain_its_changes() {
+        let mut feed = Feed::new();
+        feed.push(1_000, &[(100.0, 10.0)]);
+        feed.trade(sell(1_090, 100.0, 5.0).with_book_qty(qty(2.0)));
+        feed.push(1_100, &[(100.0, 4.0)]);
+        let flow = feed.flow(100.0).expect("flow");
+        assert_eq!(flow.traded, qty(2.0));
+        assert_eq!(flow.pulled(), qty(4.0));
     }
 
     #[test]

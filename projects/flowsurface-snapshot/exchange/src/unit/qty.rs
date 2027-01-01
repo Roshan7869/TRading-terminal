@@ -138,6 +138,11 @@ impl Qty {
     pub const fn is_zero(self) -> bool {
         self.units == 0
     }
+
+    /// [`Self::is_zero`] in the form serde's `skip_serializing_if` needs.
+    pub(crate) fn is_zero_ref(&self) -> bool {
+        self.is_zero()
+    }
 }
 
 impl From<Qty> for f64 {
