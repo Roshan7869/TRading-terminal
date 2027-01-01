@@ -318,12 +318,6 @@ impl PaperConfig {
         Ok(cfg)
     }
 
-    pub fn with_account_id(mut self, account_id: impl Into<String>) -> Result<Self, PaperError> {
-        self.account_id = account_id.into();
-        self.validate()?;
-        Ok(self)
-    }
-
     pub fn with_fees(mut self, maker_fee_bps: u32, taker_fee_bps: u32) -> Result<Self, PaperError> {
         self.maker_fee_bps = maker_fee_bps;
         self.taker_fee_bps = taker_fee_bps;
@@ -650,22 +644,6 @@ impl PaperOrderReplace {
         }
     }
 
-    pub fn price_and_qty(new_price: Price, new_qty: Qty) -> Self {
-        Self {
-            new_qty: Some(new_qty),
-            new_price: Some(new_price),
-            new_time_in_force: None,
-            new_post_only: None,
-            new_client_tag: None,
-            reason: "cancel and replace".to_owned(),
-        }
-    }
-
-    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
-        self.reason = reason.into();
-        self
-    }
-
     pub fn with_time_in_force(mut self, tif: PaperTimeInForce) -> Self {
         self.new_time_in_force = Some(tif);
         self
@@ -775,11 +753,6 @@ impl PaperMarketQuote {
     pub fn with_available_liquidity(mut self, bid_qty: Option<Qty>, ask_qty: Option<Qty>) -> Self {
         self.available_bid_qty = bid_qty;
         self.available_ask_qty = ask_qty;
-        self
-    }
-
-    pub fn with_bar_volume(mut self, volume: Qty) -> Self {
-        self.bar_volume = Some(volume);
         self
     }
 
@@ -1269,28 +1242,8 @@ impl PaperSubCentSummary {
         self.total_fees_e8 as f64 / SUB_CENT_SCALE as f64
     }
 
-    pub fn total_funding_f64(&self) -> f64 {
-        self.total_funding_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
     pub fn net_realized_pnl_f64(&self) -> f64 {
         self.net_realized_pnl_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn unrealized_pnl_f64(&self) -> f64 {
-        self.unrealized_pnl_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn total_net_pnl_f64(&self) -> f64 {
-        self.total_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn cash_balance_f64(&self) -> f64 {
-        self.cash_balance_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn equity_f64(&self) -> f64 {
-        self.equity_e8 as f64 / SUB_CENT_SCALE as f64
     }
 }
 
@@ -1492,18 +1445,6 @@ impl PaperNoPassiveFillBaseline {
             fee_savings_e8: baseline_fees_e8.saturating_sub(actual_fees_e8),
             net_pnl_advantage_e8: actual_net_pnl_e8.saturating_sub(baseline_net_pnl_e8),
         })
-    }
-
-    pub fn actual_net_pnl_f64(&self) -> f64 {
-        self.actual_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn baseline_net_pnl_f64(&self) -> f64 {
-        self.baseline_net_pnl_e8 as f64 / SUB_CENT_SCALE as f64
-    }
-
-    pub fn net_pnl_advantage_f64(&self) -> f64 {
-        self.net_pnl_advantage_e8 as f64 / SUB_CENT_SCALE as f64
     }
 }
 
@@ -2798,21 +2739,6 @@ impl PaperEngine {
         Self::from_journal_json(&json)
     }
 
-    /// Loads an existing persisted journal if present on disk, or initializes a
-    /// new engine only when the journal file does not exist (`NotFound`).
-    /// Never overwrites or rewinds a corrupt or unreadable journal.
-    pub fn open_or_init_journal_at_path(
-        path: &std::path::Path,
-        config: PaperConfig,
-        started_at: UnixMs,
-    ) -> Result<Self, PaperError> {
-        match std::fs::read_to_string(path) {
-            Ok(json) => Self::from_journal_json(&json),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::new(config, started_at),
-            Err(err) => Err(PaperError::Serialization(format!("read journal: {err}"))),
-        }
-    }
-
     pub fn client_order_state(&self) -> PaperClientOrderState {
         PaperClientOrderState {
             clock: self.clock,
@@ -2931,11 +2857,6 @@ impl PaperEngine {
     /// (`false`), all simulated fills are frozen until reconnected.
     pub fn set_feed_connected(&mut self, connected: bool) {
         self.feed_connected = connected;
-    }
-
-    /// Returns whether the market data feed is currently marked connected.
-    pub fn is_feed_connected(&self) -> bool {
-        self.feed_connected
     }
 
     /// Records the latest feed coverage state for `instrument`. When coverage
@@ -5915,16 +5836,6 @@ impl PaperEngine {
         self.sync_from_replay_snapshot(&snapshot)
     }
 
-    pub fn advance_replay_to(
-        &mut self,
-        player: &mut ReplayPlayer,
-        as_of: UnixMs,
-    ) -> Result<Vec<PaperLedgerEntry>, PaperError> {
-        player.advance_to(as_of)?;
-        let snapshot = player.snapshot();
-        self.sync_from_replay_snapshot(&snapshot)
-    }
-
     fn fold(&self) -> Result<FoldedPaperState, PaperError> {
         fold_ledger(&self.ledger, &self.market_marks)
     }
@@ -6117,11 +6028,6 @@ impl PaperEngine {
     pub fn export_json(&self) -> Result<String, PaperError> {
         let bundle = self.export_bundle()?;
         serde_json::to_string(&bundle).map_err(|e| PaperError::Serialization(e.to_string()))
-    }
-
-    pub fn export_json_pretty(&self) -> Result<String, PaperError> {
-        let bundle = self.export_bundle()?;
-        serde_json::to_string_pretty(&bundle).map_err(|e| PaperError::Serialization(e.to_string()))
     }
 
     pub fn export_csv(&self) -> Result<String, PaperError> {

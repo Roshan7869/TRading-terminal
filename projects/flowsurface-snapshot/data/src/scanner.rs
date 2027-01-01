@@ -69,20 +69,8 @@ impl OrderBlockState {
         matches!(self, Self::Fresh)
     }
 
-    pub const fn is_touched(self) -> bool {
-        matches!(self, Self::Touched)
-    }
-
-    pub const fn is_mitigated(self) -> bool {
-        matches!(self, Self::Mitigated)
-    }
-
     pub const fn is_invalidated(self) -> bool {
         matches!(self, Self::Invalidated)
-    }
-
-    pub const fn is_expired(self) -> bool {
-        matches!(self, Self::Expired)
     }
 }
 
@@ -1203,10 +1191,6 @@ impl AlertEngine {
         Ok(id)
     }
 
-    pub fn set_rule_enabled(&mut self, rule_id: u64, enabled: bool) -> bool {
-        self.set_rule_enabled_with_baseline(rule_id, enabled, &[])
-    }
-
     pub fn set_rule_enabled_with_baseline(
         &mut self,
         rule_id: u64,
@@ -1663,10 +1647,6 @@ impl HardenedScanner {
 
     pub fn current_generation(&self) -> u64 {
         self.current_generation
-    }
-
-    pub fn set_generation(&mut self, generation: u64) {
-        self.current_generation = generation;
     }
 
     pub fn set_analytics_paused(&mut self, paused: bool) {

@@ -9,7 +9,6 @@ use exchange::unit::price::{Price, PriceStep};
 use exchange::unit::qty::{Qty, SizeUnit, volume_size_unit};
 use exchange::{AggressorSide, Timeframe, UnixMs, adapter::MarketKind, depth::Depth};
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::ControlFlow};
 
@@ -147,14 +146,6 @@ impl OrderRun {
             until_time: start_time.saturating_add(aggr_time.to_milliseconds()),
             qty,
             is_bid,
-        }
-    }
-
-    pub fn with_range(&self, earliest: UnixMs, latest: UnixMs) -> Option<&OrderRun> {
-        if self.start_time <= latest && self.until_time >= earliest {
-            Some(self)
-        } else {
-            None
         }
     }
 }
@@ -492,162 +483,6 @@ impl HistoricalDepth {
         self.price_levels.retain(|_, runs| !runs.is_empty());
     }
 
-    pub fn coalesced_runs(
-        &self,
-        earliest: UnixMs,
-        latest: UnixMs,
-        highest: Price,
-        lowest: Price,
-        market_type: MarketKind,
-        order_size_filter: f32,
-        coalesce_kind: CoalesceKind,
-    ) -> Vec<(Price, OrderRun)> {
-        let mut result_runs = Vec::new();
-
-        let size_in_quote_ccy = volume_size_unit() == SizeUnit::Quote;
-
-        for (price_at_level, runs_at_price_level) in
-            self.iter_time_filtered(earliest, latest, highest, lowest)
-        {
-            let candidate_runs = runs_at_price_level
-                .iter()
-                .filter(|run_ref| {
-                    if !(run_ref.until_time >= earliest && run_ref.start_time <= latest) {
-                        return false;
-                    }
-                    let order_size = market_type.qty_in_quote_value(
-                        run_ref.qty,
-                        *price_at_level,
-                        size_in_quote_ccy,
-                    );
-                    order_size as f32 > order_size_filter
-                })
-                .collect::<Vec<&OrderRun>>();
-
-            if candidate_runs.is_empty() {
-                continue;
-            }
-
-            let mut current_accumulator_opt: Option<CoalescingRun> = None;
-
-            for run_to_process_ref in candidate_runs {
-                let run_to_process = *run_to_process_ref;
-
-                if let Some(current_accumulator) = current_accumulator_opt.as_mut() {
-                    let comparison_base_qty = current_accumulator.comparison_qty(&coalesce_kind);
-                    let qty_within_threshold = coalesce_kind.is_within_lot_similarity(
-                        comparison_base_qty,
-                        run_to_process.qty,
-                        self.min_order_qty,
-                    );
-
-                    if run_to_process.start_time <= current_accumulator.until_time
-                        && run_to_process.is_bid == current_accumulator.is_bid
-                        && qty_within_threshold
-                    {
-                        current_accumulator.merge_run(&run_to_process);
-                    } else {
-                        result_runs.push((
-                            *price_at_level,
-                            current_accumulator.to_order_run(&coalesce_kind),
-                        ));
-                        current_accumulator_opt = Some(CoalescingRun::new(&run_to_process));
-                    }
-                } else {
-                    current_accumulator_opt = Some(CoalescingRun::new(&run_to_process));
-                }
-            }
-
-            if let Some(accumulator) = current_accumulator_opt {
-                result_runs.push((*price_at_level, accumulator.to_order_run(&coalesce_kind)));
-            }
-        }
-        result_runs
-    }
-
-    pub fn query_grid_qtys(
-        &self,
-        center_time: UnixMs,
-        center_price: Price,
-        time_interval_offsets: &[i64],
-        price_tick_offsets: &[i64],
-        market_type: MarketKind,
-        order_size_filter: f32,
-        coalesce_kind: Option<CoalesceKind>,
-    ) -> FxHashMap<(UnixMs, Price), (Qty, bool)> {
-        let aggr_time_ms = self.aggr_time_ms();
-        let aggr_time = self.aggr_time;
-
-        let step = self.tick_size;
-        let target_prices: Vec<Price> = price_tick_offsets
-            .iter()
-            .copied()
-            .filter_map(|offset| center_price.checked_add_steps(offset, step))
-            .collect();
-        let capacity = time_interval_offsets.len() * target_prices.len();
-        if target_prices.is_empty() {
-            return FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
-        }
-
-        let query_earliest_time = time_interval_offsets
-            .iter()
-            .map(|offset| center_time.offset_by_timeframe(aggr_time, *offset))
-            .min()
-            .unwrap_or(center_time);
-
-        let query_latest_time = time_interval_offsets
-            .iter()
-            .map(|offset| center_time.offset_by_timeframe(aggr_time, *offset))
-            .max()
-            .map_or(center_time, |t| t.saturating_add(aggr_time_ms));
-
-        let query_lowest = target_prices.iter().copied().min().unwrap_or(center_price);
-        let query_highest = target_prices.iter().copied().max().unwrap_or(center_price);
-
-        let runs_in_vicinity: Vec<(Price, OrderRun)> = if let Some(ck) = coalesce_kind {
-            self.coalesced_runs(
-                query_earliest_time,
-                query_latest_time,
-                query_highest,
-                query_lowest,
-                market_type,
-                order_size_filter,
-                ck,
-            )
-        } else {
-            self.iter_time_filtered(
-                query_earliest_time,
-                query_latest_time,
-                query_highest,
-                query_lowest,
-            )
-            .flat_map(|(price_level, runs_at_price)| {
-                runs_at_price.iter().map(move |run| (*price_level, *run))
-            })
-            .collect()
-        };
-
-        let mut grid_quantities: FxHashMap<(UnixMs, Price), (Qty, bool)> =
-            FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
-        for target_price_key in target_prices {
-            for time_offset in time_interval_offsets {
-                let target_time_val = center_time.offset_by_timeframe(aggr_time, *time_offset);
-                let current_grid_key = (target_time_val, target_price_key);
-
-                for (run_price_level, run_data) in &runs_in_vicinity {
-                    if *run_price_level == target_price_key
-                        && run_data.start_time <= target_time_val
-                        && run_data.until_time > target_time_val
-                    {
-                        grid_quantities.insert(current_grid_key, (run_data.qty, run_data.is_bid));
-                        break;
-                    }
-                }
-            }
-        }
-        grid_quantities
-    }
-
     /// Calls `visit` with the qty of every run that overlaps the time and price window.
     /// When `order_size_filter` is above 0, only runs whose order size passes the filter are visited.
     pub fn for_each_qty_in_range(
@@ -696,39 +531,6 @@ impl CoalesceKind {
             CoalesceKind::Average(t) | CoalesceKind::First(t) | CoalesceKind::Max(t) => *t,
         }
     }
-
-    pub fn with_threshold(&self, threshold: f32) -> Self {
-        match self {
-            CoalesceKind::First(_) => CoalesceKind::First(threshold),
-            CoalesceKind::Average(_) => CoalesceKind::Average(threshold),
-            CoalesceKind::Max(_) => CoalesceKind::Max(threshold),
-        }
-    }
-
-    fn is_within_lot_similarity(
-        self,
-        base_qty: Qty,
-        candidate_qty: Qty,
-        min_qty: MinQtySize,
-    ) -> bool {
-        let ratio = self.threshold().max(0.0);
-
-        if !ratio.is_finite() {
-            return false;
-        }
-
-        let base_lots = base_qty.to_lots(min_qty).max(0);
-        let candidate_lots = candidate_qty.to_lots(min_qty).max(0);
-
-        if base_lots == 0 {
-            return candidate_lots == 0;
-        }
-
-        let lots_diff = base_lots.abs_diff(candidate_lots) as f64;
-        let allowed_diff = (base_lots as f64) * (ratio as f64);
-
-        lots_diff <= allowed_diff
-    }
 }
 
 impl PartialEq for CoalesceKind {
@@ -775,13 +577,6 @@ impl CoalescingRun {
         self.max_qty = self.max_qty.max(run_qty);
     }
 
-    pub fn comparison_qty(&self, kind: &CoalesceKind) -> Qty {
-        match kind {
-            CoalesceKind::Average(_) => self.current_average_qty(),
-            CoalesceKind::Max(_) | CoalesceKind::First(_) => self.first_qty,
-        }
-    }
-
     pub fn current_average_qty(&self) -> Qty {
         if self.run_count == 0 {
             Qty::ZERO
@@ -789,20 +584,6 @@ impl CoalescingRun {
             let count = i128::from(self.run_count);
             let rounded_units = (i128::from(self.qty_sum.units) + (count / 2)) / count;
             Qty::from_units(rounded_units.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
-        }
-    }
-
-    pub fn to_order_run(&self, kind: &CoalesceKind) -> OrderRun {
-        let final_qty = match kind {
-            CoalesceKind::Average(_) => self.current_average_qty(),
-            CoalesceKind::First(_) => self.first_qty,
-            CoalesceKind::Max(_) => self.max_qty,
-        };
-        OrderRun {
-            start_time: self.start_time,
-            until_time: self.until_time,
-            qty: final_qty,
-            is_bid: self.is_bid,
         }
     }
 }
@@ -816,14 +597,6 @@ pub struct GroupedTrade {
 }
 
 impl GroupedTrade {
-    pub fn compare_with(&self, price: Price, is_sell: bool) -> std::cmp::Ordering {
-        if self.is_sell == is_sell {
-            self.price.cmp(&price)
-        } else {
-            self.is_sell.cmp(&is_sell)
-        }
-    }
-
     pub fn compare_with_side(&self, price: Price, side: AggressorSide) -> std::cmp::Ordering {
         self.side_order(self.side)
             .cmp(&self.side_order(side))

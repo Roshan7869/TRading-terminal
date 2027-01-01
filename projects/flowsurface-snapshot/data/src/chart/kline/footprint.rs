@@ -807,22 +807,6 @@ impl StackedImbalanceZone {
     pub fn prices(&self) -> impl Iterator<Item = Price> + '_ {
         self.levels.iter().map(|level| level.price)
     }
-
-    pub fn contains_price(&self, price: Price) -> bool {
-        self.levels.iter().any(|level| level.price == price)
-    }
-
-    pub fn total_side_qty(&self) -> Qty {
-        self.levels.iter().fold(Qty::ZERO, |acc, level| {
-            saturating_qty_add(acc, level.side_qty)
-        })
-    }
-
-    pub fn total_opposite_qty(&self) -> Qty {
-        self.levels.iter().fold(Qty::ZERO, |acc, level| {
-            saturating_qty_add(acc, level.opposite_qty)
-        })
-    }
 }
 
 #[inline]

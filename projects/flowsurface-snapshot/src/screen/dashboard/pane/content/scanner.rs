@@ -548,13 +548,6 @@ impl Scanner {
             .map(|(_, coverage)| *coverage)
     }
 
-    pub fn session_for(&self, instrument: InstrumentId) -> Option<SessionTag> {
-        self.session_by_instrument
-            .iter()
-            .find(|(existing, _)| *existing == instrument)
-            .map(|(_, session)| *session)
-    }
-
     fn subscription_gen_for(&self, instrument: InstrumentId) -> Option<u64> {
         self.subscription_gen_by_instrument
             .iter()

@@ -7,7 +7,7 @@ use crate::aggr::{
 use crate::chart::kline::IndicatorUpdateScope;
 use crate::chart::kline::bar::KlineDataPoint;
 use crate::chart::kline::footprint::{
-    BarDeltaSummary, ClusterKind, KlineTrades, StackedImbalanceConfig, StackedImbalanceZone,
+    BarDeltaSummary, KlineTrades, StackedImbalanceConfig, StackedImbalanceZone,
 };
 use crate::chart::kline::indicators::OpenInterestSeries;
 use crate::chart::kline::orderflow::ValueAreaCache;
@@ -17,15 +17,14 @@ pub use crate::chart::kline::studies::big_trades::BigTradeEntry;
 use crate::chart::kline::studies::big_trades::{AutoStatus, BigTradesCache, BigTradesSetup};
 use crate::chart::kline::studies::volume_profile::{
     AnchoredProfileDistribution, ProfileAccumulator, ProfileDistribution, ProfileLevel,
-    ProfilePeriod, ScopedVolumeProfile, VolumeProfileAnchor, kline_session_volume_profile,
-    kline_session_volume_profiles, kline_viewport_volume_profile, visible_period_windows,
+    ProfilePeriod, VolumeProfileAnchor, visible_period_windows,
 };
 use crate::chart::kline::{LineStrokeStyle, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
 use crate::chart::{Basis, PlotData};
 use crate::config::theme::{ThemeAccent, ThemeColor, ThemeColorRole, ThemeColorShade};
 use crate::session;
 use exchange::{
-    Kline, SizeUnit, TickerInfo, Timeframe, Trade, UnixMs,
+    Kline, SizeUnit, TickerInfo, Trade, UnixMs,
     adapter::MarketKind,
     unit::{
         Price, PriceStep,
@@ -925,48 +924,6 @@ impl KlineSeries {
 
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
-    }
-
-    pub fn max_cluster_qty_in_point_range(
-        &self,
-        cluster_kind: ClusterKind,
-        point_range: Range<usize>,
-        lowest: Price,
-        highest: Price,
-    ) -> Qty {
-        if lowest > highest {
-            return Qty::ZERO;
-        }
-
-        let point_count = self.point_count();
-        let start = point_range.start.min(point_count);
-        let end = point_range.end.min(point_count);
-        if start >= end {
-            return Qty::ZERO;
-        }
-
-        match &self.data {
-            PlotData::TimeBased(series) => {
-                let Some(first_time) = self.time_index.get(start).copied() else {
-                    return Qty::ZERO;
-                };
-                let Some(last_time) = self.time_index.get(end - 1).copied() else {
-                    return Qty::ZERO;
-                };
-                series.max_qty_ts_range(cluster_kind, first_time, last_time, highest, lowest)
-            }
-            PlotData::TickBased(series) => {
-                let reverse_start = point_count - end;
-                let reverse_end = point_count - start;
-                series.max_qty_idx_range(
-                    cluster_kind,
-                    reverse_start,
-                    reverse_end - 1,
-                    highest,
-                    lowest,
-                )
-            }
-        }
     }
 
     pub fn trade_sequence_id(&self) -> uuid::Uuid {
@@ -2208,97 +2165,6 @@ impl KlineSeries {
             .unwrap_or_default()
     }
 
-    fn scoped_profile_timeframe(&self, bars: &[Kline]) -> Option<Timeframe> {
-        match self.basis() {
-            Basis::Time(timeframe) => Some(timeframe),
-            Basis::Tick(_) | Basis::Bar(_) => infer_bar_timeframe(bars),
-        }
-    }
-
-    pub fn viewport_volume_profile(
-        &self,
-        earliest: UnixMs,
-        latest: UnixMs,
-        tick_size: PriceStep,
-        value_area_percent: u8,
-        now: UnixMs,
-    ) -> Option<ScopedVolumeProfile> {
-        if earliest >= latest {
-            return None;
-        }
-        let bars = self.klines_in_range(earliest, latest);
-        let source_timeframe = self.scoped_profile_timeframe(&bars)?;
-        kline_viewport_volume_profile(
-            &bars,
-            earliest,
-            latest,
-            source_timeframe,
-            tick_size,
-            value_area_percent,
-            now,
-        )
-    }
-
-    pub fn session_volume_profile(
-        &self,
-        anchor: VolumeProfileAnchor,
-        session_start: UnixMs,
-        tick_size: PriceStep,
-        value_area_percent: u8,
-        now: UnixMs,
-    ) -> Option<ScopedVolumeProfile> {
-        let start = anchor.floor(session_start);
-        let end = anchor.offset(start, 1);
-        if start >= end {
-            return None;
-        }
-        let bars = self.klines_in_range(start, end);
-        let source_timeframe = self.scoped_profile_timeframe(&bars)?;
-        kline_session_volume_profile(
-            &bars,
-            anchor,
-            session_start,
-            source_timeframe,
-            tick_size,
-            value_area_percent,
-            now,
-        )
-    }
-
-    pub fn session_volume_profiles(
-        &self,
-        anchor: VolumeProfileAnchor,
-        earliest: UnixMs,
-        latest: UnixMs,
-        tick_size: PriceStep,
-        value_area_percent: u8,
-        now: UnixMs,
-    ) -> Vec<ScopedVolumeProfile> {
-        if earliest >= latest {
-            return Vec::new();
-        }
-        let range_start = anchor.floor(earliest);
-        let last_anchor_start = anchor.floor(latest.saturating_sub(1));
-        let range_end = anchor.offset(last_anchor_start, 1);
-        if range_start >= range_end {
-            return Vec::new();
-        }
-        let bars = self.klines_in_range(range_start, range_end);
-        let Some(source_timeframe) = self.scoped_profile_timeframe(&bars) else {
-            return Vec::new();
-        };
-        kline_session_volume_profiles(
-            &bars,
-            anchor,
-            earliest,
-            latest,
-            source_timeframe,
-            tick_size,
-            value_area_percent,
-            now,
-        )
-    }
-
     pub fn insert_open_interest(&mut self, series: &OpenInterestSeries) {
         self.open_interest
             .get_or_insert_with(OpenInterestSeries::default)
@@ -2536,24 +2402,6 @@ fn empty_plot_data_with_trades(
     }
 }
 
-fn infer_bar_timeframe(bars: &[Kline]) -> Option<Timeframe> {
-    let mut times = BTreeSet::new();
-    for bar in bars {
-        times.insert(bar.time);
-    }
-    let mut iter = times.into_iter();
-    let mut prev = iter.next()?;
-    let mut min_spacing_ms: Option<u64> = None;
-    for time in iter {
-        let diff = time.as_u64().saturating_sub(prev.as_u64());
-        if diff > 0 {
-            min_spacing_ms = Some(min_spacing_ms.map_or(diff, |current| current.min(diff)));
-        }
-        prev = time;
-    }
-    Timeframe::try_from(min_spacing_ms?).ok()
-}
-
 fn calculate_trade_time_range(trades: &[Trade]) -> Option<(UnixMs, UnixMs)> {
     trades
         .iter()
@@ -2679,7 +2527,7 @@ impl KlineWindows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exchange::{Ticker, Volume, adapter::Exchange, unit::MinTicksize};
+    use exchange::{Ticker, Timeframe, Volume, adapter::Exchange, unit::MinTicksize};
 
     fn fixed_setup(threshold: u64) -> BigTradesSetup {
         BigTradesSetup {
@@ -3761,190 +3609,6 @@ mod tests {
         assert!((tick0.vwap_upper.expect("tick0 upper") - 100.0).abs() < 1e-9);
         assert!((tick0.vwap_lower.expect("tick0 lower") - 100.0).abs() < 1e-9);
         assert!((tick1.vwap.expect("tick1 vwap") - 102.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn kline_series_volume_profile_methods_distinguish_viewport_from_session() {
-        use crate::chart::kline::studies::ScopedVolumeProfile as StudiesScopedVolumeProfile;
-        use crate::chart::kline::{
-            DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-            ScopedVolumeProfile as KlineScopedVolumeProfile,
-            VolumeProfileAnchor as KlineVolumeProfileAnchor,
-            VolumeProfileScope as KlineVolumeProfileScope,
-            VolumeProfileStatus as KlineVolumeProfileStatus,
-        };
-
-        fn utc_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> UnixMs {
-            let date = chrono::NaiveDate::from_ymd_opt(year, month, day).expect("valid date");
-            let dt = date
-                .and_hms_opt(hour, min, 0)
-                .expect("valid time")
-                .and_utc();
-            UnixMs::from_millis(
-                u64::try_from(dt.timestamp_millis()).expect("non-negative timestamp"),
-            )
-        }
-
-        fn kline_at(time: UnixMs, price: f64, buy: f64, sell: f64) -> Kline {
-            let p = Price::from_f64(price);
-            Kline {
-                time,
-                open: p,
-                high: p,
-                low: p,
-                close: p,
-                volume: Volume::BuySell(Qty::from_f64(buy), Qty::from_f64(sell)),
-            }
-        }
-
-        let ticker_info = TickerInfo::new(
-            Ticker::new("BTCUSDT", Exchange::BinanceLinear),
-            1.0,
-            1.0,
-            None,
-        );
-        let basis = Basis::Time(Timeframe::H4);
-        let tick_size = PriceStep::from(ticker_info.min_ticksize);
-        let mut series =
-            KlineSeries::new_with_basis(ticker_info, SeriesColor::default(), basis, tick_size);
-
-        let bars = vec![
-            kline_at(utc_ms(2026, 1, 5, 0, 0), 100.0, 10.0, 10.0),
-            kline_at(utc_ms(2026, 1, 5, 4, 0), 101.0, 30.0, 10.0),
-            kline_at(utc_ms(2026, 1, 5, 8, 0), 102.0, 65.0, 35.0),
-            kline_at(utc_ms(2026, 1, 5, 12, 0), 103.0, 20.0, 40.0),
-            kline_at(utc_ms(2026, 1, 5, 16, 0), 104.0, 10.0, 20.0),
-            kline_at(utc_ms(2026, 1, 5, 20, 0), 105.0, 5.0, 5.0),
-        ];
-        series.insert_klines(&bars, basis);
-
-        let viewport_start = utc_ms(2026, 1, 5, 12, 0);
-        let viewport_end = utc_ms(2026, 1, 6, 0, 0);
-        let viewport: KlineScopedVolumeProfile = series
-            .viewport_volume_profile(
-                viewport_start,
-                viewport_end,
-                tick_size,
-                DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-                viewport_end,
-            )
-            .expect("series viewport profile is constructed");
-        let session: StudiesScopedVolumeProfile = series
-            .session_volume_profile(
-                KlineVolumeProfileAnchor::Session,
-                viewport_start,
-                tick_size,
-                DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-                viewport_end,
-            )
-            .expect("series session profile is constructed");
-        let sessions = series.session_volume_profiles(
-            KlineVolumeProfileAnchor::Session,
-            viewport_start,
-            viewport_end,
-            tick_size,
-            DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-            viewport_end,
-        );
-        assert_eq!(sessions.len(), 1);
-
-        assert_eq!(viewport.scope(), KlineVolumeProfileScope::Viewport);
-        assert_eq!(viewport.scope_label(), "Viewport");
-        assert!(viewport.is_viewport());
-        assert!(!viewport.is_anchored());
-        assert_eq!(viewport.start(), viewport_start);
-        assert_eq!(viewport.end(), viewport_end);
-
-        assert_eq!(session.scope(), KlineVolumeProfileScope::Session);
-        assert_eq!(session.scope_label(), "Session");
-        assert!(!session.is_viewport());
-        assert!(session.is_anchored());
-        assert_eq!(session.start(), utc_ms(2026, 1, 5, 0, 0));
-        assert_eq!(session.end(), viewport_end);
-        assert!(session.is_complete());
-        assert_eq!(session.status(), KlineVolumeProfileStatus::Complete);
-        assert_eq!(session.coverage().expected_buckets, 6);
-        assert_eq!(session.coverage().present_buckets, 6);
-        assert!(!session.distribution().levels.is_empty());
-
-        let vp_poc = viewport.poc().expect("viewport POC exists");
-        let sess_poc = session.poc().expect("session POC exists");
-        assert_eq!(vp_poc.price, Price::from_f64(103.0));
-        assert_eq!(sess_poc.price, Price::from_f64(102.0));
-        assert_ne!(vp_poc.price, sess_poc.price);
-
-        let vp_va = viewport.value_area().expect("viewport value area exists");
-        let sess_va = session.value_area().expect("session value area exists");
-        assert_eq!(
-            (vp_va.val, vp_va.vah),
-            (Price::from_f64(103.0), Price::from_f64(104.0))
-        );
-        assert_eq!(
-            (sess_va.val, sess_va.vah),
-            (Price::from_f64(101.0), Price::from_f64(103.0))
-        );
-        assert_ne!((vp_va.val, vp_va.vah), (sess_va.val, sess_va.vah));
-
-        assert_eq!(viewport.delta_profile().total_delta, Qty::from_f64(-30.0));
-        assert_eq!(session.delta_profile().total_delta, Qty::from_f64(20.0));
-        assert_ne!(
-            viewport.delta_profile().total_delta,
-            session.delta_profile().total_delta
-        );
-
-        assert_eq!(
-            sessions[0].poc().map(|p| p.price),
-            Some(Price::from_f64(102.0))
-        );
-        assert_eq!(sessions[0].scope_label(), "Session");
-
-        // Weekly anchored scope from the same KlineSeries reflects incomplete week coverage.
-        let weekly = series
-            .session_volume_profile(
-                KlineVolumeProfileAnchor::Weekly,
-                viewport_start,
-                tick_size,
-                DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-                utc_ms(2026, 1, 12, 0, 0),
-            )
-            .expect("weekly profile is constructed");
-        assert_eq!(weekly.scope(), KlineVolumeProfileScope::Weekly);
-        assert_eq!(weekly.scope_label(), "Weekly");
-        assert!(weekly.is_incomplete());
-        assert!(weekly.has_gaps());
-
-        // Tick basis must not guess a caller timeframe.
-        let mut tick_series = KlineSeries::new_with_basis(
-            ticker_info,
-            SeriesColor::default(),
-            Basis::Tick(crate::aggr::TickCount(2)),
-            tick_size,
-        );
-        tick_series.insert_tick_trades(&[
-            Trade::native(
-                utc_ms(2026, 1, 5, 0, 0),
-                false,
-                Price::from_f64(100.0),
-                Qty::from_f64(5.0),
-            ),
-            Trade::native(
-                utc_ms(2026, 1, 5, 0, 1),
-                true,
-                Price::from_f64(102.0),
-                Qty::from_f64(2.0),
-            ),
-        ]);
-        assert!(
-            tick_series
-                .viewport_volume_profile(
-                    utc_ms(2026, 1, 5, 0, 0),
-                    utc_ms(2026, 1, 5, 1, 0),
-                    tick_size,
-                    DEFAULT_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-                    utc_ms(2026, 1, 5, 1, 0),
-                )
-                .is_none()
-        );
     }
 
     #[test]

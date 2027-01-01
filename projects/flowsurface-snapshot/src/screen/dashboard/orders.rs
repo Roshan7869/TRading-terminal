@@ -13,20 +13,19 @@
 //! applicable. Paper state is persistently labelled (`PAPER` /
 //! `PAPER_SIMULATED_LEDGER_ONLY`) distinct from `REPLAY` and any live state.
 
-use super::{
-    Dashboard, DrawerKind, Message, pane,
-    pane::{ZoneHighlight, ZoneSelection},
-    paper_desk,
-};
+#[cfg(test)]
+use super::pane::ZoneSelection;
+use super::{Dashboard, DrawerKind, Message, pane, pane::ZoneHighlight, paper_desk};
 use crate::{style, window};
 use data::layout::pane::LinkGroup;
 use data::paper::{
     FundingCharge, PAPER_MODE_BADGE, PaperAccountSummary, PaperBarTieBreak, PaperChartMarker,
-    PaperConfig, PaperEngine, PaperFeeEntry, PaperFillDelivery, PaperFillDeliveryOutcome,
-    PaperLabel, PaperLedgerEntry, PaperLedgerEventKind, PaperLiquidityRole, PaperMarketQuote,
-    PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal, PaperPosition,
-    PaperTicket, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
+    PaperConfig, PaperEngine, PaperFeeEntry, PaperLabel, PaperLedgerEventKind, PaperLiquidityRole,
+    PaperMarketQuote, PaperOrderRequest, PaperOrderSide, PaperOrderType, PaperPersistedJournal,
+    PaperPosition, PaperTicketStatus, PaperTransportMode, PaperWorkingOrder,
 };
+#[cfg(test)]
+use data::paper::{PaperFillDelivery, PaperFillDeliveryOutcome, PaperLedgerEntry};
 use data::replay::{ReplayPlayer, ReplayPlayerSnapshot, ReplayTick};
 use data::scanner::OrderBlockState;
 use exchange::adapter::MarketKind;
@@ -86,6 +85,7 @@ pub struct ScannerSnapshot {
 }
 
 impl ScannerSnapshot {
+    #[cfg(test)]
     pub fn from_highlight(highlight: ZoneHighlight) -> Self {
         Self {
             highlight,
@@ -94,6 +94,7 @@ impl ScannerSnapshot {
         }
     }
 
+    #[cfg(test)]
     pub fn selection(&self) -> ZoneSelection {
         self.highlight.selection()
     }
@@ -742,6 +743,7 @@ impl LiveFeed {
 }
 
 impl PaperSession {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -948,6 +950,7 @@ impl PaperSession {
     }
 
     /// Feed one simulated quote; returns how many new fills it created.
+    #[cfg(test)]
     pub fn on_market_quote(
         &mut self,
         quote: PaperMarketQuote,
@@ -1164,6 +1167,7 @@ impl PaperSession {
 
     /// Deliver an external fill idempotently, linking any newly applied
     /// fill to `scanner` and `replay_position`.
+    #[cfg(test)]
     pub fn deliver_fill(
         &mut self,
         delivery: PaperFillDelivery,
@@ -1191,6 +1195,7 @@ impl PaperSession {
 
     /// Replay a ledger `OrderFilled` entry idempotently, linking any
     /// newly applied fill to `scanner` and `replay_position`.
+    #[cfg(test)]
     pub fn replay_fill_entry(
         &mut self,
         entry: &PaperLedgerEntry,
@@ -1220,6 +1225,7 @@ impl PaperSession {
     /// `scanner`/`replay_time` as the provenance of any fill it creates
     /// immediately. Returns the new order id. Bad form input is rejected
     /// before the engine is touched, so the ledger is unchanged.
+    #[cfg(test)]
     pub fn submit_ticket(
         &mut self,
         ticker: TickerInfo,
@@ -1280,6 +1286,7 @@ impl PaperSession {
 
     /// Submit an explicit order request (used by tests and the position
     /// close path), with the same provenance capture as `submit_ticket`.
+    #[cfg(test)]
     pub fn submit_order(
         &mut self,
         request: PaperOrderRequest,
@@ -1726,17 +1733,6 @@ impl PaperSession {
         }
     }
 
-    /// Capture provenance for every ledger fill not linked yet. A fill
-    /// only links to `scanner` when the snapshot's instrument is the
-    /// fill's instrument and its bounds are valid.
-    pub fn observe_new_fills(
-        &mut self,
-        scanner: Option<&ScannerSnapshot>,
-        replay_time: Option<UnixMs>,
-    ) -> usize {
-        self.observe_new_fills_with_position(scanner, replay_time.map(ReplayPosition::from_clock))
-    }
-
     pub fn observe_new_fills_with_position(
         &mut self,
         scanner: Option<&ScannerSnapshot>,
@@ -1937,10 +1933,6 @@ impl PaperSession {
         Self::from_journal_json(&json)
     }
 
-    pub fn tickets(&self) -> Result<Vec<PaperTicket>, String> {
-        self.engine_ref()?.tickets().map_err(|e| e.to_string())
-    }
-
     pub fn working_orders(&self) -> Result<Vec<PaperWorkingOrder>, String> {
         self.engine_ref()?
             .working_orders()
@@ -1965,6 +1957,7 @@ impl PaperSession {
         self.engine_ref()?.summary().map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn ledger_entries(&self) -> Vec<PaperLedgerEntry> {
         self.engine
             .as_ref()
@@ -2297,6 +2290,7 @@ impl PaperSession {
         Ok(rows)
     }
 
+    #[cfg(test)]
     pub fn journal_lines(&self) -> Vec<String> {
         match self.journal_rows() {
             Ok(rows) => rows.iter().map(JournalRow::line).collect(),
@@ -2684,10 +2678,6 @@ impl Dashboard {
 
     pub fn default_paper_journal_path() -> std::path::PathBuf {
         data::data_path(Some(Self::PAPER_JOURNAL_FILE_NAME))
-    }
-
-    pub fn paper_session(&self) -> &PaperSession {
-        &self.paper
     }
 
     pub fn save_paper_journal_to_path(&self, path: &std::path::Path) -> Result<(), String> {

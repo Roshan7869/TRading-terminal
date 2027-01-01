@@ -45,14 +45,6 @@ impl HistoryKind {
         matches!(self, Self::FullDepthAndTrades)
     }
 
-    pub const fn supports_trades(self) -> bool {
-        matches!(self, Self::FullDepthAndTrades | Self::TradesAndBars)
-    }
-
-    pub const fn is_bar_only(self) -> bool {
-        matches!(self, Self::BarOnly)
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::FullDepthAndTrades => "full-depth-and-trades",
@@ -3083,16 +3075,6 @@ impl ReplayPlayerConfig {
         self.scanner_config = scanner_config;
         self
     }
-
-    pub fn with_step_mode(mut self, step_mode: ReplayStepMode) -> Self {
-        self.step_mode = step_mode;
-        self
-    }
-
-    pub fn with_speed(mut self, speed: ReplaySpeed) -> Self {
-        self.initial_speed = speed;
-        self
-    }
 }
 
 /// Converts recorded quantities the way the adapters do: at their own price,
@@ -4427,10 +4409,6 @@ impl ReplayPlayer {
         self.reducers.chart_series.get(&timeframe)
     }
 
-    pub fn confirmed_chart_series(&self, timeframe: Timeframe) -> Option<&KlineSeries> {
-        self.reducers.confirmed_series.get(&timeframe)
-    }
-
     pub fn scanner(&self) -> &HardenedScanner {
         &self.reducers.scanner
     }
@@ -4461,11 +4439,6 @@ impl ReplayPlayer {
 
     pub fn ledger(&self) -> &ReplayLedger {
         &self.reducers.ledger
-    }
-
-    /// Number of trades applied so far. Trades are only ever appended.
-    pub fn trades_seen(&self) -> usize {
-        self.reducers.trades.len()
     }
 
     pub fn snapshot(&self) -> ReplayPlayerSnapshot {

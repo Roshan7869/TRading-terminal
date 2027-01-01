@@ -137,10 +137,6 @@ impl InferredBookChange {
     pub fn is_increase(self) -> bool {
         self.delta_units > 0
     }
-
-    pub fn is_decrease(self) -> bool {
-        self.delta_units < 0
-    }
 }
 
 /// Derives per-level aggregated book changes from synced depth updates and

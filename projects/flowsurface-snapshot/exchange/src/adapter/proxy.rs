@@ -244,57 +244,6 @@ impl Proxy {
         self
     }
 
-    pub fn try_from_str_strict(s: &str) -> Result<Self, String> {
-        let s = s.trim();
-
-        if s.is_empty() {
-            return Err("Proxy URL is empty".to_string());
-        }
-        if !s.contains("://") {
-            return Err(format!(
-                "Invalid proxy value (missing scheme): {s:?}. Expected e.g. http://127.0.0.1:8080 or socks5h://127.0.0.1:1080."
-            ));
-        }
-
-        let url = url::Url::parse(s).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        Self::try_from_url(&url)
-    }
-
-    pub fn try_from_url(url: &url::Url) -> Result<Self, String> {
-        let scheme_str = url.scheme().to_ascii_lowercase();
-        let scheme = match scheme_str.as_str() {
-            "http" => ProxyScheme::Http,
-            "https" => ProxyScheme::Https,
-            "socks5" => ProxyScheme::Socks5,
-            "socks5h" => ProxyScheme::Socks5h,
-            _ => {
-                return Err(format!(
-                    "Unsupported proxy scheme: {scheme_str} (use http://, https://, socks5://, socks5h://)"
-                ));
-            }
-        };
-
-        let host = url
-            .host_str()
-            .ok_or_else(|| "Proxy host missing".to_string())?
-            .to_string();
-
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| "Proxy port missing".to_string())?;
-
-        let username = (!url.username().is_empty()).then(|| url.username().to_string());
-        let password = url.password().map(|s| s.to_string());
-
-        let auth = match (username, password) {
-            (None, None) => None,
-            (Some(username), Some(password)) => Some(ProxyAuth::try_new(username, password)?),
-            _ => return Err("Proxy auth requires both username and password".to_string()),
-        };
-
-        Self::new(scheme, host, port, auth)
-    }
-
     fn host_with_ipv6_brackets(host: &str) -> String {
         // If `host` looks like an IPv6 literal and is not already bracketed,
         // add brackets to produce a valid URL authority / socket address.

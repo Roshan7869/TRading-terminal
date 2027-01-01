@@ -331,16 +331,6 @@ impl PriceAxis {
         }
     }
 
-    /// Convert a canvas y position (pixels) to a price, exact to within one
-    /// atomic unit (1e-11). Only the pixel geometry (`y`, `cell_height`) is
-    /// f32; the base price and row step are exact atomic-unit values, so the
-    /// offset arithmetic runs in f64 and is quantized once at the end.
-    pub fn y_to_price(&self, y: f32, cell_height: f32, min: Price) -> Price {
-        let ticks = f64::from(y) / f64::from(cell_height);
-        let price = min.to_f64() - ticks * self.row_step.to_f64_lossy();
-        Price::from_f64(price)
-    }
-
     /// Align `value` down to the nearest row multiple, in atomic units.
     fn floor_to_row(&self, value: f64) -> i64 {
         let row = self.row_step.units.max(1);

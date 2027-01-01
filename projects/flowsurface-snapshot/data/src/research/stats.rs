@@ -822,14 +822,6 @@ pub fn pearson(x: &[f64], y: &[f64]) -> Option<f64> {
     Some((s.sxy / (s.sxx.sqrt() * s.syy.sqrt())).clamp(-1.0, 1.0))
 }
 
-/// Spearman rank correlation: Pearson correlation of midranks.
-pub fn spearman(x: &[f64], y: &[f64]) -> Option<f64> {
-    if x.iter().chain(y).any(|v| !v.is_finite()) {
-        return None;
-    }
-    pearson(&midranks(x), &midranks(y))
-}
-
 /// Ordinary least squares fit `y = alpha + beta x`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OlsResult {
@@ -1134,11 +1126,9 @@ mod tests {
     #[test]
     fn correlation_and_ols_match_scipy() {
         close(pearson(&X, &Y).unwrap(), 0.957_066_228_773_013, 1e-10);
-        close(spearman(&X, &Y).unwrap(), 0.954_391_839_918_604_6, 1e-10);
         let a = [1.0, 2.0, 2.0, 3.0, 5.0, 5.0, 7.0];
         let b = [2.0, 1.0, 4.0, 4.0, 6.0, 8.0, 7.0];
         close(pearson(&a, &b).unwrap(), 0.865_511_403_944_644, 1e-10);
-        close(spearman(&a, &b).unwrap(), 0.853_246_917_992_917_9, 1e-10);
         let fit = ols(&Y, &X).unwrap();
         close(fit.alpha, -0.000_580_177_276_390_006_7, 1e-10);
         close(fit.beta, 0.892_828_364_222_401_2, 1e-10);

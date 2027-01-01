@@ -17,10 +17,6 @@ impl Sidebar {
         self.active_menu = Some(new_menu);
     }
 
-    pub fn set_position(&mut self, position: Position) {
-        self.position = position;
-    }
-
     pub fn is_menu_active(&self, menu: Menu) -> bool {
         self.active_menu == Some(menu)
     }

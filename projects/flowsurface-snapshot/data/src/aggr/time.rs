@@ -5,9 +5,9 @@ use rustc_hash::FxHashSet;
 use crate::chart::Basis;
 use crate::chart::heatmap::HeatmapDataPoint;
 use crate::chart::kline::bar::KlineDataPoint;
-use crate::chart::kline::footprint::{ClusterKind, KlineTrades};
+use crate::chart::kline::footprint::KlineTrades;
 
-use exchange::unit::{Price, PriceStep, Qty};
+use exchange::unit::{Price, PriceStep};
 use exchange::{Kline, Timeframe, Trade, UnixMs};
 
 pub trait DataPoint {
@@ -392,26 +392,6 @@ impl TimeSeries<KlineDataPoint> {
             None
         }
     }
-
-    pub fn max_qty_ts_range(
-        &self,
-        cluster_kind: ClusterKind,
-        earliest: UnixMs,
-        latest: UnixMs,
-        highest: Price,
-        lowest: Price,
-    ) -> Qty {
-        let mut max_cluster_qty: Qty = Qty::default();
-
-        self.datapoints
-            .range(earliest..=latest)
-            .for_each(|(_, dp)| {
-                max_cluster_qty =
-                    max_cluster_qty.max(dp.max_cluster_qty(cluster_kind, highest, lowest));
-            });
-
-        max_cluster_qty
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -467,7 +447,7 @@ impl TimeSeries<HeatmapDataPoint> {
 mod tests {
     use super::*;
     use crate::aggr::TickCount;
-    use exchange::Volume;
+    use exchange::{Volume, unit::Qty};
 
     fn sample_kline(time_ms: u64, price: i64) -> Kline {
         let p = Price { units: price * 100 };

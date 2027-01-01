@@ -22,11 +22,9 @@ pub use volume_profile::{
     MAX_VOLUME_PROFILE_OPACITY_PERCENT, MAX_VOLUME_PROFILE_VALUE_AREA_PERCENT,
     MAX_VOLUME_PROFILE_WIDTH_PERCENT, MIN_RECURRING_VOLUME_PROFILE_BASIS_MULTIPLIER,
     MIN_VOLUME_PROFILE_OPACITY_PERCENT, MIN_VOLUME_PROFILE_VALUE_AREA_PERCENT,
-    MIN_VOLUME_PROFILE_WIDTH_PERCENT, ProfileCoverage, ProfileDisplay, ProfileGap, ProfilePeriod,
-    ProfileValueArea, ScopedVolumeProfile, VolumeProfileAnchor, VolumeProfileColorConfig,
-    VolumeProfileColorSlot, VolumeProfileColorSpec, VolumeProfileSchedule, VolumeProfileScope,
-    VolumeProfileStatus, kline_profile_coverage, kline_session_volume_profile,
-    kline_session_volume_profiles, kline_viewport_volume_profile,
+    MIN_VOLUME_PROFILE_WIDTH_PERCENT, ProfileDisplay, ProfilePeriod, ProfileValueArea,
+    VolumeProfileAnchor, VolumeProfileColorConfig, VolumeProfileColorSlot, VolumeProfileColorSpec,
+    VolumeProfileSchedule,
 };
 
 use self::big_trades::{

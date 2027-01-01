@@ -13,9 +13,9 @@ use tokio::sync::oneshot;
 #[cfg(test)]
 pub use content::kline::Message as KlineChartMessage;
 pub use content::kline::{ChartTemplate, KlineChart, PaperFillHighlight, TemplateStatus};
-pub use content::scanner::{MAX_WATCHLIST_TICKERS, ZoneHighlight, ZoneSelection};
+pub use content::scanner::{MAX_WATCHLIST_TICKERS, ZoneHighlight};
 #[cfg(test)]
-pub use content::scanner::{Message as ScannerMessage, SeededZone};
+pub use content::scanner::{Message as ScannerMessage, SeededZone, ZoneSelection};
 pub use content::{Content, heatmap::HeatmapContent};
 #[cfg(test)]
 pub use state::Event;

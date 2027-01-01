@@ -245,12 +245,6 @@ fn check_range(space: &ParamSpace, number: f64, item: &str) -> Result<(), String
     Ok(())
 }
 
-/// The `YYYYMMDD-` form of a plain export's start, for [`ExportJob::timerange`].
-pub fn timerange_from_start(start_ms: u64) -> Option<String> {
-    let start = UnixMs::from_millis(start_ms).as_datetime_utc()?;
-    Some(format!("{}-", start.format("%Y%m%d")))
-}
-
 /// One grid for one strategy, as the exporter reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportJob {

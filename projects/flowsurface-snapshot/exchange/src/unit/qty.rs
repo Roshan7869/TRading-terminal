@@ -114,15 +114,6 @@ impl Qty {
         }
     }
 
-    pub fn to_lots(self, min_qty: MinQtySize) -> i64 {
-        let unit = Self::min_qty_units(min_qty);
-        if unit <= 1 {
-            return self.units;
-        }
-
-        Self::round_units_half_away(self.units, unit).div_euclid(unit)
-    }
-
     fn round_units_half_away(units: i64, unit: i64) -> i64 {
         let magnitude = units.unsigned_abs();
         let half = (unit / 2) as u64;
