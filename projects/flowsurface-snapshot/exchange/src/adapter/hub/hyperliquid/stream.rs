@@ -1,23 +1,27 @@
 use crate::{
-    AggressorSide, Event, Kline, Price, PushFrequency, TickMultiplier, Ticker, TickerInfo,
-    Timeframe, Trade, UnixMs, UpdateCoverage, UpdateMeta, Volume,
+    AggressorSide, Event, PushFrequency, TickMultiplier, TickerInfo, Timeframe, UnixMs,
+    UpdateCoverage,
     adapter::{
-        MarketKind, StreamKind, StreamTicksize,
-        hub::{HeartbeatPolicy, TradeBuffer, WsAdapter, WsSession, WsTransport, control_message},
+        MarketKind, StreamTicksize,
+        hub::{
+            HeartbeatPolicy, WsAdapter, WsSession, WsTransport, control_message,
+            venue_stream::{
+                Book, KlineFeed, RawKline, RawTrade, RawVolume, StreamAdapter, Subscription,
+                TradeFeed, Venue, fields, kline_scope, symbol, trade_scope,
+            },
+        },
     },
-    depth::{DeOrder, DepthPayload, DepthUpdate, LocalDepthCache},
+    depth::{DeOrder, DepthPayload, DepthUpdate},
+    proxy::Proxy,
     serde_util::de_string_to_number,
-    unit::qty::{QtyNormalization, SizeUnit, volume_size_unit},
 };
 
 use super::{HyperliquidHandle, WS_DOMAIN, raw_qty_unit_from_market_type};
-use crate::adapter::hub::AdapterError;
-use fastwebsockets::Frame;
 use futures::Stream;
-use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use sonic_rs::JsonValueTrait;
+use std::time::Duration;
 
 const SIG_FIG_LIMIT: i32 = 5;
 const ALLOWED_MANTISSA: [i32; 3] = [1, 2, 5];
@@ -106,13 +110,13 @@ fn config_from_multiplier(price: f64, multiplier: u16) -> DepthFeedConfig {
     DepthFeedConfig::new(Some(n), mantissa)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct HyperliquidDepth {
     levels: [Vec<HyperliquidLevel>; 2],
     time: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct HyperliquidLevel {
     #[serde(deserialize_with = "de_string_to_number")]
     px: f64,
@@ -120,7 +124,7 @@ struct HyperliquidLevel {
     sz: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct HyperliquidTrade {
     coin: String,
     side: String,
@@ -131,7 +135,7 @@ struct HyperliquidTrade {
     time: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct HyperliquidKline {
     #[serde(rename = "t")]
     time: u64,
@@ -151,222 +155,131 @@ struct HyperliquidKline {
     volume: f64,
 }
 
-enum StreamData {
-    Trade(Vec<HyperliquidTrade>),
-    Depth(HyperliquidDepth),
-    Kline(HyperliquidKline),
-}
+struct Hyperliquid;
 
-async fn connect_websocket(
-    domain: &str,
-    path: &str,
-    proxy_cfg: Option<&crate::proxy::Proxy>,
-) -> Result<WsTransport, AdapterError> {
-    let url = format!("wss://{}{}", domain, path);
-    WsTransport::establish(domain, &url, proxy_cfg).await
-}
-
-fn parse_websocket_message(payload: &[u8]) -> Result<StreamData, AdapterError> {
-    let json: Value =
-        serde_json::from_slice(payload).map_err(|e| AdapterError::ParseError(e.to_string()))?;
-
-    let channel = json
-        .get("channel")
-        .and_then(|c| c.as_str())
-        .ok_or_else(|| AdapterError::ParseError("Missing channel".to_string()))?;
-
-    match channel {
-        "trades" => {
-            let trades: Vec<HyperliquidTrade> = serde_json::from_value(json["data"].clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-            Ok(StreamData::Trade(trades))
-        }
-        "l2Book" => {
-            let depth: HyperliquidDepth = serde_json::from_value(json["data"].clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-            Ok(StreamData::Depth(depth))
-        }
-        "candle" => {
-            let kline: HyperliquidKline = serde_json::from_value(json["data"].clone())
-                .map_err(|e| AdapterError::ParseError(e.to_string()))?;
-            Ok(StreamData::Kline(kline))
-        }
-        _ => Err(AdapterError::ParseError(format!(
-            "Unknown channel: {}",
-            channel
-        ))),
-    }
-}
-
-/// Hyperliquid answers a refused subscription on the `error` channel.
-/// A repeated subscription is reported there too, but its data keeps flowing.
-fn subscription_refusal(payload: &[u8]) -> Option<String> {
-    let message = control_message(payload)?;
-    if message.get("channel")?.as_str() != Some("error") {
-        return None;
-    }
-    let reason = message
-        .get("data")
-        .map_or_else(|| "no reason given".to_owned(), ToString::to_string);
-    (!reason.contains("Already subscribed")).then_some(reason)
-}
-
-struct TradeAdapter {
-    symbol_to_ticker: FxHashMap<String, Ticker>,
-    buffer: TradeBuffer,
-    subscription_coins: Vec<String>,
-    proxy_cfg: Option<crate::proxy::Proxy>,
-}
-
-impl WsAdapter for TradeAdapter {
-    fn heartbeat_policy(&self) -> HeartbeatPolicy {
+impl Venue for Hyperliquid {
+    fn heartbeat(&self) -> HeartbeatPolicy {
         HYPERLIQUID_HEARTBEAT
     }
 
-    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
-        subscription_refusal(payload)
-    }
-
-    async fn connect(&mut self) -> Result<WsTransport, String> {
-        let mut websocket = connect_websocket(WS_DOMAIN, "/ws", self.proxy_cfg.as_ref())
-            .await
-            .map_err(|e| format!("Failed to connect to websocket: {e}"))?;
-
-        for symbol_str in &self.subscription_coins {
-            let trades_subscribe_msg = json!({
-                "method": "subscribe",
-                "subscription": {
-                    "type": "trades",
-                    "coin": symbol_str
-                }
-            });
-
-            websocket
-                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                    trades_subscribe_msg.to_string().as_bytes(),
-                )))
-                .await
-                .map_err(|e| format!("Failed subscribing: {e}"))?;
+    /// Hyperliquid answers a refused subscription on the `error` channel.
+    /// A repeated subscription is reported there too, but its data keeps flowing.
+    fn refusal(&self, payload: &[u8]) -> Option<String> {
+        let message = control_message(payload)?;
+        if message.get("channel")?.as_str() != Some("error") {
+            return None;
         }
-
-        Ok(websocket)
+        let reason = message
+            .get("data")
+            .map_or_else(|| "no reason given".to_owned(), ToString::to_string);
+        (!reason.contains("Already subscribed")).then_some(reason)
     }
 
-    async fn on_connected(&mut self) -> Vec<Event> {
-        self.buffer.flush()
-    }
-
-    async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Trade(trades)) = parse_websocket_message(payload) {
-            for hl_trade in trades {
-                if let Some(ticker) = self.symbol_to_ticker.get(&hl_trade.coin)
-                    && let Some((ticker_info, qty_norm)) = self.buffer.ticker_info(ticker)
-                {
-                    let ticker_info = *ticker_info;
-                    let qty_norm = *qty_norm;
-                    let price =
-                        Price::from_f64(hl_trade.px).round_to_min_tick(ticker_info.min_ticksize);
-                    let side = match hl_trade.side.as_str() {
-                        "A" => AggressorSide::NativeSell,
-                        "B" => AggressorSide::NativeBuy,
-                        _ => AggressorSide::Unknown,
-                    };
-                    self.buffer.push(
-                        *ticker,
-                        Trade {
-                            time: hl_trade.time.into(),
-                            is_sell: side.is_sell(),
-                            price,
-                            qty: qty_norm.normalize_qty(hl_trade.sz, hl_trade.px),
-                            side,
-                        },
-                    );
-                } else {
-                    log::error!(
-                        "Ticker info not found for Hyperliquid coin: {}",
-                        hl_trade.coin
-                    );
-                }
-            }
+    fn trades(&self, payload: &[u8], emit: &mut dyn FnMut(&str, RawTrade)) {
+        let Some([Some(channel), Some(data)]) = fields(payload, ["channel", "data"]) else {
+            return;
+        };
+        if channel.as_str() != Some("trades") {
+            return;
         }
-
-        Ok(Vec::new())
+        let Ok(trades) = sonic_rs::from_str::<Vec<HyperliquidTrade>>(data.as_raw_str()) else {
+            return;
+        };
+        for trade in trades {
+            let side = match trade.side.as_str() {
+                "A" => AggressorSide::NativeSell,
+                "B" => AggressorSide::NativeBuy,
+                _ => AggressorSide::Unknown,
+            };
+            emit(
+                &trade.coin,
+                RawTrade {
+                    time: trade.time,
+                    price: trade.px,
+                    qty: trade.sz,
+                    side,
+                    seq: None,
+                },
+            );
+        }
     }
 
-    async fn on_disconnected(&mut self, _reason: &str) -> Vec<Event> {
-        self.buffer.flush()
+    fn interval(&self, timeframe: Timeframe) -> Option<String> {
+        Some(timeframe.to_string())
     }
 
-    async fn on_tick(&mut self) -> Vec<Event> {
-        self.buffer.flush()
+    fn klines(
+        &self,
+        payload: &[u8],
+        emit: &mut dyn FnMut(&str, &str, RawKline),
+    ) -> Result<(), String> {
+        let Some([Some(channel), Some(data)]) = fields(payload, ["channel", "data"]) else {
+            return Ok(());
+        };
+        if channel.as_str() != Some("candle") {
+            return Ok(());
+        }
+        if let Ok(kline) = sonic_rs::from_str::<HyperliquidKline>(data.as_raw_str()) {
+            emit(
+                &kline.symbol,
+                &kline.interval,
+                RawKline {
+                    time: kline.time,
+                    open: kline.open,
+                    high: kline.high,
+                    low: kline.low,
+                    close: kline.close,
+                    volume: RawVolume::Total(kline.volume),
+                    sent_at: None,
+                    confirmed: None,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn subscription(messages: Vec<Value>, proxy_cfg: Option<Proxy>) -> Subscription {
+    Subscription {
+        domain: WS_DOMAIN,
+        path: "/ws".to_owned(),
+        messages,
+        proxy_cfg,
+    }
+}
+
+fn trade_adapter(
+    tickers: &[TickerInfo],
+    market_type: MarketKind,
+    proxy_cfg: Option<Proxy>,
+) -> StreamAdapter<Hyperliquid, TradeFeed> {
+    let messages = tickers
+        .iter()
+        .map(|info| json!({ "method": "subscribe", "subscription": { "type": "trades", "coin": symbol(info) } }))
+        .collect();
+    StreamAdapter {
+        venue: Hyperliquid,
+        subscription: subscription(messages, proxy_cfg),
+        feed: TradeFeed::new(tickers, raw_qty_unit_from_market_type(market_type)),
     }
 }
 
 pub fn connect_trade_stream(
     tickers: Vec<TickerInfo>,
     market_type: MarketKind,
-    proxy_cfg: Option<crate::proxy::Proxy>,
+    proxy_cfg: Option<Proxy>,
 ) -> impl Stream<Item = Event> {
-    let stream_scope: Arc<[StreamKind]> = Arc::from(
-        tickers
-            .iter()
-            .map(|ticker_info| StreamKind::Trades {
-                ticker_info: *ticker_info,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
-
-    let ticker_info_map = tickers
-        .iter()
-        .map(|ticker_info| {
-            (
-                ticker_info.ticker,
-                (
-                    *ticker_info,
-                    QtyNormalization::with_raw_qty_unit(
-                        volume_size_unit() == SizeUnit::Quote,
-                        *ticker_info,
-                        raw_qty_unit_from_market_type(market_type),
-                    ),
-                ),
-            )
-        })
-        .collect();
-
-    let symbol_to_ticker = tickers
-        .iter()
-        .map(|ticker_info| {
-            let (symbol_str, _) = ticker_info.ticker.to_full_symbol_and_type();
-            (symbol_str, ticker_info.ticker)
-        })
-        .collect();
-
-    let subscription_coins = tickers
-        .iter()
-        .map(|ticker_info| ticker_info.ticker.to_full_symbol_and_type().0)
-        .collect();
-
-    let adapter = TradeAdapter {
-        symbol_to_ticker,
-        buffer: TradeBuffer::new(ticker_info_map),
-        subscription_coins,
-        proxy_cfg,
-    };
-
-    WsSession::new(stream_scope).run(adapter)
+    trade_adapter(&tickers, market_type, proxy_cfg).run(trade_scope(&tickers))
 }
 
+/// Depth is not a diff stream: each message is a whole book, and the first
+/// one comes from a snapshot request made before connecting.
 struct DepthAdapter {
     handle: HyperliquidHandle,
-    stream: StreamKind,
-    ticker_info: TickerInfo,
-    symbol_str: String,
-    qty_norm: QtyNormalization,
+    book: Book,
     user_multiplier: u16,
-    local_depth_cache: LocalDepthCache,
     pending_snapshot_emit_ms: Option<u64>,
-    proxy_cfg: Option<crate::proxy::Proxy>,
+    proxy_cfg: Option<Proxy>,
 }
 
 impl WsAdapter for DepthAdapter {
@@ -375,13 +288,13 @@ impl WsAdapter for DepthAdapter {
     }
 
     fn subscription_error(&self, payload: &[u8]) -> Option<String> {
-        subscription_refusal(payload)
+        Hyperliquid.refusal(payload)
     }
 
     async fn connect(&mut self) -> Result<WsTransport, String> {
         let snapshot = self
             .handle
-            .fetch_depth_snapshot(self.ticker_info.ticker)
+            .fetch_depth_snapshot(self.book.ticker_info.ticker)
             .await
             .map_err(|e| format!("Failed to fetch depth snapshot: {e}"))?;
 
@@ -390,24 +303,14 @@ impl WsAdapter for DepthAdapter {
         };
 
         let depth_cfg = config_from_multiplier(best_bid_price, self.user_multiplier);
-        let snapshot_time_ms = snapshot.time.as_u64();
-
-        self.local_depth_cache.update_with_qty_norm(
-            DepthUpdate::Snapshot(snapshot),
-            self.ticker_info.min_ticksize,
-            Some(self.qty_norm),
-        );
-        self.pending_snapshot_emit_ms = Some(snapshot_time_ms);
-
-        let mut websocket = connect_websocket(WS_DOMAIN, "/ws", self.proxy_cfg.as_ref())
-            .await
-            .map_err(|e| format!("Failed to connect to websocket: {e}"))?;
+        self.pending_snapshot_emit_ms = Some(snapshot.time.as_u64());
+        self.book.apply(DepthUpdate::Snapshot(snapshot));
 
         let mut depth_subscription = json!({
             "method": "subscribe",
             "subscription": {
                 "type": "l2Book",
-                "coin": self.symbol_str,
+                "coin": symbol(&self.book.ticker_info),
             }
         });
 
@@ -421,91 +324,81 @@ impl WsAdapter for DepthAdapter {
             depth_subscription["subscription"]["mantissa"] = json!(m);
         }
 
-        websocket
-            .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                depth_subscription.to_string().as_bytes(),
-            )))
+        subscription(vec![depth_subscription], self.proxy_cfg.clone())
+            .open()
             .await
-            .map_err(|e| format!("Failed subscribing: {e}"))?;
-
-        Ok(websocket)
     }
 
     async fn on_connected(&mut self) -> Vec<Event> {
-        if let Some(snapshot_time_ms) = self.pending_snapshot_emit_ms.take() {
-            let exchange_time = UnixMs::from_millis(snapshot_time_ms);
-            let meta = UpdateMeta::new(
-                1,
-                self.ticker_info,
-                exchange_time,
-                UnixMs::now(),
-                Some(snapshot_time_ms),
-                None,
-                UpdateCoverage::Snapshot,
-            );
-            vec![Event::DepthReceived(
-                self.stream,
-                exchange_time,
-                self.local_depth_cache.depth.clone(),
-                meta,
-            )]
-        } else {
-            Vec::new()
+        match self.pending_snapshot_emit_ms.take() {
+            Some(ms) => {
+                vec![
+                    self.book
+                        .event(UnixMs::from_millis(ms), ms, None, UpdateCoverage::Snapshot),
+                ]
+            }
+            None => Vec::new(),
         }
     }
 
     async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Depth(depth)) = parse_websocket_message(payload) {
-            let bids = depth.levels[0]
-                .iter()
-                .map(|level| DeOrder {
-                    price: level.px,
-                    qty: level.sz,
-                })
-                .collect();
-            let asks = depth.levels[1]
-                .iter()
-                .map(|level| DeOrder {
-                    price: level.px,
-                    qty: level.sz,
-                })
-                .collect();
-
-            let depth_payload = DepthPayload {
-                last_update_id: depth.time,
-                time: depth.time.into(),
-                bids,
-                asks,
-            };
-            self.local_depth_cache.update_with_qty_norm(
-                DepthUpdate::Snapshot(depth_payload),
-                self.ticker_info.min_ticksize,
-                Some(self.qty_norm),
-            );
-
-            let exchange_time = UnixMs::from_millis(depth.time);
-            let meta = UpdateMeta::new(
-                1,
-                self.ticker_info,
-                exchange_time,
-                UnixMs::now(),
-                Some(depth.time),
-                None,
-                UpdateCoverage::Snapshot,
-            );
-            return Ok(vec![Event::DepthReceived(
-                self.stream,
-                exchange_time,
-                self.local_depth_cache.depth.clone(),
-                meta,
-            )]);
+        let Some([Some(channel), Some(data)]) = fields(payload, ["channel", "data"]) else {
+            return Ok(Vec::new());
+        };
+        if channel.as_str() != Some("l2Book") {
+            return Ok(Vec::new());
         }
+        let Ok(depth) = sonic_rs::from_str::<HyperliquidDepth>(data.as_raw_str()) else {
+            return Ok(Vec::new());
+        };
 
-        Ok(Vec::new())
+        let [bids, asks] = depth.levels.map(|levels| {
+            levels
+                .into_iter()
+                .map(|level| DeOrder {
+                    price: level.px,
+                    qty: level.sz,
+                })
+                .collect::<Vec<_>>()
+        });
+        let time = depth.time;
+        self.book.apply(DepthUpdate::Snapshot(DepthPayload {
+            last_update_id: time,
+            time: time.into(),
+            bids,
+            asks,
+        }));
+        Ok(vec![self.book.event(
+            UnixMs::from_millis(time),
+            time,
+            None,
+            UpdateCoverage::Snapshot,
+        )])
     }
 
     async fn on_disconnected(&mut self, _reason: &str) -> Vec<Event> {
         Vec::new()
+    }
+}
+
+fn depth_adapter(
+    handle: HyperliquidHandle,
+    ticker_info: TickerInfo,
+    depth_aggr: StreamTicksize,
+    push_freq: PushFrequency,
+    proxy_cfg: Option<Proxy>,
+) -> DepthAdapter {
+    let user_multiplier = match depth_aggr {
+        StreamTicksize::ServerSide(TickMultiplier(multiplier)) => multiplier,
+        StreamTicksize::Client => 1,
+    };
+    let raw_unit = raw_qty_unit_from_market_type(ticker_info.market_type());
+    DepthAdapter {
+        handle,
+        book: Book::new(ticker_info, depth_aggr, push_freq, raw_unit),
+        user_multiplier,
+        pending_snapshot_emit_ms: None,
+        proxy_cfg,
     }
 }
 
@@ -514,188 +407,43 @@ pub fn connect_depth_stream(
     ticker_info: TickerInfo,
     depth_aggr: StreamTicksize,
     push_freq: PushFrequency,
-    proxy_cfg: Option<crate::proxy::Proxy>,
+    proxy_cfg: Option<Proxy>,
 ) -> impl Stream<Item = Event> {
-    let tick_multiplier = match depth_aggr {
-        StreamTicksize::ServerSide(multiplier) => Some(multiplier),
-        StreamTicksize::Client => None,
-    };
-    let stream = StreamKind::Depth {
-        ticker_info,
-        depth_aggr,
-        push_freq,
-    };
-
-    let stream_scope: Arc<[StreamKind]> = Arc::from(vec![stream].into_boxed_slice());
-
-    let ticker = ticker_info.ticker;
-    let qty_norm = QtyNormalization::with_raw_qty_unit(
-        volume_size_unit() == SizeUnit::Quote,
-        ticker_info,
-        raw_qty_unit_from_market_type(ticker_info.market_type()),
-    );
-    let user_multiplier = tick_multiplier.unwrap_or(TickMultiplier(1)).0;
-
-    let (symbol_str, _) = ticker.to_full_symbol_and_type();
-
-    let adapter = DepthAdapter {
-        handle,
-        stream,
-        ticker_info,
-        symbol_str,
-        qty_norm,
-        user_multiplier,
-        local_depth_cache: LocalDepthCache::default(),
-        pending_snapshot_emit_ms: None,
-        proxy_cfg,
-    };
-
-    WsSession::new(stream_scope).run(adapter)
+    let adapter = depth_adapter(handle, ticker_info, depth_aggr, push_freq, proxy_cfg);
+    let scope = adapter.book.scope();
+    WsSession::new(scope).run(adapter)
 }
 
-struct KlineAdapter {
+fn kline_adapter(
+    streams: &[(TickerInfo, Timeframe)],
     market_type: MarketKind,
-    size_in_quote_ccy: bool,
-    stream_lookup: FxHashMap<(String, String), (TickerInfo, Timeframe)>,
-    subscriptions: Vec<(String, String)>,
-    proxy_cfg: Option<crate::proxy::Proxy>,
-}
-
-impl WsAdapter for KlineAdapter {
-    fn heartbeat_policy(&self) -> HeartbeatPolicy {
-        HYPERLIQUID_HEARTBEAT
-    }
-
-    fn subscription_error(&self, payload: &[u8]) -> Option<String> {
-        subscription_refusal(payload)
-    }
-
-    async fn connect(&mut self) -> Result<WsTransport, String> {
-        let mut websocket = connect_websocket(WS_DOMAIN, "/ws", self.proxy_cfg.as_ref())
-            .await
-            .map_err(|e| format!("Failed to connect to websocket: {e}"))?;
-
-        for (symbol_str, interval) in &self.subscriptions {
-            let subscribe_msg = json!({
-                "method": "subscribe",
-                "subscription": {
-                    "type": "candle",
-                    "coin": symbol_str,
-                    "interval": interval
-                }
-            });
-
-            websocket
-                .write_frame(Frame::text(fastwebsockets::Payload::Borrowed(
-                    subscribe_msg.to_string().as_bytes(),
-                )))
-                .await
-                .map_err(|e| format!("Failed subscribing: {e}"))?;
-        }
-
-        Ok(websocket)
-    }
-
-    async fn on_connected(&mut self) -> Vec<Event> {
-        Vec::new()
-    }
-
-    async fn on_text(&mut self, payload: &[u8]) -> Result<Vec<Event>, String> {
-        if let Ok(StreamData::Kline(hl_kline)) = parse_websocket_message(payload)
-            && let Some((ticker_info, timeframe)) = self
-                .stream_lookup
-                .get(&(hl_kline.symbol.clone(), hl_kline.interval.clone()))
-        {
-            let qty_norm = QtyNormalization::with_raw_qty_unit(
-                self.size_in_quote_ccy,
-                *ticker_info,
-                raw_qty_unit_from_market_type(self.market_type),
-            );
-            let volume = qty_norm.normalize_qty(hl_kline.volume, hl_kline.close);
-
-            let kline = Kline::new(
-                hl_kline.time,
-                hl_kline.open,
-                hl_kline.high,
-                hl_kline.low,
-                hl_kline.close,
-                Volume::TotalOnly(volume),
-                ticker_info.min_ticksize,
-            );
-
-            let stream_kind = StreamKind::Kline {
-                ticker_info: *ticker_info,
-                timeframe: *timeframe,
-            };
-            let meta = UpdateMeta::new(
-                1,
-                *ticker_info,
-                kline.time,
-                UnixMs::now(),
-                None,
-                None,
-                UpdateCoverage::Complete,
-            );
-            return Ok(vec![Event::KlineReceived(stream_kind, kline, meta)]);
-        }
-
-        Ok(Vec::new())
-    }
-
-    async fn on_disconnected(&mut self, _reason: &str) -> Vec<Event> {
-        Vec::new()
+    proxy_cfg: Option<Proxy>,
+) -> StreamAdapter<Hyperliquid, KlineFeed> {
+    let messages = streams
+        .iter()
+        .map(|(info, timeframe)| json!({ "method": "subscribe", "subscription": { "type": "candle", "coin": symbol(info), "interval": timeframe.to_string() } }))
+        .collect();
+    StreamAdapter {
+        venue: Hyperliquid,
+        subscription: subscription(messages, proxy_cfg),
+        feed: KlineFeed::new(
+            &Hyperliquid,
+            streams,
+            raw_qty_unit_from_market_type(market_type),
+        ),
     }
 }
 
 pub fn connect_kline_stream(
     streams: Vec<(TickerInfo, Timeframe)>,
     market_type: MarketKind,
-    proxy_cfg: Option<crate::proxy::Proxy>,
+    proxy_cfg: Option<Proxy>,
 ) -> impl Stream<Item = Event> {
-    let stream_scope: Arc<[StreamKind]> = Arc::from(
-        streams
-            .iter()
-            .map(|(ticker_info, timeframe)| StreamKind::Kline {
-                ticker_info: *ticker_info,
-                timeframe: *timeframe,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    );
-
-    let stream_lookup = streams
-        .iter()
-        .map(|(ticker_info, timeframe)| {
-            (
-                (
-                    ticker_info.ticker.to_full_symbol_and_type().0,
-                    timeframe.to_string(),
-                ),
-                (*ticker_info, *timeframe),
-            )
-        })
-        .collect();
-
-    let subscriptions = streams
-        .iter()
-        .map(|(ticker_info, timeframe)| {
-            (
-                ticker_info.ticker.to_full_symbol_and_type().0,
-                timeframe.to_string(),
-            )
-        })
-        .collect();
-
-    let adapter = KlineAdapter {
-        market_type,
-        size_in_quote_ccy: volume_size_unit() == SizeUnit::Quote,
-        stream_lookup,
-        subscriptions,
-        proxy_cfg,
-    };
-
-    WsSession::new(stream_scope).run(adapter)
+    kline_adapter(&streams, market_type, proxy_cfg).run(kline_scope(&streams))
 }
+
+#[cfg(test)]
+mod golden;
 
 #[cfg(test)]
 mod tests {
@@ -704,12 +452,19 @@ mod tests {
     #[test]
     fn only_real_refusals_are_reported() {
         assert!(
-            subscription_refusal(br#"{"channel":"error","data":"Invalid subscription"}"#).is_some()
+            Hyperliquid
+                .refusal(br#"{"channel":"error","data":"Invalid subscription"}"#)
+                .is_some()
         );
         assert!(
-            subscription_refusal(br#"{"channel":"error","data":"Already subscribed: x"}"#)
+            Hyperliquid
+                .refusal(br#"{"channel":"error","data":"Already subscribed: x"}"#)
                 .is_none()
         );
-        assert!(subscription_refusal(br#"{"channel":"trades","data":[]}"#).is_none());
+        assert!(
+            Hyperliquid
+                .refusal(br#"{"channel":"trades","data":[]}"#)
+                .is_none()
+        );
     }
 }

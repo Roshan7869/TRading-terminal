@@ -5,6 +5,10 @@ pub mod mexc;
 pub mod okex;
 
 mod liquidation_feed;
+mod venue_stream;
+
+#[cfg(test)]
+pub(super) mod golden;
 
 use super::AdapterError;
 
